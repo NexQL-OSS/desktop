@@ -1,0 +1,346 @@
+//! The embedded `psql` terminal: a real pseudo-terminal, so backslash commands,
+//! line editing, history and password prompts behave as they do in a shell.
+
+use std::io::{Read, Write};
+use std::num::NonZeroU16;
+use std::sync::mpsc;
+
+use nexql_conn::ConnectionParams;
+use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::dba::{PgPassTempFile, libpq_env};
+
+const SCROLLBACK_LINES: usize = 2000;
+
+/// A terminal always has at least one row and one column.
+fn dimension(n: u16) -> NonZeroU16 {
+    NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN)
+}
+
+/// How the terminal should connect.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PsqlOptions {
+    /// The connection goes through our SSH forwarder.
+    pub tunneled: bool,
+    /// Ask the server for read-only transactions. A user can switch this off
+    /// from inside psql, so it guards against mistakes only.
+    pub read_only: bool,
+    /// Do not write typed SQL to `~/.psql_history`.
+    pub no_history: bool,
+}
+
+pub fn psql_env(
+    params: &ConnectionParams,
+    options: PsqlOptions,
+    pgpass: Option<&std::path::Path>,
+) -> Vec<(String, String)> {
+    let mut env = libpq_env(params, options.tunneled, pgpass);
+    env.push(("TERM".into(), "xterm-256color".into()));
+    if options.read_only {
+        env.push((
+            "PGOPTIONS".into(),
+            "-c default_transaction_read_only=on".into(),
+        ));
+    }
+    if options.no_history {
+        env.push(("PSQL_HISTORY".into(), "/dev/null".into()));
+    }
+    env
+}
+
+/// Bytes a terminal sends for a key press, or `None` when the key sends nothing.
+pub fn encode_key(key: &str, typed: Option<&str>, ctrl: bool, alt: bool) -> Option<Vec<u8>> {
+    let sequence: Option<&[u8]> = match key {
+        "enter" => Some(b"\r"),
+        "backspace" => Some(b"\x7f"),
+        "tab" => Some(b"\t"),
+        "escape" => Some(b"\x1b"),
+        "up" => Some(b"\x1b[A"),
+        "down" => Some(b"\x1b[B"),
+        "right" => Some(b"\x1b[C"),
+        "left" => Some(b"\x1b[D"),
+        "home" => Some(b"\x1b[H"),
+        "end" => Some(b"\x1b[F"),
+        "delete" => Some(b"\x1b[3~"),
+        "pageup" => Some(b"\x1b[5~"),
+        "pagedown" => Some(b"\x1b[6~"),
+        _ => None,
+    };
+    if let Some(sequence) = sequence {
+        return Some(sequence.to_vec());
+    }
+    if ctrl {
+        let mut chars = key.chars();
+        return match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => {
+                Some(vec![c.to_ascii_lowercase() as u8 - b'a' + 1])
+            }
+            _ => None,
+        };
+    }
+    let text = match typed {
+        Some(text) => text,
+        None if key == "space" => " ",
+        None => return None,
+    };
+    let mut out = Vec::new();
+    if alt {
+        out.push(0x1b);
+    }
+    out.extend_from_slice(text.as_bytes());
+    Some(out)
+}
+
+pub struct PsqlTerminal {
+    master: Box<dyn MasterPty + Send>,
+    writer: Box<dyn Write + Send>,
+    child: Box<dyn Child + Send + Sync>,
+    parser: vt100::Parser,
+    output: mpsc::Receiver<Vec<u8>>,
+    exited: bool,
+    _pgpass: Option<PgPassTempFile>,
+}
+
+impl PsqlTerminal {
+    pub fn spawn(
+        params: &ConnectionParams,
+        options: PsqlOptions,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Self, String> {
+        let pgpass = PgPassTempFile::create(params).map_err(|e| e.to_string())?;
+        let env = psql_env(params, options, pgpass.as_ref().map(|p| p.path()));
+        Self::spawn_program("psql", &["--no-psqlrc"], &env, rows, cols, pgpass)
+    }
+
+    fn spawn_program(
+        program: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        pgpass: Option<PgPassTempFile>,
+    ) -> Result<Self, String> {
+        let pty = native_pty_system()
+            .openpty(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("open terminal: {e}"))?;
+        let mut command = CommandBuilder::new(program);
+        command.args(args);
+        // A password inherited from our environment must not leak into psql.
+        command.env_remove("PGPASSWORD");
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let child = pty
+            .slave
+            .spawn_command(command)
+            .map_err(|e| format!("start {program}: {e}"))?;
+        drop(pty.slave);
+        let mut reader = pty
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("read terminal: {e}"))?;
+        let writer = pty
+            .master
+            .take_writer()
+            .map_err(|e| format!("write terminal: {e}"))?;
+
+        let (tx, output) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 || tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Ok(Self {
+            master: pty.master,
+            writer,
+            child,
+            parser: vt100::Parser::new(dimension(rows), dimension(cols), SCROLLBACK_LINES),
+            output,
+            exited: false,
+            _pgpass: pgpass,
+        })
+    }
+
+    /// Applies pending output to the screen. Returns true when it changed.
+    pub fn poll(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            match self.output.try_recv() {
+                Ok(bytes) => {
+                    self.parser.process(&bytes);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    changed |= !self.exited;
+                    self.exited = true;
+                    break;
+                }
+            }
+        }
+        changed
+    }
+
+    pub fn is_running(&self) -> bool {
+        !self.exited
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) -> Result<(), String> {
+        // Typing jumps back to the live screen.
+        self.parser.screen_mut().set_scrollback(0);
+        self.writer
+            .write_all(bytes)
+            .and_then(|()| self.writer.flush())
+            .map_err(|e| format!("psql is no longer running: {e}"))
+    }
+
+    /// Scrolls back (`lines > 0`) or forward through earlier output.
+    pub fn scroll(&mut self, lines: i32) {
+        let current = self.parser.screen().scrollback();
+        let next = current.saturating_add_signed(lines as isize);
+        self.parser.screen_mut().set_scrollback(next);
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        let size = (dimension(rows), dimension(cols));
+        if self.parser.screen().size() == size {
+            return;
+        }
+        self.parser.screen_mut().set_size(size.0, size.1);
+        let _ = self.master.resize(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+    }
+
+    /// The visible screen, one string per row, with a block marking the cursor.
+    pub fn lines(&self) -> Vec<String> {
+        let screen = self.parser.screen();
+        let (_, cols) = screen.size();
+        let mut lines: Vec<String> = screen.rows(0, cols.get()).collect();
+        let (row, col) = screen.cursor_position();
+        if self.is_running()
+            && screen.scrollback() == 0
+            && let Some(line) = lines.get_mut(usize::from(row))
+        {
+            let mut chars: Vec<char> = line.chars().collect();
+            let col = usize::from(col);
+            if chars.len() <= col {
+                chars.resize(col + 1, ' ');
+            }
+            if chars[col] == ' ' {
+                chars[col] = '▏';
+            }
+            *line = chars.into_iter().collect();
+        }
+        while lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+        lines
+    }
+}
+
+impl Drop for PsqlTerminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn env_carries_tls_settings_and_never_the_password() {
+        let params = ConnectionParams {
+            host: Some("db.prod.internal".into()),
+            port: Some(5432),
+            dbname: Some("nexql_prod".into()),
+            user: Some("svc".into()),
+            password: Some("DO_NOT_EXPORT_ME".into()),
+            sslmode: Some("verify-full".into()),
+            sslrootcert: Some("/etc/ssl/rds.pem".into()),
+            ..Default::default()
+        };
+        let env = psql_env(
+            &params,
+            PsqlOptions {
+                tunneled: true,
+                read_only: true,
+                no_history: true,
+            },
+            None,
+        );
+        let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("PGSSLMODE"), Some("verify-full"));
+        assert_eq!(get("PGSSLROOTCERT"), Some("/etc/ssl/rds.pem"));
+        assert_eq!(get("PGHOST"), Some("db.prod.internal"));
+        assert_eq!(get("PGHOSTADDR"), Some("127.0.0.1"));
+        assert_eq!(get("PSQL_HISTORY"), Some("/dev/null"));
+        assert!(get("PGOPTIONS").unwrap().contains("read_only=on"));
+        assert!(!env.iter().any(|(_, v)| v == "DO_NOT_EXPORT_ME"));
+    }
+
+    #[test]
+    fn keys_are_encoded_like_a_terminal() {
+        assert_eq!(
+            encode_key("enter", None, false, false),
+            Some(b"\r".to_vec())
+        );
+        assert_eq!(encode_key("c", None, true, false), Some(vec![3]));
+        assert_eq!(
+            encode_key("a", Some("A"), false, false),
+            Some(b"A".to_vec())
+        );
+        assert_eq!(
+            encode_key("up", None, false, false),
+            Some(b"\x1b[A".to_vec())
+        );
+        assert_eq!(encode_key("shift", None, false, false), None);
+    }
+
+    #[test]
+    fn a_program_sees_a_real_terminal() {
+        let mut term = PsqlTerminal::spawn_program(
+            "sh",
+            &[
+                "-c",
+                "test -t 0 && echo IS_A_TTY; read line; echo got:$line",
+            ],
+            &[],
+            24,
+            80,
+            None,
+        )
+        .unwrap();
+        let wait_for = |term: &mut PsqlTerminal, needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                term.poll();
+                if term.lines().iter().any(|l| l.contains(needle)) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{needle}: {:?}", term.lines());
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait_for(&mut term, "IS_A_TTY");
+        term.send(b"hello\r").unwrap();
+        wait_for(&mut term, "got:hello");
+    }
+}

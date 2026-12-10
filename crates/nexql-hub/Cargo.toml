@@ -1,0 +1,27 @@
+[package]
+name = "nexql-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Embedded MCP hub, scoped client sessions, IndexCache, and three-way interop contracts for NexQL Desktop"
+
+[dependencies]
+async-trait = { workspace = true }
+fs2 = { workspace = true }
+nexql-conn = { workspace = true }
+nexql-index = { workspace = true }
+nexql-policy = { workspace = true }
+nexql-proto = { workspace = true }
+nexql-tools = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+toml_edit = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,7 @@
+# ADR-001: Licensing & Pro Feature Boundary
+
+- **Status:** Accepted (2026-12-10)
+- **Context:** `nexql/mcp` crates (`nexql-conn`, `nexql-policy`, `nexql-index`, `nexql-tools`, `nexql-proto`) are currently `GPL-3.0-only` (sole copyright held by NexQL-OSS Team). `core/` is `MIT`, `pro/` is proprietary, and `gpui` / `gpui-kit` are `Apache-2.0`. Distributing a proprietary-extended Desktop binary linked directly against `GPL-3.0-only` crates would violate copyleft without an explicit grant.
+- **Decision:** Issue a first-party **dual-license / commercial linking grant** on NexQL-OSS's `nexql-*` crates (requiring a Contributor License Agreement for external `nexql/mcp` PRs), keeping `nexql-desktop` OSS core linkable in-process alongside an isolated private `--features pro` crate (`nexql-desktop-pro`) for commercial features (cloud team sync, org audit sinks, enterprise SSO/OAuth). OSS builds must always compile and run without `--features pro`.
+- **Consequences:** Zero IPC serialization overhead between GPUI and `nexql-index` / `nexql-tools` / `nexql-policy`, clean `cargo-deny` enforcement, and identical OSS/Pro split semantics to `core/` + `pro/`. Requires adding CLA automation to `nexql/mcp` before accepting external PRs.
+- **Revisit Trigger / Kill Date:** Revisit before accepting any external PR to `nexql/mcp` or prior to v0.5 private beta if CLA tooling is not live (fallback: pure `GPL-3.0-only` OSS Desktop with Pro features hosted server-side).

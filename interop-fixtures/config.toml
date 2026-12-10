@@ -1,0 +1,24 @@
+default_profile = "prod"
+
+[profiles.prod]
+host = "db.prod.internal"
+port = 5432
+dbname = "nexql_prod"
+user = "readonly_analyst"
+sslmode = "verify-full"
+access_mode = "read"
+statement_timeout_ms = 15000
+schemas = ["public", "claims"]
+deny_schemas = ["pg_catalog"]
+pii_columns = ["public.patients.ssn", "public.patients.dob"]
+
+[profiles.prod.vscode]
+read_only = true
+environment = "production"
+group = "Healthcare"
+hide_platform_schemas = true
+
+[profiles.prod.desktop]
+pooler_mode = "auto"
+privacy_profile = "hipaa_strict"
+sentinel_banner = true

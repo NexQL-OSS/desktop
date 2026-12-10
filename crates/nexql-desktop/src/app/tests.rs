@@ -1,0 +1,467 @@
+//! Drives the real window headlessly. The live test needs a disposable
+//! PostgreSQL: `NEXQL_TEST_PG_URL=postgres://... cargo test`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use nexql_hub::{ClientAllowlist, ImportSource};
+use nexql_policy::AccessMode;
+use nexql_state::{PrivacyMode, StateStore};
+
+use super::connect::ConnState;
+use super::dba_view::DbaTab;
+use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
+use crate::notebook::CellRunStatus;
+use crate::settings::Settings;
+
+type App = Entity<NexqlDesktopApp>;
+
+fn store() -> Arc<StateStore> {
+    Arc::new(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap())
+}
+
+fn open_app(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    config: &str,
+    onboarding_done: bool,
+    state_store: Arc<StateStore>,
+) -> (App, VisualTestContext) {
+    // Database work happens on real threads.
+    cx.executor().allow_parking();
+    let config_dir = dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.toml");
+    if !config.is_empty() {
+        std::fs::write(&config_path, config).unwrap();
+    }
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap(),
+    );
+    let env = AppEnv {
+        config_path,
+        config_dir,
+        data_dir: dir.join("data"),
+        runtime,
+        state_store,
+        hub: None,
+        hub_note: "MCP is off in tests.".into(),
+        allowlist: ClientAllowlist::new(),
+        settings: Settings {
+            onboarding_done,
+            ..Default::default()
+        },
+        startup_messages: Vec::new(),
+        smoke_mode: false,
+        startup_at: Instant::now(),
+    };
+
+    cx.update(gpui_kit::init);
+    let mut app = None;
+    // The same Base Root the real window mounts.
+    let window = cx.add_window(|window, cx| {
+        let view = cx.new(|cx| NexqlDesktopApp::new(window, cx, env));
+        app = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let cx = VisualTestContext::from_window(window.into(), cx);
+    (app.unwrap(), cx)
+}
+
+fn draw(cx: &mut VisualTestContext) {
+    cx.update(|window, cx| window.render_frame(cx));
+}
+
+fn wait_until(
+    cx: &mut VisualTestContext,
+    app: &App,
+    what: &str,
+    ready: impl Fn(&NexqlDesktopApp, &gpui_kit::App) -> bool,
+) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.run_until_parked();
+        if app.read_with(cx, |app, cx| ready(app, cx)) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {what}. Messages: {:#?}",
+            app.read_with(cx, |app, _| app.messages.clone())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Draws every screen so that a layout panic fails the test.
+fn visit_every_screen(cx: &mut VisualTestContext, app: &App) {
+    for rail in [
+        RailSection::Settings,
+        RailSection::Notebooks,
+        RailSection::Dashboard,
+        RailSection::Sql,
+    ] {
+        app.update(cx, |app, cx| {
+            app.active_rail = rail;
+            cx.notify();
+        });
+        draw(cx);
+    }
+    for tab in [
+        ResultTab::Explain,
+        ResultTab::Object,
+        ResultTab::History,
+        ResultTab::Messages,
+        ResultTab::Psql,
+        ResultTab::Results,
+    ] {
+        app.update(cx, |app, cx| {
+            app.active_result_tab = tab;
+            cx.notify();
+        });
+        draw(cx);
+    }
+    for tab in [
+        DbaTab::Dashboard,
+        DbaTab::Activity,
+        DbaTab::Locks,
+        DbaTab::Maintenance,
+        DbaTab::Backup,
+    ] {
+        app.update(cx, |app, cx| {
+            app.active_rail = RailSection::Dashboard;
+            app.open_dba_tab(tab, cx);
+        });
+        draw(cx);
+    }
+    app.update_in(cx, |app, window, cx| {
+        app.active_rail = RailSection::Sql;
+        app.edit_mode = true;
+        app.ai_drawer_open = true;
+        app.toggle_palette(window, cx);
+    });
+    draw(cx);
+    app.update_in(cx, |app, window, cx| {
+        app.toggle_palette(window, cx);
+        app.edit_mode = false;
+        app.ai_drawer_open = false;
+    });
+    draw(cx);
+}
+
+#[gpui_kit::test]
+fn first_run_starts_offline_in_read_mode_with_the_welcome_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", false, store());
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.active_rail, RailSection::Settings);
+        assert_eq!(app.access_mode, AccessMode::Read);
+        assert!(matches!(app.conn, ConnState::Offline));
+    });
+    visit_every_screen(&mut cx, &app);
+
+    // Running with no connection explains itself instead of failing silently.
+    app.update(&mut cx, |app, cx| app.run_active_sql(cx));
+    app.read_with(&cx, |app, _| {
+        assert!(app.messages.last().unwrap().contains("Not connected"));
+    });
+}
+
+#[gpui_kit::test]
+fn open_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = store();
+    let (app, mut first) = open_app(cx, dir.path(), "", true, Arc::clone(&state));
+    app.update_in(&mut first, |app, window, cx| {
+        app.open_tab(
+            Some("report.sql".into()),
+            "SELECT 'draft';".into(),
+            window,
+            cx,
+        );
+        app.save_active_query(cx);
+        app.save_workspace_now();
+    });
+
+    let (app, second) = open_app(cx, dir.path(), "", true, state);
+    app.read_with(&second, |app, cx| {
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[app.active_tab].title, "report.sql");
+        assert_eq!(app.editor.read(cx).value().to_string(), "SELECT 'draft';");
+        assert_eq!(app.saved_queries.len(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn importing_connections_adds_profiles_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let service = dir.path().join("pg_service.conf");
+    std::fs::write(
+        &service,
+        "[reporting]\nhost=db.internal\nport=5432\ndbname=reports\nuser=reader\n",
+    )
+    .unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    for expected in ["Imported 1 connection(s)", "Imported 0 connection(s)"] {
+        app.update(&mut cx, |app, cx| {
+            app.import_file(ImportSource::PgServiceConf, &service, cx);
+        });
+        app.read_with(&cx, |app, _| {
+            assert!(
+                app.settings_note.starts_with(expected),
+                "{}",
+                app.settings_note
+            );
+            assert_eq!(app.profile_names, ["reporting"]);
+        });
+    }
+    draw(&mut cx);
+}
+
+fn set_sql(cx: &mut VisualTestContext, app: &App, sql: &str) {
+    app.update_in(cx, |app, window, cx| {
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value(sql.to_string(), window, cx)
+        });
+    });
+}
+
+fn run_and_wait(cx: &mut VisualTestContext, app: &App, sql: &str) {
+    set_sql(cx, app, sql);
+    app.update(cx, |app, cx| app.run_active_sql(cx));
+    wait_until(cx, app, sql, |app, _| app.running.is_none());
+}
+
+fn cell(cx: &VisualTestContext, app: &App, row: usize, col: usize) -> Option<String> {
+    app.read_with(cx, |app, cx| {
+        app.table.read(cx).delegate().value(row, col).flatten()
+    })
+}
+
+#[gpui_kit::test]
+fn working_against_a_live_server(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.locked]\nurl = \"{url}\"\naccess_mode = \"read\"\n"
+    );
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_until(&mut cx, &app, "connection", |app, _| {
+        app.live().is_some() && !app.catalog_loading
+    });
+
+    // READ is the default and cannot change anything.
+    run_and_wait(&mut cx, &app, "CREATE TABLE ui_blocked (id int)");
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.access_mode, AccessMode::Read);
+        assert!(app.last_error.as_deref().unwrap().contains("READ mode"));
+    });
+
+    app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DROP TABLE IF EXISTS ui_t; CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
+    );
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+
+    // Two statements give two result sets, and the table one is editable.
+    run_and_wait(
+        &mut cx,
+        &app,
+        "SELECT id, name FROM ui_t ORDER BY id; SELECT 42 AS answer",
+    );
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.table.read(cx).delegate().results().len(), 2);
+    });
+    app.update(&mut cx, |app, cx| app.show_result(1, cx));
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("42"));
+    app.update(&mut cx, |app, cx| app.show_result(0, cx));
+    wait_until(&mut cx, &app, "edit target", |app, _| {
+        app.edit_target.is_some()
+    });
+    draw(&mut cx);
+
+    // Edit a cell and commit it.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_cell(0, 1, true, window, cx);
+        app.cell_edit_input.update(cx, |input, cx| {
+            input.set_value("changed-by-test", window, cx);
+        });
+        app.stage_selected_cell(false, cx);
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(app.staging_preview.as_deref().unwrap().contains("UPDATE"));
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| app.commit_staging(cx));
+    wait_until(&mut cx, &app, "commit and reload", |app, cx| {
+        !app.committing
+            && app.running.is_none()
+            && app
+                .table
+                .read(cx)
+                .delegate()
+                .value(0, 1)
+                .flatten()
+                .as_deref()
+                == Some("changed-by-test")
+    });
+
+    // History never holds the literal, and the write was audited.
+    app.read_with(&cx, |app, _| {
+        let history = app.env.state_store.list_history(50).unwrap();
+        assert!(history.iter().all(|h| !h.sql_text.contains("alpha")));
+        let audit = app.env.state_store.list_audit(50).unwrap();
+        assert!(audit.iter().any(|a| a.action == "grid_edit"));
+        assert!(
+            audit
+                .iter()
+                .all(|a| !a.sql_text.contains("changed-by-test"))
+        );
+    });
+
+    // Explain shows a plan without running the statement, even in WRITE mode.
+    set_sql(&mut cx, &app, "DELETE FROM ui_t");
+    app.update(&mut cx, |app, cx| app.explain_active_sql(false, cx));
+    wait_until(&mut cx, &app, "plan", |app, _| app.running.is_none());
+    app.read_with(&cx, |app, _| {
+        assert!(
+            app.explain_text.contains("ModifyTable"),
+            "{}",
+            app.explain_text
+        );
+    });
+    run_and_wait(&mut cx, &app, "SELECT count(*) FROM ui_t");
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("2"));
+
+    // A server error reaches the user with its message.
+    run_and_wait(&mut cx, &app, "SELECT * FROM ui_missing");
+    app.read_with(&cx, |app, _| {
+        assert!(app.last_error.as_deref().unwrap().contains("ui_missing"));
+    });
+
+    // Explorer, object properties, export.
+    app.update(&mut cx, |app, _| app.load_catalog());
+    wait_until(&mut cx, &app, "catalog", |app, _| !app.catalog_loading);
+    let table = app.read_with(&cx, |app, _| {
+        app.schema_index
+            .borrow()
+            .objects
+            .iter()
+            .find(|o| o.name == "ui_t")
+            .cloned()
+            .expect("the new table is listed")
+    });
+    let selected = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_object(selected, window, cx)
+    });
+    wait_until(&mut cx, &app, "object detail", |app, _| {
+        app.object_detail.is_some()
+    });
+    app.read_with(&cx, |app, _| {
+        let info = app.object_detail.as_ref().unwrap().info.as_ref().unwrap();
+        assert_eq!(info.columns.len(), 2);
+    });
+    draw(&mut cx);
+    run_and_wait(&mut cx, &app, "SELECT * FROM ui_t");
+    app.update(&mut cx, |app, cx| app.export_results(false, cx));
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("data/exports"))
+            .unwrap()
+            .count(),
+        1
+    );
+
+    // A whole table goes out as CSV, and a file with reordered columns comes
+    // back into the right ones.
+    let exported = dir.path().join("ui_t.csv");
+    app.update(&mut cx, |app, cx| {
+        app.export_table(&table, exported.clone(), cx)
+    });
+    wait_until(&mut cx, &app, "table export", |app, _| {
+        app.messages.iter().any(|m| m.starts_with("Exported "))
+    });
+    let csv = std::fs::read_to_string(&exported).unwrap();
+    assert!(csv.starts_with("id,name\n"), "{csv}");
+    assert!(csv.contains("1,changed-by-test"), "{csv}");
+    let mode = std::os::unix::fs::PermissionsExt::mode(
+        &std::fs::metadata(&exported).unwrap().permissions(),
+    );
+    assert_eq!(mode & 0o777, 0o600);
+    let incoming = dir.path().join("in.csv");
+    std::fs::write(&incoming, "name,id\ngamma,3\n").unwrap();
+    app.update(&mut cx, |app, cx| {
+        let mode = std::mem::replace(&mut app.access_mode, AccessMode::Read);
+        app.import_table(&table, incoming.clone(), cx);
+        assert!(app.messages.last().unwrap().contains("READ to WRITE"));
+        app.access_mode = mode;
+        app.import_table(&table, incoming.clone(), cx);
+    });
+    wait_until(&mut cx, &app, "table import", |app, _| {
+        app.messages.iter().any(|m| m.contains("Imported 1 row(s)"))
+    });
+    run_and_wait(&mut cx, &app, "SELECT name FROM ui_t WHERE id = 3");
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("gamma"));
+
+    // Dashboard and activity come from the second connection.
+    app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
+    wait_until(&mut cx, &app, "dashboard", |app, _| {
+        !app.dba.dashboard.is_empty()
+    });
+    app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Activity, cx));
+    wait_until(&mut cx, &app, "activity", |app, _| {
+        !app.dba.activity.is_empty()
+    });
+
+    // A running query can be cancelled.
+    set_sql(&mut cx, &app, "SELECT pg_sleep(30)");
+    app.update(&mut cx, |app, cx| app.run_active_sql(cx));
+    std::thread::sleep(Duration::from_millis(300));
+    app.update(&mut cx, |app, cx| app.cancel_running(cx));
+    wait_until(&mut cx, &app, "cancel", |app, _| app.running.is_none());
+
+    // The notebook runs its cells in order.
+    app.update(&mut cx, |app, cx| app.run_all_notebook_cells(cx));
+    wait_until(&mut cx, &app, "notebook", |app, _| {
+        app.running.is_none() && app.notebook_queue.is_empty()
+    });
+    app.read_with(&cx, |app, _| {
+        for cell in app.notebook.cells.iter().filter(|c| c.is_sql()) {
+            assert!(
+                matches!(cell.status, CellRunStatus::Ok { .. }),
+                "{:?}",
+                cell.status
+            );
+        }
+    });
+    visit_every_screen(&mut cx, &app);
+    run_and_wait(&mut cx, &app, "DROP TABLE ui_t");
+
+    // Switching connection drops results and returns to READ, and a read-only
+    // profile cannot be switched.
+    app.update(&mut cx, |app, cx| app.connect_profile("locked", cx));
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.access_mode, AccessMode::Read);
+        assert!(app.table.read(cx).delegate().results().is_empty());
+        assert!(app.live().is_none());
+    });
+    wait_until(&mut cx, &app, "second connection", |app, _| {
+        app.live().is_some()
+    });
+    app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
+    app.read_with(&cx, |app, _| assert_eq!(app.access_mode, AccessMode::Read));
+}

@@ -1,0 +1,697 @@
+//! The workbench window: state, event handling and the root layout. Each area
+//! of the screen lives in its own submodule.
+
+mod connect;
+mod dba_view;
+mod explorer;
+mod notebook_view;
+mod persist;
+mod psql_view;
+mod query;
+mod settings_view;
+mod shell;
+mod table_copy;
+#[cfg(test)]
+mod tests;
+mod ui;
+mod workspace_view;
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::component::{
+    h_flex,
+    input::{EditorState, InputEvent, InputState},
+    resizable::{h_resizable, resizable_panel},
+    table::{TableEvent, TableState},
+    v_flex,
+};
+use gpui_kit::{
+    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    prelude::FluentBuilder as _, px,
+};
+use nexql_conn::ConfigFile;
+use nexql_desktop_engine::{
+    ActiveQueryRegistry, CatalogColumn, DbObject, EditTarget, QueryEvent, ServerEvent,
+};
+use nexql_hub::{ClientAllowlist, McpHubServer};
+use nexql_policy::AccessMode;
+use nexql_state::{HistoryEntry, SavedQuery, StateStore};
+use nexql_theme::{ThemePalette, apply_palette_to_gpui, find_theme, load_custom_themes};
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::completion::{SchemaIndex, SqlCompletion, SyntaxProblem, syntax_problem};
+use crate::diagnostics::read_vm_rss_mb;
+use crate::grid::{ResultGridDelegate, SpillConfig};
+use crate::notebook::NotebookDocument;
+use crate::profiles::{ConnectError, Opened};
+use crate::psql::PsqlTerminal;
+use crate::settings::Settings;
+use crate::staging::StagingBuffer;
+
+use connect::{ConnState, HostKeyPrompt};
+use dba_view::DbaState;
+use explorer::ObjectDetail;
+use query::{QueryFailure, Running};
+
+actions!(
+    nexql_workspace,
+    [
+        TogglePalette,
+        RunActiveQuery,
+        ExplainActiveQuery,
+        CloseOverlay,
+        SaveActiveQuery,
+        NewQueryTab,
+        CloseQueryTab
+    ]
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RailSection {
+    Sql,
+    Notebooks,
+    Dashboard,
+    Settings,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultTab {
+    Results,
+    Explain,
+    Object,
+    History,
+    Messages,
+    Psql,
+}
+
+struct QueryTab {
+    id: Uuid,
+    title: String,
+    sql: String,
+}
+
+/// Everything the window needs from the outside world. Paths are passed in so
+/// tests can run against temporary directories.
+pub struct AppEnv {
+    pub config_path: PathBuf,
+    /// Holds `settings.json` and custom themes.
+    pub config_dir: PathBuf,
+    /// Holds exports, backups, notebooks and spill files.
+    pub data_dir: PathBuf,
+    pub runtime: Arc<Runtime>,
+    pub state_store: Arc<StateStore>,
+    pub hub: Option<Arc<McpHubServer>>,
+    /// Why there is no MCP hub, when there is none.
+    pub hub_note: String,
+    pub allowlist: ClientAllowlist,
+    pub settings: Settings,
+    pub startup_messages: Vec<String>,
+    pub smoke_mode: bool,
+    pub startup_at: Instant,
+}
+
+/// Results of background work, delivered to the window in order. `generation`
+/// identifies the connection that produced them so late results are dropped.
+enum UiEvent {
+    Connected {
+        generation: u64,
+        opened: Box<Opened>,
+    },
+    ConnectFailed {
+        generation: u64,
+        error: ConnectError,
+    },
+    Server {
+        generation: u64,
+        event: ServerEvent,
+    },
+    Catalog {
+        generation: u64,
+        result: Result<(Vec<DbObject>, Vec<CatalogColumn>), String>,
+    },
+    ObjectDetail {
+        generation: u64,
+        oid: u32,
+        detail: Box<ObjectDetail>,
+    },
+    Query {
+        generation: u64,
+        id: Uuid,
+        event: QueryEvent,
+    },
+    QueryDone {
+        generation: u64,
+        id: Uuid,
+        result: Result<(), QueryFailure>,
+    },
+    EditTarget {
+        generation: u64,
+        result_index: usize,
+        sql: String,
+        target: Result<EditTarget, String>,
+    },
+    EditsApplied {
+        generation: u64,
+        statements: Vec<String>,
+        result: Result<u64, String>,
+    },
+    Dba {
+        generation: u64,
+        reply: dba_view::DbaReply,
+    },
+    ToolLog(String),
+    ToolFinished,
+    Copied(String),
+    ConnectionAdded(Result<String, String>),
+}
+
+pub struct NexqlDesktopApp {
+    env: AppEnv,
+    palette: ThemePalette,
+    custom_themes: Vec<ThemePalette>,
+    events: mpsc::UnboundedSender<UiEvent>,
+    registry: ActiveQueryRegistry,
+
+    config: ConfigFile,
+    profile_names: Vec<String>,
+    active_profile: Option<String>,
+    conn: ConnState,
+    generation: u64,
+    access_mode: AccessMode,
+    access_ceiling: AccessMode,
+    host_key_prompt: Option<HostKeyPrompt>,
+    confirmed_fingerprints: Vec<String>,
+
+    running: Option<Running>,
+    last_exec_ms: Option<u128>,
+    last_error: Option<String>,
+
+    tabs: Vec<QueryTab>,
+    active_tab: usize,
+    editor: Entity<EditorState>,
+    filter_input: Entity<InputState>,
+    palette_input: Entity<InputState>,
+    table: Entity<TableState<ResultGridDelegate>>,
+    syntax: Option<SyntaxProblem>,
+    statement_count: usize,
+
+    active_rail: RailSection,
+    active_result_tab: ResultTab,
+    sidebar_open: bool,
+    ai_drawer_open: bool,
+    palette_open: bool,
+    palette_query: String,
+    table_filter: String,
+
+    schema_index: Rc<RefCell<SchemaIndex>>,
+    catalog_loading: bool,
+    expanded_schemas: BTreeSet<String>,
+    selected_object: Option<DbObject>,
+    object_detail: Option<ObjectDetail>,
+    saved_queries: Vec<SavedQuery>,
+
+    explain_text: String,
+    messages: Vec<String>,
+    history_rows: Vec<HistoryEntry>,
+
+    edit_mode: bool,
+    edit_target: Option<EditTarget>,
+    edit_blocked: String,
+    staging: StagingBuffer,
+    staging_preview: Option<String>,
+    selected_cell: Option<(usize, usize)>,
+    cell_edit_input: Entity<InputState>,
+    committing: bool,
+
+    notebook: NotebookDocument,
+    notebook_editor: Entity<EditorState>,
+    notebook_queue: VecDeque<usize>,
+
+    dba: DbaState,
+
+    psql: Option<PsqlTerminal>,
+    psql_focus: FocusHandle,
+    psql_error: Option<String>,
+    /// Identifies the loop redrawing the current terminal.
+    psql_epoch: u64,
+
+    connection_name_input: Entity<InputState>,
+    connection_url_input: Entity<InputState>,
+    settings_note: String,
+
+    workspace_dirty: bool,
+    smoke_scheduled: bool,
+    _subs: Vec<Subscription>,
+}
+
+impl NexqlDesktopApp {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>, env: AppEnv) -> Self {
+        let mut messages = env.startup_messages.clone();
+
+        let config = connect::load_config(&env.config_path, &mut messages);
+        let profile_names = connect::sorted_profile_names(&config);
+
+        let custom_themes = load_custom_themes(&env.config_dir.join("themes"));
+        let palette =
+            shell::find_palette(&env.settings.theme, &custom_themes).unwrap_or_else(|| {
+                messages.push(format!(
+                    "Theme \"{}\" was not found; using the default.",
+                    env.settings.theme
+                ));
+                ThemePalette::from(
+                    find_theme(crate::settings::DEFAULT_THEME).expect("default theme is built in"),
+                )
+            });
+        apply_palette_to_gpui(&palette, cx);
+
+        let restored = persist::restore(&env.state_store);
+        let tabs = persist::tabs_from(restored.as_ref());
+        let active_tab = restored
+            .as_ref()
+            .map_or(0, |w| w.active_tab.min(tabs.len() - 1));
+        let notebook = persist::notebook_from(restored.as_ref());
+        let active_profile = restored
+            .as_ref()
+            .and_then(|w| w.profile.clone())
+            .or_else(|| config.default_profile.clone())
+            .filter(|p| config.profiles.contains_key(p))
+            .or_else(|| profile_names.first().cloned());
+        let sidebar_open = restored.as_ref().is_none_or(|w| w.sidebar_open);
+
+        let initial_sql = tabs[active_tab].sql.clone();
+        let schema_index = Rc::new(RefCell::new(SchemaIndex::default()));
+        let autocomplete = env.settings.autocomplete;
+        let editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("sql")
+                .default_value(initial_sql.clone());
+            if autocomplete {
+                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                    index: Rc::clone(&schema_index),
+                }));
+            }
+            state
+        });
+        let notebook_sql = notebook
+            .active_cell()
+            .map(|c| c.cell.value.clone())
+            .unwrap_or_default();
+        let notebook_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx)
+                .language("sql")
+                .default_value(notebook_sql);
+            if autocomplete {
+                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                    index: Rc::clone(&schema_index),
+                }));
+            }
+            state
+        });
+
+        let mut input = |placeholder: &'static str, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let filter_input = input("Filter objects...", cx);
+        let palette_input = input("Type > action, : theme, # connection, @ object", cx);
+        let cell_edit_input = input("New value for the selected cell", cx);
+        let connection_name_input = input("Name, e.g. staging", cx);
+        let connection_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("postgres://user:password@host:5432/database")
+                .masked(true)
+        });
+        let dba = DbaState::new(window, cx, &env.data_dir);
+
+        let spill = SpillConfig {
+            dir: env.data_dir.join("spill"),
+            budget_bytes: env.settings.results_budget_bytes(),
+        };
+        let table = cx.new(|cx| {
+            TableState::new(ResultGridDelegate::empty(&palette, spill), window, cx)
+                .cell_selectable(true)
+        });
+
+        let subs = vec![
+            cx.observe_window_bounds(window, |this, window, _| this.fit_psql(window)),
+            cx.subscribe(&editor, |this, editor, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let sql = editor.read(cx).value().to_string();
+                    if let Some(tab) = this.tabs.get_mut(this.active_tab) {
+                        tab.sql = sql.clone();
+                    }
+                    this.workspace_dirty = true;
+                    this.check_syntax(&sql, cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&notebook_editor, |this, editor, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let sql = editor.read(cx).value().to_string();
+                    let active = this.notebook.active_cell;
+                    this.notebook.update_cell_value(active, sql);
+                    this.workspace_dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&filter_input, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.table_filter = input.read(cx).value().trim().to_ascii_lowercase();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&palette_input, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.palette_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            }),
+            cx.subscribe_in(&table, window, |this, _, event, window, cx| match event {
+                TableEvent::SelectCell(row, col) => {
+                    this.select_cell(*row, *col, false, window, cx);
+                }
+                TableEvent::DoubleClickedCell(row, col) => {
+                    this.select_cell(*row, *col, true, window, cx);
+                }
+                _ => {}
+            }),
+            cx.subscribe(&cell_edit_input, |this, _, event, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.stage_selected_cell(false, cx);
+                }
+            }),
+        ];
+
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(event) = event_rx.recv().await {
+                if this
+                    .update_in(cx, |app, window, cx| app.handle_event(event, window, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            let _ = weak.update(cx, |app, _| app.save_workspace_now());
+            true
+        });
+
+        let history_rows = env.state_store.list_history(50).unwrap_or_default();
+        let saved_queries = env.state_store.list_saved_queries().unwrap_or_default();
+        let onboarding = !env.settings.onboarding_done;
+        let smoke_mode = env.smoke_mode;
+        messages.push(format!(
+            "NexQL Desktop ready. Privacy mode: {:?}.",
+            env.state_store.privacy()
+        ));
+
+        let mut app = Self {
+            env,
+            palette,
+            custom_themes,
+            events,
+            registry: ActiveQueryRegistry::default(),
+            config,
+            profile_names,
+            active_profile,
+            conn: ConnState::Offline,
+            generation: 0,
+            access_mode: AccessMode::Read,
+            access_ceiling: AccessMode::Read,
+            host_key_prompt: None,
+            confirmed_fingerprints: Vec::new(),
+            running: None,
+            last_exec_ms: None,
+            last_error: None,
+            tabs,
+            active_tab,
+            editor,
+            filter_input,
+            palette_input,
+            table,
+            syntax: None,
+            statement_count: 0,
+            active_rail: if onboarding {
+                RailSection::Settings
+            } else {
+                RailSection::Sql
+            },
+            active_result_tab: ResultTab::Results,
+            sidebar_open,
+            ai_drawer_open: false,
+            palette_open: false,
+            palette_query: String::new(),
+            table_filter: String::new(),
+            schema_index,
+            catalog_loading: false,
+            expanded_schemas: BTreeSet::from(["public".to_string()]),
+            selected_object: None,
+            object_detail: None,
+            saved_queries,
+            explain_text: "Press Explain (Ctrl+Shift+Enter) to see a query plan.".into(),
+            messages,
+            history_rows,
+            edit_mode: false,
+            edit_target: None,
+            edit_blocked: "Run a query on one table to edit its rows.".into(),
+            staging: StagingBuffer::default(),
+            staging_preview: None,
+            selected_cell: None,
+            cell_edit_input,
+            committing: false,
+            notebook,
+            notebook_editor,
+            notebook_queue: VecDeque::new(),
+            dba,
+            psql: None,
+            psql_focus: cx.focus_handle(),
+            psql_error: None,
+            psql_epoch: 0,
+            connection_name_input,
+            connection_url_input,
+            settings_note: String::new(),
+            workspace_dirty: false,
+            smoke_scheduled: false,
+            _subs: subs,
+        };
+
+        app.check_syntax(&initial_sql, cx);
+        if !smoke_mode {
+            app.start_background_ticks(cx);
+            if let Some(profile) = app.active_profile.clone() {
+                app.connect_profile(&profile, cx);
+            }
+        }
+        app
+    }
+
+    /// Saves open tabs periodically and notices new MCP clients.
+    fn start_background_ticks(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let mut waiting_clients = 0;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let alive = this.update(cx, |app, cx| {
+                    if app.workspace_dirty {
+                        app.save_workspace_now();
+                    }
+                    let waiting = app.env.allowlist.pending().len();
+                    if waiting != waiting_clients {
+                        if waiting > waiting_clients {
+                            app.log("An MCP client is waiting for approval. Open Settings.");
+                        }
+                        waiting_clients = waiting;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn handle_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            UiEvent::Connected { generation, opened } if generation == self.generation => {
+                self.on_connected(*opened);
+            }
+            UiEvent::ConnectFailed { generation, error } if generation == self.generation => {
+                self.on_connect_failed(error);
+            }
+            UiEvent::Server { generation, event } if generation == self.generation => {
+                self.on_server_event(event);
+            }
+            UiEvent::Catalog { generation, result } if generation == self.generation => {
+                self.on_catalog(result);
+            }
+            UiEvent::ObjectDetail {
+                generation,
+                oid,
+                detail,
+            } if generation == self.generation => {
+                if self.selected_object.as_ref().is_some_and(|o| o.oid == oid) {
+                    self.object_detail = Some(*detail);
+                }
+            }
+            UiEvent::Query {
+                generation,
+                id,
+                event,
+            } if generation == self.generation => self.on_query_event(id, event, cx),
+            UiEvent::QueryDone {
+                generation,
+                id,
+                result,
+            } if generation == self.generation => self.on_query_done(id, result, window, cx),
+            UiEvent::EditTarget {
+                generation,
+                result_index,
+                sql,
+                target,
+            } if generation == self.generation => {
+                self.on_edit_target(result_index, &sql, target, cx)
+            }
+            UiEvent::EditsApplied {
+                generation,
+                statements,
+                result,
+            } if generation == self.generation => self.on_edits_applied(statements, result, cx),
+            UiEvent::Dba { generation, reply } if generation == self.generation => {
+                self.on_dba_reply(reply);
+            }
+            UiEvent::ToolLog(line) => self.dba.log(line),
+            UiEvent::ToolFinished => self.dba.tool_running = false,
+            UiEvent::Copied(message) => self.warn(message, cx),
+            UiEvent::ConnectionAdded(result) => self.on_connection_added(result, window, cx),
+            // From a connection that has since been replaced.
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn log(&mut self, message: impl Into<String>) {
+        self.messages.push(message.into());
+        if self.messages.len() > 500 {
+            self.messages.drain(..100);
+        }
+    }
+
+    /// Logs a message and brings the Messages tab forward.
+    fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.log(message);
+        self.active_result_tab = ResultTab::Messages;
+        cx.notify();
+    }
+
+    fn check_syntax(&mut self, sql: &str, cx: &mut Context<Self>) {
+        self.syntax = syntax_problem(sql);
+        self.statement_count = pg_query::split_with_scanner(sql).map_or(0, |s| s.len());
+        let problem = self.syntax.clone();
+        self.editor.update(cx, |editor, cx| {
+            workspace_view::show_problem(editor, problem, cx)
+        });
+    }
+}
+
+impl Render for NexqlDesktopApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.env.smoke_mode && !self.smoke_scheduled {
+            self.smoke_scheduled = true;
+            let startup_at = self.env.startup_at;
+            window.on_next_frame(move |_window, cx| {
+                let elapsed_ms = startup_at.elapsed().as_millis();
+                let rss_mb = read_vm_rss_mb().unwrap_or(0.0);
+                println!("first_frame_ms={elapsed_ms} vm_rss_mb={rss_mb:.2}");
+                cx.quit();
+            });
+        }
+
+        let mut split = h_resizable("desktop-main-split");
+        if self.sidebar_open {
+            split = split.child(
+                resizable_panel()
+                    .size(px(250.))
+                    .size_range(px(180.)..px(420.))
+                    .child(self.render_sidebar(cx)),
+            );
+        }
+        let center = match self.active_rail {
+            RailSection::Settings => self.render_settings(cx).into_any_element(),
+            _ => self.render_center(cx).into_any_element(),
+        };
+        split = split.child(resizable_panel().child(center));
+        if self.ai_drawer_open {
+            split = split.child(
+                resizable_panel()
+                    .size(px(260.))
+                    .size_range(px(200.)..px(420.))
+                    .child(self.render_ai_drawer()),
+            );
+        }
+
+        v_flex()
+            .id("nexql-workspace-root")
+            .key_context("NexqlWorkspace")
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.toggle_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RunActiveQuery, _, cx| {
+                if this.active_rail == RailSection::Notebooks {
+                    this.run_notebook_cell(this.notebook.active_cell, cx);
+                } else {
+                    this.run_active_sql(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ExplainActiveQuery, _, cx| {
+                this.explain_active_sql(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
+                if this.palette_open {
+                    this.toggle_palette(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SaveActiveQuery, _, cx| {
+                if this.active_rail == RailSection::Notebooks {
+                    this.save_notebook(cx);
+                } else {
+                    this.save_active_query(cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &NewQueryTab, window, cx| {
+                this.open_tab(None, String::new(), window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseQueryTab, window, cx| {
+                this.close_tab(this.active_tab, window, cx);
+            }))
+            .size_full()
+            .relative()
+            .bg(self.c(self.palette.bg0))
+            .text_color(self.c(self.palette.fg0))
+            .child(self.render_top_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_activity_rail(cx))
+                    .child(div().flex_1().min_w_0().h_full().child(split)),
+            )
+            .child(self.render_status_bar())
+            .when(self.palette_open, |el| {
+                el.child(self.render_palette_overlay(cx))
+            })
+    }
+}

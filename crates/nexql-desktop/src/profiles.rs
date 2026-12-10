@@ -1,0 +1,291 @@
+//! Turns a `config.toml` profile into live connections: credentials, access
+//! ceiling, pooler mode and SSH tunnel.
+
+use std::path::{Path, PathBuf};
+
+use nexql_conn::{ConnectionParams, ProfileConfig, params_from_url, resolve_profile};
+use nexql_desktop_engine::{
+    ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, SshAuthMethod, SshHop,
+    SshTunnelConfig, default_known_hosts_path, open_ssh_tunnel,
+};
+use nexql_hub::{DesktopProfile, SshProfile};
+use nexql_policy::AccessMode;
+
+/// The highest access mode a profile lets the user switch to. A value we do not
+/// understand is treated as read-only.
+pub fn access_ceiling(access_mode: Option<&str>) -> AccessMode {
+    match access_mode.map(str::parse::<AccessMode>) {
+        None => AccessMode::Admin,
+        Some(Ok(mode)) => mode,
+        Some(Err(_)) => AccessMode::Read,
+    }
+}
+
+fn rank(mode: AccessMode) -> u8 {
+    match mode {
+        AccessMode::Read => 0,
+        AccessMode::Write => 1,
+        AccessMode::Admin => 2,
+    }
+}
+
+/// The mode the toggle moves to: one step up, wrapping to READ at the ceiling.
+pub fn next_mode(current: AccessMode, ceiling: AccessMode) -> AccessMode {
+    let next = match current {
+        AccessMode::Read => AccessMode::Write,
+        AccessMode::Write => AccessMode::Admin,
+        AccessMode::Admin => AccessMode::Read,
+    };
+    if rank(next) > rank(ceiling) {
+        AccessMode::Read
+    } else {
+        next
+    }
+}
+
+pub fn mode_label(mode: AccessMode) -> &'static str {
+    match mode {
+        AccessMode::Read => "READ",
+        AccessMode::Write => "WRITE",
+        AccessMode::Admin => "ADMIN",
+    }
+}
+
+pub fn pooler_mode(raw: Option<&str>) -> PoolerMode {
+    match raw {
+        Some("session") => PoolerMode::Session,
+        Some("transaction") => PoolerMode::Transaction,
+        _ => PoolerMode::Auto,
+    }
+}
+
+/// Parses a jump host written as `[user@]host[:port]`.
+fn parse_jump(raw: &str, default_user: &str) -> Result<(String, String, u16), String> {
+    let (user, rest) = match raw.rsplit_once('@') {
+        Some((user, rest)) => (user.to_string(), rest),
+        None => (default_user.to_string(), raw),
+    };
+    let (host, port) = match rest.rsplit_once(':') {
+        Some((host, port)) => (
+            host,
+            port.parse()
+                .map_err(|_| format!("jump host \"{raw}\" has an invalid port"))?,
+        ),
+        None => (rest, 22),
+    };
+    if host.is_empty() {
+        return Err(format!("jump host \"{raw}\" has no host name"));
+    }
+    Ok((user, host.to_string(), port))
+}
+
+fn expand_home(path: &str, home: &Path) -> PathBuf {
+    match path.strip_prefix("~/") {
+        Some(rest) => home.join(rest),
+        None => PathBuf::from(path),
+    }
+}
+
+/// A tunnel replaces the port we dial, so a URL profile is first split into
+/// its parts.
+fn split_url(params: ConnectionParams) -> Result<ConnectionParams, String> {
+    let Some(url) = params.url.as_deref() else {
+        return Ok(params);
+    };
+    let parsed = params_from_url(url).map_err(|e| e.to_string())?;
+    Ok(ConnectionParams {
+        engine: params.engine,
+        host: params.host.or(parsed.host),
+        port: params.port.or(parsed.port),
+        dbname: params.dbname.or(parsed.dbname),
+        user: params.user.or(parsed.user),
+        password: params.password.or(parsed.password),
+        sslmode: params.sslmode.or(parsed.sslmode),
+        sslcert: params.sslcert.or(parsed.sslcert),
+        sslkey: params.sslkey.or(parsed.sslkey),
+        sslrootcert: params.sslrootcert.or(parsed.sslrootcert),
+        url: None,
+    })
+}
+
+pub fn tunnel_config(
+    ssh: &SshProfile,
+    params: &ConnectionParams,
+    home: &Path,
+    default_user: &str,
+    confirmed_fingerprints: Vec<String>,
+) -> Result<SshTunnelConfig, String> {
+    let user = ssh.user.clone().unwrap_or_else(|| default_user.to_string());
+    let auth = match &ssh.identity_file {
+        Some(path) => SshAuthMethod::PrivateKey {
+            path: expand_home(path, home),
+            passphrase: None,
+        },
+        None => SshAuthMethod::Agent,
+    };
+    let jump = match &ssh.jump {
+        Some(raw) => {
+            let (jump_user, host, port) = parse_jump(raw, &user)?;
+            Some(SshHop {
+                host,
+                port,
+                user: jump_user,
+                auth: auth.clone(),
+            })
+        }
+        None => None,
+    };
+    Ok(SshTunnelConfig {
+        server: SshHop {
+            host: ssh.host.clone(),
+            port: ssh.port.unwrap_or(22),
+            user,
+            auth,
+        },
+        jump,
+        target_pg_host: params.host.clone().unwrap_or_else(|| "127.0.0.1".into()),
+        target_pg_port: params.port.unwrap_or(5432),
+        known_hosts_path: default_known_hosts_path(home),
+        confirmed_fingerprints,
+    })
+}
+
+#[derive(Debug, Clone)]
+pub enum ConnectError {
+    /// The SSH server is new to us; the user has to confirm its key.
+    UnknownHost {
+        host: String,
+        port: u16,
+        fingerprint: String,
+    },
+    Failed(String),
+}
+
+impl From<EngineError> for ConnectError {
+    fn from(err: EngineError) -> Self {
+        match err {
+            EngineError::SshUnknownHost {
+                host,
+                port,
+                fingerprint,
+            } => Self::UnknownHost {
+                host,
+                port,
+                fingerprint,
+            },
+            other => Self::Failed(other.to_string()),
+        }
+    }
+}
+
+/// Two connections: one runs the user's SQL, the other serves the explorer,
+/// dashboard and cancel requests while that SQL is still running.
+pub struct Opened {
+    pub session: PinnedSession,
+    pub meta: PinnedSession,
+}
+
+pub struct ConnectRequest {
+    pub name: String,
+    pub profile: ProfileConfig,
+    pub desktop: DesktopProfile,
+    pub confirmed_fingerprints: Vec<String>,
+}
+
+pub async fn open(
+    request: ConnectRequest,
+    registry: ActiveQueryRegistry,
+) -> Result<Opened, ConnectError> {
+    let ConnectRequest {
+        name,
+        profile,
+        desktop,
+        confirmed_fingerprints,
+    } = request;
+    // May run `password_command` or talk to the keyring.
+    let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
+        .await
+        .map_err(|e| ConnectError::Failed(e.to_string()))?
+        .map_err(|e| ConnectError::Failed(e.to_string()))?;
+    let pooler = pooler_mode(desktop.pooler_mode.as_deref());
+
+    let session = open_one(
+        &params,
+        pooler,
+        desktop.ssh.as_ref(),
+        &confirmed_fingerprints,
+        registry.clone(),
+    )
+    .await?;
+    let meta = open_one(
+        &params,
+        pooler,
+        desktop.ssh.as_ref(),
+        &confirmed_fingerprints,
+        registry,
+    )
+    .await?;
+    Ok(Opened { session, meta })
+}
+
+async fn open_one(
+    params: &ConnectionParams,
+    pooler: PoolerMode,
+    ssh: Option<&SshProfile>,
+    confirmed: &[String],
+    registry: ActiveQueryRegistry,
+) -> Result<PinnedSession, ConnectError> {
+    let Some(ssh) = ssh else {
+        return Ok(PinnedSession::connect(params.clone(), pooler, registry).await?);
+    };
+    let params = split_url(params.clone()).map_err(ConnectError::Failed)?;
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let user = std::env::var("USER").unwrap_or_default();
+    let config = tunnel_config(ssh, &params, &home, &user, confirmed.to_vec())
+        .map_err(ConnectError::Failed)?;
+    let tunnel = open_ssh_tunnel(config).await?;
+    Ok(PinnedSession::connect_with_tunnel(params, pooler, registry, Some(tunnel)).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_toggle_never_passes_the_profile_ceiling() {
+        let read_only = access_ceiling(Some("read"));
+        assert_eq!(next_mode(AccessMode::Read, read_only), AccessMode::Read);
+        let write = access_ceiling(Some("write"));
+        assert_eq!(next_mode(AccessMode::Read, write), AccessMode::Write);
+        assert_eq!(next_mode(AccessMode::Write, write), AccessMode::Read);
+        assert_eq!(access_ceiling(None), AccessMode::Admin);
+        assert_eq!(access_ceiling(Some("everything")), AccessMode::Read);
+    }
+
+    #[test]
+    fn ssh_settings_become_a_tunnel_with_a_jump_host() {
+        let ssh = SshProfile {
+            host: "db-gate".into(),
+            port: None,
+            user: Some("deploy".into()),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            jump: Some("hop@bastion.example:2222".into()),
+        };
+        let params = split_url(ConnectionParams {
+            url: Some("postgres://app@pg.internal:6432/orders".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let config = tunnel_config(&ssh, &params, Path::new("/home/u"), "u", vec![]).unwrap();
+        assert_eq!(config.server.port, 22);
+        assert_eq!(config.target_pg_host, "pg.internal");
+        assert_eq!(config.target_pg_port, 6432);
+        let jump = config.jump.unwrap();
+        assert_eq!((jump.user.as_str(), jump.port), ("hop", 2222));
+        assert!(matches!(
+            config.server.auth,
+            SshAuthMethod::PrivateKey { ref path, .. } if path == Path::new("/home/u/.ssh/id_ed25519")
+        ));
+        assert!(parse_jump("host:abc", "u").is_err());
+    }
+}

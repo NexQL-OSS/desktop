@@ -1,0 +1,293 @@
+//! Connecting, disconnecting, access mode and loading the live catalog.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use gpui_kit::Context;
+use nexql_conn::ConfigFile;
+use nexql_desktop_engine::{CatalogColumn, DbObject, PinnedSession, ServerEvent, catalog};
+use nexql_hub::read_desktop_profile;
+use nexql_policy::AccessMode;
+use tokio::sync::broadcast::error::RecvError;
+
+use super::{NexqlDesktopApp, UiEvent};
+use crate::completion::SchemaIndex;
+use crate::profiles::{self, ConnectError, ConnectRequest, Opened, mode_label, next_mode};
+
+#[derive(Clone)]
+pub(super) struct Live {
+    pub session: Arc<PinnedSession>,
+    pub meta: Arc<PinnedSession>,
+}
+
+pub(super) enum ConnState {
+    Offline,
+    Connecting,
+    Live(Live),
+    Failed(String),
+}
+
+pub(super) struct HostKeyPrompt {
+    pub profile: String,
+    pub host: String,
+    pub port: u16,
+    pub fingerprint: String,
+}
+
+pub(super) fn load_config(path: &Path, messages: &mut Vec<String>) -> ConfigFile {
+    if !path.exists() {
+        return ConfigFile::default();
+    }
+    match nexql_conn::load_path_migrated(path) {
+        Ok((config, _)) => config,
+        Err(err) => {
+            messages.push(format!("Could not load {}: {err}", path.display()));
+            ConfigFile::default()
+        }
+    }
+}
+
+pub(super) fn sorted_profile_names(config: &ConfigFile) -> Vec<String> {
+    let mut names: Vec<String> = config.profiles.keys().cloned().collect();
+    names.sort();
+    names
+}
+
+impl NexqlDesktopApp {
+    pub(super) fn live(&self) -> Option<&Live> {
+        match &self.conn {
+            ConnState::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    pub(super) fn connection_label(&self) -> String {
+        let name = self.active_profile.as_deref().unwrap_or("no profile");
+        match &self.conn {
+            ConnState::Offline if self.profile_names.is_empty() => "No connections yet".into(),
+            ConnState::Offline => format!("{name} · not connected"),
+            ConnState::Connecting => format!("{name} · connecting..."),
+            ConnState::Live(live) => {
+                let tunnel = if live.session.is_tunneled() {
+                    " · SSH"
+                } else {
+                    ""
+                };
+                format!(
+                    "{name} · {:?}{tunnel}",
+                    live.session.capabilities().effective_mode
+                )
+            }
+            ConnState::Failed(_) => format!("{name} · connection failed"),
+        }
+    }
+
+    /// Drops the connection and everything that came from it, so nothing from
+    /// one server can be shown or edited against another.
+    pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.generation += 1;
+        if let Some(running) = self.running.take() {
+            let registry = self.registry.clone();
+            self.env.runtime.spawn(async move {
+                let _ = registry.cancel(running.id).await;
+            });
+        }
+        self.conn = ConnState::Offline;
+        self.access_mode = AccessMode::Read;
+        self.access_ceiling = AccessMode::Read;
+        self.host_key_prompt = None;
+        self.last_exec_ms = None;
+        self.last_error = None;
+        self.notebook_queue.clear();
+        for cell in &mut self.notebook.cells {
+            cell.status = crate::notebook::CellRunStatus::Idle;
+        }
+        self.reset_results(cx);
+        self.explain_text.clear();
+        self.stop_psql();
+        self.dba.forget_server();
+        *self.schema_index.borrow_mut() = SchemaIndex::default();
+        self.catalog_loading = false;
+        self.selected_object = None;
+        self.object_detail = None;
+        cx.notify();
+    }
+
+    pub(super) fn connect_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+        self.active_profile = Some(name.to_string());
+        self.workspace_dirty = true;
+        let Some(profile) = self.config.profiles.get(name).cloned() else {
+            self.conn = ConnState::Failed(format!("Profile \"{name}\" was not found"));
+            return;
+        };
+        self.access_ceiling = profiles::access_ceiling(profile.access_mode.as_deref());
+        self.conn = ConnState::Connecting;
+
+        // Never connect without the tunnel the profile asks for.
+        let desktop = match read_desktop_profile(&self.env.config_path, name) {
+            Ok(desktop) => desktop,
+            Err(err) => {
+                self.on_connect_failed(ConnectError::Failed(format!(
+                    "Could not read the settings of \"{name}\": {err}"
+                )));
+                return;
+            }
+        };
+
+        let request = ConnectRequest {
+            name: name.to_string(),
+            profile,
+            desktop,
+            confirmed_fingerprints: self.confirmed_fingerprints.clone(),
+        };
+        let generation = self.generation;
+        let registry = self.registry.clone();
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let event = match profiles::open(request, registry).await {
+                Ok(opened) => UiEvent::Connected {
+                    generation,
+                    opened: Box::new(opened),
+                },
+                Err(error) => UiEvent::ConnectFailed { generation, error },
+            };
+            let _ = events.send(event);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn on_connected(&mut self, opened: Opened) {
+        let live = Live {
+            session: Arc::new(opened.session),
+            meta: Arc::new(opened.meta),
+        };
+        let generation = self.generation;
+        let events = self.events.clone();
+        let mut server_events = live.session.subscribe_events();
+        self.env.runtime.spawn(async move {
+            loop {
+                match server_events.recv().await {
+                    Ok(event) => {
+                        if events.send(UiEvent::Server { generation, event }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => break,
+                }
+            }
+        });
+        self.conn = ConnState::Live(live);
+        let name = self.active_profile.clone().unwrap_or_default();
+        self.log(format!("Connected to \"{name}\" in READ mode."));
+        self.load_catalog();
+    }
+
+    pub(super) fn on_connect_failed(&mut self, error: ConnectError) {
+        match error {
+            ConnectError::UnknownHost {
+                host,
+                port,
+                fingerprint,
+            } => {
+                self.host_key_prompt = Some(HostKeyPrompt {
+                    profile: self.active_profile.clone().unwrap_or_default(),
+                    host,
+                    port,
+                    fingerprint,
+                });
+                self.sidebar_open = true;
+                self.conn = ConnState::Failed("Confirm the SSH host key to continue".into());
+            }
+            ConnectError::Failed(message) => {
+                self.log(format!("Connect error: {message}"));
+                self.conn = ConnState::Failed(message);
+            }
+        }
+    }
+
+    pub(super) fn trust_host_key(&mut self, cx: &mut Context<Self>) {
+        if let Some(prompt) = self.host_key_prompt.take() {
+            self.confirmed_fingerprints.push(prompt.fingerprint);
+            self.connect_profile(&prompt.profile, cx);
+        }
+    }
+
+    pub(super) fn on_server_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Notice { severity, message } => {
+                self.log(format!("{severity}: {message}"));
+            }
+            ServerEvent::Notification {
+                channel,
+                payload,
+                process_id,
+            } => self.log(format!("NOTIFY {channel} (pid {process_id}): {payload}")),
+            ServerEvent::Disconnected(reason) => {
+                self.log(format!("Disconnected: {reason}"));
+                self.conn = ConnState::Failed(format!("Disconnected: {reason}"));
+                self.running = None;
+                self.access_mode = AccessMode::Read;
+                self.stop_psql();
+            }
+        }
+    }
+
+    pub(super) fn cycle_access_mode(&mut self, cx: &mut Context<Self>) {
+        let next = next_mode(self.access_mode, self.access_ceiling);
+        if next == self.access_mode {
+            self.warn(
+                "This profile is read-only (access_mode in config.toml).",
+                cx,
+            );
+            return;
+        }
+        self.access_mode = next;
+        if self.psql.is_some() {
+            self.stop_psql();
+            self.log("psql was stopped because the access mode changed.");
+        }
+        self.log(format!("Access mode is now {}.", mode_label(next)));
+        cx.notify();
+    }
+
+    pub(super) fn load_catalog(&mut self) {
+        let Some(live) = self.live() else {
+            return;
+        };
+        let meta = Arc::clone(&live.meta);
+        let generation = self.generation;
+        let events = self.events.clone();
+        self.catalog_loading = true;
+        self.env.runtime.spawn(async move {
+            let result = async {
+                let objects = catalog::list_objects(&meta).await?;
+                let columns = catalog::list_columns(&meta).await?;
+                Ok::<_, nexql_desktop_engine::EngineError>((objects, columns))
+            }
+            .await
+            .map_err(|e| e.to_string());
+            let _ = events.send(UiEvent::Catalog { generation, result });
+        });
+    }
+
+    pub(super) fn on_catalog(
+        &mut self,
+        result: Result<(Vec<DbObject>, Vec<CatalogColumn>), String>,
+    ) {
+        self.catalog_loading = false;
+        match result {
+            Ok((objects, columns)) => {
+                let mut schemas = objects.iter().map(|o| o.schema.clone());
+                if let Some(first) = schemas.next()
+                    && schemas.all(|s| s == first)
+                {
+                    self.expanded_schemas.insert(first);
+                }
+                *self.schema_index.borrow_mut() = SchemaIndex { objects, columns };
+            }
+            Err(err) => self.log(format!("Could not read the schema: {err}")),
+        }
+    }
+}

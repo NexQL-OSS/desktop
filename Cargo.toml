@@ -1,0 +1,66 @@
+[workspace]
+members = [
+    "crates/nexql-spike",
+    "crates/nexql-theme",
+    "crates/nexql-state",
+    "crates/nexql-desktop-engine",
+    "crates/nexql-hub",
+    "crates/nexql-desktop",
+]
+default-members = [
+    "crates/nexql-spike",
+    "crates/nexql-theme",
+    "crates/nexql-state",
+    "crates/nexql-desktop-engine",
+    "crates/nexql-hub",
+    "crates/nexql-desktop",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR GPL-3.0-only"
+repository = "https://github.com/NexQL-OSS/desktop"
+rust-version = "1.88"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+[workspace.dependencies]
+gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
+nexql-conn = { path = "../mcp/crates/nexql-conn" }
+nexql-policy = { path = "../mcp/crates/nexql-policy" }
+nexql-index = { path = "../mcp/crates/nexql-index" }
+nexql-tools = { path = "../mcp/crates/nexql-tools" }
+nexql-proto = { path = "../mcp/crates/nexql-proto" }
+nexql-theme = { path = "crates/nexql-theme" }
+nexql-state = { path = "crates/nexql-state" }
+nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
+nexql-hub = { path = "crates/nexql-hub" }
+pg_query = "6.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+toml_edit = "0.22"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "fs"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-uuid-1", "with-serde_json-1"] }
+futures-util = "0.3"
+# SQLCipher: the state database holds query history and unsaved editor text.
+rusqlite = { version = "0.32", features = ["bundled-sqlcipher"] }
+russh = "0.49"
+async-trait = "0.1"
+thiserror = "2"
+tracing = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chacha20poly1305 = "0.10"
+getrandom = "0.3"
+fs2 = "0.4"
+tempfile = "3"

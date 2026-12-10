@@ -1,0 +1,27 @@
+//! Embedded MCP hub, per-client scoped tool sessions, in-memory schema
+//! index cache, and three-way interoperability contracts (ADR-005, ADR-006).
+
+pub mod attach;
+pub mod error;
+pub mod importers;
+pub mod index_cache;
+pub mod interop;
+pub mod ipc;
+pub mod jsonc;
+pub mod scoped;
+
+pub use attach::attach_stream;
+pub use error::HubError;
+pub use importers::{
+    ImportSource, ImportedConnection, import_database_url, import_dbeaver_data_sources_json,
+    import_pg_service_conf, import_pgadmin_servers_json, import_pgpass, import_vscode_settings,
+    save_imported_profile,
+};
+pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
+pub use interop::{
+    DesktopProfile, PgsqlCell, PgsqlNotebook, SharedProfileUpdate, SshProfile,
+    load_and_update_profile_lossless, read_desktop_profile, write_private_atomic,
+};
+pub use ipc::{BackendFactory, ClientAllowlist, McpHubServer, PendingClient, current_uid};
+pub use jsonc::strip_jsonc;
+pub use scoped::{McpSessionContext, ScopedToolBackend};

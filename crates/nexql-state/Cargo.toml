@@ -1,0 +1,20 @@
+[package]
+name = "nexql-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Local SQLite state store, PHI-safe history, baselines, and N-1-safe migrations for NexQL Desktop"
+
+[dependencies]
+chrono = { workspace = true }
+pg_query = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,18 @@
+[package]
+name = "nexql-spike"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Phase 0 GPUI + gpui-kit + pg_query + nexql-conn compatibility and footprint spike"
+
+[dependencies]
+gpui-kit = { workspace = true }
+nexql-conn = { workspace = true }
+pg_query = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+toml = { workspace = true }

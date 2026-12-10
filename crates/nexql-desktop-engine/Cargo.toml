@@ -1,0 +1,33 @@
+[package]
+name = "nexql-desktop-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Pinned PostgreSQL session engine, columnar streaming, spill, pooler modes, and SSH tunnels for NexQL Desktop"
+
+[dependencies]
+async-trait = { workspace = true }
+bytes = "1"
+chacha20poly1305 = { workspace = true }
+chrono = { workspace = true }
+data-encoding = "=2.11.1"
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+hmac = "=0.12.1"
+nexql-conn = { workspace = true }
+nexql-policy = { workspace = true }
+pg_query = { workspace = true }
+russh = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha1 = "=0.10.7"
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

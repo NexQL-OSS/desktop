@@ -1,0 +1,333 @@
+//! Behaviour that only a real server can prove. Set `NEXQL_TEST_PG_URL` to a
+//! disposable database to run these; without it each test is skipped.
+//!
+//! ```bash
+//! docker run --rm -d -e POSTGRES_HOST_AUTH_METHOD=trust -p 127.0.0.1:55439:5432 postgres:17
+//! NEXQL_TEST_PG_URL='postgres://postgres@127.0.0.1:55439/postgres?sslmode=disable' cargo test
+//! ```
+
+use std::time::Duration;
+
+use nexql_conn::ConnectionParams;
+use nexql_desktop_engine::{
+    ActiveQueryRegistry, ColumnSchema, EngineError, PinnedSession, PoolerMode, QueryEvent,
+    ResultPage, build_edit_target, catalog, editable_table_oid,
+};
+use nexql_policy::AccessMode;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+async fn connect_with(mode: PoolerMode, registry: ActiveQueryRegistry) -> Option<PinnedSession> {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return None;
+    };
+    let params = nexql_conn::params_from_url(&url).expect("valid test url");
+    let params = ConnectionParams {
+        url: Some(url),
+        ..params
+    };
+    Some(
+        PinnedSession::connect(params, mode, registry)
+            .await
+            .expect("connect to test database"),
+    )
+}
+
+async fn connect() -> Option<PinnedSession> {
+    connect_with(PoolerMode::Session, ActiveQueryRegistry::default()).await
+}
+
+struct Outcome {
+    result: Result<(), EngineError>,
+    /// `(statement index, schema, pages)` for every row-returning statement.
+    sets: Vec<(usize, Vec<ColumnSchema>, Vec<ResultPage>)>,
+}
+
+impl Outcome {
+    fn cell(&self, set: usize, row: usize, col: usize) -> Option<String> {
+        self.sets[set].2[0].text_at(row, col).expect("cell exists")
+    }
+}
+
+async fn run(session: &PinnedSession, sql: &str, mode: AccessMode) -> Outcome {
+    let (tx, mut rx) = mpsc::channel(64);
+    let collect = async {
+        let mut sets: Vec<(usize, Vec<ColumnSchema>, Vec<ResultPage>)> = Vec::new();
+        while let Some(event) = rx.recv().await {
+            match event {
+                QueryEvent::Columns { index, schema } => sets.push((index, schema, Vec::new())),
+                QueryEvent::Page { index, page } => {
+                    let set = sets
+                        .iter_mut()
+                        .find(|s| s.0 == index)
+                        .expect("columns first");
+                    set.2.push(page);
+                }
+                _ => {}
+            }
+        }
+        sets
+    };
+    let (result, sets) = tokio::join!(
+        session.execute_script(Uuid::new_v4(), sql, mode, tx),
+        collect
+    );
+    Outcome { result, sets }
+}
+
+async fn ok(session: &PinnedSession, sql: &str, mode: AccessMode) -> Outcome {
+    let outcome = run(session, sql, mode).await;
+    if let Err(ref e) = outcome.result {
+        panic!("`{sql}` failed: {e}");
+    }
+    outcome
+}
+
+async fn fresh_schema(session: &PinnedSession) -> String {
+    let name = format!("t_{}", Uuid::new_v4().simple());
+    ok(session, &format!("CREATE SCHEMA {name}"), AccessMode::Write).await;
+    name
+}
+
+async fn count(session: &PinnedSession, table: &str) -> String {
+    ok(
+        session,
+        &format!("SELECT count(*) FROM {table}"),
+        AccessMode::Read,
+    )
+    .await
+    .cell(0, 0, 0)
+    .unwrap()
+}
+
+#[tokio::test]
+async fn read_mode_cannot_change_data() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.items(id int primary key); \
+             INSERT INTO {schema}.items VALUES (1), (2); \
+             CREATE FUNCTION {schema}.sneaky() RETURNS int LANGUAGE sql AS \
+             'DELETE FROM {schema}.items; SELECT 1'"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+
+    for sql in [
+        format!("DELETE FROM {schema}.items"),
+        format!("DROP TABLE {schema}.items"),
+        format!("EXPLAIN (ANALYZE) INSERT INTO {schema}.items VALUES (3)"),
+        // A harmless first statement must not run if a later one is a write.
+        format!("SELECT 1; TRUNCATE {schema}.items"),
+    ] {
+        let outcome = run(&s, &sql, AccessMode::Read).await;
+        assert!(
+            matches!(outcome.result, Err(EngineError::ReadOnlyBlocked(_))),
+            "`{sql}` was not blocked: {:?}",
+            outcome.result
+        );
+        assert!(outcome.sets.is_empty());
+    }
+
+    // The statement looks like a SELECT, so only the server can stop it.
+    let outcome = run(&s, &format!("SELECT {schema}.sneaky()"), AccessMode::Read).await;
+    match outcome.result {
+        Err(EngineError::Database(info)) => assert_eq!(info.code, "25006", "{info}"),
+        other => panic!("write through a function was not blocked: {other:?}"),
+    }
+    assert_eq!(count(&s, &format!("{schema}.items")).await, "2");
+}
+
+#[tokio::test]
+async fn read_mode_refuses_to_run_inside_a_user_transaction() {
+    let Some(s) = connect().await else { return };
+    ok(&s, "BEGIN", AccessMode::Write).await;
+    let outcome = run(&s, "SELECT 1", AccessMode::Read).await;
+    assert!(matches!(outcome.result, Err(EngineError::TransactionOpen)));
+    ok(&s, "ROLLBACK", AccessMode::Write).await;
+    ok(&s, "SELECT 1", AccessMode::Read).await;
+}
+
+#[tokio::test]
+async fn every_type_is_displayed() {
+    let Some(s) = connect().await else { return };
+    let sql = "SELECT 12.50::numeric, '2026-01-02 03:04:05+00'::timestamptz, date '2026-01-02', \
+               '00000000-0000-0000-0000-000000000001'::uuid, ARRAY[1,2], interval '1 day', \
+               '10.0.0.1'::inet, 42::oid, '\\xdead'::bytea, 1.5::float8, \
+               '{\"a\":1}'::jsonb, true, 7::int8, NULL::text, 'NaN'::numeric";
+    for mode in [PoolerMode::Session, PoolerMode::Transaction] {
+        let s = connect_with(mode, ActiveQueryRegistry::default())
+            .await
+            .unwrap();
+        let outcome = ok(&s, sql, AccessMode::Read).await;
+        let cols = outcome.sets[0].1.len();
+        for col in 0..cols {
+            let value = outcome.cell(0, 0, col);
+            assert_eq!(
+                value.is_none(),
+                col == 13,
+                "column {col} in {mode:?}: {value:?}"
+            );
+        }
+        assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("12.50"));
+        assert_eq!(outcome.cell(0, 0, 4).as_deref(), Some("{1,2}"));
+        assert_eq!(outcome.cell(0, 0, 8).as_deref(), Some("\\xdead"));
+    }
+    drop(s);
+}
+
+#[tokio::test]
+async fn each_statement_gets_its_own_result_set_and_large_results_page() {
+    let Some(s) = connect().await else { return };
+    let outcome = ok(
+        &s,
+        "SELECT 1 AS a; SELECT 'x' AS b, 'y' AS c; SELECT 1 AS empty WHERE false; \
+         SELECT g FROM generate_series(1, 3000) g",
+        AccessMode::Read,
+    )
+    .await;
+    let widths: Vec<usize> = outcome.sets.iter().map(|s| s.1.len()).collect();
+    assert_eq!(widths, vec![1, 2, 1, 1]);
+    assert!(
+        outcome.sets[2].2.is_empty(),
+        "no rows, but columns are known"
+    );
+    let rows: Vec<usize> = outcome.sets[3].2.iter().map(|p| p.row_count).collect();
+    assert_eq!(rows, vec![1024, 1024, 952]);
+}
+
+#[tokio::test]
+async fn errors_carry_the_server_message() {
+    let Some(s) = connect().await else { return };
+    let error = run(&s, "SELECT * FROM no_such_table", AccessMode::Read)
+        .await
+        .result
+        .unwrap_err();
+    assert_eq!(error.history_code(), "42P01");
+    let message = error.to_string();
+    assert!(message.contains("no_such_table"), "{message}");
+}
+
+#[tokio::test]
+async fn a_failed_transaction_does_not_wedge_the_session() {
+    let Some(s) = connect().await else { return };
+    let outcome = run(
+        &s,
+        "BEGIN; UPDATE no_such_table SET a = 1; COMMIT;",
+        AccessMode::Write,
+    )
+    .await;
+    assert!(outcome.result.is_err());
+    assert!(!s.in_transaction());
+    ok(&s, "SELECT 1", AccessMode::Write).await;
+}
+
+#[tokio::test]
+async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    // `customer_id` comes first and is not unique: guessing it as the key
+    // would update both rows.
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.lines(customer_id int, order_id int, line_no int, qty int, \
+             PRIMARY KEY (order_id, line_no)); \
+             INSERT INTO {schema}.lines VALUES (7, 1, 1, 10), (7, 1, 2, 20)"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let sql = format!("SELECT customer_id, order_id, line_no, qty FROM {schema}.lines");
+    let outcome = ok(&s, &sql, AccessMode::Read).await;
+    let columns = &outcome.sets[0].1;
+    let oid = editable_table_oid(&sql, columns).expect("editable");
+    let info = catalog::table_info(&s, oid).await.expect("table info");
+    let target = build_edit_target(&info, columns).expect("edit target");
+    let keys: Vec<&str> = target.key_columns.iter().map(|(_, n)| n.as_str()).collect();
+    assert_eq!(keys, vec!["order_id", "line_no"]);
+
+    let update = |qty: i32, line: i32| {
+        format!(
+            "UPDATE {} SET \"qty\" = {qty} WHERE \"order_id\" = 1 AND \"line_no\" = {line}",
+            target.table_ref
+        )
+    };
+    // The second statement matches no row, so the first must not stick.
+    let failed = s.apply_edits(&[update(99, 1), update(99, 3)]).await;
+    assert!(matches!(failed, Err(EngineError::Edit(_))), "{failed:?}");
+    let read = format!("SELECT qty FROM {schema}.lines ORDER BY line_no");
+    let outcome = ok(&s, &read, AccessMode::Read).await;
+    assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("10"));
+
+    assert_eq!(s.apply_edits(&[update(11, 1)]).await.unwrap(), 1);
+    let outcome = ok(&s, &read, AccessMode::Read).await;
+    assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("11"));
+    assert_eq!(outcome.cell(0, 1, 0).as_deref(), Some("20"));
+}
+
+#[tokio::test]
+async fn catalog_lists_objects_columns_and_definitions() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.t(id serial primary key, name text NOT NULL DEFAULT 'x'); \
+             CREATE VIEW {schema}.v AS SELECT name FROM {schema}.t; \
+             CREATE FUNCTION {schema}.f(a int) RETURNS int LANGUAGE sql AS 'SELECT a'"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let mine: Vec<_> = objects.iter().filter(|o| o.schema == schema).collect();
+    let kinds: Vec<&str> = mine.iter().map(|o| o.kind.label()).collect();
+    for expected in ["table", "view", "function", "sequence"] {
+        assert!(kinds.contains(&expected), "{kinds:?}");
+    }
+    let table = mine.iter().find(|o| o.name == "t").unwrap();
+    let info = catalog::table_info(&s, table.oid).await.unwrap();
+    assert_eq!(info.primary_key, vec![1]);
+    assert_eq!(info.columns.len(), 2);
+    assert!(info.columns[1].not_null);
+    assert_eq!(info.indexes.len(), 1);
+    let view = mine.iter().find(|o| o.name == "v").unwrap();
+    let definition = catalog::object_definition(&s, view).await.unwrap().unwrap();
+    assert!(definition.to_lowercase().contains("select"));
+    let columns = catalog::list_columns(&s).await.unwrap();
+    assert!(
+        columns
+            .iter()
+            .any(|c| c.schema == schema && c.name == "name")
+    );
+}
+
+#[tokio::test]
+async fn a_running_query_can_be_cancelled() {
+    let registry = ActiveQueryRegistry::default();
+    let Some(s) = connect_with(PoolerMode::Session, registry.clone()).await else {
+        return;
+    };
+    let id = Uuid::new_v4();
+    let (tx, mut rx) = mpsc::channel(8);
+    let drain = async { while rx.recv().await.is_some() {} };
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(registry.cancel(id).await.unwrap());
+    };
+    let started = std::time::Instant::now();
+    let (result, (), ()) = tokio::join!(
+        // READ mode forbids pg_sleep through the shared policy.
+        s.execute_script(id, "SELECT pg_sleep(20)", AccessMode::Write, tx),
+        drain,
+        cancel
+    );
+    assert_eq!(result.unwrap_err().history_code(), "57014");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    ok(&s, "SELECT 1", AccessMode::Read).await;
+}
