@@ -1,13 +1,18 @@
 //! The workbench window: state, event handling and the root layout. Each area
 //! of the screen lives in its own submodule.
 
+mod ai_view;
 mod connect;
 mod dba_view;
+mod erd_view;
+mod explain_view;
 mod explorer;
 mod notebook_view;
 mod persist;
 mod psql_view;
 mod query;
+#[cfg(test)]
+mod screenshots;
 mod settings_view;
 mod shell;
 mod table_copy;
@@ -32,14 +37,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, Styled as _, Subscription, Window, actions, div,
+    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window, actions, div,
     prelude::FluentBuilder as _, px,
 };
+use nexql_ai::AiResponse;
 use nexql_conn::ConfigFile;
 use nexql_desktop_engine::{
-    ActiveQueryRegistry, CatalogColumn, DbObject, EditTarget, QueryEvent, ServerEvent,
+    ActiveQueryRegistry, CatalogColumn, DbObject, EditTarget, ForeignKeyEdge, QueryEvent,
+    ServerEvent,
 };
 use nexql_hub::{ClientAllowlist, McpHubServer};
+use nexql_planner::{ExplainPlan, WhatIfResult};
 use nexql_policy::AccessMode;
 use nexql_state::{HistoryEntry, SavedQuery, StateStore};
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, find_theme, load_custom_themes};
@@ -70,7 +78,9 @@ actions!(
         CloseOverlay,
         SaveActiveQuery,
         NewQueryTab,
-        CloseQueryTab
+        CloseQueryTab,
+        ToggleSidebar,
+        TogglePanel
     ]
 );
 
@@ -79,6 +89,7 @@ enum RailSection {
     Sql,
     Notebooks,
     Dashboard,
+    Erd,
     Settings,
 }
 
@@ -118,6 +129,8 @@ pub struct AppEnv {
     pub startup_at: Instant,
 }
 
+pub(super) type CatalogSnapshot = (Vec<DbObject>, Vec<CatalogColumn>, Vec<ForeignKeyEdge>);
+
 /// Results of background work, delivered to the window in order. `generation`
 /// identifies the connection that produced them so late results are dropped.
 enum UiEvent {
@@ -135,7 +148,7 @@ enum UiEvent {
     },
     Catalog {
         generation: u64,
-        result: Result<(Vec<DbObject>, Vec<CatalogColumn>), String>,
+        result: Result<CatalogSnapshot, String>,
     },
     ObjectDetail {
         generation: u64,
@@ -171,6 +184,14 @@ enum UiEvent {
     ToolFinished,
     Copied(String),
     ConnectionAdded(Result<String, String>),
+    AiReply {
+        generation: u64,
+        result: Result<AiResponse, String>,
+    },
+    WhatIfDone {
+        generation: u64,
+        result: Box<Result<WhatIfResult, String>>,
+    },
 }
 
 pub struct NexqlDesktopApp {
@@ -182,6 +203,7 @@ pub struct NexqlDesktopApp {
 
     config: ConfigFile,
     profile_names: Vec<String>,
+    profile_groups: std::collections::BTreeMap<String, String>,
     active_profile: Option<String>,
     conn: ConnState,
     generation: u64,
@@ -206,9 +228,18 @@ pub struct NexqlDesktopApp {
     active_rail: RailSection,
     active_result_tab: ResultTab,
     sidebar_open: bool,
+    /// The results panel under the editor.
+    panel_open: bool,
+    /// The results panel fills the editor area.
+    panel_maximized: bool,
     ai_drawer_open: bool,
     palette_open: bool,
     palette_query: String,
+    /// Highlighted row in the command palette.
+    palette_selected: usize,
+    palette_scroll: ScrollHandle,
+    /// Sidebar sections the user folded away.
+    collapsed_sections: BTreeSet<&'static str>,
     table_filter: String,
 
     schema_index: Rc<RefCell<SchemaIndex>>,
@@ -219,6 +250,11 @@ pub struct NexqlDesktopApp {
     saved_queries: Vec<SavedQuery>,
 
     explain_text: String,
+    explain_plan: Option<ExplainPlan>,
+    baseline_plan: Option<ExplainPlan>,
+    explain_raw_mode: bool,
+    erd_schema: Option<String>,
+    erd_selected: Option<String>,
     messages: Vec<String>,
     history_rows: Vec<HistoryEntry>,
 
@@ -236,6 +272,7 @@ pub struct NexqlDesktopApp {
     notebook_queue: VecDeque<usize>,
 
     dba: DbaState,
+    ai: ai_view::AiDrawerState,
 
     psql: Option<PsqlTerminal>,
     psql_focus: FocusHandle,
@@ -244,7 +281,11 @@ pub struct NexqlDesktopApp {
     psql_epoch: u64,
 
     connection_name_input: Entity<InputState>,
+    connection_group_input: Entity<InputState>,
     connection_url_input: Entity<InputState>,
+    license_key_input: Entity<InputState>,
+    device_id: String,
+    account_tier: nexql_account::AccountTier,
     settings_note: String,
 
     workspace_dirty: bool,
@@ -258,6 +299,7 @@ impl NexqlDesktopApp {
 
         let config = connect::load_config(&env.config_path, &mut messages);
         let profile_names = connect::sorted_profile_names(&config);
+        let profile_groups = connect::load_profile_groups(&env.config_path, &profile_names);
 
         let custom_themes = load_custom_themes(&env.config_dir.join("themes"));
         let palette =
@@ -323,12 +365,23 @@ impl NexqlDesktopApp {
         let palette_input = input("Type > action, : theme, # connection, @ object", cx);
         let cell_edit_input = input("New value for the selected cell", cx);
         let connection_name_input = input("Name, e.g. staging", cx);
+        let connection_group_input = input("Group (optional)", cx);
         let connection_url_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("postgres://user:password@host:5432/database")
                 .masked(true)
         });
+        let license_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("NXQL-XXXX-XXXX-XXXX or PGST-XXXX-XXXX-XXXX")
+                .masked(true)
+        });
+        let device_id = nexql_account::load_or_create_device_id(&env.data_dir)
+            .unwrap_or_else(|_| "ephemeral-device".to_string());
+        let account_tier = nexql_account::AccountTier::Free;
         let dba = DbaState::new(window, cx, &env.data_dir);
+        let ai = ai_view::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
+        let ai_prompt_input = ai.prompt_input.clone();
 
         let spill = SpillConfig {
             dir: env.data_dir.join("spill"),
@@ -367,9 +420,12 @@ impl NexqlDesktopApp {
                     cx.notify();
                 }
             }),
-            cx.subscribe(&palette_input, |this, input, event, cx| {
-                if matches!(event, InputEvent::Change) {
+            cx.subscribe_in(&palette_input, window, |this, input, event, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.confirm_palette(window, cx);
+                } else if matches!(event, InputEvent::Change) {
                     this.palette_query = input.read(cx).value().to_string();
+                    this.palette_selected = 0;
                     cx.notify();
                 }
             }),
@@ -387,6 +443,17 @@ impl NexqlDesktopApp {
                     this.stage_selected_cell(false, cx);
                 }
             }),
+            cx.subscribe_in(
+                &ai_prompt_input,
+                window,
+                |this, input, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        let prompt = input.read(cx).value().to_string();
+                        input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        this.send_ai_prompt(prompt, cx);
+                    }
+                },
+            ),
         ];
 
         let (events, mut event_rx) = mpsc::unbounded_channel();
@@ -425,6 +492,7 @@ impl NexqlDesktopApp {
             registry: ActiveQueryRegistry::default(),
             config,
             profile_names,
+            profile_groups,
             active_profile,
             conn: ConnState::Offline,
             generation: 0,
@@ -450,9 +518,14 @@ impl NexqlDesktopApp {
             },
             active_result_tab: ResultTab::Results,
             sidebar_open,
+            panel_open: true,
+            panel_maximized: false,
             ai_drawer_open: false,
             palette_open: false,
             palette_query: String::new(),
+            palette_selected: 0,
+            palette_scroll: ScrollHandle::new(),
+            collapsed_sections: BTreeSet::new(),
             table_filter: String::new(),
             schema_index,
             catalog_loading: false,
@@ -461,6 +534,11 @@ impl NexqlDesktopApp {
             object_detail: None,
             saved_queries,
             explain_text: "Press Explain (Ctrl+Shift+Enter) to see a query plan.".into(),
+            explain_plan: None,
+            baseline_plan: None,
+            explain_raw_mode: false,
+            erd_schema: None,
+            erd_selected: None,
             messages,
             history_rows,
             edit_mode: false,
@@ -475,12 +553,17 @@ impl NexqlDesktopApp {
             notebook_editor,
             notebook_queue: VecDeque::new(),
             dba,
+            ai,
             psql: None,
             psql_focus: cx.focus_handle(),
             psql_error: None,
             psql_epoch: 0,
             connection_name_input,
+            connection_group_input,
             connection_url_input,
+            license_key_input,
+            device_id,
+            account_tier,
             settings_note: String::new(),
             workspace_dirty: false,
             smoke_scheduled: false,
@@ -489,6 +572,7 @@ impl NexqlDesktopApp {
 
         app.check_syntax(&initial_sql, cx);
         if !smoke_mode {
+            let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
             app.start_background_ticks(cx);
             if let Some(profile) = app.active_profile.clone() {
                 app.connect_profile(&profile, cx);
@@ -577,6 +661,12 @@ impl NexqlDesktopApp {
             UiEvent::ToolFinished => self.dba.tool_running = false,
             UiEvent::Copied(message) => self.warn(message, cx),
             UiEvent::ConnectionAdded(result) => self.on_connection_added(result, window, cx),
+            UiEvent::AiReply { generation, result } if generation == self.generation => {
+                self.on_ai_reply(result, cx);
+            }
+            UiEvent::WhatIfDone { generation, result } if generation == self.generation => {
+                self.on_what_if_done(*result, cx);
+            }
             // From a connection that has since been replaced.
             _ => return,
         }
@@ -593,8 +683,28 @@ impl NexqlDesktopApp {
     /// Logs a message and brings the Messages tab forward.
     fn warn(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.log(message);
-        self.active_result_tab = ResultTab::Messages;
+        self.show_result_tab(ResultTab::Messages);
         cx.notify();
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.sidebar_open = !self.sidebar_open;
+        self.workspace_dirty = true;
+        cx.notify();
+    }
+
+    fn toggle_panel(&mut self, cx: &mut Context<Self>) {
+        self.panel_open = !self.panel_open;
+        if !self.panel_open {
+            self.panel_maximized = false;
+        }
+        cx.notify();
+    }
+
+    /// Shows a result-panel tab, opening the panel if it was hidden.
+    fn show_result_tab(&mut self, tab: ResultTab) {
+        self.active_result_tab = tab;
+        self.panel_open = true;
     }
 
     fn check_syntax(&mut self, sql: &str, cx: &mut Context<Self>) {
@@ -624,8 +734,8 @@ impl Render for NexqlDesktopApp {
         if self.sidebar_open {
             split = split.child(
                 resizable_panel()
-                    .size(px(250.))
-                    .size_range(px(180.)..px(420.))
+                    .size(px(280.))
+                    .size_range(px(200.)..px(520.))
                     .child(self.render_sidebar(cx)),
             );
         }
@@ -637,9 +747,9 @@ impl Render for NexqlDesktopApp {
         if self.ai_drawer_open {
             split = split.child(
                 resizable_panel()
-                    .size(px(260.))
-                    .size_range(px(200.)..px(420.))
-                    .child(self.render_ai_drawer()),
+                    .size(px(320.))
+                    .size_range(px(240.)..px(560.))
+                    .child(self.render_ai_drawer(cx)),
             );
         }
 
@@ -677,10 +787,17 @@ impl Render for NexqlDesktopApp {
             .on_action(cx.listener(|this, _: &CloseQueryTab, window, cx| {
                 this.close_tab(this.active_tab, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
+                this.toggle_panel(cx);
+            }))
             .size_full()
             .relative()
             .bg(self.c(self.palette.bg0))
             .text_color(self.c(self.palette.fg0))
+            .text_size(px(13.))
             .child(self.render_top_bar(cx))
             .child(
                 h_flex()
@@ -689,7 +806,7 @@ impl Render for NexqlDesktopApp {
                     .child(self.render_activity_rail(cx))
                     .child(div().flex_1().min_w_0().h_full().child(split)),
             )
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })

@@ -122,7 +122,7 @@ impl NexqlDesktopApp {
         let sql = self.editor.read(cx).value().to_string();
         self.notebook_queue.clear();
         if self.run(sql, self.access_mode, Origin::Editor, cx) {
-            self.active_result_tab = ResultTab::Results;
+            self.show_result_tab(ResultTab::Results);
         }
     }
 
@@ -139,7 +139,7 @@ impl NexqlDesktopApp {
             Ok(explain) => {
                 if self.run(explain, mode, Origin::Explain, cx) {
                     self.explain_text = "Explaining...".into();
-                    self.active_result_tab = ResultTab::Explain;
+                    self.show_result_tab(ResultTab::Explain);
                 }
             }
             Err(why) => self.warn(why, cx),
@@ -340,7 +340,10 @@ impl NexqlDesktopApp {
 
         match result {
             Ok(()) => match running.origin {
-                Origin::Explain => self.explain_text = pretty_plan(&running.plan),
+                Origin::Explain => {
+                    self.explain_text = pretty_plan(&running.plan);
+                    self.refresh_parsed_explain();
+                }
                 Origin::Editor => self.resolve_edit_target(cx),
                 Origin::Notebook(cell) => {
                     if let Some(cell) = self.notebook.cells.get_mut(cell) {
@@ -373,7 +376,7 @@ impl NexqlDesktopApp {
                 }
                 self.log(format!("Query error: {}", failure.message));
                 if running.origin != Origin::Explain {
-                    self.active_result_tab = ResultTab::Messages;
+                    self.show_result_tab(ResultTab::Messages);
                 }
             }
         }

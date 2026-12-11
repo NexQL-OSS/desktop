@@ -182,6 +182,53 @@ pub async fn list_columns(session: &PinnedSession) -> Result<Vec<CatalogColumn>,
         .collect())
 }
 
+/// Foreign-key edge between two user relations, used by the ERD view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKeyEdge {
+    pub constraint_name: String,
+    pub from_schema: String,
+    pub from_table: String,
+    pub from_column: String,
+    pub to_schema: String,
+    pub to_table: String,
+    pub to_column: String,
+}
+
+/// Foreign-key relationships across user schemas.
+pub async fn list_foreign_keys(
+    session: &PinnedSession,
+) -> Result<Vec<ForeignKeyEdge>, EngineError> {
+    let sql = "SELECT c.conname, \
+                      sn.nspname, sc.relname, sa.attname, \
+                      tn.nspname, tc.relname, ta.attname \
+               FROM pg_catalog.pg_constraint c \
+               JOIN pg_catalog.pg_class sc ON sc.oid = c.conrelid \
+               JOIN pg_catalog.pg_namespace sn ON sn.oid = sc.relnamespace \
+               JOIN pg_catalog.pg_class tc ON tc.oid = c.confrelid \
+               JOIN pg_catalog.pg_namespace tn ON tn.oid = tc.relnamespace \
+               JOIN LATERAL unnest(c.conkey, c.confkey) AS k(sk, tk) ON true \
+               JOIN pg_catalog.pg_attribute sa ON sa.attrelid = sc.oid AND sa.attnum = k.sk \
+               JOIN pg_catalog.pg_attribute ta ON ta.attrelid = tc.oid AND ta.attnum = k.tk \
+               WHERE c.contype = 'f' \
+                 AND sn.nspname <> 'information_schema' AND sn.nspname !~ '^pg_' \
+                 AND tn.nspname <> 'information_schema' AND tn.nspname !~ '^pg_' \
+               ORDER BY 2, 3, 1 \
+               LIMIT 10000";
+    let rows = session.query_rows(sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| ForeignKeyEdge {
+            constraint_name: text(row, 0),
+            from_schema: text(row, 1),
+            from_table: text(row, 2),
+            from_column: text(row, 3),
+            to_schema: text(row, 4),
+            to_table: text(row, 5),
+            to_column: text(row, 6),
+        })
+        .collect())
+}
+
 /// Columns, primary key, indexes and constraints of one relation.
 pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, EngineError> {
     let head = session

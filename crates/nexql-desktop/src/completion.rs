@@ -12,7 +12,7 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     TextEdit,
 };
-use nexql_desktop_engine::{CatalogColumn, DbObject, ObjectKind, split_statements};
+use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind, split_statements};
 
 const MAX_SUGGESTIONS: usize = 60;
 
@@ -100,6 +100,7 @@ const KEYWORDS: &[&str] = &[
 pub struct SchemaIndex {
     pub objects: Vec<DbObject>,
     pub columns: Vec<CatalogColumn>,
+    pub foreign_keys: Vec<ForeignKeyEdge>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,6 +422,7 @@ mod tests {
                 column("orders", "shipped_at"),
                 column("customers", "surname"),
             ],
+            foreign_keys: Vec::new(),
         }
     }
 

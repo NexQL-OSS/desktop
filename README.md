@@ -4,7 +4,7 @@ Fast, native PostgreSQL workbench built in Rust + GPUI. It shares its connection
 
 ## Status
 
-The Phase 0–2 workbench is in place. Phase 3 (AI and visual intelligence) is next. Developed and tested on Linux only.
+Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, diagnostics bundle, and cross-platform packaging scaffolding) are in place. Developed and tested on Linux; macOS and Windows builds are defined in [release.yml](.github/workflows/release.yml).
 
 | Area | What works |
 |---|---|
@@ -12,20 +12,28 @@ The Phase 0–2 workbench is in place. Phase 3 (AI and visual intelligence) is n
 | Safety | Starts in READ mode (checked by the shared policy and by a read-only transaction on the server), per-profile access ceiling, audit log for writes |
 | Results | Paged grid that spills to an encrypted file, cell editing with SQL preview and commit, CSV and JSON export |
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
-| Explorer | Live object tree, object properties, SQL templates, CSV export and import of whole tables |
+| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, SQL templates, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| DBA | Dashboard, activity, lock tree, maintenance, backup and restore |
+| AI Planner | PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
+| Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
+| DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
 | psql | Built-in terminal running your `psql` |
-| Connections | Add by URL, import from pgAdmin, `pg_service.conf`, DBeaver, `.pgpass` or VS Code settings, SSH tunnels with a jump host |
+| Connections | Add by URL, import from pgAdmin, `pg_service.conf`, DBeaver, `.pgpass` or VS Code settings, SSH tunnels with a jump host, sidebar connection groups (`[profiles.<name>.desktop].group`) |
 | MCP | Local socket server for AI tools, read-only, each client program approved by you |
+| Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
+| Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
+| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings |
 
-Not built yet:
+Documentation:
 
-- Phase 3: AI assistant, index advisor, visual EXPLAIN and plan diff, ERD.
-- Vim mode, screen reader support, translations.
+- [Running Against PHI (HIPAAStrict & PrivacyBoundary)](docs/running-against-phi.md)
+- [Migrating from pgAdmin 4](docs/migrating-from-pgadmin.md)
+
+Remaining release hardening:
+
+- Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
+- Vim modal command execution in editor, screen reader support, translations.
 - Guided create/alter dialogs (the explorer offers SQL templates instead).
-- Connection groups in the sidebar.
-- Packaging, updates and macOS/Windows builds.
 - ADR-002 pinned dependencies: the shared crates are still plain path dependencies.
 
 Known limits:

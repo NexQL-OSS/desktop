@@ -1,0 +1,47 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="NexQL Desktop"
+      Manufacturer="NexQL-OSS"
+      Version="0.1.0"
+      UpgradeCode="84d8f2d1-7c65-43f9-91f2-8640b2ea9b12">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of NexQL Desktop is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles6432Folder">
+      <Directory Id="INSTALLFOLDER" Name="NexQL Desktop">
+        <Component Id="MainExecutable" Guid="*">
+          <File Id="NexqlExe" Source="target\release\nexql-desktop.exe" KeyPath="yes" />
+          <ProgId Id="NexQL.Notebook" Description="NexQL PostgreSQL Notebook">
+            <Extension Id="pgsql" ContentType="application/x-nexql-notebook">
+              <Verb Id="open" Command="Open" TargetFile="NexqlExe" Argument="&quot;%1&quot;" />
+            </Extension>
+            <Extension Id="nexql" ContentType="application/x-nexql-notebook">
+              <Verb Id="open" Command="Open" TargetFile="NexqlExe" Argument="&quot;%1&quot;" />
+            </Extension>
+          </ProgId>
+          <RegistryValue Root="HKCU" Key="Software\Classes\nexql" Name="URL Protocol" Value="" Type="string" />
+          <RegistryValue Root="HKCU" Key="Software\Classes\nexql\shell\open\command" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot; &quot;%1&quot;" Type="string" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="NexQL Desktop">
+        <Component Id="StartMenuShortcut" Guid="*">
+          <Shortcut
+              Id="NexqlStartMenuShortcut"
+              Name="NexQL Desktop"
+              Target="[INSTALLFOLDER]nexql-desktop.exe"
+              WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="CleanProgramsFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\NexQL\Desktop" Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="MainFeature" Title="NexQL Desktop" Level="1">
+      <ComponentRef Id="MainExecutable" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

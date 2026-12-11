@@ -1,16 +1,17 @@
 //! Connecting, disconnecting, access mode and loading the live catalog.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
 use gpui_kit::Context;
 use nexql_conn::ConfigFile;
-use nexql_desktop_engine::{CatalogColumn, DbObject, PinnedSession, ServerEvent, catalog};
+use nexql_desktop_engine::{PinnedSession, ServerEvent, catalog};
 use nexql_hub::read_desktop_profile;
 use nexql_policy::AccessMode;
 use tokio::sync::broadcast::error::RecvError;
 
-use super::{NexqlDesktopApp, UiEvent};
+use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
 use crate::completion::SchemaIndex;
 use crate::profiles::{self, ConnectError, ConnectRequest, Opened, mode_label, next_mode};
 
@@ -51,6 +52,24 @@ pub(super) fn sorted_profile_names(config: &ConfigFile) -> Vec<String> {
     let mut names: Vec<String> = config.profiles.keys().cloned().collect();
     names.sort();
     names
+}
+
+pub(super) fn load_profile_groups(
+    config_path: &Path,
+    names: &[String],
+) -> BTreeMap<String, String> {
+    let mut groups = BTreeMap::new();
+    for name in names {
+        if let Ok(desktop) = read_desktop_profile(config_path, name)
+            && let Some(group) = desktop.group
+        {
+            let trimmed = group.trim();
+            if !trimmed.is_empty() {
+                groups.insert(name.clone(), trimmed.to_string());
+            }
+        }
+    }
+    groups
 }
 
 impl NexqlDesktopApp {
@@ -104,9 +123,13 @@ impl NexqlDesktopApp {
         }
         self.reset_results(cx);
         self.explain_text.clear();
+        self.explain_plan = None;
+        self.baseline_plan = None;
         self.stop_psql();
         self.dba.forget_server();
         *self.schema_index.borrow_mut() = SchemaIndex::default();
+        self.erd_selected = None;
+        self.erd_schema = None;
         self.catalog_loading = false;
         self.selected_object = None;
         self.object_detail = None;
@@ -264,7 +287,8 @@ impl NexqlDesktopApp {
             let result = async {
                 let objects = catalog::list_objects(&meta).await?;
                 let columns = catalog::list_columns(&meta).await?;
-                Ok::<_, nexql_desktop_engine::EngineError>((objects, columns))
+                let foreign_keys = catalog::list_foreign_keys(&meta).await?;
+                Ok::<_, nexql_desktop_engine::EngineError>((objects, columns, foreign_keys))
             }
             .await
             .map_err(|e| e.to_string());
@@ -272,20 +296,21 @@ impl NexqlDesktopApp {
         });
     }
 
-    pub(super) fn on_catalog(
-        &mut self,
-        result: Result<(Vec<DbObject>, Vec<CatalogColumn>), String>,
-    ) {
+    pub(super) fn on_catalog(&mut self, result: Result<CatalogSnapshot, String>) {
         self.catalog_loading = false;
         match result {
-            Ok((objects, columns)) => {
+            Ok((objects, columns, foreign_keys)) => {
                 let mut schemas = objects.iter().map(|o| o.schema.clone());
                 if let Some(first) = schemas.next()
                     && schemas.all(|s| s == first)
                 {
                     self.expanded_schemas.insert(first);
                 }
-                *self.schema_index.borrow_mut() = SchemaIndex { objects, columns };
+                *self.schema_index.borrow_mut() = SchemaIndex {
+                    objects,
+                    columns,
+                    foreign_keys,
+                };
             }
             Err(err) => self.log(format!("Could not read the schema: {err}")),
         }

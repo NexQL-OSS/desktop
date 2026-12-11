@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=NexQL Desktop
+Comment=Fast native PostgreSQL workbench (GPUI + Rust)
+Exec=nexql-desktop %U
+Icon=nexql-desktop
+Terminal=false
+Categories=Development;Database;
+Keywords=postgres;postgresql;sql;database;pgadmin;
+MimeType=application/x-nexql-notebook;application/sql;x-scheme-handler/nexql;
+StartupWMClass=nexql-desktop
+StartupNotify=true

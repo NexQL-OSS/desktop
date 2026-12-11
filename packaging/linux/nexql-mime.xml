@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-nexql-notebook">
+    <comment>NexQL PostgreSQL Notebook</comment>
+    <glob pattern="*.pgsql"/>
+    <glob pattern="*.pgquery"/>
+    <glob pattern="*.nexql"/>
+  </mime-type>
+</mime-info>

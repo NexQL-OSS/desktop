@@ -1,0 +1,18 @@
+//! AI provider client, 5-layer `PrivacyBoundary`, prompt-injection wrapping,
+//! and monthly cost controls for NexQL Desktop.
+
+pub mod cost;
+pub mod error;
+pub mod privacy;
+pub mod provider;
+
+pub use cost::{BudgetStatus, BudgetTracker, estimate_tokens};
+pub use error::AiError;
+pub use privacy::{
+    OutboundPayload, PrivacyBoundary, SanitizedPayload, redact_phi_patterns, scrub_sql_literals,
+    wrap_untrusted_db_content,
+};
+pub use provider::{
+    AiClient, AiMessage, AiProviderConfig, AiProviderKind, AiResponse, BuiltAiRequest,
+    build_request_json, parse_response_json,
+};

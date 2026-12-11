@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+use nexql_account::{AccountTier, UpdateChannel};
 use nexql_hub::{ClientAllowlist, ImportSource};
 use nexql_policy::AccessMode;
 use nexql_state::{PrivacyMode, StateStore};
@@ -107,6 +108,7 @@ fn visit_every_screen(cx: &mut VisualTestContext, app: &App) {
         RailSection::Settings,
         RailSection::Notebooks,
         RailSection::Dashboard,
+        RailSection::Erd,
         RailSection::Sql,
     ] {
         app.update(cx, |app, cx| {
@@ -199,6 +201,49 @@ fn open_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
         assert_eq!(app.editor.read(cx).value().to_string(), "SELECT 'draft';");
         assert_eq!(app.saved_queries.len(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn ai_drawer_and_visual_explain_enforce_privacy_and_approval(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    let sample_plan = r#"[{
+      "Plan": {
+        "Node Type": "Seq Scan",
+        "Relation Name": "orders",
+        "Total Cost": 2400.0,
+        "Plan Rows": 10,
+        "Actual Rows": 25000,
+        "Actual Total Time": 65.0,
+        "Filter": "(customer_id = 42)"
+      },
+      "Planning Time": 0.3,
+      "Execution Time": 65.4
+    }]"#;
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |ed, cx| {
+            ed.set_value("SELECT * FROM orders WHERE customer_id = 42;", window, cx);
+        });
+        app.explain_text = sample_plan.into();
+        app.refresh_parsed_explain();
+        app.baseline_plan = app.explain_plan.clone();
+        app.ai_drawer_open = true;
+        app.active_result_tab = ResultTab::Explain;
+        app.send_ai_prompt("Why is orders query slow for 123-45-6789?".into(), cx);
+    });
+    draw(&mut cx);
+
+    app.update(&mut cx, |app, cx| {
+        assert!(app.explain_plan.is_some());
+        assert!(app.ai.pending_approval.is_some());
+        // Must refuse executing pending DDL in READ mode.
+        app.approve_and_run_ai_card(cx);
+        assert!(app.ai.pending_approval.is_some());
+        assert!(app.messages.last().unwrap().contains("requires Write"));
+    });
+    draw(&mut cx);
 }
 
 #[gpui_kit::test]
@@ -464,4 +509,70 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
     app.read_with(&cx, |app, _| assert_eq!(app.access_mode, AccessMode::Read));
+}
+
+#[gpui_kit::test]
+fn account_settings_and_device_id_initialize_safely(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings_path = dir.path().join("settings.json");
+
+    let saved = Settings {
+        keymap_preset: "vim".to_string(),
+        update_channel: UpdateChannel::Beta,
+        ..Default::default()
+    };
+    saved.save(&settings_path).unwrap();
+
+    let (reloaded, warn) = Settings::load(&settings_path);
+    assert!(warn.is_none(), "{warn:?}");
+    assert_eq!(reloaded.keymap_preset, "vim");
+    assert_eq!(reloaded.update_channel, UpdateChannel::Beta);
+
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.account_tier, AccountTier::Free);
+        assert!(uuid::Uuid::parse_str(&app.device_id).is_ok());
+    });
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(dir.path().join("data").join("device_id"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn connection_groups_load_and_render_in_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = r#"
+[profiles.prod]
+host = "prod.internal"
+port = 5432
+dbname = "app"
+user = "reader"
+
+[profiles.prod.desktop]
+group = "Production"
+
+[profiles.local]
+host = "localhost"
+port = 5432
+dbname = "dev"
+user = "postgres"
+"#;
+    let (app, mut cx) = open_app(cx, dir.path(), config, true, store());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(
+            app.profile_groups.get("prod").map(String::as_str),
+            Some("Production")
+        );
+        assert_eq!(app.profile_groups.get("local"), None);
+    });
+    draw(&mut cx);
 }

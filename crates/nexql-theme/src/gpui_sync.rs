@@ -39,12 +39,16 @@ pub fn apply_palette_to_gpui(palette: &ThemePalette, cx: &mut App) {
     let status_bg = rgba_to_hsla(palette.status_bg);
 
     Theme::update(cx, |theme| {
-        theme.radius = px(0.);
-        theme.radius_lg = px(0.);
-        theme.window_radius = px(0.);
-        theme.shadow = false;
-        theme.font_size = px(13.);
-        theme.mono_font_size = px(12.5);
+        // Editor-grade proportions: small rounding on controls, larger on
+        // popovers, soft shadows on overlays, 14px body text, 13.5px code.
+        // High-contrast themes stay square and flat.
+        let hc = palette.kind.is_high_contrast();
+        theme.radius = px(if hc { 0. } else { 5. });
+        theme.radius_lg = px(if hc { 0. } else { 8. });
+        theme.window_radius = px(if hc { 0. } else { 8. });
+        theme.shadow = !hc;
+        theme.font_size = px(14.);
+        theme.mono_font_size = px(13.5);
 
         let c = &mut theme.colors;
         c.background = bg0;
@@ -71,17 +75,17 @@ pub fn apply_palette_to_gpui(palette: &ThemePalette, cx: &mut App) {
         c.tab_active = bg0;
         c.tab_active_foreground = fg0;
         c.table = bg0;
-        c.table_even = bg1;
-        c.table_head = bg2;
+        c.table_even = with_alpha(fg0, 0.018);
+        c.table_head = bg1;
         c.table_head_foreground = fg_muted;
-        c.table_hover = bg2;
-        c.table_active = bg2;
+        c.table_hover = with_alpha(fg0, 0.05);
+        c.table_active = with_alpha(accent, 0.14);
         c.table_active_border = accent;
-        c.table_row_border = border;
+        c.table_row_border = with_alpha(border, 0.6);
         c.list = bg1;
         c.list_even = bg1;
-        c.list_hover = bg2;
-        c.list_active = bg2;
+        c.list_hover = with_alpha(fg0, 0.07);
+        c.list_active = with_alpha(accent, 0.16);
         c.list_active_border = accent;
         c.title_bar = bg1;
         c.title_bar_border = border;

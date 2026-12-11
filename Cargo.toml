@@ -5,6 +5,9 @@ members = [
     "crates/nexql-state",
     "crates/nexql-desktop-engine",
     "crates/nexql-hub",
+    "crates/nexql-ai",
+    "crates/nexql-planner",
+    "crates/nexql-account",
     "crates/nexql-desktop",
 ]
 default-members = [
@@ -13,6 +16,9 @@ default-members = [
     "crates/nexql-state",
     "crates/nexql-desktop-engine",
     "crates/nexql-hub",
+    "crates/nexql-ai",
+    "crates/nexql-planner",
+    "crates/nexql-account",
     "crates/nexql-desktop",
 ]
 resolver = "2"
@@ -44,6 +50,18 @@ nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
 nexql-hub = { path = "crates/nexql-hub" }
+nexql-ai = { path = "crates/nexql-ai" }
+nexql-planner = { path = "crates/nexql-planner" }
+nexql-account = { path = "crates/nexql-account" }
+base64 = "0.22"
+ed25519-dalek = "2.2"
+hkdf = "0.12"
+bytes = "1"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "native-tokio", "tls12"] }
 pg_query = "6.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -62,5 +80,6 @@ chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 chacha20poly1305 = "0.10"
 getrandom = "0.3"
+sha2 = "0.10"
 fs2 = "0.4"
 tempfile = "3"

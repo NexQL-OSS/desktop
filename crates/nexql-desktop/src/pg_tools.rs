@@ -1,0 +1,302 @@
+//! On-demand PostgreSQL CLI tool resolver (`psql`, `pg_dump`, `pg_restore`,
+//! `pg_dumpall`), major-version compatibility guard, and SHA-256 verification.
+
+use std::fs::File;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use sha2::{Digest, Sha256};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolSource {
+    UserDir,
+    CachedMajor(u32),
+    SystemPath,
+}
+
+impl ToolSource {
+    pub fn label(&self) -> String {
+        match self {
+            Self::UserDir => "user_dir".into(),
+            Self::CachedMajor(m) => format!("cached_pg_{m}"),
+            Self::SystemPath => "system_path".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTool {
+    pub binary: PathBuf,
+    pub source: ToolSource,
+    pub version_line: Option<String>,
+    pub major: Option<u32>,
+}
+
+/// Extracts PostgreSQL major version from `--version` banners such as
+/// `pg_dump (PostgreSQL) 18.7` or `psql (PostgreSQL) 14.12 (Debian)`.
+pub fn parse_pg_major_version(version_output: &str) -> Option<u32> {
+    for tok in version_output.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| !c.is_ascii_digit() && c != '.');
+        let mut parts = trimmed.split('.');
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        if !first.is_empty()
+            && first.chars().all(|c| c.is_ascii_digit())
+            && parts
+                .next()
+                .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()))
+            && let Ok(major) = first.parse::<u32>()
+            && (9..=99).contains(&major)
+        {
+            return Some(major);
+        }
+    }
+    None
+}
+
+/// PostgreSQL client backup/restore utilities require `tool_major >= server_major`.
+pub fn check_tool_compatibility(tool_major: u32, server_major: u32) -> Result<(), String> {
+    if tool_major < server_major {
+        return Err(format!(
+            "Client tool major version {tool_major} is older than server major version {server_major}; install or download PostgreSQL {server_major} tools."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks `resolved` against an optional server version string (e.g. `"17.2"` or `"18.1 (Debian ...)"`).
+pub fn ensure_tool_for_server(
+    resolved: &ResolvedTool,
+    server_version: Option<&str>,
+) -> Result<(), String> {
+    let Some(ver) = server_version else {
+        return Ok(());
+    };
+    let Some(server_major) = ver
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return Ok(());
+    };
+    if let Some(tool_major) = resolved.major {
+        check_tool_compatibility(tool_major, server_major)?;
+    }
+    Ok(())
+}
+
+/// Returns major versions cached under `<data_dir>/pg-tools/<major>/bin`, sorted descending.
+pub fn cached_pg_tool_majors(data_dir: &Path) -> Vec<u32> {
+    let root = data_dir.join("pg-tools");
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut majors: Vec<u32> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let major = name.parse::<u32>().ok()?;
+            entry.path().join("bin").is_dir().then_some(major)
+        })
+        .collect();
+    majors.sort_unstable_by(|a, b| b.cmp(a));
+    majors
+}
+
+fn exe_name(tool: &str) -> String {
+    #[cfg(windows)]
+    {
+        if tool.ends_with(".exe") {
+            tool.to_string()
+        } else {
+            format!("{tool}.exe")
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        tool.to_string()
+    }
+}
+
+fn is_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if is_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn probe_version(binary: &Path) -> (Option<String>, Option<u32>) {
+    match Command::new(binary).arg("--version").output() {
+        Ok(out) if out.status.success() => {
+            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let major = parse_pg_major_version(&line);
+            (Some(line), major)
+        }
+        _ => (None, None),
+    }
+}
+
+/// Resolves a PostgreSQL CLI binary in order:
+/// 1. `user_dir/<tool>`
+/// 2. `<data_dir>/pg-tools/<major>/bin/<tool>` (highest major `>= min_major` if specified)
+/// 3. System `PATH`
+pub fn resolve_tool(
+    tool_name: &str,
+    user_dir: Option<&Path>,
+    data_dir: &Path,
+    min_major: Option<u32>,
+) -> Option<ResolvedTool> {
+    let bin_name = exe_name(tool_name);
+
+    if let Some(dir) = user_dir {
+        let cand = dir.join(&bin_name);
+        if is_file(&cand) {
+            let (version_line, major) = probe_version(&cand);
+            return Some(ResolvedTool {
+                binary: cand,
+                source: ToolSource::UserDir,
+                version_line,
+                major,
+            });
+        }
+    }
+
+    for major in cached_pg_tool_majors(data_dir) {
+        if min_major.is_some_and(|min| major < min) {
+            continue;
+        }
+        let major_dir = data_dir.join("pg-tools").join(major.to_string());
+        let cand = major_dir.join("bin").join(&bin_name);
+        if is_file(&cand) && verify_manifest_if_present(&major_dir, &bin_name, &cand) {
+            let (version_line, probed_major) = probe_version(&cand);
+            return Some(ResolvedTool {
+                binary: cand,
+                source: ToolSource::CachedMajor(major),
+                version_line,
+                major: probed_major.or(Some(major)),
+            });
+        }
+    }
+
+    if let Some(cand) = find_in_path(&bin_name) {
+        let (version_line, major) = probe_version(&cand);
+        return Some(ResolvedTool {
+            binary: cand,
+            source: ToolSource::SystemPath,
+            version_line,
+            major,
+        });
+    }
+
+    None
+}
+
+/// Checks `<major_dir>/SHA256SUMS` if present; returns `true` when absent or matching.
+fn verify_manifest_if_present(major_dir: &Path, bin_name: &str, binary: &Path) -> bool {
+    let manifest = major_dir.join("SHA256SUMS");
+    let Ok(raw) = std::fs::read_to_string(manifest) else {
+        return true;
+    };
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(digest), Some(name)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let file_name = Path::new(name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(name);
+        if file_name == bin_name {
+            return verify_sha256_file(binary, digest).unwrap_or(false);
+        }
+    }
+    true
+}
+
+/// Streams `path` in 64 KiB chunks and verifies lowercase/uppercase hex SHA-256.
+pub fn verify_sha256_file(path: &Path, expected_hex: &str) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let actual_hex: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    Ok(actual_hex.eq_ignore_ascii_case(expected_hex.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pg_major_version_from_standard_banners() {
+        assert_eq!(parse_pg_major_version("psql (PostgreSQL) 18.7"), Some(18));
+        assert_eq!(
+            parse_pg_major_version("pg_dump (PostgreSQL) 17.2 (Debian 17.2-1.pgdg120+1)"),
+            Some(17)
+        );
+        assert_eq!(parse_pg_major_version("not a version string"), None);
+    }
+
+    #[test]
+    fn checks_tool_vs_server_major_compatibility() {
+        assert!(check_tool_compatibility(18, 17).is_ok());
+        assert!(check_tool_compatibility(17, 17).is_ok());
+        assert!(check_tool_compatibility(15, 17).is_err());
+    }
+
+    #[test]
+    fn resolves_user_dir_before_cached_major_before_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_16 = data_dir.join("pg-tools/16/bin");
+        let cache_18 = data_dir.join("pg-tools/18/bin");
+        std::fs::create_dir_all(&cache_16).unwrap();
+        std::fs::create_dir_all(&cache_18).unwrap();
+        std::fs::write(cache_16.join("pg_dump"), b"").unwrap();
+        std::fs::write(cache_18.join("pg_dump"), b"").unwrap();
+
+        let from_cache = resolve_tool("pg_dump", None, &data_dir, None).unwrap();
+        assert_eq!(from_cache.source, ToolSource::CachedMajor(18));
+        assert_eq!(from_cache.binary, cache_18.join("pg_dump"));
+
+        let user_dir = tmp.path().join("user_bin");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("pg_dump"), b"").unwrap();
+        let from_user = resolve_tool("pg_dump", Some(&user_dir), &data_dir, None).unwrap();
+        assert_eq!(from_user.source, ToolSource::UserDir);
+        assert_eq!(from_user.binary, user_dir.join("pg_dump"));
+    }
+
+    #[test]
+    fn verifies_sha256_file_checksums() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("payload.bin");
+        std::fs::write(&p, b"nexql").unwrap();
+        let actual: String = Sha256::digest(b"nexql")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(verify_sha256_file(&p, &actual.to_ascii_uppercase()).unwrap());
+        assert!(!verify_sha256_file(&p, "0000").unwrap());
+    }
+}

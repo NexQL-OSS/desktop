@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 use super::query::{Origin, audit};
 use super::ui::Btn;
+use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
 use crate::dba::{
     ACTIVITY_QUERY_SQL, BackupFormat, BackupOptions, DASHBOARD_SQL, LOCKS_SQL, LockSession,
@@ -287,7 +288,7 @@ impl NexqlDesktopApp {
                 self.dba.log(sql.clone());
                 if self.run(sql, self.access_mode, Origin::Maintenance, cx) {
                     // Server NOTICEs (VERBOSE output) land in Messages.
-                    self.active_result_tab = ResultTab::Messages;
+                    self.show_result_tab(ResultTab::Messages);
                 }
             }
             Err(why) => self.dba.log(why),
@@ -363,16 +364,44 @@ impl NexqlDesktopApp {
         };
 
         let tunneled = session.is_tunneled();
+        let user_dir = self
+            .env
+            .settings
+            .pg_tools_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let server_ver = self
+            .dba
+            .dashboard
+            .iter()
+            .find(|(k, _)| k == "Server version")
+            .map(|(_, v)| v.as_str());
+        let resolved =
+            crate::pg_tools::resolve_tool(tool, user_dir.as_deref(), &self.env.data_dir, None);
+        if let Some(ref r) = resolved
+            && let Err(err) = crate::pg_tools::ensure_tool_for_server(r, server_ver)
+        {
+            self.dba.log(err);
+            cx.notify();
+            return;
+        }
+        let binary = resolved
+            .as_ref()
+            .map(|r| r.binary.clone())
+            .unwrap_or_else(|| PathBuf::from(tool));
+
         let events = self.events.clone();
         self.dba.tool_running = true;
-        self.dba.log(format!("{tool} {}", args.join(" ")));
+        self.dba
+            .log(format!("{} {}", binary.display(), args.join(" ")));
         self.env.runtime.spawn(async move {
             // The session is kept alive so an SSH tunnel stays open.
             let _session = session;
             let outcome = async {
                 let pgpass = PgPassTempFile::create(&params)?;
                 let env = libpq_env(&params, tunneled, pgpass.as_ref().map(PgPassTempFile::path));
-                let mut child = Command::new(tool)
+                let mut child = Command::new(&binary)
                     .args(&args)
                     .env_remove("PGPASSWORD")
                     .envs(env)
@@ -412,25 +441,46 @@ impl NexqlDesktopApp {
     pub(super) fn render_dba_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let border = self.c(self.palette.border);
 
+        let fg0 = self.c(self.palette.fg0);
+        let fg_muted = self.c(self.palette.fg_muted);
+        let accent = self.c(self.palette.accent);
         let mut strip = h_flex()
-            .h(px(32.))
+            .h(px(super::ui::TAB_BAR_H))
             .flex_shrink_0()
-            .px_3()
-            .gap_1p5()
+            .px_2()
+            .gap_1()
             .items_center()
             .bg(self.c(self.palette.bg1))
             .border_b_1()
             .border_color(border);
         for (idx, (tab, label)) in TABS.iter().enumerate() {
             let tab = *tab;
-            let kind = if self.dba.tab == tab {
-                Btn::Active
-            } else {
-                Btn::Normal
-            };
+            let active = self.dba.tab == tab;
             strip = strip.child(
-                self.button(("dba-tab", idx), *label, kind)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open_dba_tab(tab, cx))),
+                div()
+                    .id(("dba-tab", idx))
+                    .relative()
+                    .h_full()
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_ui()
+                    .text_color(if active { fg0 } else { fg_muted })
+                    .hover(move |s| s.text_color(fg0))
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_2()
+                                .right_2()
+                                .h(px(2.))
+                                .bg(accent),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_dba_tab(tab, cx)))
+                    .child(*label),
             );
         }
 
@@ -504,7 +554,7 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .w(px(110.))
-                    .child(Input::new(&self.dba.pid_input).xsmall()),
+                    .child(Input::new(&self.dba.pid_input).small()),
             )
             .child(
                 self.button("dba-cancel-pid-btn", "Cancel query", Btn::Normal)
@@ -531,7 +581,7 @@ impl NexqlDesktopApp {
             .pl(px(indent as f32 * 18.))
             .py_0p5()
             .cursor_pointer()
-            .text_xs()
+            .text_ui()
             .whitespace_nowrap()
             .on_click(cx.listener(move |this, _, window, cx| {
                 let pid = pid.clone();
@@ -621,7 +671,7 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .w(px(260.))
-                    .child(Input::new(&self.dba.maint_table_input).xsmall()),
+                    .child(Input::new(&self.dba.maint_table_input).small()),
             )
             .child(
                 ops.child(
@@ -656,7 +706,7 @@ impl NexqlDesktopApp {
                 for row in rows {
                     let cells: Vec<&str> =
                         row.iter().map(|v| v.as_deref().unwrap_or("-")).collect();
-                    list = list.child(div().text_xs().child(cells.join("  ·  ")));
+                    list = list.child(div().text_ui().child(cells.join("  ·  ")));
                 }
                 el.child(list)
             })
@@ -693,7 +743,7 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .w(px(460.))
-                    .child(Input::new(&self.dba.backup_path_input).xsmall()),
+                    .child(Input::new(&self.dba.backup_path_input).small()),
             )
             .child(
                 h_flex()

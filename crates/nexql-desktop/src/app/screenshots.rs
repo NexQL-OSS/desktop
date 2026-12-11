@@ -1,0 +1,195 @@
+//! Renders the real window offscreen (wgpu, no compositor) and writes PNGs,
+//! so UI changes can be reviewed without opening a window.
+//!
+//! ```text
+//! NEXQL_SCREENSHOT_DIR=/tmp/shots NEXQL_TEST_PG_URL=postgres://... \
+//!     cargo test -p nexql-desktop screenshots -- --ignored --nocapture
+//! ```
+//! Without `NEXQL_TEST_PG_URL` the offline screens are captured.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::assets::AllAssets;
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, WindowHandle, px, size,
+};
+use nexql_hub::ClientAllowlist;
+use nexql_state::{PrivacyMode, StateStore};
+
+use super::dba_view::DbaTab;
+use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
+use crate::settings::Settings;
+
+fn env_for(dir: &Path, config: &str) -> AppEnv {
+    let config_dir = dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_path = config_dir.join("config.toml");
+    if !config.is_empty() {
+        std::fs::write(&config_path, config).unwrap();
+    }
+    AppEnv {
+        config_path,
+        config_dir,
+        data_dir: dir.join("data"),
+        runtime: Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap(),
+        ),
+        state_store: Arc::new(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap()),
+        hub: None,
+        hub_note: "MCP is off in screenshots.".into(),
+        allowlist: ClientAllowlist::new(),
+        settings: Settings {
+            onboarding_done: true,
+            ..Default::default()
+        },
+        startup_messages: Vec::new(),
+        smoke_mode: false,
+        startup_at: Instant::now(),
+    }
+}
+
+struct Shooter {
+    cx: HeadlessAppContext,
+    window: AnyWindowHandle,
+    app: Entity<NexqlDesktopApp>,
+    out: PathBuf,
+}
+
+impl Shooter {
+    fn settle(&mut self) {
+        for _ in 0..5 {
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn update(
+        &mut self,
+        f: impl FnOnce(
+            &mut NexqlDesktopApp,
+            &mut gpui_kit::Window,
+            &mut gpui_kit::Context<NexqlDesktopApp>,
+        ),
+    ) {
+        let app = self.app.clone();
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                app.update(cx, |app, cx| {
+                    f(app, window, cx);
+                    cx.notify();
+                })
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    fn wait(&mut self, what: &str, ready: impl Fn(&NexqlDesktopApp, &gpui_kit::App) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.settle();
+            let app = self.app.clone();
+            if self.cx.update(|cx| ready(app.read(cx), cx)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        }
+    }
+
+    fn shoot(&mut self, name: &str) {
+        self.settle();
+        self.cx
+            .update_window(self.window, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        let image = self.cx.capture_screenshot(self.window).unwrap();
+        let path = self.out.join(format!("{name}.png"));
+        image.save(&path).unwrap();
+        println!("wrote {}", path.display());
+    }
+}
+
+#[test]
+#[ignore = "needs a GPU adapter; writes PNGs to NEXQL_SCREENSHOT_DIR"]
+fn screenshots() {
+    let out = PathBuf::from(
+        std::env::var("NEXQL_SCREENSHOT_DIR").unwrap_or_else(|_| "target/screenshots".into()),
+    );
+    std::fs::create_dir_all(&out).unwrap();
+    let pg = std::env::var("NEXQL_TEST_PG_URL").ok();
+    let dir = tempfile::tempdir().unwrap();
+    let config = pg.as_ref().map_or(String::new(), |url| {
+        format!(
+            "default_profile = \"demo-shop\"\n\n[profiles.demo-shop]\nurl = \"{url}\"\naccess_mode = \"write\"\n\n[profiles.staging]\nurl = \"{url}\"\naccess_mode = \"read\"\n"
+        )
+    });
+    let env = env_for(dir.path(), &config);
+
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_wgpu::CosmicTextSystem::new("IBM Plex Sans")),
+        Arc::new(AllAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(gpui_kit::init);
+    let mut app = None;
+    let handle: WindowHandle<Root> = cx
+        .open_window(size(px(1600.), px(1000.)), |window, cx| {
+            let view = cx.new(|cx| NexqlDesktopApp::new(window, cx, env));
+            app = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    let mut s = Shooter {
+        cx,
+        window: handle.into(),
+        app: app.unwrap(),
+        out,
+    };
+    s.settle();
+
+    if pg.is_some() {
+        s.wait("the catalog", |app, _| {
+            app.live().is_some() && !app.schema_index.borrow().objects.is_empty()
+        });
+        s.update(|app, window, cx| {
+            app.expanded_schemas.insert("billing".into());
+            let sql = "SELECT c.country,\n       count(*)          AS orders,\n       round(avg(o.total), 2) AS avg_total\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nGROUP BY c.country\nORDER BY orders DESC;\n";
+            app.editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("query results", |app, cx| {
+            app.running.is_none() && app.table.read(cx).delegate().total_rows() > 0
+        });
+    }
+    s.shoot("01-editor");
+
+    s.update(|app, window, cx| app.open_palette_with("", window, cx));
+    s.shoot("02-palette");
+    s.update(|app, window, cx| app.toggle_palette(window, cx));
+
+    s.update(|app, _, _| app.show_result_tab(ResultTab::History));
+    s.shoot("03-history");
+
+    s.update(|app, _, cx| {
+        app.active_rail = RailSection::Dashboard;
+        app.open_dba_tab(DbaTab::Dashboard, cx);
+    });
+    s.shoot("04-dba");
+
+    s.update(|app, _, _| app.active_rail = RailSection::Settings);
+    s.shoot("05-settings");
+
+    s.update(|app, _, _| {
+        app.active_rail = RailSection::Sql;
+        app.panel_maximized = true;
+        app.show_result_tab(ResultTab::Results);
+    });
+    s.shoot("06-panel-maximized");
+}

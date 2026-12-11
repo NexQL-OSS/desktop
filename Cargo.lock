@@ -5176,6 +5176,43 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
+name = "nexql-account"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "hkdf",
+ "nexql-hub",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
+name = "nexql-ai"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "nexql-state",
+ "pg_query",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "nexql-conn"
 version = "0.6.0"
 dependencies = [
@@ -5203,10 +5240,14 @@ dependencies = [
  "anyhow",
  "chrono",
  "gpui-kit",
+ "gpui-pre-wgpu",
  "lsp-types",
+ "nexql-account",
+ "nexql-ai",
  "nexql-conn",
  "nexql-desktop-engine",
  "nexql-hub",
+ "nexql-planner",
  "nexql-policy",
  "nexql-state",
  "nexql-theme",
@@ -5215,6 +5256,7 @@ dependencies = [
  "portable-pty",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tracing",
@@ -5283,6 +5325,19 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-postgres",
+]
+
+[[package]]
+name = "nexql-planner"
+version = "0.1.0"
+dependencies = [
+ "nexql-desktop-engine",
+ "nexql-policy",
+ "pg_query",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

@@ -8,17 +8,6 @@ pub enum PaletteCategory {
     SchemaObject,
 }
 
-impl PaletteCategory {
-    pub fn prefix_badge(self) -> &'static str {
-        match self {
-            Self::Action => ">",
-            Self::Theme => ":",
-            Self::Connection => "#",
-            Self::SchemaObject => "@",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteAction {
     RunQuery,
@@ -30,9 +19,12 @@ pub enum PaletteAction {
     RefreshSchema,
     OpenSettings,
     OpenDashboard,
+    OpenErd,
     OpenLocks,
     OpenNotebookFile,
     ToggleSidebar,
+    TogglePanel,
+    MaximizePanel,
     ToggleAiDrawer,
     ToggleEditMode,
     OpenNotebooks,
@@ -92,6 +84,16 @@ const ACTIONS: &[(PaletteAction, &str, &str)] = &[
         "Show or hide the schema explorer",
     ),
     (
+        PaletteAction::TogglePanel,
+        "Toggle results panel",
+        "Show or hide the panel under the editor (Ctrl+J)",
+    ),
+    (
+        PaletteAction::MaximizePanel,
+        "Maximize results panel",
+        "Let the results panel fill the editor area",
+    ),
+    (
         PaletteAction::ToggleAiDrawer,
         "Toggle AI drawer",
         "Show or hide the planner drawer",
@@ -125,6 +127,11 @@ const ACTIONS: &[(PaletteAction, &str, &str)] = &[
         PaletteAction::OpenDashboard,
         "Open dashboard",
         "Database size, connections, cache hits",
+    ),
+    (
+        PaletteAction::OpenErd,
+        "Open schema ERD",
+        "Tables, columns, and foreign-key relationships",
     ),
     (
         PaletteAction::OpenActivityMonitor,

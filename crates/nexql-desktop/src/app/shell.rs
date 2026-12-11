@@ -2,18 +2,21 @@
 //! AI drawer.
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::base::input::{Escape as InputEscape, MoveDown, MoveUp};
+use gpui_kit::component::{Icon, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    relative,
 };
 use nexql_policy::AccessMode;
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, builtin_themes, find_theme};
 
+use super::connect::ConnState;
 use super::dba_view::DbaTab;
-use super::ui::Btn;
+use super::ui::{ACTIVITY_BAR_W, RADIUS, STATUS_BAR_H, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab};
-use crate::palette::{PaletteAction, build_palette_items, filter_palette_items};
+use crate::palette::{PaletteAction, PaletteCategory, build_palette_items, filter_palette_items};
 use crate::profiles::mode_label;
 
 /// A built-in or user theme by id.
@@ -61,6 +64,7 @@ impl NexqlDesktopApp {
     ) {
         self.palette_open = true;
         self.palette_query = query.to_string();
+        self.palette_selected = 0;
         self.palette_input.update(cx, |input, cx| {
             input.set_value(query, window, cx);
             input.focus(window, cx);
@@ -85,7 +89,12 @@ impl NexqlDesktopApp {
                 self.open_tab(None, String::new(), window, cx);
             }
             PaletteAction::SaveQuery => self.save_active_query(cx),
-            PaletteAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+            PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
+            PaletteAction::TogglePanel => self.toggle_panel(cx),
+            PaletteAction::MaximizePanel => {
+                self.panel_open = true;
+                self.panel_maximized = !self.panel_maximized;
+            }
             PaletteAction::ToggleAiDrawer => self.ai_drawer_open = !self.ai_drawer_open,
             PaletteAction::ToggleEditMode => self.edit_mode = !self.edit_mode,
             PaletteAction::RefreshSchema => self.load_catalog(),
@@ -96,6 +105,9 @@ impl NexqlDesktopApp {
                 self.pick_notebook(window, cx);
             }
             PaletteAction::OpenDashboard => self.show_dba(DbaTab::Dashboard, cx),
+            PaletteAction::OpenErd => {
+                self.active_rail = RailSection::Erd;
+            }
             PaletteAction::OpenActivityMonitor => self.show_dba(DbaTab::Activity, cx),
             PaletteAction::OpenLocks => self.show_dba(DbaTab::Locks, cx),
             PaletteAction::OpenMaintenance => self.show_dba(DbaTab::Maintenance, cx),
@@ -104,7 +116,7 @@ impl NexqlDesktopApp {
                 if self.active_rail == RailSection::Settings {
                     self.active_rail = RailSection::Sql;
                 }
-                self.active_result_tab = ResultTab::Psql;
+                self.show_result_tab(ResultTab::Psql);
             }
             PaletteAction::ExportCsv => self.export_results(false, cx),
             PaletteAction::ExportJson => self.export_results(true, cx),
@@ -131,129 +143,271 @@ impl NexqlDesktopApp {
         self.open_dba_tab(tab, cx);
     }
 
+    /// Shell of the connection name for the title bar and status bar.
+    fn short_connection(&self) -> String {
+        match (&self.conn, self.active_profile.as_deref()) {
+            (_, None) if self.profile_names.is_empty() => "No connection".into(),
+            (_, None) => "Not connected".into(),
+            (_, Some(name)) => name.to_string(),
+        }
+    }
+
+    pub(super) fn connection_dot(&self) -> gpui_kit::Hsla {
+        match &self.conn {
+            ConnState::Live(_) => self.c(self.palette.ok),
+            ConnState::Connecting => self.c(self.palette.warn),
+            ConnState::Failed(_) => self.c(self.palette.err),
+            ConnState::Offline => self.c(self.palette.fg_muted),
+        }
+    }
+
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = self.c(self.palette.accent);
-        let live = self.live().is_some();
-        let dot = if live {
-            self.c(self.palette.ok)
-        } else {
-            self.c(self.palette.fg_muted)
-        };
+        let accent = self.palette.accent;
+        let border = self.c(self.palette.border);
+        let hover = self.hover_bg();
+        let fg_muted = self.c(self.palette.fg_muted);
+
         // WRITE and ADMIN are loud on purpose.
-        let mode_kind = match self.access_mode {
-            AccessMode::Read => Btn::Normal,
-            AccessMode::Write | AccessMode::Admin => Btn::Danger,
+        let mode_color = match self.access_mode {
+            AccessMode::Read => self.palette.ok,
+            AccessMode::Write => self.palette.warn,
+            AccessMode::Admin => self.palette.err,
         };
 
-        h_flex()
-            .h(px(34.))
-            .flex_shrink_0()
-            .px_3()
-            .bg(self.c(self.palette.bg1))
-            .border_b_1()
-            .border_color(self.c(self.palette.border))
-            .justify_between()
+        let brand = h_flex()
+            .gap_2()
             .items_center()
             .child(
-                h_flex()
-                    .gap_2()
+                div()
+                    .size(px(20.))
+                    .rounded(px(5.))
+                    .bg(self.c(accent))
+                    .flex()
                     .items_center()
+                    .justify_center()
                     .child(
-                        div()
-                            .id("toggle-sidebar-btn")
-                            .px_1p5()
-                            .py_1()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sidebar_open = !this.sidebar_open;
-                                this.workspace_dirty = true;
-                                cx.notify();
-                            }))
-                            .child(Icon::new(LucideIcon::PanelLeft).size(px(14.))),
-                    )
-                    .child(self.muted("NEXQL DESKTOP"))
-                    .child(div().size(px(6.)).bg(dot))
-                    .child(div().text_xs().child(self.connection_label()))
-                    .child(
-                        self.button("toggle-mode-btn", mode_label(self.access_mode), mode_kind)
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_access_mode(cx))),
+                        Icon::new(LucideIcon::Database)
+                            .size(px(12.))
+                            .text_color(self.c(self.palette.accent_fg)),
                     ),
             )
             .child(
+                div()
+                    .text_ui()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("NexQL"),
+            );
+
+        let command_center = h_flex()
+            .id("open-palette-btn")
+            .w(px(520.))
+            .max_w(relative(0.5))
+            .h(px(28.))
+            .px_2p5()
+            .gap_2()
+            .items_center()
+            .rounded(px(RADIUS + 1.))
+            .border_1()
+            .border_color(self.c(self.palette.border_strong))
+            .bg(self.ca(self.palette.fg0, 0.04))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
+            .child(
+                Icon::new(LucideIcon::Search)
+                    .size(px(14.))
+                    .text_color(fg_muted),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ui()
+                    .text_color(fg_muted)
+                    .child(format!(
+                        "{} — Search objects, commands, themes",
+                        self.short_connection()
+                    )),
+            )
+            .child(self.kbd("Ctrl K"));
+
+        let connection_pill = h_flex()
+            .id("title-connection")
+            .h(px(28.))
+            .px_2()
+            .gap_2()
+            .items_center()
+            .rounded(px(RADIUS))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(|this, _, window, cx| this.open_palette_with("#", window, cx)))
+            .tooltip(|window, cx| Tooltip::new("Switch connection").build(window, cx))
+            .child(self.dot(self.connection_dot(), 8.))
+            .child(div().text_ui().child(self.short_connection()));
+
+        let mode_pill = div()
+            .id("toggle-mode-btn")
+            .h(px(22.))
+            .px_2()
+            .flex()
+            .items_center()
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(self.ca(mode_color, 0.6))
+            .bg(self.ca(mode_color, 0.12))
+            .text_color(self.c(mode_color))
+            .text_label()
+            .font_weight(FontWeight::BOLD)
+            .cursor_pointer()
+            .tooltip(|window, cx| {
+                Tooltip::new("Access mode — click to cycle READ / WRITE / ADMIN").build(window, cx)
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.cycle_access_mode(cx)))
+            .child(mode_label(self.access_mode));
+
+        h_flex()
+            .h(px(TITLE_BAR_H))
+            .flex_shrink_0()
+            .pl_3()
+            .pr_2()
+            .bg(self.c(self.palette.bg1))
+            .border_b_1()
+            .border_color(border)
+            .items_center()
+            .child(
                 h_flex()
-                    .gap_2()
+                    .flex_1()
+                    .flex_basis(relative(0.))
+                    .gap_3()
+                    .items_center()
+                    .child(brand)
+                    .child(div().w(px(1.)).h(px(16.)).bg(border))
+                    .child(connection_pill)
+                    .child(mode_pill),
+            )
+            .child(command_center)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .flex_basis(relative(0.))
+                    .gap_0p5()
+                    .justify_end()
                     .items_center()
                     .child(
-                        self.button("open-palette-btn", "Ctrl+K  Commands", Btn::Normal)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_palette(window, cx);
-                            })),
+                        self.icon_button(
+                            "toggle-sidebar-btn",
+                            LucideIcon::PanelLeft,
+                            "Toggle sidebar (Ctrl+B)",
+                            self.sidebar_open,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     )
                     .child(
-                        div()
-                            .id("toggle-ai-btn")
-                            .px_2()
-                            .py_0p5()
-                            .cursor_pointer()
-                            .border_1()
-                            .border_color(if self.ai_drawer_open {
-                                accent
-                            } else {
-                                self.c(self.palette.border_strong)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.ai_drawer_open = !this.ai_drawer_open;
-                                cx.notify();
-                            }))
-                            .child(Icon::new(LucideIcon::Bot).size(px(13.)).text_color(accent)),
+                        self.icon_button(
+                            "toggle-panel-btn",
+                            LucideIcon::PanelBottom,
+                            "Toggle results panel (Ctrl+J)",
+                            self.panel_open,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
+                    )
+                    .child(
+                        self.icon_button(
+                            "toggle-ai-btn",
+                            LucideIcon::PanelRight,
+                            "Toggle AI planner",
+                            self.ai_drawer_open,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ai_drawer_open = !this.ai_drawer_open;
+                            cx.notify();
+                        })),
                     ),
             )
     }
 
     pub(super) fn render_activity_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg0 = self.c(self.palette.bg0);
-        let bg1 = self.c(self.palette.bg1);
-        let border_strong = self.c(self.palette.border_strong);
         let accent = self.c(self.palette.accent);
+        let fg0 = self.c(self.palette.fg0);
         let fg_muted = self.c(self.palette.fg_muted);
 
-        let item = |id: &'static str, icon: LucideIcon, active: bool| {
+        let item = |id: &'static str, icon: LucideIcon, tip: &'static str, active: bool| {
             div()
                 .id(id)
-                .size(px(28.))
-                .cursor_pointer()
+                .w(px(ACTIVITY_BAR_W))
+                .h(px(44.))
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .border_1()
-                .border_color(if active { border_strong } else { bg1 })
-                .bg(if active { bg0 } else { bg1 })
-                .text_color(if active { accent } else { fg_muted })
-                .child(Icon::new(icon).size(px(15.)))
+                .cursor_pointer()
+                .text_color(if active { fg0 } else { fg_muted })
+                .hover(move |s| s.text_color(fg0))
+                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .when(active, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(8.))
+                            .bottom(px(8.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(accent),
+                    )
+                })
+                .child(Icon::new(icon).size(px(22.)))
         };
         let section = |section: RailSection| self.active_rail == section;
+        let history_active = self.panel_open
+            && self.active_result_tab == ResultTab::History
+            && section(RailSection::Sql);
 
         v_flex()
-            .w(px(40.))
+            .w(px(ACTIVITY_BAR_W))
             .h_full()
-            .bg(bg1)
+            .flex_shrink_0()
+            .bg(self.c(self.palette.bg1))
             .border_r_1()
             .border_color(self.c(self.palette.border))
-            .py_2()
-            .gap_1p5()
+            .py_1()
             .items_center()
             .child(
-                item("rail-sql", LucideIcon::Terminal, section(RailSection::Sql)).on_click(
-                    cx.listener(|this, _, _, cx| {
+                item(
+                    "rail-sql",
+                    LucideIcon::Database,
+                    "Explorer & SQL editor",
+                    section(RailSection::Sql),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    // Clicking the open section folds the sidebar, as in VS Code.
+                    if this.active_rail == RailSection::Sql {
+                        this.toggle_sidebar(cx);
+                    } else {
                         this.active_rail = RailSection::Sql;
+                        this.sidebar_open = true;
                         cx.notify();
-                    }),
+                    }
+                })),
+            )
+            .child(
+                item(
+                    "rail-search",
+                    LucideIcon::Search,
+                    "Find object (@ in the command palette)",
+                    false,
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_palette_with("@", window, cx)),
                 ),
             )
             .child(
                 item(
                     "rail-notebooks",
-                    LucideIcon::BookOpen,
+                    LucideIcon::NotebookPen,
+                    "Notebooks",
                     section(RailSection::Notebooks),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -261,33 +415,60 @@ impl NexqlDesktopApp {
                     cx.notify();
                 })),
             )
-            .child(item("rail-search", LucideIcon::Search, false).on_click(
-                cx.listener(|this, _, window, cx| this.open_palette_with("@", window, cx)),
-            ))
             .child(
-                item("rail-history", LucideIcon::Clock, false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        if this.active_rail == RailSection::Settings {
-                            this.active_rail = RailSection::Sql;
-                        }
-                        this.active_result_tab = ResultTab::History;
-                        cx.notify();
-                    },
-                )),
+                item(
+                    "rail-history",
+                    LucideIcon::Clock,
+                    "Query history",
+                    history_active,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if this.active_rail == RailSection::Settings {
+                        this.active_rail = RailSection::Sql;
+                    }
+                    this.show_result_tab(ResultTab::History);
+                    cx.notify();
+                })),
             )
             .child(
                 item(
                     "rail-dash",
-                    LucideIcon::Wrench,
+                    LucideIcon::Gauge,
+                    "DBA dashboard",
                     section(RailSection::Dashboard),
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_dba(this.dba.tab, cx))),
             )
+            .child(
+                item(
+                    "rail-erd",
+                    LucideIcon::GitFork,
+                    "Entity Relationship Diagram",
+                    section(RailSection::Erd),
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.active_rail = RailSection::Erd;
+                    cx.notify();
+                })),
+            )
             .child(div().flex_1())
+            .child(
+                item(
+                    "rail-ai",
+                    LucideIcon::Bot,
+                    "AI planner",
+                    self.ai_drawer_open,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai_drawer_open = !this.ai_drawer_open;
+                    cx.notify();
+                })),
+            )
             .child(
                 item(
                     "rail-settings",
                     LucideIcon::Settings,
+                    "Settings & connections",
                     section(RailSection::Settings),
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -297,58 +478,165 @@ impl NexqlDesktopApp {
             )
     }
 
-    pub(super) fn render_status_bar(&self) -> impl IntoElement {
-        let ok = self.c(self.palette.ok);
-        let err = self.c(self.palette.err);
-        let summary = match (&self.syntax, &self.last_error) {
-            (Some(_), _) => "Syntax error".to_string(),
-            (None, Some(_)) => "Last query failed (see Messages)".to_string(),
-            (None, None) => format!("{} statement(s) in editor", self.statement_count),
-        };
-        let healthy = self.syntax.is_none() && self.last_error.is_none();
+    /// One clickable segment of the status bar.
+    fn status_item(&self, id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let hover = self.ca(self.palette.status_fg, 0.12);
+        h_flex()
+            .id(id)
+            .h_full()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+    }
+
+    pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let problems = usize::from(self.syntax.is_some()) + usize::from(self.last_error.is_some());
         let waiting = self.env.allowlist.pending().len();
         let mcp = match (&self.env.hub, waiting) {
             (None, _) => "MCP off".to_string(),
-            (Some(_), 0) => "MCP on".to_string(),
-            (Some(_), n) => format!("MCP: {n} client(s) waiting for approval"),
+            (Some(_), 0) => "MCP".to_string(),
+            (Some(_), n) => format!("MCP · {n} waiting"),
         };
+        let rows = self.table.read(cx).delegate().total_rows();
+        let mode_color = match self.access_mode {
+            AccessMode::Read => None,
+            AccessMode::Write => Some(self.palette.warn),
+            AccessMode::Admin => Some(self.palette.err),
+        };
+        let accent_fg = self.c(self.palette.accent_fg);
+
+        let left = h_flex()
+            .h_full()
+            .items_center()
+            .child(
+                self.status_item("status-connection")
+                    .px_2p5()
+                    .bg(self.c(self.palette.accent))
+                    .text_color(accent_fg)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_palette_with("#", window, cx);
+                    }))
+                    .tooltip({
+                        let detail = self.connection_label();
+                        move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
+                    })
+                    .child(Icon::new(LucideIcon::Plug).size(px(12.)))
+                    .child(match (&self.conn, self.live()) {
+                        (_, Some(live)) if live.session.is_tunneled() => {
+                            format!("{} · SSH", self.short_connection())
+                        }
+                        (ConnState::Connecting, _) => {
+                            format!("{} · connecting…", self.short_connection())
+                        }
+                        (ConnState::Failed(_), _) => {
+                            format!("{} · failed", self.short_connection())
+                        }
+                        _ => self.short_connection(),
+                    }),
+            )
+            .child(
+                self.status_item("status-mode")
+                    .when_some(mode_color, |el, color| {
+                        el.bg(self.c(color)).text_color(self.c(self.palette.bg0))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_access_mode(cx)))
+                    .child(Icon::new(LucideIcon::Shield).size(px(12.)))
+                    .child(mode_label(self.access_mode)),
+            )
+            .child(
+                self.status_item("status-problems")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_result_tab(ResultTab::Messages);
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(if problems == 0 {
+                            LucideIcon::CircleCheck
+                        } else {
+                            LucideIcon::CircleX
+                        })
+                        .size(px(12.)),
+                    )
+                    .child(match problems {
+                        0 => "No problems".to_string(),
+                        1 => "1 problem".to_string(),
+                        n => format!("{n} problems"),
+                    }),
+            )
+            .when(self.running.is_some(), |el| {
+                el.child(
+                    self.status_item("status-running")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_running(cx)))
+                        .child(Icon::new(LucideIcon::LoaderCircle).size(px(12.)))
+                        .child("Running — click to cancel"),
+                )
+            });
+
+        let right = h_flex()
+            .h_full()
+            .items_center()
+            .child(
+                self.status_item("status-rows")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_result_tab(ResultTab::Results);
+                        cx.notify();
+                    }))
+                    .child(match self.last_exec_ms {
+                        Some(ms) => format!("{rows} rows · {ms} ms"),
+                        None => format!("{rows} rows"),
+                    }),
+            )
+            .child(
+                self.status_item("status-statements")
+                    .child(format!("{} stmt", self.statement_count)),
+            )
+            .child(self.status_item("status-lang").child("PostgreSQL"))
+            .child(
+                self.status_item("status-theme")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_palette_with(":", window, cx)),
+                    )
+                    .child(Icon::new(LucideIcon::Palette).size(px(12.)))
+                    .child(self.palette.label.clone()),
+            )
+            .child(
+                self.status_item("status-mcp")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.active_rail = RailSection::Settings;
+                        cx.notify();
+                    }))
+                    .child(Icon::new(LucideIcon::Cable).size(px(12.)))
+                    .child(mcp),
+            )
+            .child(
+                self.status_item("status-messages")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_result_tab(ResultTab::Messages);
+                        cx.notify();
+                    }))
+                    .child(Icon::new(LucideIcon::Bell).size(px(12.))),
+            );
 
         h_flex()
-            .h(px(24.))
+            .h(px(STATUS_BAR_H))
             .flex_shrink_0()
-            .px_3()
             .bg(self.c(self.palette.status_bg))
             .text_color(self.c(self.palette.status_fg))
             .border_t_1()
             .border_color(self.c(self.palette.border))
             .justify_between()
             .items_center()
-            .text_xs()
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(div().size(px(6.)).bg(if healthy { ok } else { err }))
-                    .child(summary),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(self.palette.label.clone())
-                    .child(mcp),
-            )
+            .text_small()
+            .overflow_hidden()
+            .child(left)
+            .child(right)
     }
 
-    pub(super) fn render_ai_drawer(&self) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .bg(self.c(self.palette.bg1))
-            .border_l_1()
-            .border_color(self.c(self.palette.border))
-            .p_2p5()
-            .gap_2()
-            .child(div().text_xs().child("NEXQL PLANNER"))
-            .child(self.muted("The AI planner arrives in the next stage (Phase 3)."))
+    pub(super) fn render_ai_drawer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_ai_drawer_panel(cx)
     }
 
     pub(super) fn palette_matches(&self) -> Vec<crate::palette::PaletteItem> {
@@ -367,67 +655,160 @@ impl NexqlDesktopApp {
         filter_palette_items(&items, &self.palette_query, 60)
     }
 
-    pub(super) fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg0 = self.c(self.palette.bg0);
-        let accent = self.c(self.palette.accent);
-        let border = self.c(self.palette.border);
+    /// Moves the palette highlight by `delta` rows, wrapping around.
+    fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.palette_matches().len();
+        if count == 0 {
+            return;
+        }
+        let next = (self.palette_selected as isize + delta).rem_euclid(count as isize) as usize;
+        self.palette_selected = next;
+        self.palette_scroll.scroll_to_item(next);
+        cx.notify();
+    }
 
-        let mut list = v_flex();
-        for (idx, item) in self.palette_matches().into_iter().enumerate() {
+    /// Runs the highlighted palette row (Enter in the palette input).
+    pub(super) fn confirm_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        let matches = self.palette_matches();
+        if let Some(item) = matches.get(self.palette_selected.min(matches.len().saturating_sub(1)))
+        {
+            self.execute_palette_action(item.action.clone(), window, cx);
+        }
+    }
+
+    pub(super) fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let fg_muted = self.c(self.palette.fg_muted);
+        let border = self.c(self.palette.border);
+        let hover = self.hover_bg();
+        let selected_bg = self.selected_bg();
+        let matches = self.palette_matches();
+        let selected = self.palette_selected.min(matches.len().saturating_sub(1));
+
+        let mut list = v_flex().p_1();
+        if matches.is_empty() {
+            list = list.child(
+                div()
+                    .p_4()
+                    .child(self.muted("No matching commands or objects")),
+            );
+        }
+        for (idx, item) in matches.into_iter().enumerate() {
             let action = item.action.clone();
+            let icon = match item.category {
+                PaletteCategory::Action => LucideIcon::Zap,
+                PaletteCategory::Theme => LucideIcon::Palette,
+                PaletteCategory::Connection => LucideIcon::Plug,
+                PaletteCategory::SchemaObject => LucideIcon::Table,
+            };
+            let is_selected = idx == selected;
             list = list.child(
                 h_flex()
                     .id(("pal-item", idx))
-                    .px_2p5()
-                    .py_1p5()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2p5()
+                    .rounded(px(RADIUS))
                     .cursor_pointer()
-                    .border_b_1()
-                    .border_color(border)
-                    .justify_between()
                     .items_center()
+                    .when(is_selected, |el| el.bg(selected_bg))
+                    .when(!is_selected, |el| el.hover(move |s| s.bg(hover)))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.execute_palette_action(action.clone(), window, cx);
                     }))
+                    .child(Icon::new(icon).size(px(14.)).text_color(if is_selected {
+                        self.c(self.palette.accent)
+                    } else {
+                        fg_muted
+                    }))
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(accent)
-                                    .child(item.category.prefix_badge()),
-                            )
-                            .child(div().text_xs().child(item.label)),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ui()
+                            .child(item.label),
                     )
-                    .child(self.muted(item.detail)),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(260.))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_small()
+                            .text_color(fg_muted)
+                            .child(item.detail),
+                    ),
             );
         }
+
+        let hint = |keys: &'static str, what: &'static str| {
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(self.kbd(keys))
+                .child(self.muted(what))
+        };
 
         div()
             .id("palette-backdrop")
             .absolute()
             .inset_0()
             .occlude()
+            .bg(gpui_kit::black().opacity(0.25))
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(64.))
+            .pt(px(TITLE_BAR_H + 8.))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
             .child(
                 v_flex()
                     .id("palette-box")
-                    .w(px(640.))
-                    .h(px(440.))
+                    .key_context("CommandPalette")
+                    .w(px(680.))
+                    .max_h(px(520.))
                     .bg(self.c(self.palette.bg1))
+                    .rounded(px(10.))
                     .border_1()
-                    .border_color(accent)
+                    .border_color(self.c(self.palette.border_strong))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    // The palette input owns Up/Down/Escape; take them first.
+                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                        cx.stop_propagation();
+                        this.move_palette_selection(-1, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                        cx.stop_propagation();
+                        this.move_palette_selection(1, cx);
+                    }))
+                    .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
+                        cx.stop_propagation();
+                        this.toggle_palette(window, cx);
+                    }))
                     // Clicks inside must not close the palette.
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
-                        div()
-                            .p_2()
-                            .bg(bg0)
-                            .child(Input::new(&self.palette_input).small()),
+                        h_flex()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                Icon::new(LucideIcon::Search)
+                                    .size(px(16.))
+                                    .text_color(fg_muted),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.palette_input).appearance(false)),
+                            ),
                     )
                     .child(
                         div()
@@ -435,7 +816,24 @@ impl NexqlDesktopApp {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.palette_scroll)
                             .child(list),
+                    )
+                    .child(
+                        h_flex()
+                            .h(px(30.))
+                            .flex_shrink_0()
+                            .px_3()
+                            .gap_4()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(border)
+                            .bg(self.c(self.palette.bg0))
+                            .child(hint("↑↓", "navigate"))
+                            .child(hint("Enter", "run"))
+                            .child(hint("Esc", "close"))
+                            .child(div().flex_1())
+                            .child(self.muted("> commands   : themes   # connections   @ objects")),
                     ),
             )
     }

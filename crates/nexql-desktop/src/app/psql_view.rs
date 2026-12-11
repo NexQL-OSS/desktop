@@ -12,6 +12,7 @@ use nexql_state::PrivacyMode;
 
 use super::NexqlDesktopApp;
 use super::ui::Btn;
+use super::ui::TextScale as _;
 use crate::psql::{PsqlOptions, PsqlTerminal, encode_key};
 
 const ROWS: u16 = 24;
@@ -131,7 +132,7 @@ impl NexqlDesktopApp {
             .min_h_0()
             .p_2()
             .overflow_hidden()
-            .text_xs()
+            .text_ui()
             .line_height(px(15.))
             .font_family(cx.theme().mono_font_family.clone())
             .on_mouse_down(

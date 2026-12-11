@@ -4,15 +4,16 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use gpui_kit::component::{Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
 use super::connect::ConnState;
-use super::ui::Btn;
+use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab, UiEvent};
 
 /// Rows drawn in the tree before asking the user to filter.
@@ -44,16 +45,14 @@ pub(super) struct ObjectDetail {
     pub error: Option<String>,
 }
 
-fn kind_tag(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Table => "T",
-        ObjectKind::PartitionedTable => "P",
-        ObjectKind::ForeignTable => "FT",
-        ObjectKind::View => "V",
-        ObjectKind::MaterializedView => "MV",
-        ObjectKind::Sequence => "S",
-        ObjectKind::Function => "fn",
-        ObjectKind::Procedure => "pr",
+/// `12345` → `12k`, for row estimates in the tree.
+fn compact_count(n: i64) -> String {
+    match n {
+        n if n >= 1_000_000_000 => format!("{:.1}B", n as f64 / 1e9),
+        n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
+        n if n >= 10_000 => format!("{}k", n / 1000),
+        n if n >= 1_000 => format!("{:.1}k", n as f64 / 1e3),
+        n => n.to_string(),
     }
 }
 
@@ -70,7 +69,7 @@ impl NexqlDesktopApp {
         });
         self.selected_object = Some(object.clone());
         self.object_detail = None;
-        self.active_result_tab = ResultTab::Object;
+        self.show_result_tab(ResultTab::Object);
         if self.active_rail == RailSection::Settings {
             self.active_rail = RailSection::Sql;
         }
@@ -106,40 +105,159 @@ impl NexqlDesktopApp {
         self.run_active_sql(cx);
     }
 
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg1 = self.c(self.palette.bg1);
-        let border = self.c(self.palette.border);
-
-        let body = v_flex()
-            .gap_2()
-            .p_2()
-            .child(self.render_connections(cx))
-            .when(!self.saved_queries.is_empty(), |el| {
-                el.child(self.render_saved_queries(cx))
+    /// A folding sidebar section header in the VS Code style.
+    fn section_header(
+        &self,
+        key: &'static str,
+        title: &'static str,
+        count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let open = !self.collapsed_sections.contains(key);
+        let hover = self.hover_bg();
+        h_flex()
+            .id(key)
+            .h(px(26.))
+            .flex_shrink_0()
+            .pl_1()
+            .pr_1()
+            .gap_1()
+            .items_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.collapsed_sections.remove(key) {
+                    this.collapsed_sections.insert(key);
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if open {
+                    LucideIcon::ChevronDown
+                } else {
+                    LucideIcon::ChevronRight
+                })
+                .size(px(14.))
+                .text_color(self.c(self.palette.fg_muted)),
+            )
+            .child(self.label(title).text_color(self.c(self.palette.fg1)))
+            .when_some(count, |el, n| {
+                el.child(self.count_badge(n, self.palette.fg_muted))
             })
-            .child(self.render_object_tree(cx));
+            .child(div().flex_1())
+    }
+
+    fn section_open(&self, key: &'static str) -> bool {
+        !self.collapsed_sections.contains(key)
+    }
+
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = self.c(self.palette.border);
+        let live = self.live().is_some();
+
+        let mut body = v_flex().pb_4();
+        body = body
+            .child(
+                self.section_header(
+                    "sec-connections",
+                    "CONNECTIONS",
+                    Some(self.profile_names.len()),
+                    cx,
+                )
+                .child(
+                    self.icon_button_sized(
+                        "add-connection-btn",
+                        LucideIcon::Plus,
+                        "Add connection",
+                        false,
+                        22.,
+                        14.,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.active_rail = RailSection::Settings;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .when(self.section_open("sec-connections"), |el| {
+                el.child(self.render_connections(cx))
+            });
+        if !self.saved_queries.is_empty() {
+            body = body
+                .child(self.section_header(
+                    "sec-saved",
+                    "SAVED QUERIES",
+                    Some(self.saved_queries.len()),
+                    cx,
+                ))
+                .when(self.section_open("sec-saved"), |el| {
+                    el.child(self.render_saved_queries(cx))
+                });
+        }
+        let object_count = self.schema_index.borrow().objects.len();
+        body = body
+            .child(
+                self.section_header("sec-objects", "DATABASE", live.then_some(object_count), cx)
+                    .when(live, |el| {
+                        el.child(
+                            self.icon_button_sized(
+                                "refresh-schema-btn",
+                                LucideIcon::RefreshCw,
+                                "Refresh schema",
+                                false,
+                                22.,
+                                13.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.load_catalog();
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            self.icon_button_sized(
+                                "collapse-schemas-btn",
+                                LucideIcon::ChevronsDownUp,
+                                "Collapse all schemas",
+                                false,
+                                22.,
+                                13.,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.expanded_schemas.clear();
+                                cx.notify();
+                            })),
+                        )
+                    }),
+            )
+            .when(self.section_open("sec-objects"), |el| {
+                el.child(self.render_object_tree(cx))
+            });
 
         v_flex()
             .size_full()
-            .bg(bg1)
+            .bg(self.c(self.palette.bg1))
             .border_r_1()
             .border_color(border)
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(px(PANEL_HEADER_H))
                     .flex_shrink_0()
-                    .px_2p5()
-                    .border_b_1()
-                    .border_color(border)
+                    .pl_3()
+                    .pr_1()
                     .justify_between()
                     .items_center()
-                    .child(self.muted("CONNECTIONS"))
+                    .child(self.label("EXPLORER"))
                     .child(
-                        self.button("add-connection-btn", "+ Add", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_rail = RailSection::Settings;
-                                cx.notify();
-                            })),
+                        self.icon_button(
+                            "hide-sidebar-btn",
+                            LucideIcon::PanelLeftClose,
+                            "Hide sidebar (Ctrl+B)",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
                     ),
             )
             .child(
@@ -152,64 +270,197 @@ impl NexqlDesktopApp {
             )
     }
 
+    fn render_connection_row(
+        &self,
+        idx: usize,
+        name: &str,
+        indent_px: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let hover = self.hover_bg();
+        let selected_bg = self.selected_bg();
+        let active = self.active_profile.as_deref() == Some(name);
+        let status = active.then(|| self.connection_dot());
+        let target = name.to_string();
+        h_flex()
+            .id(("conn-prof", idx))
+            .h(px(26.))
+            .pl(px(indent_px))
+            .pr_2()
+            .gap_2()
+            .items_center()
+            .cursor_pointer()
+            .when(active, |el| el.bg(selected_bg))
+            .when(!active, |el| el.hover(move |s| s.bg(hover)))
+            .tooltip(|window, cx| Tooltip::new("Connect").build(window, cx))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.connect_profile(&target, cx);
+            }))
+            .child(
+                Icon::new(LucideIcon::Database)
+                    .size(px(14.))
+                    .text_color(if active {
+                        self.c(self.palette.accent)
+                    } else {
+                        self.c(self.palette.fg_muted)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ui()
+                    .child(name.to_string()),
+            )
+            .when_some(status, |el, color| el.child(self.dot(color, 7.)))
+    }
+
+    fn render_connection_group_header(
+        &self,
+        idx: usize,
+        title: &str,
+        count: usize,
+    ) -> impl IntoElement {
+        h_flex()
+            .id(("conn-group", idx))
+            .h(px(22.))
+            .pl(px(16.))
+            .pr_2()
+            .gap_1p5()
+            .items_center()
+            .text_color(self.c(self.palette.fg_muted))
+            .child(
+                Icon::new(LucideIcon::Folder)
+                    .size(px(12.))
+                    .text_color(self.c(self.palette.fg_muted)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .child(format!("{title} ({count})")),
+            )
+    }
+
     fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
-        let bg1 = self.c(self.palette.bg1);
-        let border = self.c(self.palette.border);
-        let border_strong = self.c(self.palette.border_strong);
-        let accent = self.c(self.palette.accent);
-        let ok = self.c(self.palette.ok);
         let err = self.c(self.palette.err);
         let warn = self.c(self.palette.warn);
 
-        let mut list = v_flex().gap_1();
+        let mut list = v_flex().pb_1();
         if self.profile_names.is_empty() {
-            list = list.child(self.muted("Press + Add to create or import a connection."));
-        }
-        for (idx, name) in self.profile_names.iter().enumerate() {
-            let active = self.active_profile.as_deref() == Some(name.as_str());
-            let target = name.clone();
             list = list.child(
-                h_flex()
-                    .id(("conn-prof", idx))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .bg(if active { bg0 } else { bg1 })
-                    .border_1()
-                    .border_color(if active { border_strong } else { border })
-                    .justify_between()
-                    .items_center()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.connect_profile(&target, cx);
-                    }))
+                v_flex()
+                    .px_4()
+                    .py_2()
+                    .gap_2()
+                    .child(self.muted("No connections yet."))
                     .child(
-                        div()
-                            .text_xs()
-                            .when(active, |el| el.text_color(accent))
-                            .child(name.clone()),
-                    )
-                    .when(active && self.live().is_some(), |el| {
-                        el.child(div().text_xs().text_color(ok).child("LIVE"))
-                    }),
+                        self.icon_label_button(
+                            "empty-add-connection-btn",
+                            LucideIcon::Plus,
+                            "Add connection",
+                            Btn::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.active_rail = RailSection::Settings;
+                            cx.notify();
+                        })),
+                    ),
             );
+        } else if self.profile_groups.is_empty() {
+            for (idx, name) in self.profile_names.iter().enumerate() {
+                list = list.child(self.render_connection_row(idx, name, 22., cx));
+            }
+        } else {
+            let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+            let mut ungrouped: Vec<&str> = Vec::new();
+            for name in &self.profile_names {
+                match self.profile_groups.get(name) {
+                    Some(group) => grouped
+                        .entry(group.as_str())
+                        .or_default()
+                        .push(name.as_str()),
+                    None => ungrouped.push(name.as_str()),
+                }
+            }
+            let mut row_idx = 0usize;
+            let mut group_idx = 0usize;
+            for (group, members) in grouped {
+                list = list.child(self.render_connection_group_header(
+                    group_idx,
+                    group,
+                    members.len(),
+                ));
+                group_idx += 1;
+                for member in members {
+                    list = list.child(self.render_connection_row(row_idx, member, 28., cx));
+                    row_idx += 1;
+                }
+            }
+            if !ungrouped.is_empty() {
+                list = list.child(self.render_connection_group_header(
+                    group_idx,
+                    "Ungrouped",
+                    ungrouped.len(),
+                ));
+                for member in ungrouped {
+                    list = list.child(self.render_connection_row(row_idx, member, 28., cx));
+                    row_idx += 1;
+                }
+            }
         }
         if let ConnState::Failed(why) = &self.conn {
-            list = list.child(div().text_xs().text_color(err).child(why.clone()));
+            list = list.child(
+                h_flex()
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .gap_2()
+                    .items_start()
+                    .rounded(px(RADIUS))
+                    .bg(self.ca(self.palette.err, 0.08))
+                    .border_1()
+                    .border_color(self.ca(self.palette.err, 0.4))
+                    .child(Icon::new(LucideIcon::CircleX).size(px(14.)).text_color(err))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_small()
+                            .text_color(err)
+                            .child(why.clone()),
+                    ),
+            );
         }
         if let Some(prompt) = &self.host_key_prompt {
             list = list.child(
                 v_flex()
+                    .mx_2()
+                    .mt_1()
                     .p_2()
-                    .gap_1()
+                    .gap_1p5()
+                    .rounded(px(RADIUS))
                     .bg(bg0)
                     .border_1()
                     .border_color(warn)
-                    .child(div().text_xs().text_color(warn).child(format!(
-                        "First connection to SSH host {}:{}",
-                        prompt.host, prompt.port
-                    )))
-                    .child(div().text_xs().child(prompt.fingerprint.clone()))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_small()
+                            .text_color(warn)
+                            .child(Icon::new(LucideIcon::KeyRound).size(px(13.)))
+                            .child(format!(
+                                "First connection to SSH host {}:{}",
+                                prompt.host, prompt.port
+                            )),
+                    )
+                    .child(div().text_small().child(prompt.fingerprint.clone()))
                     .child(self.muted(
                         "Trust it only if this fingerprint matches what your server admin gives you.",
                     ))
@@ -236,32 +487,60 @@ impl NexqlDesktopApp {
     }
 
     fn render_saved_queries(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().gap_0p5().child(self.muted("SAVED QUERIES"));
+        let hover = self.hover_bg();
+        let mut list = v_flex().pb_1();
         for (idx, query) in self.saved_queries.iter().enumerate() {
             let open = query.id.clone();
             let delete = query.id.clone();
+            let group: SharedString = format!("saved-{idx}").into();
             list = list.child(
                 h_flex()
-                    .justify_between()
+                    .id(("saved-query", idx))
+                    .group(group.clone())
+                    .h(px(26.))
+                    .pl(px(22.))
+                    .pr_1()
+                    .gap_2()
                     .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_saved_query(&open, window, cx);
+                    }))
+                    .child(
+                        Icon::new(LucideIcon::FileCode)
+                            .size(px(14.))
+                            .text_color(self.c(self.palette.fg_muted)),
+                    )
                     .child(
                         div()
-                            .id(("saved-query", idx))
                             .flex_1()
-                            .px_2()
-                            .py_0p5()
-                            .cursor_pointer()
-                            .text_xs()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_saved_query(&open, window, cx);
-                            }))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ui()
                             .child(query.title.clone()),
                     )
                     .child(
-                        self.button(("saved-query-delete", idx), "×", Btn::Normal)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.delete_saved_query(&delete, cx);
-                            })),
+                        div()
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .child(
+                                self.icon_button_sized(
+                                    ("saved-query-delete", idx),
+                                    LucideIcon::Trash,
+                                    "Delete saved query",
+                                    false,
+                                    20.,
+                                    13.,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.delete_saved_query(&delete, cx);
+                                    },
+                                )),
+                            ),
                     ),
             );
         }
@@ -269,35 +548,51 @@ impl NexqlDesktopApp {
     }
 
     fn render_object_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg2 = self.c(self.palette.bg2);
-        let accent = self.c(self.palette.accent);
         let fg_muted = self.c(self.palette.fg_muted);
+        let hover = self.hover_bg();
+        let selected_bg = self.selected_bg();
+        let guide = self.ca(self.palette.fg_muted, 0.25);
         let index = self.schema_index.borrow();
 
-        let mut tree = v_flex().gap_0p5();
+        let mut tree = v_flex();
         if self.live().is_none() {
-            return tree;
+            return tree.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .child(self.muted("Connect to a database to browse its schemas.")),
+            );
         }
-        tree = tree
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(self.muted(format!("OBJECTS ({})", index.objects.len())))
-                    .child(
-                        self.button("refresh-schema-btn", "Refresh", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_catalog();
-                                cx.notify();
-                            })),
+        tree = tree.child(
+            div().px_2().pt_1().pb_1p5().child(
+                Input::new(&self.filter_input)
+                    .small()
+                    .cleanable(true)
+                    .prefix(
+                        Icon::new(LucideIcon::ListFilter)
+                            .size(px(13.))
+                            .text_color(fg_muted),
                     ),
-            )
-            .child(Input::new(&self.filter_input).xsmall().cleanable(true));
+            ),
+        );
 
-        let mut templates = h_flex().gap_1().items_center().child(self.muted("New:"));
+        let mut templates = h_flex().px_2().pb_1p5().gap_1().items_center().flex_wrap();
         for (idx, (label, sql)) in TEMPLATES.iter().enumerate() {
+            let chip_hover = hover;
             templates = templates.child(
-                self.button(("new-object", idx), *label, Btn::Normal)
+                h_flex()
+                    .id(("new-object", idx))
+                    .h(px(20.))
+                    .px_1p5()
+                    .gap_1()
+                    .items_center()
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(self.c(self.palette.border))
+                    .cursor_pointer()
+                    .text_small()
+                    .text_color(self.c(self.palette.fg1))
+                    .hover(move |s| s.bg(chip_hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_tab(
                             Some(format!("new_{}.sql", label.to_ascii_lowercase())),
@@ -306,12 +601,23 @@ impl NexqlDesktopApp {
                             cx,
                         );
                         this.active_rail = RailSection::Sql;
-                    })),
+                    }))
+                    .child(Icon::new(LucideIcon::Plus).size(px(11.)))
+                    .child(*label),
             );
         }
         tree = tree.child(templates);
         if self.catalog_loading {
-            tree = tree.child(self.muted("Reading schema..."));
+            tree = tree.child(
+                h_flex()
+                    .px_3()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .text_color(fg_muted)
+                    .child(Icon::new(LucideIcon::LoaderCircle).size(px(13.)))
+                    .child(self.muted("Reading schema…")),
+            );
         }
 
         let filter = &self.table_filter;
@@ -324,6 +630,13 @@ impl NexqlDesktopApp {
                 schemas.entry(&object.schema).or_default().push(object);
             }
         }
+        if schemas.is_empty() && !self.catalog_loading {
+            tree = tree.child(div().px_4().py_1().child(self.muted(if filter.is_empty() {
+                "This database has no user objects."
+            } else {
+                "Nothing matches the filter."
+            })));
+        }
 
         let mut drawn = 0;
         for (schema_ix, (schema, objects)) in schemas.into_iter().enumerate() {
@@ -332,56 +645,145 @@ impl NexqlDesktopApp {
             tree = tree.child(
                 h_flex()
                     .id(("schema-row", schema_ix))
-                    .py_0p5()
+                    .h(px(24.))
+                    .pl_2()
+                    .pr_2()
                     .gap_1()
+                    .items_center()
                     .cursor_pointer()
-                    .text_xs()
+                    .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.expanded_schemas.remove(&name) {
                             this.expanded_schemas.insert(name.clone());
                         }
                         cx.notify();
                     }))
-                    .child(if expanded { "▾" } else { "▸" })
-                    .child(format!("{schema} ({})", objects.len())),
+                    .child(
+                        Icon::new(if expanded {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .size(px(14.))
+                        .text_color(fg_muted),
+                    )
+                    .child(
+                        Icon::new(if expanded {
+                            LucideIcon::FolderOpen
+                        } else {
+                            LucideIcon::Folder
+                        })
+                        .size(px(14.))
+                        .text_color(self.c(self.palette.warn)),
+                    )
+                    .child(div().flex_1().text_ui().child(schema.to_string()))
+                    .child(self.muted(objects.len().to_string())),
             );
             if !expanded {
                 continue;
             }
+            let mut children = v_flex().ml(px(18.)).border_l_1().border_color(guide);
             for object in objects {
                 if drawn == MAX_TREE_ROWS {
-                    return tree.child(self.muted("More objects: type in the filter to narrow."));
+                    return tree.child(children).child(
+                        div()
+                            .px_4()
+                            .py_1()
+                            .child(self.muted("More objects: type in the filter to narrow.")),
+                    );
                 }
                 drawn += 1;
                 let selected = self
                     .selected_object
                     .as_ref()
                     .is_some_and(|s| s.oid == object.oid && s.kind == object.kind);
+                let (icon, color) = self.kind_icon(object.kind);
                 let target = object.clone();
-                tree = tree.child(
+                let preview = object.clone();
+                let previewable = object.kind.is_relation() && object.kind != ObjectKind::Sequence;
+                let group: SharedString = format!("obj-{}", object.oid).into();
+                children = children.child(
                     h_flex()
                         .id(("obj-row", object.oid as usize))
-                        .pl_4()
+                        .group(group.clone())
+                        .h(px(24.))
+                        .pl_2()
                         .pr_1()
-                        .py_0p5()
                         .gap_1p5()
+                        .items_center()
                         .cursor_pointer()
-                        .when(selected, |el| el.bg(bg2).text_color(accent))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_object(target.clone(), window, cx);
+                        .when(selected, |el| el.bg(selected_bg))
+                        .when(!selected, |el| el.hover(move |s| s.bg(hover)))
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            // Double-click previews rows, as in most SQL workbenches.
+                            if event.click_count() >= 2 && previewable {
+                                this.preview_rows(&target, window, cx);
+                            } else {
+                                this.select_object(target.clone(), window, cx);
+                            }
                         }))
+                        .child(Icon::new(icon).size(px(14.)).text_color(color))
                         .child(
                             div()
-                                .w(px(18.))
-                                .text_xs()
-                                .text_color(fg_muted)
-                                .child(kind_tag(object.kind)),
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ui()
+                                .child(object.name.clone()),
                         )
-                        .child(div().text_xs().child(object.name.clone())),
+                        .when_some(object.row_estimate.filter(|n| *n > 0), |el, rows| {
+                            el.child(
+                                div()
+                                    .group_hover(group.clone(), |s| s.opacity(0.))
+                                    .child(self.muted(compact_count(rows))),
+                            )
+                        })
+                        .when(previewable, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .right(px(4.))
+                                    .opacity(0.)
+                                    .group_hover(group, |s| s.opacity(1.))
+                                    .child(
+                                        self.icon_button_sized(
+                                            ("obj-preview", object.oid as usize),
+                                            LucideIcon::Play,
+                                            "Preview 100 rows",
+                                            false,
+                                            20.,
+                                            12.,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.preview_rows(&preview, window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        })
+                        .relative(),
                 );
             }
+            tree = tree.child(children);
         }
         tree
+    }
+
+    fn kind_icon(&self, kind: ObjectKind) -> (LucideIcon, gpui_kit::Hsla) {
+        let p = &self.palette;
+        match kind {
+            ObjectKind::Table => (LucideIcon::Table, self.c(p.accent)),
+            ObjectKind::PartitionedTable => (LucideIcon::Table2, self.c(p.accent)),
+            ObjectKind::ForeignTable => (LucideIcon::TableProperties, self.c(p.accent)),
+            ObjectKind::View => (LucideIcon::Eye, self.c(p.ok)),
+            ObjectKind::MaterializedView => (LucideIcon::Layers, self.c(p.ok)),
+            ObjectKind::Sequence => (LucideIcon::Hash, self.c(p.fg_muted)),
+            ObjectKind::Function => (LucideIcon::SquareFunction, self.c(p.warn)),
+            ObjectKind::Procedure => (LucideIcon::Workflow, self.c(p.warn)),
+        }
     }
 
     pub(super) fn render_object_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -456,7 +858,7 @@ impl NexqlDesktopApp {
         if let Some(error) = &detail.error {
             panel = panel.child(
                 div()
-                    .text_xs()
+                    .text_ui()
                     .text_color(self.c(self.palette.err))
                     .child(error.clone()),
             );
@@ -477,8 +879,8 @@ impl NexqlDesktopApp {
                 panel = panel.child(
                     h_flex()
                         .gap_3()
-                        .child(div().w(px(200.)).text_xs().child(column.name.clone()))
-                        .child(div().w(px(180.)).text_xs().child(column.type_name.clone()))
+                        .child(div().w(px(200.)).text_ui().child(column.name.clone()))
+                        .child(div().w(px(180.)).text_ui().child(column.type_name.clone()))
                         .child(self.muted(notes.join(", "))),
                 );
             }
@@ -491,14 +893,14 @@ impl NexqlDesktopApp {
                 }
                 panel = panel.child(self.muted(title));
                 for (name, definition) in entries {
-                    panel = panel.child(div().text_xs().child(format!("{name}: {definition}")));
+                    panel = panel.child(div().text_ui().child(format!("{name}: {definition}")));
                 }
             }
         }
         if let Some(definition) = definition {
             panel = panel.child(self.muted("DEFINITION"));
             for line in definition.lines() {
-                panel = panel.child(div().text_xs().child(line.to_string()));
+                panel = panel.child(div().text_ui().child(line.to_string()));
             }
         }
         panel

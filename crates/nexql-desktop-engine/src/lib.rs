@@ -11,7 +11,8 @@ pub mod splitter;
 pub mod ssh;
 
 pub use catalog::{
-    CatalogColumn, ColumnInfo, DbObject, ObjectKind, TableInfo, quote_ident, quote_literal,
+    CatalogColumn, ColumnInfo, DbObject, ForeignKeyEdge, ObjectKind, TableInfo, quote_ident,
+    quote_literal,
 };
 pub use columnar::{ColumnBuffer, ColumnSchema, PAGE_SIZE, ResultPage, SpillStore};
 pub use edit::{EditTarget, build_edit_target, editable_table_oid};

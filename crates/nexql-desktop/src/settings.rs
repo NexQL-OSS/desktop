@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use nexql_account::UpdateChannel;
+use nexql_ai::AiProviderConfig;
 use nexql_hub::{strip_jsonc, write_private_atomic};
 use nexql_state::PrivacyMode;
 use serde::{Deserialize, Serialize};
@@ -19,6 +21,15 @@ pub struct Settings {
     pub privacy: PrivacyMode,
     pub autocomplete: bool,
     pub onboarding_done: bool,
+    pub telemetry_opt_in: bool,
+    pub pg_tools_dir: Option<String>,
+    pub keymap_preset: String,
+    pub update_channel: UpdateChannel,
+    pub ai: AiProviderConfig,
+}
+
+fn default_keymap_preset() -> String {
+    "standard".to_string()
 }
 
 impl Default for Settings {
@@ -29,6 +40,11 @@ impl Default for Settings {
             privacy: PrivacyMode::HipaaStrict,
             autocomplete: true,
             onboarding_done: false,
+            telemetry_opt_in: false,
+            pg_tools_dir: None,
+            keymap_preset: default_keymap_preset(),
+            update_channel: UpdateChannel::Stable,
+            ai: AiProviderConfig::default(),
         }
     }
 }
@@ -94,6 +110,8 @@ pub const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("new_tab", "ctrl-t"),
     ("close_tab", "ctrl-w"),
     ("close_overlay", "escape"),
+    ("toggle_sidebar", "ctrl-b"),
+    ("toggle_panel", "ctrl-j"),
 ];
 
 /// Merges `keymap.json` (`{"run": "f5"}`) over the defaults. Returns the

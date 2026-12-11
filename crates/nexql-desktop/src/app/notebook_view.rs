@@ -13,6 +13,7 @@ use nexql_hub::PgsqlCell;
 
 use super::query::Origin;
 use super::ui::Btn;
+use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, ResultTab};
 use crate::notebook::{CellRunStatus, NotebookDocument};
 
@@ -52,7 +53,7 @@ impl NexqlDesktopApp {
             return false;
         }
         self.notebook.cells[index].status = CellRunStatus::Running;
-        self.active_result_tab = ResultTab::Results;
+        self.show_result_tab(ResultTab::Results);
         true
     }
 
@@ -233,7 +234,7 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_notebook_cell(idx, window, cx);
                     }))
-                    .child(div().text_xs().child(format!("{}. {preview}", idx + 1)))
+                    .child(div().text_ui().child(format!("{}. {preview}", idx + 1)))
                     .child(
                         h_flex()
                             .gap_1()
@@ -241,7 +242,7 @@ impl NexqlDesktopApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_xs()
+                                    .text_ui()
                                     .text_color(if failed { err } else { ok })
                                     .child(badge),
                             )
@@ -298,7 +299,7 @@ impl NexqlDesktopApp {
             .bg(bg1)
             .border_b_1()
             .border_color(border)
-            .child(div().text_xs().child(format!(
+            .child(div().text_ui().child(format!(
                 "{} ({} cells)",
                 self.notebook.title,
                 self.notebook.cells.len()

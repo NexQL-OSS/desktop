@@ -12,9 +12,12 @@ anyhow = "=1.0.105"
 chrono = { workspace = true }
 gpui-kit = { workspace = true }
 lsp-types = "=0.97.0"
+nexql-ai = { workspace = true }
 nexql-conn = { workspace = true }
 nexql-desktop-engine = { workspace = true }
 nexql-hub = { workspace = true }
+nexql-planner = { workspace = true }
+nexql-account = { workspace = true }
 nexql-policy = { workspace = true }
 nexql-state = { workspace = true }
 nexql-theme = { workspace = true }
@@ -23,6 +26,7 @@ pg_query = { workspace = true }
 portable-pty = "=0.9.0"
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
@@ -31,4 +35,6 @@ vt100 = "=0.18.1"
 [dev-dependencies]
 nexql-conn = { workspace = true, features = ["isolated-credentials"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
+# Offscreen rendering for the screenshot test (already in the lockfile via gpui-kit).
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16" }
 tempfile = { workspace = true }

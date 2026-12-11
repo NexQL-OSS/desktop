@@ -6,6 +6,7 @@ mod grid;
 mod local_state;
 mod notebook;
 mod palette;
+mod pg_tools;
 mod profiles;
 mod psql;
 mod settings;
@@ -22,6 +23,7 @@ use gpui_kit::{
     Action, App, AppContext as _, KeyBinding, KeyBindingContextPredicate, NoAction, TaskExt as _,
     WindowBounds, WindowOptions, px, size,
 };
+use nexql_account::{BootGuard, BootStatus};
 use nexql_conn::ConfigFile;
 use nexql_hub::{
     BackendFactory, ClientAllowlist, McpHubServer, McpSessionContext, ScopedToolBackend,
@@ -34,10 +36,11 @@ use tokio::runtime::Runtime;
 
 use crate::app::{
     AppEnv, CloseOverlay, CloseQueryTab, ExplainActiveQuery, NewQueryTab, NexqlDesktopApp,
-    RunActiveQuery, SaveActiveQuery, TogglePalette,
+    RunActiveQuery, SaveActiveQuery, TogglePalette, TogglePanel, ToggleSidebar,
 };
 use crate::diagnostics::{
     nexql_config_path, nexql_data_dir, nexql_hub_socket_path, print_doctor, print_gpu_info,
+    write_diagnostics_bundle,
 };
 use crate::settings::{Settings, load_keymap};
 
@@ -142,6 +145,8 @@ fn bind_keys(config_dir: &Path, cx: &mut App) -> Vec<String> {
             "new_tab" => Box::new(NewQueryTab),
             "close_tab" => Box::new(CloseQueryTab),
             "close_overlay" => Box::new(CloseOverlay),
+            "toggle_sidebar" => Box::new(ToggleSidebar),
+            "toggle_panel" => Box::new(TogglePanel),
             _ => continue,
         };
         // The second binding hands these keys to psql while it has focus.
@@ -167,6 +172,33 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "--doctor") {
         print_doctor();
         return ExitCode::SUCCESS;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--diagnostics-bundle") {
+        let cfg_path = nexql_config_path();
+        let cfg_dir = cfg_path
+            .parent()
+            .map_or_else(|| Path::new(".").to_path_buf(), Path::to_path_buf);
+        let data_dir = nexql_data_dir();
+        let out_path = args
+            .get(pos + 1)
+            .filter(|s| !s.starts_with('-'))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S");
+                data_dir
+                    .join("diagnostics")
+                    .join(format!("nexql-diagnostics-{ts}.json"))
+            });
+        return match write_diagnostics_bundle(&out_path, &cfg_dir, &data_dir) {
+            Ok(written) => {
+                println!("diagnostics_bundle={}", written.display());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("diagnostics bundle failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     let startup_at = Instant::now();
@@ -202,6 +234,22 @@ fn main() -> ExitCode {
             .map(|store| (store, None))
             .map_err(|e| e.to_string())
     } else {
+        match BootGuard::record_boot_start(&data_dir, env!("CARGO_PKG_VERSION")) {
+            Ok(BootStatus::RollbackRequired { attempts }) => {
+                startup_messages.push(format!(
+                    "Detected {attempts} consecutive interrupted starts; crash-loop rollback guard triggered."
+                ));
+            }
+            Ok(BootStatus::PreviousCrashDetected { attempts }) => {
+                startup_messages.push(format!(
+                    "Recovered from a previous interrupted start (attempts={attempts})."
+                ));
+            }
+            Ok(BootStatus::Clean) => {}
+            Err(err) => {
+                startup_messages.push(format!("Boot guard warning: {err}"));
+            }
+        }
         clean_old_spill(&data_dir.join("spill"));
         local_state::open(&data_dir, settings.privacy)
     };

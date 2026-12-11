@@ -1,22 +1,24 @@
 //! The centre of the window: query tabs, editor, toolbar and the result panel.
 
+use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, h_flex,
+    ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Editor, EditorState, Input, RopeExt as _},
     resizable::{resizable_panel, v_resizable},
     table::DataTable,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
-    Context, Focusable as _, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
-    relative,
+    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative,
 };
 use nexql_policy::AccessMode;
 use uuid::Uuid;
 
-use super::ui::Btn;
+use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::completion::SyntaxProblem;
 
@@ -96,12 +98,11 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
-        let bg1 = self.c(self.palette.bg1);
-        let border_strong = self.c(self.palette.border_strong);
 
         let top_pane = match self.active_rail {
             RailSection::Notebooks => self.render_notebook_panel(cx).into_any_element(),
             RailSection::Dashboard => self.render_dba_panel(cx).into_any_element(),
+            RailSection::Erd => self.render_erd_panel(cx).into_any_element(),
             RailSection::Sql | RailSection::Settings => v_flex()
                 .size_full()
                 .bg(bg0)
@@ -118,164 +119,319 @@ impl NexqlDesktopApp {
 
         let results = v_flex()
             .size_full()
-            .bg(bg1)
+            .bg(bg0)
             .border_t_1()
-            .border_color(border_strong)
+            .border_color(self.c(self.palette.border))
             .child(self.render_result_strip(cx))
             .child(div().flex_1().min_h_0().child(self.render_result_body(cx)))
             .child(self.render_result_footer(cx));
 
-        div().size_full().bg(bg0).child(
+        let body = if !self.panel_open {
+            top_pane
+        } else if self.panel_maximized {
+            results.into_any_element()
+        } else {
             v_resizable("workspace-split")
-                .child(resizable_panel().size(px(340.)).child(top_pane))
-                .child(resizable_panel().child(results)),
-        )
+                .child(resizable_panel().child(top_pane))
+                .child(
+                    resizable_panel()
+                        .size(px(320.))
+                        .size_range(px(120.)..px(2000.))
+                        .child(results),
+                )
+                .into_any_element()
+        };
+        div().size_full().bg(bg0).child(body)
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
-        let bg1 = self.c(self.palette.bg1);
         let border = self.c(self.palette.border);
         let accent = self.c(self.palette.accent);
         let fg_muted = self.c(self.palette.fg_muted);
+        let hover = self.hover_bg();
 
-        let mut bar = h_flex()
-            .h(px(30.))
-            .flex_shrink_0()
-            .bg(bg1)
-            .border_b_1()
-            .border_color(border)
-            .overflow_hidden();
+        let mut tabs = h_flex()
+            .id("tab-scroll")
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .overflow_x_scroll();
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
-            bar = bar.child(
+            let group: SharedString = format!("tab-{idx}").into();
+            tabs = tabs.child(
                 h_flex()
                     .id(("tab-item", idx))
+                    .group(group.clone())
+                    .relative()
                     .h_full()
-                    .px_2p5()
-                    .gap_2()
+                    .flex_shrink_0()
+                    .pl_3()
+                    .pr_1p5()
+                    .gap_1p5()
                     .items_center()
                     .cursor_pointer()
                     .border_r_1()
                     .border_color(border)
-                    .when(active, |el| el.bg(bg0).border_t_2().border_color(accent))
-                    .when(!active, |el| el.text_color(fg_muted))
+                    .when(active, |el| {
+                        el.bg(bg0).child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(accent),
+                        )
+                    })
+                    .when(!active, |el| {
+                        el.text_color(fg_muted)
+                            .border_b_1()
+                            .hover(move |s| s.bg(hover))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(idx, window, cx);
                     }))
-                    .child(div().text_xs().child(tab.title.clone()))
+                    .child(
+                        Icon::new(LucideIcon::FileCode)
+                            .size(px(14.))
+                            .text_color(if active { accent } else { fg_muted }),
+                    )
+                    .child(div().text_ui().whitespace_nowrap().child(tab.title.clone()))
                     .child(
                         div()
                             .id(("tab-close", idx))
-                            .text_xs()
+                            .size(px(18.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
                             .text_color(fg_muted)
+                            .when(!active, |el| {
+                                el.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                            })
+                            .hover(move |s| s.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(idx, window, cx);
                             }))
-                            .child("×"),
+                            .child(Icon::new(LucideIcon::X).size(px(13.))),
                     ),
             );
         }
-        bar.child(
-            div()
-                .id("new-tab-btn")
-                .h_full()
-                .px_2p5()
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_xs()
-                .text_color(fg_muted)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_tab(None, String::new(), window, cx);
-                }))
-                .child("+"),
-        )
+        tabs = tabs.child(div().flex_1().h_full().border_b_1().border_color(border));
+
+        h_flex()
+            .h(px(TAB_BAR_H))
+            .flex_shrink_0()
+            .bg(self.c(self.palette.bg1))
+            .items_center()
+            .child(tabs)
+            .child(
+                h_flex()
+                    .h_full()
+                    .px_1()
+                    .gap_0p5()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(border)
+                    .child(
+                        self.icon_button(
+                            "new-tab-btn",
+                            LucideIcon::Plus,
+                            "New query (Ctrl+T)",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_tab(None, String::new(), window, cx);
+                        })),
+                    )
+                    .child(
+                        self.icon_button(
+                            "close-tab-btn",
+                            LucideIcon::X,
+                            "Close query (Ctrl+W)",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.close_tab(this.active_tab, window, cx);
+                        })),
+                    ),
+            )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.running.is_some();
+        let fg_muted = self.c(self.palette.fg_muted);
+        let crumb_sep = || {
+            Icon::new(LucideIcon::ChevronRight)
+                .size(px(12.))
+                .text_color(fg_muted)
+        };
+        let title = self
+            .tabs
+            .get(self.active_tab)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let crumbs = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_1()
+            .items_center()
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_small()
+            .text_color(fg_muted)
+            .child(Icon::new(LucideIcon::Database).size(px(13.)))
+            .child(
+                self.active_profile
+                    .clone()
+                    .unwrap_or_else(|| "no connection".into()),
+            )
+            .child(crumb_sep())
+            .child(div().text_color(self.c(self.palette.fg1)).child(title))
+            .when_some(self.syntax.as_ref(), |el, problem| {
+                el.child(
+                    h_flex()
+                        .ml_3()
+                        .gap_1()
+                        .items_center()
+                        .text_color(self.c(self.palette.err))
+                        .child(Icon::new(LucideIcon::CircleAlert).size(px(13.)))
+                        .child(problem.message.clone()),
+                )
+            });
+
         h_flex()
-            .h(px(34.))
+            .h(px(TOOLBAR_H))
             .flex_shrink_0()
-            .px_3()
-            .gap_2()
+            .pl_3()
+            .pr_2()
+            .gap_1()
             .items_center()
             .border_b_1()
             .border_color(self.c(self.palette.border))
-            .child(
-                self.button(
-                    "run-sql-btn",
-                    if running { "Running..." } else { "Run" },
-                    Btn::Primary,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.run_active_sql(cx))),
-            )
+            .child(crumbs)
             .when(running, |el| {
                 el.child(
-                    self.button("cancel-sql-btn", "Cancel", Btn::Danger)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel_running(cx))),
+                    self.icon_label_button(
+                        "cancel-sql-btn",
+                        LucideIcon::Square,
+                        "Cancel",
+                        Btn::Danger,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_running(cx))),
                 )
             })
             .child(
-                self.button("explain-sql-btn", "Explain", Btn::Normal)
-                    .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(false, cx))),
-            )
-            .child(
-                self.button("analyze-sql-btn", "Explain Analyze", Btn::Normal)
-                    .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(true, cx))),
-            )
-            .child(
-                self.button("save-query-btn", "Save", Btn::Normal)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_active_query(cx))),
-            )
-            .child(div().flex_1())
-            .when_some(self.syntax.as_ref(), |el, problem| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(self.c(self.palette.err))
-                        .child(problem.message.clone()),
+                self.icon_button(
+                    "explain-sql-btn",
+                    LucideIcon::ListTree,
+                    "Explain (Ctrl+Shift+Enter)",
+                    false,
                 )
-            })
+                .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(false, cx))),
+            )
+            .child(
+                self.icon_button(
+                    "analyze-sql-btn",
+                    LucideIcon::Activity,
+                    "Explain Analyze (runs the query)",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(true, cx))),
+            )
+            .child(
+                self.icon_button(
+                    "save-query-btn",
+                    LucideIcon::Save,
+                    "Save query (Ctrl+S)",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_active_query(cx))),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx_1()
+                    .bg(self.c(self.palette.border)),
+            )
+            .child(
+                self.icon_label_button(
+                    "run-sql-btn",
+                    if running {
+                        LucideIcon::LoaderCircle
+                    } else {
+                        LucideIcon::Play
+                    },
+                    if running { "Running" } else { "Run" },
+                    Btn::Primary,
+                )
+                .tooltip(|window, cx| {
+                    Tooltip::new("Run statement(s) (Ctrl+Enter)").build(window, cx)
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.run_active_sql(cx))),
+            )
     }
 
     fn result_tab_button(
         &self,
         label: &'static str,
         tab: ResultTab,
+        badge: Option<(usize, u32)>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = self.active_result_tab == tab;
-        div()
+        let fg0 = self.c(self.palette.fg0);
+        h_flex()
             .id(("res-tab-btn", tab as usize))
+            .relative()
             .h_full()
-            .flex()
+            .px_2()
+            .gap_1p5()
             .items_center()
             .cursor_pointer()
-            .text_xs()
-            .when(!active, |el| el.text_color(self.c(self.palette.fg_muted)))
+            .text_label()
+            .font_weight(FontWeight::SEMIBOLD)
+            .when(!active, |el| {
+                el.text_color(self.c(self.palette.fg_muted))
+                    .hover(move |s| s.text_color(fg0))
+            })
             .when(active, |el| {
-                el.border_b_2().border_color(self.c(self.palette.accent))
+                el.text_color(fg0).child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_2()
+                        .right_2()
+                        .h(px(2.))
+                        .bg(self.c(self.palette.accent)),
+                )
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_result_tab = tab;
                 cx.notify();
             }))
             .child(label)
+            .when_some(badge, |el, (count, color)| {
+                el.child(self.count_badge(count, color))
+            })
     }
 
     fn render_result_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.table.read(cx).delegate().total_rows();
-        let summary = match self.last_exec_ms {
-            Some(ms) => format!("{rows} rows · {ms} ms"),
-            None => format!("{rows} rows"),
-        };
+        let delegate = self.table.read(cx).delegate();
+        let rows = delegate.total_rows();
+        let has_results = !delegate.results().is_empty();
+        let results_badge = has_results.then_some((rows, self.palette.accent));
+        let messages_badge = self.last_error.as_ref().map(|_| (1, self.palette.err));
         h_flex()
-            .h(px(30.))
+            .h(px(PANEL_HEADER_H))
             .flex_shrink_0()
-            .px_3()
+            .pl_1()
+            .pr_1()
+            .bg(self.c(self.palette.bg1))
             .border_b_1()
             .border_color(self.c(self.palette.border))
             .justify_between()
@@ -283,21 +439,27 @@ impl NexqlDesktopApp {
             .child(
                 h_flex()
                     .h_full()
-                    .gap_4()
-                    .child(self.result_tab_button("RESULTS", ResultTab::Results, cx))
-                    .child(self.result_tab_button("EXPLAIN", ResultTab::Explain, cx))
-                    .child(self.result_tab_button("OBJECT", ResultTab::Object, cx))
-                    .child(self.result_tab_button("HISTORY", ResultTab::History, cx))
-                    .child(self.result_tab_button("MESSAGES", ResultTab::Messages, cx))
-                    .child(self.result_tab_button("PSQL", ResultTab::Psql, cx)),
+                    .gap_1()
+                    .child(self.result_tab_button("RESULTS", ResultTab::Results, results_badge, cx))
+                    .child(self.result_tab_button("EXPLAIN", ResultTab::Explain, None, cx))
+                    .child(self.result_tab_button("OBJECT", ResultTab::Object, None, cx))
+                    .child(self.result_tab_button("HISTORY", ResultTab::History, None, cx))
+                    .child(self.result_tab_button(
+                        "MESSAGES",
+                        ResultTab::Messages,
+                        messages_badge,
+                        cx,
+                    ))
+                    .child(self.result_tab_button("PSQL", ResultTab::Psql, None, cx)),
             )
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_0p5()
                     .items_center()
                     .child(
-                        self.button(
+                        self.icon_label_button(
                             "edit-mode-toggle-btn",
+                            LucideIcon::Pencil,
                             if self.edit_mode {
                                 format!("Editing ({})", self.staging.change_count())
                             } else {
@@ -309,18 +471,83 @@ impl NexqlDesktopApp {
                                 Btn::Normal
                             },
                         )
+                        .h(px(24.))
+                        .mr_1()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.edit_mode = !this.edit_mode;
                             cx.notify();
                         })),
                     )
-                    .child(self.muted(summary)),
+                    .child(
+                        self.icon_button(
+                            "export-csv-btn",
+                            LucideIcon::FileSpreadsheet,
+                            "Export results as CSV",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.export_results(false, cx))),
+                    )
+                    .child(
+                        self.icon_button(
+                            "export-json-btn",
+                            LucideIcon::FileBraces,
+                            "Export results as JSON",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.export_results(true, cx))),
+                    )
+                    .child(
+                        self.icon_button(
+                            "maximize-panel-btn",
+                            if self.panel_maximized {
+                                LucideIcon::Minimize2
+                            } else {
+                                LucideIcon::Maximize2
+                            },
+                            "Maximize / restore panel",
+                            self.panel_maximized,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.panel_maximized = !this.panel_maximized;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.icon_button(
+                            "close-panel-btn",
+                            LucideIcon::X,
+                            "Hide panel (Ctrl+J)",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
+                    ),
             )
     }
 
     fn render_result_body(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let scroll = |id: &'static str| div().id(id).size_full().overflow_y_scroll();
         match self.active_result_tab {
+            ResultTab::Results
+                if self.table.read(cx).delegate().results().is_empty()
+                    && !self.edit_mode
+                    && self.staging.is_empty() =>
+            {
+                if self.running.is_some() {
+                    self.empty_state(
+                        LucideIcon::LoaderCircle,
+                        "Running query…",
+                        "Results stream in as rows arrive.",
+                    )
+                    .into_any_element()
+                } else {
+                    self.empty_state(
+                        LucideIcon::Table2,
+                        "No results yet",
+                        "Write a query and press Ctrl+Enter to run it.",
+                    )
+                    .into_any_element()
+                }
+            }
             ResultTab::Results => v_flex()
                 .size_full()
                 .bg(self.c(self.palette.bg0))
@@ -337,16 +564,7 @@ impl NexqlDesktopApp {
                         .child(DataTable::new(&self.table).stripe(true)),
                 )
                 .into_any_element(),
-            ResultTab::Explain => {
-                let mut plan = v_flex()
-                    .p_3()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone());
-                for line in self.explain_text.lines() {
-                    plan = plan.child(div().whitespace_nowrap().child(line.to_string()));
-                }
-                scroll("explain-scroll").child(plan).into_any_element()
-            }
+            ResultTab::Explain => self.render_explain_panel(cx),
             ResultTab::Object => scroll("object-scroll")
                 .child(self.render_object_panel(cx))
                 .into_any_element(),
@@ -354,10 +572,42 @@ impl NexqlDesktopApp {
                 .child(self.render_history(cx))
                 .into_any_element(),
             ResultTab::Messages => {
-                let mut list = v_flex().p_2().gap_1();
+                let mut list = v_flex().py_1();
+                let border = self.ca(self.palette.border, 0.6);
+                let mono = cx.theme().mono_font_family.clone();
                 // Newest first, so the latest message is always in view.
-                for message in self.messages.iter().rev() {
-                    list = list.child(div().text_xs().child(message.clone()));
+                for (idx, message) in self.messages.iter().rev().enumerate() {
+                    let lower = message.to_ascii_lowercase();
+                    let (icon, color) = if lower.contains("error") || lower.contains("fail") {
+                        (LucideIcon::CircleX, self.palette.err)
+                    } else if lower.contains("warn") || lower.contains("waiting") {
+                        (LucideIcon::TriangleAlert, self.palette.warn)
+                    } else {
+                        (LucideIcon::Info, self.palette.fg_muted)
+                    };
+                    list = list.child(
+                        h_flex()
+                            .px_3()
+                            .py_1()
+                            .gap_2()
+                            .items_start()
+                            .border_b_1()
+                            .border_color(border)
+                            .when(idx == 0, |el| el.bg(self.ca(self.palette.fg0, 0.03)))
+                            .child(
+                                div()
+                                    .pt(px(2.))
+                                    .child(Icon::new(icon).size(px(13.)).text_color(self.c(color))),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_small()
+                                    .font_family(mono.clone())
+                                    .child(message.clone()),
+                            ),
+                    );
                 }
                 scroll("messages-scroll").child(list).into_any_element()
             }
@@ -379,7 +629,12 @@ impl NexqlDesktopApp {
                 )
             })
             .collect();
-        let mut row = h_flex().px_3().py_1().gap_1();
+        let mut row = h_flex()
+            .px_2()
+            .py_1p5()
+            .gap_1()
+            .border_b_1()
+            .border_color(self.c(self.palette.border));
         for (idx, label) in labels.into_iter().enumerate() {
             let kind = if idx == active {
                 Btn::Active
@@ -422,7 +677,14 @@ impl NexqlDesktopApp {
             .bg(self.c(self.palette.bg1))
             .border_b_1()
             .border_color(self.c(self.palette.border_strong))
-            .child(div().px_3().pt_1().text_xs().text_color(warn).child(target));
+            .child(
+                div()
+                    .px_3()
+                    .pt_1p5()
+                    .text_small()
+                    .text_color(warn)
+                    .child(target),
+            );
         if self.edit_target.is_some() {
             bar = bar.child(
                 h_flex()
@@ -479,7 +741,8 @@ impl NexqlDesktopApp {
                 .px_3()
                 .py_1()
                 .bg(self.c(self.palette.bg0))
-                .text_xs();
+                .text_small()
+                .font_family(cx.theme().mono_font_family.clone());
             for line in preview.lines().take(8) {
                 block = block.child(div().child(line.to_string()));
             }
@@ -491,10 +754,17 @@ impl NexqlDesktopApp {
     }
 
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().p_2().gap_1();
         if self.history_rows.is_empty() {
-            list = list.child(self.muted("Queries you run appear here."));
+            return v_flex().size_full().child(self.empty_state(
+                LucideIcon::Clock,
+                "No history yet",
+                "Queries you run appear here.",
+            ));
         }
+        let hover = self.hover_bg();
+        let border = self.ca(self.palette.border, 0.6);
+        let mono = cx.theme().mono_font_family.clone();
+        let mut list = v_flex().py_1();
         for (idx, entry) in self.history_rows.iter().enumerate() {
             let sql = entry.sql_text.clone();
             let status = if entry.succeeded {
@@ -511,23 +781,40 @@ impl NexqlDesktopApp {
                 .collect::<Vec<_>>()
                 .join(" ")
                 .chars()
-                .take(160)
+                .take(200)
                 .collect();
+            let (icon, color) = if entry.succeeded {
+                (LucideIcon::CircleCheck, self.palette.ok)
+            } else {
+                (LucideIcon::CircleX, self.palette.err)
+            };
             list = list.child(
                 h_flex()
                     .id(("history-row", idx))
-                    .px_2()
-                    .py_1()
-                    .cursor_pointer()
-                    .border_1()
-                    .border_color(self.c(self.palette.border))
-                    .justify_between()
+                    .px_3()
+                    .h(px(30.))
                     .gap_2()
+                    .items_center()
+                    .cursor_pointer()
+                    .border_b_1()
+                    .border_color(border)
+                    .hover(move |s| s.bg(hover))
+                    .tooltip(|window, cx| Tooltip::new("Open in a new tab").build(window, cx))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_tab(None, sql.clone(), window, cx);
                         this.active_rail = RailSection::Sql;
                     }))
-                    .child(div().text_xs().child(first_line))
+                    .child(Icon::new(icon).size(px(13.)).text_color(self.c(color)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_small()
+                            .font_family(mono.clone())
+                            .child(first_line),
+                    )
                     .child(self.muted(format!("{} · {status}", entry.profile_id))),
             );
         }
@@ -541,26 +828,29 @@ impl NexqlDesktopApp {
         if spilled > 0 {
             note.push_str(&format!(" · {spilled} result pages on disk (encrypted)"));
         }
+        let summary = match (delegate.results().is_empty(), self.last_exec_ms) {
+            (true, _) => String::new(),
+            (false, Some(ms)) => format!("{} rows · {ms} ms", delegate.total_rows()),
+            (false, None) => format!("{} rows", delegate.total_rows()),
+        };
         h_flex()
-            .h(px(28.))
+            .h(px(26.))
             .flex_shrink_0()
             .px_3()
+            .gap_2()
+            .bg(self.c(self.palette.bg1))
             .border_t_1()
             .border_color(self.c(self.palette.border))
             .justify_between()
             .items_center()
-            .child(self.muted(note))
             .child(
                 h_flex()
                     .gap_1p5()
-                    .child(
-                        self.button("export-csv-btn", "Export CSV", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| this.export_results(false, cx))),
-                    )
-                    .child(
-                        self.button("export-json-btn", "Export JSON", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| this.export_results(true, cx))),
-                    ),
+                    .items_center()
+                    .text_color(self.c(self.palette.fg_muted))
+                    .child(Icon::new(LucideIcon::Lock).size(px(12.)))
+                    .child(self.muted(note)),
             )
+            .child(self.muted(summary))
     }
 }
