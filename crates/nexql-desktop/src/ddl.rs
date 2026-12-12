@@ -227,6 +227,9 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::AlterOwnerStmt(_) => "ALTER OWNER",
         NodeEnum::ViewStmt(_) => "CREATE VIEW",
         NodeEnum::CreateTableAsStmt(_) => "CREATE TABLE AS",
+        NodeEnum::CreateSeqStmt(_) => "CREATE SEQUENCE",
+        NodeEnum::AlterSeqStmt(_) => "ALTER SEQUENCE",
+        NodeEnum::CreateFunctionStmt(_) => "CREATE FUNCTION",
         _ => "other",
     }
 }
@@ -803,6 +806,536 @@ pub fn create_view(spec: &CreateView) -> Result<String, String> {
     )
 }
 
+// ------------------------------------------------------------- sequences
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SequenceType {
+    SmallInt,
+    Integer,
+    #[default]
+    BigInt,
+}
+
+impl SequenceType {
+    pub const ALL: [SequenceType; 3] = [Self::SmallInt, Self::Integer, Self::BigInt];
+
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::SmallInt => "smallint",
+            Self::Integer => "integer",
+            Self::BigInt => "bigint",
+        }
+    }
+
+    fn range(self) -> (i64, i64) {
+        match self {
+            Self::SmallInt => (i16::MIN.into(), i16::MAX.into()),
+            Self::Integer => (i32::MIN.into(), i32::MAX.into()),
+            Self::BigInt => (i64::MIN, i64::MAX),
+        }
+    }
+}
+
+/// Blank numbers use PostgreSQL's defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateSequence {
+    pub schema: String,
+    pub name: String,
+    pub if_not_exists: bool,
+    pub data_type: SequenceType,
+    pub start: String,
+    pub increment: String,
+    pub min_value: String,
+    pub max_value: String,
+    pub cache: String,
+    pub cycle: bool,
+    /// `table.column` or `schema.table.column`; blank for none.
+    pub owned_by: String,
+}
+
+/// A whole number typed into `field`, or `None` when blank.
+fn integer(field: &str, raw: &str) -> Result<Option<i64>, String> {
+    let Some(text) = optional(raw) else {
+        return Ok(None);
+    };
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("{field} \"{text}\" is not a whole number."));
+    }
+    text.parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("{field} \"{text}\" is out of range."))
+}
+
+/// Splits `a.b.c` on dots outside double quotes.
+fn split_dotted(raw: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut quoted = false;
+    for c in raw.trim().chars() {
+        if c == '.' && !quoted {
+            parts.push(String::new());
+            continue;
+        }
+        if c == '"' {
+            quoted = !quoted;
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(c);
+        }
+    }
+    parts.into_iter().map(|p| p.trim().to_string()).collect()
+}
+
+/// `OWNED BY` target: `NONE`, `table.column` or `schema.table.column`.
+fn owned_by(raw: &str) -> Result<String, String> {
+    if raw.trim().eq_ignore_ascii_case("none") {
+        return Ok("NONE".into());
+    }
+    let parts = split_dotted(raw);
+    if !(2..=3).contains(&parts.len()) {
+        return Err("Owned by must be table.column or schema.table.column.".into());
+    }
+    let fields = if parts.len() == 3 {
+        &["Owned by schema", "Owned by table", "Owned by column"][..]
+    } else {
+        &["Owned by table", "Owned by column"][..]
+    };
+    let quoted = parts
+        .iter()
+        .zip(fields)
+        .map(|(part, field)| name(field, part))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(quoted.join("."))
+}
+
+pub fn create_sequence(spec: &CreateSequence) -> Result<String, String> {
+    let sequence = qualified("Sequence name", &spec.schema, &spec.name)?;
+    let ty = spec.data_type;
+    let (type_min, type_max) = ty.range();
+    let in_range = |field: &str, value: Option<i64>| -> Result<Option<i64>, String> {
+        match value {
+            Some(n) if n < type_min || n > type_max => {
+                Err(format!("{field} {n} is out of range for {}.", ty.sql()))
+            }
+            other => Ok(other),
+        }
+    };
+    let start = in_range("Start", integer("Start", &spec.start)?)?;
+    let increment = integer("Increment", &spec.increment)?;
+    let min_value = in_range("Min value", integer("Min value", &spec.min_value)?)?;
+    let max_value = in_range("Max value", integer("Max value", &spec.max_value)?)?;
+    let cache = integer("Cache", &spec.cache)?;
+
+    let step = increment.unwrap_or(1);
+    if step == 0 {
+        return Err("Increment cannot be zero.".into());
+    }
+    let low = min_value.unwrap_or(if step > 0 { 1 } else { type_min });
+    let high = max_value.unwrap_or(if step > 0 { type_max } else { -1 });
+    if low >= high {
+        return Err(format!(
+            "Min value ({low}) must be less than max value ({high})."
+        ));
+    }
+    let first = start.unwrap_or(if step > 0 { low } else { high });
+    if first < low || first > high {
+        return Err(format!(
+            "Start ({first}) must be between min value ({low}) and max value ({high})."
+        ));
+    }
+    if cache.is_some_and(|c| c < 1) {
+        return Err("Cache must be at least 1.".into());
+    }
+
+    let mut lines = vec![format!("AS {}", ty.sql())];
+    if let Some(n) = increment {
+        lines.push(format!("INCREMENT BY {n}"));
+    }
+    if let Some(n) = min_value {
+        lines.push(format!("MINVALUE {n}"));
+    }
+    if let Some(n) = max_value {
+        lines.push(format!("MAXVALUE {n}"));
+    }
+    if let Some(n) = start {
+        lines.push(format!("START WITH {n}"));
+    }
+    if let Some(n) = cache {
+        lines.push(format!("CACHE {n}"));
+    }
+    if spec.cycle {
+        lines.push("CYCLE".into());
+    }
+    if optional(&spec.owned_by).is_some() {
+        lines.push(format!("OWNED BY {}", owned_by(&spec.owned_by)?));
+    }
+    let sql = format!(
+        "CREATE SEQUENCE {}{sequence}\n    {};\n",
+        if spec.if_not_exists {
+            "IF NOT EXISTS "
+        } else {
+            ""
+        },
+        lines.join("\n    ")
+    );
+    verified(sql, &["CREATE SEQUENCE"])
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlterSequence {
+    pub schema: String,
+    pub name: String,
+    /// `RESTART`, at `restart_with` or (blank) the start value.
+    pub restart: bool,
+    pub restart_with: String,
+    /// Blank keeps the increment.
+    pub increment: String,
+    /// `table.column`, `schema.table.column` or `NONE`; blank keeps it.
+    pub owned_by: String,
+    /// Owning role; blank keeps it.
+    pub owner: String,
+}
+
+/// The sequence options first, then the owner, each a statement of its own
+/// (PostgreSQL takes `OWNER TO` only in a separate `ALTER SEQUENCE`).
+pub fn alter_sequence(spec: &AlterSequence) -> Result<String, String> {
+    let sequence = qualified("Sequence name", &spec.schema, &spec.name)?;
+    let mut options = Vec::new();
+    if let Some(n) = integer("Increment", &spec.increment)? {
+        if n == 0 {
+            return Err("Increment cannot be zero.".into());
+        }
+        options.push(format!("INCREMENT BY {n}"));
+    }
+    let restart_with = integer("Restart value", &spec.restart_with)?;
+    if restart_with.is_some() && !spec.restart {
+        return Err("Turn on RESTART to restart at a value.".into());
+    }
+    if spec.restart {
+        options.push(match restart_with {
+            Some(n) => format!("RESTART WITH {n}"),
+            None => "RESTART".into(),
+        });
+    }
+    if optional(&spec.owned_by).is_some() {
+        options.push(format!("OWNED BY {}", owned_by(&spec.owned_by)?));
+    }
+    let mut sql = String::new();
+    let mut kinds = Vec::new();
+    if !options.is_empty() {
+        sql.push_str(&format!(
+            "ALTER SEQUENCE {sequence}\n    {};\n",
+            options.join("\n    ")
+        ));
+        kinds.push("ALTER SEQUENCE");
+    }
+    if let Some(owner) = optional(&spec.owner) {
+        sql.push_str(&format!(
+            "ALTER SEQUENCE {sequence} OWNER TO {};\n",
+            role("New owner", owner)?
+        ));
+        kinds.push("ALTER TABLE");
+    }
+    if kinds.is_empty() {
+        return Err("Choose a change: restart, increment, owned by or owner.".into());
+    }
+    verified(sql, &kinds)
+}
+
+// ------------------------------------------------------------- functions
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ArgMode {
+    #[default]
+    In,
+    Out,
+    InOut,
+    Variadic,
+}
+
+impl ArgMode {
+    pub const ALL: [ArgMode; 4] = [Self::In, Self::Out, Self::InOut, Self::Variadic];
+
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::In => "IN",
+            Self::Out => "OUT",
+            Self::InOut => "INOUT",
+            Self::Variadic => "VARIADIC",
+        }
+    }
+
+    fn is_input(self) -> bool {
+        self != Self::Out
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FunctionArg {
+    pub mode: ArgMode,
+    /// Blank for an unnamed argument.
+    pub name: String,
+    pub data_type: String,
+    /// Blank for no default.
+    pub default: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReturnColumn {
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FunctionReturns {
+    /// A type, `SETOF type`, or blank when OUT arguments give the result.
+    Type(String),
+    Table(Vec<ReturnColumn>),
+}
+
+impl Default for FunctionReturns {
+    fn default() -> Self {
+        Self::Type(String::new())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum FunctionLanguage {
+    #[default]
+    Sql,
+    PlPgSql,
+}
+
+impl FunctionLanguage {
+    pub const ALL: [FunctionLanguage; 2] = [Self::Sql, Self::PlPgSql];
+
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Sql => "sql",
+            Self::PlPgSql => "plpgsql",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Volatility {
+    #[default]
+    Volatile,
+    Stable,
+    Immutable,
+}
+
+impl Volatility {
+    pub const ALL: [Volatility; 3] = [Self::Volatile, Self::Stable, Self::Immutable];
+
+    pub fn sql(self) -> &'static str {
+        match self {
+            Self::Volatile => "VOLATILE",
+            Self::Stable => "STABLE",
+            Self::Immutable => "IMMUTABLE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateFunction {
+    pub schema: String,
+    pub name: String,
+    pub or_replace: bool,
+    pub args: Vec<FunctionArg>,
+    pub returns: FunctionReturns,
+    pub language: FunctionLanguage,
+    pub volatility: Volatility,
+    pub strict: bool,
+    pub security_definer: bool,
+    pub body: String,
+}
+
+fn function_args(args: &[FunctionArg]) -> Result<Vec<String>, String> {
+    // Rows with neither a name nor a type are unfinished dialog rows.
+    let args: Vec<&FunctionArg> = args
+        .iter()
+        .filter(|a| !a.name.trim().is_empty() || !a.data_type.trim().is_empty())
+        .collect();
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut defaults_started = false;
+    let last_input = args.iter().rposition(|a| a.mode.is_input());
+    for (i, arg) in args.iter().enumerate() {
+        let n = i + 1;
+        let mut line = String::new();
+        if arg.mode != ArgMode::In {
+            line.push_str(arg.mode.sql());
+            line.push(' ');
+        }
+        if let Some(arg_name) = optional(&arg.name) {
+            let quoted = name(&format!("Argument {n} name"), arg_name)?;
+            if !seen.insert(quoted.clone()) {
+                return Err(format!("Argument \"{arg_name}\" is listed twice."));
+            }
+            line.push_str(&quoted);
+            line.push(' ');
+        }
+        line.push_str(&data_type(&format!("Argument {n} type"), &arg.data_type)?);
+        if arg.mode == ArgMode::Variadic && Some(i) != last_input {
+            return Err(format!(
+                "Argument {n}: VARIADIC must be the last input argument."
+            ));
+        }
+        match optional(&arg.default) {
+            Some(_) if !arg.mode.is_input() => {
+                return Err(format!(
+                    "Argument {n}: OUT arguments cannot have a default."
+                ));
+            }
+            Some(default) => {
+                defaults_started = true;
+                line.push_str(" DEFAULT ");
+                line.push_str(&expression(&format!("Argument {n} default"), default)?);
+            }
+            None if defaults_started && arg.mode.is_input() => {
+                return Err(format!(
+                    "Argument {n} needs a default: it follows an argument that has one."
+                ));
+            }
+            None => {}
+        }
+        out.push(line);
+    }
+    Ok(out)
+}
+
+/// The first dollar-quote tag that cannot end the body early.
+fn dollar_tag(body: &str) -> String {
+    (0..)
+        .map(|i| match i {
+            0 => "$$".to_string(),
+            1 => "$body$".to_string(),
+            n => format!("$body{n}$"),
+        })
+        .find(|tag| {
+            let quoted = format!("{tag}{body}{tag}");
+            quoted[tag.len()..].find(tag.as_str()) == Some(body.len())
+        })
+        .expect("some tag is not in the body")
+}
+
+/// The `AS` string of the single `CREATE FUNCTION` in `sql`.
+fn function_body(sql: &str) -> Option<String> {
+    let parsed = pg_query::parse(sql).ok()?;
+    let [raw] = parsed.protobuf.stmts.as_slice() else {
+        return None;
+    };
+    let NodeEnum::CreateFunctionStmt(stmt) = raw.stmt.as_ref()?.node.as_ref()? else {
+        return None;
+    };
+    stmt.options.iter().find_map(|option| {
+        let NodeEnum::DefElem(def) = option.node.as_ref()? else {
+            return None;
+        };
+        if def.defname != "as" {
+            return None;
+        }
+        let NodeEnum::List(list) = def.arg.as_ref()?.node.as_ref()? else {
+            return None;
+        };
+        match list.items.as_slice() {
+            [item] => match item.node.as_ref()? {
+                NodeEnum::String(s) => Some(s.sval.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
+}
+
+pub fn create_function(spec: &CreateFunction) -> Result<String, String> {
+    let function = qualified("Function name", &spec.schema, &spec.name)?;
+    let args = function_args(&spec.args)?;
+    let has_out = spec.args.iter().any(|a| {
+        matches!(a.mode, ArgMode::Out | ArgMode::InOut) && optional(&a.data_type).is_some()
+    });
+    let returns = match &spec.returns {
+        FunctionReturns::Type(ty) => match optional(ty) {
+            None if has_out => None,
+            None => return Err("Enter a return type.".into()),
+            Some(ty) => {
+                let setof = ty
+                    .get(..6)
+                    .filter(|head| head.eq_ignore_ascii_case("setof "))
+                    .map(|_| ty[6..].trim_start());
+                Some(match setof {
+                    Some(inner) => format!("SETOF {}", data_type("Return type", inner)?),
+                    None => data_type("Return type", ty)?,
+                })
+            }
+        },
+        FunctionReturns::Table(columns) => {
+            if has_out {
+                return Err("RETURNS TABLE cannot be combined with OUT arguments.".into());
+            }
+            let columns: Vec<&ReturnColumn> = columns
+                .iter()
+                .filter(|c| !c.name.trim().is_empty() || !c.data_type.trim().is_empty())
+                .collect();
+            if columns.is_empty() {
+                return Err("Add at least one result column.".into());
+            }
+            let defs = columns
+                .iter()
+                .enumerate()
+                .map(|(i, c)| {
+                    Ok(format!(
+                        "{} {}",
+                        name(&format!("Result column {} name", i + 1), &c.name)?,
+                        data_type(&format!("Result column {} type", i + 1), &c.data_type)?
+                    ))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            Some(format!("TABLE ({})", defs.join(", ")))
+        }
+    };
+
+    let body = spec.body.trim_end();
+    let body = body.trim_start_matches(['\n', '\r']);
+    if body.trim().is_empty() {
+        return Err("Enter the function body.".into());
+    }
+    if spec.language == FunctionLanguage::Sql {
+        pg_query::parse(body).map_err(|e| format!("Body: {e}"))?;
+    }
+    let content = format!("\n{body}\n");
+    let tag = dollar_tag(&content);
+
+    let mut sql = format!(
+        "CREATE {}FUNCTION {function}({})\n",
+        if spec.or_replace { "OR REPLACE " } else { "" },
+        args.join(", ")
+    );
+    if let Some(returns) = returns {
+        sql.push_str(&format!("RETURNS {returns}\n"));
+    }
+    sql.push_str(&format!("LANGUAGE {}\n", spec.language.sql()));
+    if spec.volatility != Volatility::Volatile {
+        sql.push_str(&format!("{}\n", spec.volatility.sql()));
+    }
+    if spec.strict {
+        sql.push_str("STRICT\n");
+    }
+    if spec.security_definer {
+        sql.push_str("SECURITY DEFINER\n");
+    }
+    sql.push_str(&format!("AS {tag}{content}{tag};\n"));
+    let sql = verified(sql, &["CREATE FUNCTION"])?;
+    if function_body(&sql).as_deref() != Some(content.as_str()) {
+        return Err("The body did not survive quoting; check its dollar signs.".into());
+    }
+    if spec.language == FunctionLanguage::PlPgSql {
+        pg_query::parse_plpgsql(&sql).map_err(|e| format!("Body: {e}"))?;
+    }
+    Ok(sql)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1375,5 +1908,416 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn create_sequence_with_options() {
+        assert_eq!(
+            create_sequence(&CreateSequence {
+                schema: "public".into(),
+                name: "order_seq".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+            "CREATE SEQUENCE public.order_seq\n    AS bigint;\n"
+        );
+        let sql = create_sequence(&CreateSequence {
+            schema: "Sales".into(),
+            name: "Order Seq".into(),
+            if_not_exists: true,
+            data_type: SequenceType::Integer,
+            start: "100".into(),
+            increment: " 5 ".into(),
+            min_value: "100".into(),
+            max_value: "100000".into(),
+            cache: "10".into(),
+            cycle: true,
+            owned_by: "orders.\"Order Id\"".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE SEQUENCE IF NOT EXISTS \"Sales\".\"Order Seq\"\n    \
+             AS integer\n    \
+             INCREMENT BY 5\n    \
+             MINVALUE 100\n    \
+             MAXVALUE 100000\n    \
+             START WITH 100\n    \
+             CACHE 10\n    \
+             CYCLE\n    \
+             OWNED BY orders.\"Order Id\";\n"
+        );
+        assert_eq!(statements(&sql), 1);
+        // Descending sequences default to the top of their range.
+        let down = create_sequence(&CreateSequence {
+            name: "countdown".into(),
+            data_type: SequenceType::SmallInt,
+            increment: "-1".into(),
+            owned_by: "public.t.c".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(down.contains("INCREMENT BY -1"));
+        assert!(down.contains("OWNED BY public.t.c"));
+    }
+
+    #[test]
+    fn create_sequence_rejects_bad_input() {
+        let seq = |f: fn(&mut CreateSequence)| {
+            let mut spec = CreateSequence {
+                name: "s".into(),
+                ..Default::default()
+            };
+            f(&mut spec);
+            create_sequence(&spec)
+        };
+        assert!(seq(|s| s.name.clear()).is_err());
+        assert!(
+            seq(|s| s.start = "1; DROP TABLE t".into())
+                .unwrap_err()
+                .contains("whole number")
+        );
+        assert!(seq(|s| s.start = "1.5".into()).is_err());
+        assert!(seq(|s| s.start = "-".into()).is_err());
+        assert!(
+            seq(|s| s.increment = "0".into())
+                .unwrap_err()
+                .contains("zero")
+        );
+        assert!(seq(|s| s.cache = "0".into()).unwrap_err().contains("Cache"));
+        assert!(
+            seq(|s| s.max_value = "99999999999999999999".into())
+                .unwrap_err()
+                .contains("out of range")
+        );
+        assert!(
+            seq(|s| {
+                s.data_type = SequenceType::SmallInt;
+                s.max_value = "40000".into();
+            })
+            .unwrap_err()
+            .contains("smallint")
+        );
+        assert!(
+            seq(|s| {
+                s.min_value = "10".into();
+                s.max_value = "5".into();
+            })
+            .unwrap_err()
+            .contains("less than")
+        );
+        assert!(
+            seq(|s| {
+                s.min_value = "10".into();
+                s.start = "5".into();
+            })
+            .unwrap_err()
+            .contains("between")
+        );
+        assert!(
+            seq(|s| s.owned_by = "orders".into())
+                .unwrap_err()
+                .contains("table.column")
+        );
+        assert!(seq(|s| s.owned_by = "a.b.c.d".into()).is_err());
+        assert!(
+            seq(|s| s.owned_by = "t.".into())
+                .unwrap_err()
+                .contains("column")
+        );
+        // A dotted name in quotes is one identifier.
+        assert!(
+            seq(|s| s.owned_by = "\"a.b\".c".into())
+                .unwrap()
+                .contains("OWNED BY \"a.b\".c")
+        );
+    }
+
+    #[test]
+    fn alter_sequence_changes() {
+        let sql = alter_sequence(&AlterSequence {
+            schema: "public".into(),
+            name: "order_seq".into(),
+            restart: true,
+            restart_with: "1000".into(),
+            increment: "2".into(),
+            owned_by: "none".into(),
+            owner: "app_owner".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            sql,
+            "ALTER SEQUENCE public.order_seq\n    \
+             INCREMENT BY 2\n    \
+             RESTART WITH 1000\n    \
+             OWNED BY NONE;\n\
+             ALTER SEQUENCE public.order_seq OWNER TO app_owner;\n"
+        );
+        assert_eq!(statements(&sql), 2);
+        assert_eq!(
+            alter_sequence(&AlterSequence {
+                name: "s".into(),
+                restart: true,
+                ..Default::default()
+            })
+            .unwrap(),
+            "ALTER SEQUENCE s\n    RESTART;\n"
+        );
+        assert_eq!(
+            alter_sequence(&AlterSequence {
+                name: "s".into(),
+                owner: "current_user".into(),
+                ..Default::default()
+            })
+            .unwrap(),
+            "ALTER SEQUENCE s OWNER TO CURRENT_USER;\n"
+        );
+        let alter = |f: fn(&mut AlterSequence)| {
+            let mut spec = AlterSequence {
+                name: "s".into(),
+                ..Default::default()
+            };
+            f(&mut spec);
+            alter_sequence(&spec)
+        };
+        assert!(alter(|_| {}).unwrap_err().contains("Choose a change"));
+        assert!(
+            alter(|s| s.restart_with = "5".into())
+                .unwrap_err()
+                .contains("RESTART")
+        );
+        assert!(alter(|s| s.increment = "0".into()).is_err());
+        assert!(alter(|s| s.increment = "1 CYCLE".into()).is_err());
+        assert!(
+            alter(|s| s.owner = "x; drop".into())
+                .unwrap()
+                .contains("\"x; drop\"")
+        );
+    }
+
+    fn arg(mode: ArgMode, name: &str, ty: &str, default: &str) -> FunctionArg {
+        FunctionArg {
+            mode,
+            name: name.into(),
+            data_type: ty.into(),
+            default: default.into(),
+        }
+    }
+
+    fn function(body: &str) -> CreateFunction {
+        CreateFunction {
+            schema: "public".into(),
+            name: "add_one".into(),
+            args: vec![arg(ArgMode::In, "x", "integer", "")],
+            returns: FunctionReturns::Type("integer".into()),
+            body: body.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_sql_function() {
+        let sql = create_function(&CreateFunction {
+            or_replace: true,
+            volatility: Volatility::Immutable,
+            strict: true,
+            security_definer: true,
+            args: vec![
+                arg(ArgMode::In, "x", "integer", ""),
+                arg(ArgMode::In, "Step", "numeric(10,2)", "1"),
+                arg(ArgMode::Variadic, "", "text[]", "'{}'"),
+            ],
+            ..function("\n  SELECT x + 1;  \n\n")
+        })
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE FUNCTION public.add_one(x integer, \"Step\" numeric(10,2) DEFAULT 1, VARIADIC text[] DEFAULT '{}')\n\
+             RETURNS integer\n\
+             LANGUAGE sql\n\
+             IMMUTABLE\n\
+             STRICT\n\
+             SECURITY DEFINER\n\
+             AS $$\n  SELECT x + 1;\n$$;\n"
+        );
+        assert_eq!(statements(&sql), 1);
+    }
+
+    #[test]
+    fn create_function_returns_variants() {
+        let table = create_function(&CreateFunction {
+            returns: FunctionReturns::Table(vec![
+                ReturnColumn {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                },
+                ReturnColumn::default(),
+                ReturnColumn {
+                    name: "Label".into(),
+                    data_type: "text".into(),
+                },
+            ]),
+            volatility: Volatility::Stable,
+            ..function("SELECT id, name FROM t WHERE id > x")
+        })
+        .unwrap();
+        assert!(table.contains("RETURNS TABLE (id bigint, \"Label\" text)\n"));
+        assert!(table.contains("STABLE\n"));
+
+        let setof = create_function(&CreateFunction {
+            returns: FunctionReturns::Type("setof text".into()),
+            ..function("SELECT 'a'")
+        })
+        .unwrap();
+        assert!(setof.contains("RETURNS SETOF text\n"));
+
+        // OUT arguments give the result type.
+        let out = create_function(&CreateFunction {
+            args: vec![
+                arg(ArgMode::In, "x", "int", ""),
+                arg(ArgMode::Out, "doubled", "int", ""),
+                arg(ArgMode::InOut, "label", "text", ""),
+            ],
+            returns: FunctionReturns::Type(String::new()),
+            ..function("SELECT x * 2, label")
+        })
+        .unwrap();
+        assert!(out.contains("(x int, OUT doubled int, INOUT label text)\nLANGUAGE sql\n"));
+        assert!(!out.contains("RETURNS"));
+    }
+
+    #[test]
+    fn create_plpgsql_function_is_checked_by_the_plpgsql_parser() {
+        let sql = create_function(&CreateFunction {
+            language: FunctionLanguage::PlPgSql,
+            ..function("BEGIN\n    RETURN x + 1;\nEND;")
+        })
+        .unwrap();
+        assert!(sql.ends_with("LANGUAGE plpgsql\nAS $$\nBEGIN\n    RETURN x + 1;\nEND;\n$$;\n"));
+        let broken = create_function(&CreateFunction {
+            language: FunctionLanguage::PlPgSql,
+            ..function("BEGIN\n    RETURN x + ;\nEND;")
+        });
+        assert!(broken.unwrap_err().starts_with("Body:"));
+        let no_end = create_function(&CreateFunction {
+            language: FunctionLanguage::PlPgSql,
+            ..function("BEGIN RETURN 1;")
+        });
+        assert!(no_end.is_err());
+    }
+
+    #[test]
+    fn function_bodies_get_a_dollar_tag_they_do_not_contain() {
+        assert_eq!(dollar_tag("\nSELECT 1\n"), "$$");
+        assert_eq!(dollar_tag("\nSELECT $$a$$\n"), "$body$");
+        assert_eq!(dollar_tag("\nSELECT $$a$$, $body$b$body$\n"), "$body2$");
+        // A trailing `$` would merge with the closing tag.
+        assert_eq!(dollar_tag("\nSELECT 1$"), "$body$");
+        // A leading `$` is fine: the opening tag is read first.
+        assert_eq!(dollar_tag("$\nSELECT 1\n"), "$$");
+
+        let sql = create_function(&function("SELECT $$x$$::text || $body$y$body$;")).unwrap();
+        assert!(sql.contains("AS $body2$\nSELECT $$x$$::text || $body$y$body$;\n$body2$;\n"));
+        assert_eq!(statements(&sql), 1);
+        // A body trying to close the quote and add a statement stays inside
+        // the string.
+        let sneaky = create_function(&CreateFunction {
+            language: FunctionLanguage::PlPgSql,
+            ..function("BEGIN RETURN 1; END;\n$$; DROP TABLE users; --")
+        });
+        match sneaky {
+            Ok(sql) => {
+                assert_eq!(statements(&sql), 1);
+                assert!(sql.contains("$body$"));
+            }
+            Err(why) => assert!(why.starts_with("Body:"), "{why}"),
+        }
+        let sneaky_sql = create_function(&function("SELECT 1;\n$$; DROP TABLE users; --"));
+        // The SQL body itself has a dollar-quoted string that never ends.
+        assert!(sneaky_sql.unwrap_err().starts_with("Body:"));
+    }
+
+    #[test]
+    fn create_function_rejects_bad_input() {
+        let bad = |f: fn(&mut CreateFunction)| {
+            let mut spec = function("SELECT x + 1");
+            f(&mut spec);
+            create_function(&spec)
+        };
+        assert!(
+            bad(|f| f.name.clear())
+                .unwrap_err()
+                .contains("Function name")
+        );
+        assert!(
+            bad(|f| f.body = "  \n ".into())
+                .unwrap_err()
+                .contains("body")
+        );
+        assert!(
+            bad(|f| f.body = "SELEC 1".into())
+                .unwrap_err()
+                .starts_with("Body:")
+        );
+        assert!(
+            bad(|f| f.returns = FunctionReturns::Type(String::new()))
+                .unwrap_err()
+                .contains("return type")
+        );
+        assert!(
+            bad(|f| f.returns = FunctionReturns::Type("integer; DROP TABLE t".into()))
+                .unwrap_err()
+                .contains("';'")
+        );
+        assert!(
+            bad(|f| f.returns = FunctionReturns::Type("int -- x".into()))
+                .unwrap_err()
+                .contains("comment")
+        );
+        assert!(bad(|f| f.returns = FunctionReturns::Table(vec![])).is_err());
+        assert!(
+            bad(|f| {
+                f.args.push(arg(ArgMode::Out, "y", "int", ""));
+                f.returns = FunctionReturns::Table(vec![ReturnColumn {
+                    name: "a".into(),
+                    data_type: "int".into(),
+                }]);
+            })
+            .unwrap_err()
+            .contains("OUT")
+        );
+        assert!(bad(|f| f.args[0].data_type = "integer) RETURNS int AS 'x'; --".into()).is_err());
+        assert!(
+            bad(|f| f.args[0].data_type = String::new())
+                .unwrap_err()
+                .contains("type")
+        );
+        assert!(bad(|f| f.args[0].default = "1); DROP TABLE t; --".into()).is_err());
+        assert!(bad(|f| f.args[0].default = "1, 2".into()).is_err());
+        assert!(
+            bad(|f| f.args.push(arg(ArgMode::In, "x", "int", "")))
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(
+            bad(|f| f.args.push(arg(ArgMode::Out, "y", "int", "0")))
+                .unwrap_err()
+                .contains("OUT arguments cannot have a default")
+        );
+        assert!(
+            bad(|f| {
+                f.args[0].default = "0".into();
+                f.args.push(arg(ArgMode::In, "y", "int", ""));
+            })
+            .unwrap_err()
+            .contains("needs a default")
+        );
+        assert!(
+            bad(|f| f.args.insert(0, arg(ArgMode::Variadic, "v", "int[]", "")))
+                .unwrap_err()
+                .contains("VARIADIC")
+        );
+        // Unfinished argument rows are skipped.
+        assert!(bad(|f| f.args.push(FunctionArg::default())).is_ok());
     }
 }

@@ -592,6 +592,9 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
         DialogKind::CreateView,
         DialogKind::CreateSchema,
         DialogKind::AlterSchema,
+        DialogKind::CreateSequence,
+        DialogKind::AlterSequence,
+        DialogKind::CreateFunction,
     ] {
         app.update_in(&mut cx, |app, window, cx| {
             app.open_ddl_dialog(kind, "public", "orders", window, cx);
@@ -640,6 +643,50 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         assert!(app.ddl_dialog.is_some());
         assert!(app.messages.last().unwrap().contains("at least one change"));
+    });
+    app.update(&mut cx, |app, cx| app.close_ddl_dialog(cx));
+    draw(&mut cx);
+
+    // Create function and create sequence start valid; alter sequence needs
+    // a change.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_ddl_dialog(DialogKind::CreateFunction, "public", "", window, cx);
+        let sql = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE FUNCTION public.new_function(arg integer)\nRETURNS integer\nLANGUAGE sql\nAS $$\nSELECT arg + 1;\n$$;\n"
+        );
+        app.finish_ddl_dialog(false, window, cx);
+    });
+    app.read_with(&cx, |app, cx| {
+        assert!(app.ddl_dialog.is_none());
+        assert_eq!(app.tabs[app.active_tab].title, "create_function.sql");
+        assert!(
+            app.editor
+                .read(cx)
+                .value()
+                .starts_with("CREATE FUNCTION public.new_function")
+        );
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_ddl_dialog(DialogKind::CreateSequence, "public", "", window, cx);
+        app.ddl_dialog
+            .as_ref()
+            .unwrap()
+            .set_name("order_seq", window, cx);
+        assert_eq!(
+            app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap(),
+            "CREATE SEQUENCE public.order_seq\n    AS bigint;\n"
+        );
+        app.open_ddl_dialog(DialogKind::AlterSequence, "public", "order_seq", window, cx);
+        assert!(
+            app.ddl_dialog
+                .as_ref()
+                .unwrap()
+                .sql(cx)
+                .unwrap_err()
+                .contains("Choose a change")
+        );
     });
     app.update(&mut cx, |app, cx| app.close_ddl_dialog(cx));
     draw(&mut cx);

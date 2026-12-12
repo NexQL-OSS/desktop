@@ -25,14 +25,10 @@ const NEW_OBJECT_DIALOGS: &[(&str, DialogKind)] = &[
     ("Table", DialogKind::CreateTable),
     ("View", DialogKind::CreateView),
     ("Index", DialogKind::CreateIndex),
+    ("Sequence", DialogKind::CreateSequence),
+    ("Function", DialogKind::CreateFunction),
     ("Schema", DialogKind::CreateSchema),
 ];
-
-/// Objects that still start from a SQL template.
-const TEMPLATES: &[(&str, &str)] = &[(
-    "Function",
-    "CREATE OR REPLACE FUNCTION public.new_function(arg integer)\nRETURNS integer\nLANGUAGE sql\nSTABLE\nAS $$\n    SELECT arg + 1;\n$$;\n",
-)];
 
 #[derive(Default)]
 pub(super) struct ObjectDetail {
@@ -657,20 +653,6 @@ impl NexqlDesktopApp {
                     })),
             );
         }
-        for (idx, (label, sql)) in TEMPLATES.iter().enumerate() {
-            templates = templates.child(
-                self.new_object_chip(("new-object", idx), label, hover)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tab(
-                            Some(format!("new_{}.sql", label.to_ascii_lowercase())),
-                            (*sql).to_string(),
-                            window,
-                            cx,
-                        );
-                        this.active_rail = RailSection::Sql;
-                    })),
-            );
-        }
         tree = tree.child(templates);
         if self.catalog_loading {
             tree = tree.child(
@@ -1000,6 +982,21 @@ impl NexqlDesktopApp {
                             );
                         })),
                 );
+        }
+        if object.kind == ObjectKind::Sequence {
+            let (schema, sequence) = (object.schema.clone(), object.name.clone());
+            actions = actions.child(
+                self.button("object-alter-seq-btn", "Alter sequence", Btn::Normal)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_ddl_dialog(
+                            DialogKind::AlterSequence,
+                            &schema,
+                            &sequence,
+                            window,
+                            cx,
+                        );
+                    })),
+            );
         }
         panel = panel.child(actions);
 

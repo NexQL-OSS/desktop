@@ -22,7 +22,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | MCP | Local socket server for AI tools, read-only, each client program approved by you |
 | Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
 | Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
-| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G` with counts, `d c y` with motions, `dd yy cc D C x X s S r p P`, `i a I A o O`, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>` |
+| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G f F t T ; ,` with counts, `d c y` with motions and text objects, `dd yy cc D C x X s S r p P`, `i a I A o O` (with counts), `.`, `/ ? n N * #`, marks, named registers, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>`. See [Vim preset](#vim-preset) |
 
 Documentation:
 
@@ -33,8 +33,8 @@ Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
 - Screen reader support, translations.
-- Vim preset: no `.` repeat, text objects (`iw`, `a(`), `f`/`t`, search, marks, macros, named registers or counted inserts yet.
-- Guided dialogs for functions, sequences and other objects (the explorer offers a SQL template for functions).
+- Vim preset: no macros (`q` / `@`), no regular expressions in `/` and `?` (they match plain text), no uppercase (file) marks, and `.` does not repeat Visual-mode changes.
+- Guided dialogs for other objects (procedures, triggers, types, roles, ...); functions, sequences, tables, indexes, views and schemas have them.
 
 Known limits:
 
@@ -94,9 +94,29 @@ jump = "user@jump.example.com:22"     # optional
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Esc` | Close overlay |
 
+### Vim preset
+
+With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal. The status bar shows the mode and any keys still waiting for more (`"a`, `2d`, `f`, `/pattern`).
+
+| Keys | Action |
+|---|---|
+| `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `{n}G` | Motions, with counts |
+| `f{c} F{c} t{c} T{c}` | To (or just before) the next / previous `{c}` on the line; `;` repeats, `,` repeats backwards |
+| `/text` `?text` then `Enter`, `n` `N` | Search forward / backward (plain text, case-sensitive, wraps around); `n` repeats in the same direction, `N` in the other. An empty pattern repeats the last one |
+| `*` `#` | Search forward / backward for the whole word under the cursor |
+| `m{a-z}`, `` `{a-z} ``, `'{a-z}` | Set a mark; jump to its exact position, or to the first non-blank of its line |
+| `d c y` + motion or text object | Delete, change, yank (`dd cc yy` for lines; `D C x X s S Y` shortcuts) |
+| `iw aw iW aW`, `i" a" i' a'`, `` i` a` ``, `i( a( ib ab`, `i[ a[`, `i{ a{ iB aB` | Text objects, after `d c y` or in Visual mode |
+| `"{a-z}` before `y d c x p P` | Use a named register; `"{A-Z}` appends to it, `"_` discards |
+| `p P`, `r{c}`, `u`, `Ctrl+R` | Put, replace, undo, redo, with counts |
+| `i a I A o O` | Insert; a count types the text that many times (`3ihi<Esc>` gives `hihihi`) |
+| `.` | Repeat the last change, including the text typed with it; `{n}.` replaces its count |
+| `v V`, then `o` | Visual and line-visual selection; `o` swaps the ends |
+| `:w :q :wq :run :explain :{line}` | Save, close the tab, run, explain, go to a line |
+
 ## Create and alter dialogs
 
-The `+ Table`, `+ View`, `+ Index` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement.
+The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`).
 
 ## MCP
 

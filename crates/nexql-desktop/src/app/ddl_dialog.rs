@@ -20,7 +20,9 @@ use nexql_policy::AccessMode;
 use super::ui::{Btn, RADIUS, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
 use crate::ddl::{
-    self, AlterAction, ColumnSpec, FkAction, ForeignKeySpec, IndexColumn, IndexMethod,
+    self, AlterAction, ArgMode, ColumnSpec, FkAction, ForeignKeySpec, FunctionArg,
+    FunctionLanguage, FunctionReturns, IndexColumn, IndexMethod, ReturnColumn, SequenceType,
+    Volatility,
 };
 use crate::profiles::mode_label;
 
@@ -32,6 +34,9 @@ pub(super) enum DialogKind {
     CreateView,
     CreateSchema,
     AlterSchema,
+    CreateSequence,
+    AlterSequence,
+    CreateFunction,
 }
 
 impl DialogKind {
@@ -43,6 +48,9 @@ impl DialogKind {
             Self::CreateView => "Create view",
             Self::CreateSchema => "Create schema",
             Self::AlterSchema => "Alter schema",
+            Self::CreateSequence => "Create sequence",
+            Self::AlterSequence => "Alter sequence",
+            Self::CreateFunction => "Create function",
         }
     }
 
@@ -54,6 +62,9 @@ impl DialogKind {
             Self::CreateView => "create_view.sql",
             Self::CreateSchema => "create_schema.sql",
             Self::AlterSchema => "alter_schema.sql",
+            Self::CreateSequence => "create_sequence.sql",
+            Self::AlterSequence => "alter_sequence.sql",
+            Self::CreateFunction => "create_function.sql",
         }
     }
 }
@@ -153,6 +164,48 @@ struct AlterRow {
     flag: bool,
 }
 
+struct ArgRow {
+    mode: ArgMode,
+    name: Entity<InputState>,
+    data_type: Entity<InputState>,
+    default: Entity<InputState>,
+}
+
+struct ReturnRow {
+    name: Entity<InputState>,
+    data_type: Entity<InputState>,
+}
+
+/// Sequence fields; the alter dialog uses `increment`, `restart_with` and
+/// `owned_by`.
+struct SequenceFields {
+    data_type: SequenceType,
+    start: Entity<InputState>,
+    increment: Entity<InputState>,
+    min_value: Entity<InputState>,
+    max_value: Entity<InputState>,
+    cache: Entity<InputState>,
+    owned_by: Entity<InputState>,
+    restart_with: Entity<InputState>,
+    cycle: bool,
+    restart: bool,
+}
+
+struct FunctionFields {
+    args: Vec<ArgRow>,
+    returns_table: bool,
+    return_type: Entity<InputState>,
+    return_columns: Vec<ReturnRow>,
+    language: FunctionLanguage,
+    volatility: Volatility,
+    strict: bool,
+    security_definer: bool,
+    body: Entity<EditorState>,
+}
+
+const SQL_BODY: &str = "SELECT arg + 1;";
+const PLPGSQL_BODY: &str = "BEGIN\n    RETURN arg + 1;\nEND;";
+
 pub(super) struct DdlDialog {
     kind: DialogKind,
     schema: Entity<InputState>,
@@ -174,6 +227,8 @@ pub(super) struct DdlDialog {
     unique: bool,
     concurrently: bool,
     method: IndexMethod,
+    sequence: SequenceFields,
+    function: FunctionFields,
 }
 
 fn text_input(
@@ -241,6 +296,12 @@ fn next_fk_action(action: FkAction) -> FkAction {
     all[(at + 1) % all.len()]
 }
 
+fn next_arg_mode(mode: ArgMode) -> ArgMode {
+    let all = ArgMode::ALL;
+    let at = all.iter().position(|m| *m == mode).unwrap_or(0);
+    all[(at + 1) % all.len()]
+}
+
 impl DdlDialog {
     pub(super) fn new(
         kind: DialogKind,
@@ -251,6 +312,14 @@ impl DdlDialog {
     ) -> Self {
         let (name, target) = match kind {
             DialogKind::CreateIndex => ("", object),
+            DialogKind::CreateFunction => (
+                if object.is_empty() {
+                    "new_function"
+                } else {
+                    object
+                },
+                "",
+            ),
             DialogKind::CreateSchema | DialogKind::AlterSchema => (schema, ""),
             _ => (object, ""),
         };
@@ -293,7 +362,53 @@ impl DdlDialog {
             unique: false,
             concurrently: false,
             method: IndexMethod::Btree,
+            sequence: SequenceFields {
+                data_type: SequenceType::BigInt,
+                start: text_input("start (default)", "", window, cx),
+                increment: text_input(
+                    match kind {
+                        DialogKind::AlterSequence => "new increment (optional)",
+                        _ => "increment (default 1)",
+                    },
+                    "",
+                    window,
+                    cx,
+                ),
+                min_value: text_input("min (default)", "", window, cx),
+                max_value: text_input("max (default)", "", window, cx),
+                cache: text_input("cache (default 1)", "", window, cx),
+                owned_by: text_input(
+                    match kind {
+                        DialogKind::AlterSequence => "table.column or NONE (optional)",
+                        _ => "table.column (optional)",
+                    },
+                    "",
+                    window,
+                    cx,
+                ),
+                restart_with: text_input("restart value (default: start)", "", window, cx),
+                cycle: false,
+                restart: false,
+            },
+            function: FunctionFields {
+                args: Vec::new(),
+                returns_table: false,
+                return_type: text_input("type, e.g. integer or SETOF text", "integer", window, cx),
+                return_columns: Vec::new(),
+                language: FunctionLanguage::Sql,
+                volatility: Volatility::Volatile,
+                strict: false,
+                security_definer: false,
+                body: cx.new(|cx| {
+                    EditorState::new(window, cx)
+                        .language("sql")
+                        .default_value(SQL_BODY)
+                }),
+            },
         };
+        if kind == DialogKind::CreateFunction {
+            dialog.add_arg("arg", "integer", window, cx);
+        }
         if kind == DialogKind::CreateTable {
             dialog.add_column("id", "bigint", false, true, true, window, cx);
             dialog.add_column("", "text", true, false, false, window, cx);
@@ -320,6 +435,39 @@ impl DdlDialog {
             primary_key,
             identity,
         });
+    }
+
+    fn add_arg(&mut self, name: &str, data_type: &str, window: &mut Window, cx: &mut App) {
+        self.function.args.push(ArgRow {
+            mode: ArgMode::In,
+            name: text_input("name (optional)", name, window, cx),
+            data_type: text_input("type", data_type, window, cx),
+            default: text_input("default (optional)", "", window, cx),
+        });
+    }
+
+    fn add_return_column(&mut self, window: &mut Window, cx: &mut App) {
+        self.function.return_columns.push(ReturnRow {
+            name: text_input("column", "", window, cx),
+            data_type: text_input("type", "", window, cx),
+        });
+    }
+
+    /// Switches the language, swapping the starter body for the other
+    /// language's if it was not edited.
+    fn set_language(&mut self, language: FunctionLanguage, window: &mut Window, cx: &mut App) {
+        let old = self.function.language;
+        self.function.language = language;
+        let starter = |l: FunctionLanguage| match l {
+            FunctionLanguage::Sql => SQL_BODY,
+            FunctionLanguage::PlPgSql => PLPGSQL_BODY,
+        };
+        if old != language && self.function.body.read(cx).value() == starter(old) {
+            let body = starter(language).to_string();
+            self.function
+                .body
+                .update(cx, |editor, cx| editor.set_value(body, window, cx));
+        }
     }
 
     fn add_foreign_key(&mut self, window: &mut Window, cx: &mut App) {
@@ -467,6 +615,70 @@ impl DdlDialog {
                 rename_to: value(&self.target, cx),
                 owner: value(&self.owner, cx),
             }),
+            DialogKind::CreateSequence => {
+                let seq = &self.sequence;
+                ddl::create_sequence(&ddl::CreateSequence {
+                    schema,
+                    name,
+                    if_not_exists: self.if_not_exists,
+                    data_type: seq.data_type,
+                    start: value(&seq.start, cx),
+                    increment: value(&seq.increment, cx),
+                    min_value: value(&seq.min_value, cx),
+                    max_value: value(&seq.max_value, cx),
+                    cache: value(&seq.cache, cx),
+                    cycle: seq.cycle,
+                    owned_by: value(&seq.owned_by, cx),
+                })
+            }
+            DialogKind::AlterSequence => {
+                let seq = &self.sequence;
+                ddl::alter_sequence(&ddl::AlterSequence {
+                    schema,
+                    name,
+                    restart: seq.restart,
+                    restart_with: value(&seq.restart_with, cx),
+                    increment: value(&seq.increment, cx),
+                    owned_by: value(&seq.owned_by, cx),
+                    owner: value(&self.owner, cx),
+                })
+            }
+            DialogKind::CreateFunction => {
+                let f = &self.function;
+                ddl::create_function(&ddl::CreateFunction {
+                    schema,
+                    name,
+                    or_replace: self.or_replace,
+                    args: f
+                        .args
+                        .iter()
+                        .map(|a| FunctionArg {
+                            mode: a.mode,
+                            name: value(&a.name, cx),
+                            data_type: value(&a.data_type, cx),
+                            default: value(&a.default, cx),
+                        })
+                        .collect(),
+                    returns: if f.returns_table {
+                        FunctionReturns::Table(
+                            f.return_columns
+                                .iter()
+                                .map(|c| ReturnColumn {
+                                    name: value(&c.name, cx),
+                                    data_type: value(&c.data_type, cx),
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        FunctionReturns::Type(value(&f.return_type, cx))
+                    },
+                    language: f.language,
+                    volatility: f.volatility,
+                    strict: f.strict,
+                    security_definer: f.security_definer,
+                    body: f.body.read(cx).value().to_string(),
+                })
+            }
         }
     }
 }
@@ -870,6 +1082,297 @@ impl NexqlDesktopApp {
             })
     }
 
+    fn render_sequence_fields(
+        &self,
+        dialog: &DdlDialog,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let seq = &dialog.sequence;
+        let mut types = h_flex().gap_1();
+        for (idx, ty) in SequenceType::ALL.into_iter().enumerate() {
+            types = types.child(
+                self.toggle_chip(("ddl-seq-type", idx), ty.sql(), seq.data_type == ty)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.sequence.data_type = ty;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(v_flex().gap_1().child(self.label("TYPE")).child(types))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("START", &seq.start))
+                    .child(self.field("INCREMENT", &seq.increment))
+                    .child(self.field("CACHE", &seq.cache)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("MIN VALUE", &seq.min_value))
+                    .child(self.field("MAX VALUE", &seq.max_value)),
+            )
+            .child(self.field("OWNED BY", &seq.owned_by))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        self.toggle_chip("ddl-seq-cycle", "CYCLE", seq.cycle)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut() {
+                                    d.sequence.cycle = !d.sequence.cycle;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.if_not_exists_chip(dialog, cx)),
+            )
+    }
+
+    fn render_alter_sequence_fields(
+        &self,
+        dialog: &DdlDialog,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let seq = &dialog.sequence;
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        self.toggle_chip("ddl-seq-restart", "RESTART", seq.restart)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut() {
+                                    d.sequence.restart = !d.sequence.restart;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.field("RESTART WITH", &seq.restart_with))
+                    .child(self.field("INCREMENT", &seq.increment)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("OWNED BY", &seq.owned_by))
+                    .child(self.field("NEW OWNER", &dialog.owner)),
+            )
+    }
+
+    fn render_function_fields(
+        &self,
+        dialog: &DdlDialog,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let f = &dialog.function;
+        let border = self.c(self.palette.border);
+        let mut args = v_flex().gap_1().child(self.label("ARGUMENTS"));
+        for (idx, row) in f.args.iter().enumerate() {
+            args = args.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(
+                        div().w(px(78.)).flex_shrink_0().child(
+                            self.toggle_chip(
+                                ("ddl-arg-mode", idx),
+                                row.mode.sql(),
+                                row.mode != ArgMode::In,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(r) =
+                                        this.dialog_mut().and_then(|d| d.function.args.get_mut(idx))
+                                    {
+                                        r.mode = next_arg_mode(r.mode);
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                    )
+                    .child(div().w(px(150.)).child(Input::new(&row.name).small()))
+                    .child(div().w(px(170.)).child(Input::new(&row.data_type).small()))
+                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .child(
+                        self.remove_button(("ddl-arg-remove", idx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut()
+                                    && idx < d.function.args.len()
+                                {
+                                    d.function.args.remove(idx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        args = args.child(
+            h_flex().child(
+                self.icon_label_button("ddl-add-arg", LucideIcon::Plus, "Argument", Btn::Normal)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.add_arg("", "", window, cx);
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+
+        let mut returns = v_flex().gap_1().child(
+            h_flex()
+                .gap_1()
+                .items_center()
+                .child(self.label("RETURNS"))
+                .child(
+                    self.toggle_chip("ddl-ret-type", "Type", !f.returns_table)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(d) = this.dialog_mut() {
+                                d.function.returns_table = false;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    self.toggle_chip("ddl-ret-table", "TABLE", f.returns_table)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(d) = this.ddl_dialog.as_mut() {
+                                d.function.returns_table = true;
+                                if d.function.return_columns.is_empty() {
+                                    d.add_return_column(window, cx);
+                                }
+                            }
+                            cx.notify();
+                        })),
+                ),
+        );
+        if f.returns_table {
+            for (idx, row) in f.return_columns.iter().enumerate() {
+                returns = returns.child(
+                    h_flex()
+                        .gap_1()
+                        .items_center()
+                        .child(div().w(px(150.)).child(Input::new(&row.name).small()))
+                        .child(div().flex_1().child(Input::new(&row.data_type).small()))
+                        .child(
+                            self.remove_button(("ddl-ret-remove", idx))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.dialog_mut()
+                                        && idx < d.function.return_columns.len()
+                                    {
+                                        d.function.return_columns.remove(idx);
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                );
+            }
+            returns = returns.child(
+                h_flex().child(
+                    self.icon_label_button(
+                        "ddl-add-ret",
+                        LucideIcon::Plus,
+                        "Result column",
+                        Btn::Normal,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.add_return_column(window, cx);
+                        }
+                        cx.notify();
+                    })),
+                ),
+            );
+        } else {
+            returns = returns.child(Input::new(&f.return_type).small());
+        }
+
+        let mut options = h_flex().gap_1().flex_wrap().items_center();
+        for (idx, language) in FunctionLanguage::ALL.into_iter().enumerate() {
+            options = options.child(
+                self.toggle_chip(("ddl-fn-lang", idx), language.sql(), f.language == language)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.set_language(language, window, cx);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        options = options.child(div().w(px(8.)));
+        for (idx, volatility) in Volatility::ALL.into_iter().enumerate() {
+            options = options.child(
+                self.toggle_chip(
+                    ("ddl-fn-vol", idx),
+                    volatility.sql(),
+                    f.volatility == volatility,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(d) = this.dialog_mut() {
+                        d.function.volatility = volatility;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        options = options
+            .child(div().w(px(8.)))
+            .child(
+                self.toggle_chip("ddl-fn-strict", "STRICT", f.strict)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.function.strict = !d.function.strict;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.toggle_chip("ddl-fn-definer", "SECURITY DEFINER", f.security_definer)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.function.security_definer = !d.function.security_definer;
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                self.toggle_chip("ddl-fn-replace", "OR REPLACE", dialog.or_replace)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.or_replace = !d.or_replace;
+                        }
+                        cx.notify();
+                    })),
+            );
+
+        v_flex()
+            .gap_2()
+            .child(args)
+            .child(returns)
+            .child(v_flex().gap_1().child(self.label("OPTIONS")).child(options))
+            .child(self.label("BODY"))
+            .child(
+                div()
+                    .h(px(140.))
+                    .rounded(px(RADIUS))
+                    .border_1()
+                    .border_color(border)
+                    .overflow_hidden()
+                    .child(Editor::new(&f.body).h(relative(1.0)).bordered(false)),
+            )
+            .when(f.security_definer, |el| {
+                el.child(self.muted(
+                    "SECURITY DEFINER runs with the owner's rights: set search_path in the body or qualify every name.",
+                ))
+            })
+    }
+
     fn if_not_exists_chip(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
         self.toggle_chip("ddl-if-not-exists", "IF NOT EXISTS", dialog.if_not_exists)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -971,6 +1474,30 @@ impl NexqlDesktopApp {
                     .child(self.field("NEW NAME", &dialog.target))
                     .child(self.field("NEW OWNER", &dialog.owner)),
             ),
+            DialogKind::CreateSequence => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("SEQUENCE", &dialog.name)),
+                )
+                .child(self.render_sequence_fields(dialog, cx)),
+            DialogKind::AlterSequence => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("SEQUENCE", &dialog.name)),
+                )
+                .child(self.render_alter_sequence_fields(dialog, cx)),
+            DialogKind::CreateFunction => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("FUNCTION", &dialog.name)),
+                )
+                .child(self.render_function_fields(dialog, cx)),
         };
 
         let preview = dialog.sql(cx);
@@ -1150,5 +1677,17 @@ mod tests {
             action = next_fk_action(action);
         }
         assert_eq!(action, FkAction::NoAction);
+    }
+
+    #[test]
+    fn arg_modes_cycle_through_every_option() {
+        let mut mode = ArgMode::In;
+        let mut seen = Vec::new();
+        for _ in 0..ArgMode::ALL.len() {
+            mode = next_arg_mode(mode);
+            seen.push(mode);
+        }
+        assert_eq!(mode, ArgMode::In);
+        assert_eq!(seen.len(), 4);
     }
 }
