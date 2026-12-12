@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use nexql_conn::{ConnectionParams, ProfileConfig, params_from_url, resolve_profile};
 use nexql_desktop_engine::{
     ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, SshAuthMethod, SshHop,
-    SshTunnelConfig, default_known_hosts_path, open_ssh_tunnel,
+    SshPassphrase, SshTunnelConfig, default_known_hosts_path, open_ssh_tunnel,
 };
 use nexql_hub::{DesktopProfile, SshProfile};
 use nexql_policy::AccessMode;
@@ -114,12 +114,13 @@ pub fn tunnel_config(
     home: &Path,
     default_user: &str,
     confirmed_fingerprints: Vec<String>,
+    passphrase: Option<SshPassphrase>,
 ) -> Result<SshTunnelConfig, String> {
     let user = ssh.user.clone().unwrap_or_else(|| default_user.to_string());
     let auth = match &ssh.identity_file {
         Some(path) => SshAuthMethod::PrivateKey {
             path: expand_home(path, home),
-            passphrase: None,
+            passphrase,
         },
         None => SshAuthMethod::Agent,
     };
@@ -158,6 +159,12 @@ pub enum ConnectError {
         port: u16,
         fingerprint: String,
     },
+    /// The SSH key is encrypted and not in `ssh-agent`; ask for its
+    /// passphrase. `wrong` is set when the one given did not decrypt it.
+    KeyPassphrase {
+        key_path: PathBuf,
+        wrong: bool,
+    },
     Failed(String),
 }
 
@@ -173,6 +180,9 @@ impl From<EngineError> for ConnectError {
                 port,
                 fingerprint,
             },
+            EngineError::SshKeyPassphrase { key_path, wrong } => {
+                Self::KeyPassphrase { key_path, wrong }
+            }
             other => Self::Failed(other.to_string()),
         }
     }
@@ -190,6 +200,8 @@ pub struct ConnectRequest {
     pub profile: ProfileConfig,
     pub desktop: DesktopProfile,
     pub confirmed_fingerprints: Vec<String>,
+    /// Passphrase the user typed for this profile's SSH key, held in memory only.
+    pub ssh_passphrase: Option<SshPassphrase>,
 }
 
 pub async fn open(
@@ -201,6 +213,7 @@ pub async fn open(
         profile,
         desktop,
         confirmed_fingerprints,
+        ssh_passphrase,
     } = request;
     // May run `password_command` or talk to the keyring.
     let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
@@ -214,6 +227,7 @@ pub async fn open(
         pooler,
         desktop.ssh.as_ref(),
         &confirmed_fingerprints,
+        ssh_passphrase.as_ref(),
         registry.clone(),
     )
     .await?;
@@ -222,6 +236,7 @@ pub async fn open(
         pooler,
         desktop.ssh.as_ref(),
         &confirmed_fingerprints,
+        ssh_passphrase.as_ref(),
         registry,
     )
     .await?;
@@ -233,6 +248,7 @@ async fn open_one(
     pooler: PoolerMode,
     ssh: Option<&SshProfile>,
     confirmed: &[String],
+    passphrase: Option<&SshPassphrase>,
     registry: ActiveQueryRegistry,
 ) -> Result<PinnedSession, ConnectError> {
     let Some(ssh) = ssh else {
@@ -241,8 +257,15 @@ async fn open_one(
     let params = split_url(params.clone()).map_err(ConnectError::Failed)?;
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let user = std::env::var("USER").unwrap_or_default();
-    let config = tunnel_config(ssh, &params, &home, &user, confirmed.to_vec())
-        .map_err(ConnectError::Failed)?;
+    let config = tunnel_config(
+        ssh,
+        &params,
+        &home,
+        &user,
+        confirmed.to_vec(),
+        passphrase.cloned(),
+    )
+    .map_err(ConnectError::Failed)?;
     let tunnel = open_ssh_tunnel(config).await?;
     Ok(PinnedSession::connect_with_tunnel(params, pooler, registry, Some(tunnel)).await?)
 }
@@ -276,16 +299,35 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        let config = tunnel_config(&ssh, &params, Path::new("/home/u"), "u", vec![]).unwrap();
+        let config = tunnel_config(
+            &ssh,
+            &params,
+            Path::new("/home/u"),
+            "u",
+            vec![],
+            Some(SshPassphrase::new("typed-by-user".into())),
+        )
+        .unwrap();
         assert_eq!(config.server.port, 22);
         assert_eq!(config.target_pg_host, "pg.internal");
         assert_eq!(config.target_pg_port, 6432);
-        let jump = config.jump.unwrap();
+        let jump = config.jump.clone().unwrap();
         assert_eq!((jump.user.as_str(), jump.port), ("hop", 2222));
         assert!(matches!(
             config.server.auth,
-            SshAuthMethod::PrivateKey { ref path, .. } if path == Path::new("/home/u/.ssh/id_ed25519")
+            SshAuthMethod::PrivateKey { ref path, ref passphrase }
+                if path == Path::new("/home/u/.ssh/id_ed25519")
+                    && passphrase.as_ref().map(SshPassphrase::expose) == Some("typed-by-user")
         ));
+        // The jump host uses the same key, so it gets the same passphrase.
+        assert!(matches!(
+            jump.auth,
+            SshAuthMethod::PrivateKey {
+                passphrase: Some(_),
+                ..
+            }
+        ));
+        assert!(!format!("{:?}", config.server).contains("typed-by-user"));
         assert!(parse_jump("host:abc", "u").is_err());
     }
 }

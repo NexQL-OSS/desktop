@@ -391,6 +391,7 @@ impl NexqlDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.env.settings.keymap_preset = "standard".to_string();
+                                this.vim.reset();
                                 this.save_settings();
                                 this.log("Keymap preset set to standard");
                                 cx.notify();
@@ -408,6 +409,7 @@ impl NexqlDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.env.settings.keymap_preset = "vim".to_string();
+                                this.vim.reset();
                                 this.save_settings();
                                 this.log("Keymap preset set to vim");
                                 cx.notify();
@@ -793,6 +795,9 @@ impl NexqlDesktopApp {
             ))
             .child(self.muted(
                 "Ctrl+T / Ctrl+W New / Close Tab   |   Ctrl+B Sidebar   |   Ctrl+J Panel   |   Esc Close Overlay",
+            ))
+            .child(self.muted(
+                "Vim preset: i a I A o O, v V, d c y + motion, dd yy cc, x p P u Ctrl+R   |   :w Save   :q Close Tab   :run Run   :explain Explain",
             ))
             .child(
                 h_flex()

@@ -7,11 +7,12 @@ use hmac::{Hmac, Mac};
 use russh::client;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::key::PrivateKeyWithHashAlg;
-use russh::keys::{HashAlg, PublicKey, load_secret_key};
+use russh::keys::{HashAlg, PrivateKey, PublicKey, decode_secret_key};
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
 
 use crate::error::EngineError;
 
@@ -26,15 +27,52 @@ pub enum HostKeyCheck {
     Revoked { fingerprint: String },
 }
 
-#[derive(Debug, Clone)]
+/// Passphrase of an encrypted private key. It is only held in memory: `Debug`
+/// prints a placeholder and the bytes are wiped when the value is dropped.
+#[derive(Clone)]
+pub struct SshPassphrase(Zeroizing<String>);
+
+impl SshPassphrase {
+    pub fn new(passphrase: String) -> Self {
+        Self(Zeroizing::new(passphrase))
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SshPassphrase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SshPassphrase(<redacted>)")
+    }
+}
+
+#[derive(Clone)]
 pub enum SshAuthMethod {
     /// Keys offered by the running `ssh-agent` (`SSH_AUTH_SOCK`).
     Agent,
     Password(String),
+    /// A key file. If `ssh-agent` already holds this key it is used first, so
+    /// an encrypted key needs no passphrase once it was added with `ssh-add`.
     PrivateKey {
         path: PathBuf,
-        passphrase: Option<String>,
+        passphrase: Option<SshPassphrase>,
     },
+}
+
+impl std::fmt::Debug for SshAuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agent => f.write_str("Agent"),
+            Self::Password(_) => f.write_str("Password(<redacted>)"),
+            Self::PrivateKey { path, passphrase } => f
+                .debug_struct("PrivateKey")
+                .field("path", path)
+                .field("passphrase", passphrase)
+                .finish(),
+        }
+    }
 }
 
 /// One SSH server to log in to.
@@ -80,10 +118,85 @@ fn hashed_host_matches(field: &str, candidate: &str) -> bool {
     mac.verify_slice(&hash).is_ok()
 }
 
+/// OpenSSH wildcard match: `*` matches any run of characters (including none),
+/// `?` matches exactly one. Comparison is ASCII case-insensitive, like
+/// `match_pattern` in OpenSSH's `match.c`.
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    // Position after the last `*` in the pattern and the text index it is
+    // currently anchored to, for backtracking.
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match pattern.get(p) {
+            Some(b'*') => {
+                star = Some((p + 1, t));
+                p += 1;
+            }
+            Some(&c) if c == b'?' || c.eq_ignore_ascii_case(&text[t]) => {
+                p += 1;
+                t += 1;
+            }
+            _ => match star {
+                Some((after_star, anchored)) => {
+                    p = after_star;
+                    t = anchored + 1;
+                    star = Some((after_star, anchored + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    pattern[p..].iter().all(|&c| c == b'*')
+}
+
+/// Result of matching a name against a `known_hosts` host field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostFieldMatch {
+    /// No pattern matched.
+    None,
+    /// A positive pattern matched and no negated one did.
+    Matched,
+    /// A `!pattern` matched: the line must not be used for this host.
+    Negated,
+}
+
+/// Matches `name` against a comma-separated `known_hosts` host field, following
+/// OpenSSH's `match_hostname`: a pattern prefixed with `!` that matches makes
+/// the whole field fail, even when another pattern matched.
+///
+/// `name` is `host` for port 22 and `[host]:port` otherwise. Hashed entries
+/// (`|1|salt|hash`) are compared by HMAC and never act as wildcards.
+pub fn match_host_field(field: &str, name: &str) -> HostFieldMatch {
+    let mut result = HostFieldMatch::None;
+    for pattern in field.split(',') {
+        let (negated, pattern) = match pattern.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, pattern),
+        };
+        if pattern.is_empty() {
+            continue;
+        }
+        let matched = if pattern.starts_with("|1|") {
+            hashed_host_matches(pattern, name)
+        } else {
+            wildcard_match(pattern.as_bytes(), name.as_bytes())
+        };
+        if matched {
+            if negated {
+                return HostFieldMatch::Negated;
+            }
+            result = HostFieldMatch::Matched;
+        }
+    }
+    result
+}
+
 /// Verifies `actual_fingerprint` against OpenSSH `known_hosts` text content.
 ///
-/// Understands plain, `[host]:port` and hashed (`|1|salt|hash`) host fields and
-/// `@revoked` markers. `@cert-authority` lines are ignored.
+/// Understands plain, `[host]:port`, wildcard (`*`, `?`), negated (`!`) and
+/// hashed (`|1|salt|hash`) host fields and `@revoked` markers.
+/// `@cert-authority` lines are ignored. A key is only `Trusted` when a line
+/// whose host field matches lists exactly that key.
 pub fn verify_known_host_entry(
     known_hosts_content: &str,
     host: &str,
@@ -91,7 +204,7 @@ pub fn verify_known_host_entry(
     actual_fingerprint: &str,
 ) -> HostKeyCheck {
     let bracketed = format!("[{host}]:{port}");
-    let hashed_name = if port == 22 { host } else { bracketed.as_str() };
+    let lookup_name = if port == 22 { host } else { bracketed.as_str() };
     let mut matched_host_expected: Option<String> = None;
     let mut trusted = false;
 
@@ -113,9 +226,18 @@ pub fn verify_known_host_entry(
         };
         let key_blob = parts.next();
 
-        let host_matches = hosts_field.split(',').any(|h| {
-            hashed_host_matches(h, hashed_name) || h == bracketed || (port == 22 && h == host)
-        });
+        let host_matches = match match_host_field(hosts_field, lookup_name) {
+            HostFieldMatch::Matched => true,
+            HostFieldMatch::Negated => false,
+            // A literal `[host]:22` entry is accepted too, as some tools
+            // write it. Wildcards are not widened this way.
+            HostFieldMatch::None => {
+                port == 22
+                    && hosts_field
+                        .split(',')
+                        .any(|h| h.eq_ignore_ascii_case(&bracketed))
+            }
+        };
         if !host_matches {
             continue;
         }
@@ -258,6 +380,72 @@ where
     Ok(session)
 }
 
+/// Why a private key file could not be turned into a usable key.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyLoadError {
+    NeedsPassphrase,
+    WrongPassphrase,
+    Other(String),
+}
+
+/// True when the key text is encrypted. OpenSSH keys say so in their header;
+/// PEM keys are marked `ENCRYPTED`.
+fn key_is_encrypted(content: &str) -> bool {
+    if content.contains("-----BEGIN OPENSSH PRIVATE KEY-----") {
+        return PrivateKey::from_openssh(content).is_ok_and(|k| k.is_encrypted());
+    }
+    content.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || content.contains("Proc-Type: 4,ENCRYPTED")
+}
+
+/// Public half of a key file without decrypting it: OpenSSH keys store it in
+/// clear, otherwise the `.pub` file next to it is used.
+fn public_key_of(content: &str, path: &Path) -> Option<PublicKey> {
+    if let Ok(key) = PrivateKey::from_openssh(content) {
+        return Some(key.public_key().clone());
+    }
+    let mut pub_path = path.as_os_str().to_owned();
+    pub_path.push(".pub");
+    russh::keys::load_public_key(PathBuf::from(pub_path)).ok()
+}
+
+fn decode_private_key(
+    content: &str,
+    passphrase: Option<&SshPassphrase>,
+) -> Result<PrivateKey, KeyLoadError> {
+    if !key_is_encrypted(content) {
+        return decode_secret_key(content, None).map_err(|e| KeyLoadError::Other(e.to_string()));
+    }
+    let Some(passphrase) = passphrase else {
+        return Err(KeyLoadError::NeedsPassphrase);
+    };
+    // The decoder's error text is not shown: a failed decryption of a valid
+    // key file means the passphrase is wrong.
+    decode_secret_key(content, Some(passphrase.expose())).map_err(|_| KeyLoadError::WrongPassphrase)
+}
+
+/// Tries the `ssh-agent` identity that matches `public`, if an agent is
+/// running and holds it. Agent problems are not errors here: the key file is
+/// the fallback.
+async fn try_agent_key(session: &mut Session, user: &str, public: &PublicKey) -> bool {
+    let Ok(mut agent) = AgentClient::connect_env().await else {
+        return false;
+    };
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    let Some(key) = identities
+        .into_iter()
+        .find(|k| k.key_data() == public.key_data())
+    else {
+        return false;
+    };
+    session
+        .authenticate_publickey_with(user, key, &mut agent)
+        .await
+        .unwrap_or(false)
+}
+
 async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineError> {
     let rejected = || {
         EngineError::Ssh(format!(
@@ -271,8 +459,26 @@ async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineE
             .await
             .map_err(|e| EngineError::Ssh(e.to_string()))?,
         SshAuthMethod::PrivateKey { path, passphrase } => {
-            let key = load_secret_key(path, passphrase.as_deref()).map_err(|e| {
-                EngineError::Ssh(format!("load private key {}: {e}", path.display()))
+            let content = Zeroizing::new(std::fs::read_to_string(path).map_err(|e| {
+                EngineError::Ssh(format!("read private key {}: {e}", path.display()))
+            })?);
+            if let Some(public) = public_key_of(&content, path)
+                && try_agent_key(session, &hop.user, &public).await
+            {
+                return Ok(());
+            }
+            let key = decode_private_key(&content, passphrase.as_ref()).map_err(|e| match e {
+                KeyLoadError::NeedsPassphrase => EngineError::SshKeyPassphrase {
+                    key_path: path.clone(),
+                    wrong: false,
+                },
+                KeyLoadError::WrongPassphrase => EngineError::SshKeyPassphrase {
+                    key_path: path.clone(),
+                    wrong: true,
+                },
+                KeyLoadError::Other(e) => {
+                    EngineError::Ssh(format!("load private key {}: {e}", path.display()))
+                }
             })?;
             let hash = key.algorithm().is_rsa().then_some(HashAlg::Sha512);
             let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash)
@@ -475,5 +681,248 @@ db.example.com SHA256:abcdef123456
             verify_known_host_entry(&line("secret.host"), "other.host", 22, "SHA256:hashedfp"),
             HostKeyCheck::Unknown { .. }
         ));
+    }
+
+    #[test]
+    fn wildcards_follow_openssh_rules() {
+        assert!(wildcard_match(b"*.example.com", b"db.example.com"));
+        assert!(wildcard_match(b"*.example.com", b"a.b.example.com"));
+        assert!(!wildcard_match(b"*.example.com", b"example.com"));
+        assert!(wildcard_match(b"db?.internal", b"db1.internal"));
+        assert!(!wildcard_match(b"db?.internal", b"db12.internal"));
+        assert!(wildcard_match(b"DB.Example.COM", b"db.example.com"));
+        assert!(wildcard_match(b"*", b"anything"));
+        assert!(wildcard_match(b"a*b*c", b"aXXbYYbc"));
+        assert!(!wildcard_match(b"a*b*c", b"aXXbYYb"));
+        assert!(wildcard_match(b"10.0.*.?", b"10.0.12.7"));
+        assert!(wildcard_match(
+            b"[*.example.com]:2222",
+            b"[db.example.com]:2222"
+        ));
+        assert!(!wildcard_match(
+            b"[*.example.com]:2222",
+            b"[db.example.com]:22"
+        ));
+    }
+
+    #[test]
+    fn negated_patterns_veto_the_whole_line() {
+        assert_eq!(
+            match_host_field("*.example.com,!bad.example.com", "bad.example.com"),
+            HostFieldMatch::Negated
+        );
+        // Order does not matter: the negation still wins.
+        assert_eq!(
+            match_host_field("!bad.example.com,*.example.com", "bad.example.com"),
+            HostFieldMatch::Negated
+        );
+        assert_eq!(
+            match_host_field("*.example.com,!bad.example.com", "good.example.com"),
+            HostFieldMatch::Matched
+        );
+        // A lone negation never matches anything positively.
+        assert_eq!(
+            match_host_field("!bad.example.com", "good.example.com"),
+            HostFieldMatch::None
+        );
+        assert_eq!(match_host_field("a,,b", "c"), HostFieldMatch::None);
+    }
+
+    #[test]
+    fn wildcard_known_hosts_entries_are_matched() {
+        let kh = "\
+*.corp.example SHA256:corpkey
+[*.corp.example]:2222 SHA256:altport
+db?.lab SHA256:labkey
+*.corp.example,!rogue.corp.example SHA256:negated
+";
+        assert_eq!(
+            verify_known_host_entry(kh, "pg.corp.example", 22, "SHA256:corpkey"),
+            HostKeyCheck::Trusted
+        );
+        assert_eq!(
+            verify_known_host_entry(kh, "pg.corp.example", 2222, "SHA256:altport"),
+            HostKeyCheck::Trusted
+        );
+        // The port-22 wildcard must not vouch for another port.
+        assert_eq!(
+            verify_known_host_entry(kh, "pg.corp.example", 2222, "SHA256:corpkey"),
+            HostKeyCheck::Mismatch {
+                expected: "SHA256:altport".into(),
+                actual: "SHA256:corpkey".into(),
+            }
+        );
+        assert_eq!(
+            verify_known_host_entry(kh, "db7.lab", 22, "SHA256:labkey"),
+            HostKeyCheck::Trusted
+        );
+        // A wildcard entry with another key is a mismatch, not unknown.
+        assert!(matches!(
+            verify_known_host_entry(kh, "pg.corp.example", 22, "SHA256:mitm"),
+            HostKeyCheck::Mismatch { .. }
+        ));
+        assert!(matches!(
+            verify_known_host_entry(kh, "db77.lab", 22, "SHA256:labkey"),
+            HostKeyCheck::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn a_negated_host_is_never_trusted_by_that_line() {
+        let kh = "*.corp.example,!rogue.corp.example SHA256:corpkey\n";
+        assert_eq!(
+            verify_known_host_entry(kh, "pg.corp.example", 22, "SHA256:corpkey"),
+            HostKeyCheck::Trusted
+        );
+        // The excluded host gets no trust from the line and must be confirmed.
+        assert_eq!(
+            verify_known_host_entry(kh, "rogue.corp.example", 22, "SHA256:corpkey"),
+            HostKeyCheck::Unknown {
+                fingerprint: "SHA256:corpkey".into(),
+            }
+        );
+        // Negation also stops the old literal `[host]:22` fallback.
+        let kh = "[rogue.corp.example]:22,!rogue.corp.example SHA256:corpkey\n";
+        assert!(matches!(
+            verify_known_host_entry(kh, "rogue.corp.example", 22, "SHA256:corpkey"),
+            HostKeyCheck::Unknown { .. }
+        ));
+    }
+
+    #[test]
+    fn revoked_wildcards_and_comma_lists() {
+        let kh = "\
+@revoked *.corp.example SHA256:leaked
+alpha.corp.example,beta.corp.example SHA256:leaked
+gamma.corp.example,delta.corp.example SHA256:good
+";
+        assert!(matches!(
+            verify_known_host_entry(kh, "alpha.corp.example", 22, "SHA256:leaked"),
+            HostKeyCheck::Revoked { .. }
+        ));
+        assert_eq!(
+            verify_known_host_entry(kh, "delta.corp.example", 22, "SHA256:good"),
+            HostKeyCheck::Trusted
+        );
+    }
+
+    #[test]
+    fn negated_hashed_entries_veto() {
+        let salt = b"0123456789abcdefghij";
+        let mut mac = <Hmac<Sha1> as Mac>::new_from_slice(salt).unwrap();
+        mac.update(b"secret.host");
+        let hashed = format!(
+            "|1|{}|{}",
+            data_encoding::BASE64.encode(salt),
+            data_encoding::BASE64.encode(&mac.finalize().into_bytes()),
+        );
+        let kh = format!("*,!{hashed} SHA256:any\n");
+        assert!(matches!(
+            verify_known_host_entry(&kh, "secret.host", 22, "SHA256:any"),
+            HostKeyCheck::Unknown { .. }
+        ));
+        assert_eq!(
+            verify_known_host_entry(&kh, "other.host", 22, "SHA256:any"),
+            HostKeyCheck::Trusted
+        );
+    }
+
+    /// Deterministic stand-in RNG: key encryption only needs a salt and IV here.
+    struct TestRng(u8);
+
+    impl russh::keys::ssh_key::rand_core::RngCore for TestRng {
+        fn next_u32(&mut self) -> u32 {
+            u32::from(self.next_byte())
+        }
+        fn next_u64(&mut self) -> u64 {
+            u64::from(self.next_byte())
+        }
+        fn fill_bytes(&mut self, dest: &mut [u8]) {
+            dest.iter_mut().for_each(|b| *b = self.next_byte());
+        }
+        fn try_fill_bytes(
+            &mut self,
+            dest: &mut [u8],
+        ) -> Result<(), russh::keys::ssh_key::rand_core::Error> {
+            self.fill_bytes(dest);
+            Ok(())
+        }
+    }
+
+    impl russh::keys::ssh_key::rand_core::CryptoRng for TestRng {}
+
+    impl TestRng {
+        fn next_byte(&mut self) -> u8 {
+            self.0 = self.0.wrapping_mul(31).wrapping_add(7);
+            self.0
+        }
+    }
+
+    fn test_key() -> PrivateKey {
+        let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9u8; 32]);
+        PrivateKey::from(pair)
+    }
+
+    fn openssh_text(key: &PrivateKey) -> String {
+        key.to_openssh(russh::keys::ssh_key::LineEnding::LF)
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn encrypted_keys_ask_for_a_passphrase_and_reject_a_wrong_one() {
+        let plain = test_key();
+        let encrypted = plain.encrypt(&mut TestRng(1), "correct horse").unwrap();
+        let text = openssh_text(&encrypted);
+
+        assert!(key_is_encrypted(&text));
+        assert_eq!(
+            decode_private_key(&text, None).unwrap_err(),
+            KeyLoadError::NeedsPassphrase
+        );
+        assert_eq!(
+            decode_private_key(&text, Some(&SshPassphrase::new("wrong".into()))).unwrap_err(),
+            KeyLoadError::WrongPassphrase
+        );
+        let key =
+            decode_private_key(&text, Some(&SshPassphrase::new("correct horse".into()))).unwrap();
+        assert_eq!(key.public_key().key_data(), plain.public_key().key_data());
+
+        // The public half is readable without the passphrase, so a key that
+        // ssh-agent already holds is used without asking.
+        let public = public_key_of(&text, Path::new("/nonexistent/id_ed25519")).unwrap();
+        assert_eq!(public.key_data(), plain.public_key().key_data());
+    }
+
+    #[test]
+    fn unencrypted_keys_ignore_the_passphrase() {
+        let text = openssh_text(&test_key());
+        assert!(!key_is_encrypted(&text));
+        assert!(decode_private_key(&text, None).is_ok());
+        assert!(decode_private_key(&text, Some(&SshPassphrase::new("x".into()))).is_ok());
+        assert!(key_is_encrypted(
+            "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
+        ));
+        assert!(key_is_encrypted(
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n-----END RSA PRIVATE KEY-----\n"
+        ));
+    }
+
+    #[test]
+    fn passphrases_and_passwords_never_appear_in_debug_output() {
+        let auth = SshAuthMethod::PrivateKey {
+            path: PathBuf::from("/k"),
+            passphrase: Some(SshPassphrase::new("hunter2-secret".into())),
+        };
+        let printed = format!("{auth:?}");
+        assert!(!printed.contains("hunter2-secret"), "{printed}");
+        assert!(printed.contains("redacted"));
+        let printed = format!("{:?}", SshAuthMethod::Password("pw-secret".into()));
+        assert!(!printed.contains("pw-secret"));
+        let err = EngineError::SshKeyPassphrase {
+            key_path: PathBuf::from("/k"),
+            wrong: true,
+        };
+        assert!(err.to_string().contains("/k"));
     }
 }

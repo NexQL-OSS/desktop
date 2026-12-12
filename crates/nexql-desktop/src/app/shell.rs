@@ -566,6 +566,12 @@ impl NexqlDesktopApp {
                         n => format!("{n} problems"),
                     }),
             )
+            .when_some(self.visible_vim_editor(), |el, which| {
+                el.child(
+                    self.status_item("status-vim")
+                        .child(self.vim.get(which).status()),
+                )
+            })
             .when(self.running.is_some(), |el| {
                 el.child(
                     self.status_item("status-running")

@@ -20,8 +20,9 @@ pub use importers::{
 pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
 pub use interop::{
     DesktopProfile, PgsqlCell, PgsqlNotebook, SharedProfileUpdate, SshProfile,
-    load_and_update_profile_lossless, read_desktop_profile, write_private_atomic,
+    load_and_update_profile_lossless, read_desktop_profile, write_atomic_keeping_mode,
+    write_private_atomic,
 };
 pub use ipc::{BackendFactory, ClientAllowlist, McpHubServer, PendingClient, current_uid};
-pub use jsonc::strip_jsonc;
+pub use jsonc::{patch_jsonc, strip_jsonc};
 pub use scoped::{McpSessionContext, ScopedToolBackend};

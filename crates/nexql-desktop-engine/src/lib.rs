@@ -15,12 +15,16 @@ pub use catalog::{
     quote_literal,
 };
 pub use columnar::{ColumnBuffer, ColumnSchema, PAGE_SIZE, ResultPage, SpillStore};
-pub use edit::{EditTarget, build_edit_target, editable_table_oid};
+pub use edit::{
+    EditTarget, SourceTable, build_edit_target, editable_source_table, editable_table_oid,
+    infer_column_origins,
+};
 pub use error::{DbErrorInfo, EngineError};
 pub use pooler::{PoolerCapabilities, PoolerMode, detect_pooler_mode, resolve_pooler_capabilities};
 pub use session::{ActiveQueryRegistry, PinnedSession, QueryEvent, ServerEvent, ensure_read_only};
 pub use splitter::{SqlStatement, split_statements};
 pub use ssh::{
-    HostKeyCheck, SshAuthMethod, SshHop, SshTunnelConfig, TunnelHandle, default_known_hosts_path,
-    open_ssh_tunnel, verify_known_host_entry,
+    HostFieldMatch, HostKeyCheck, SshAuthMethod, SshHop, SshPassphrase, SshTunnelConfig,
+    TunnelHandle, default_known_hosts_path, match_host_field, open_ssh_tunnel,
+    verify_known_host_entry,
 };

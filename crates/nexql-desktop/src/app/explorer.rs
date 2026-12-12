@@ -13,30 +13,26 @@ use gpui_kit::{
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
 use super::connect::ConnState;
+use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab, UiEvent};
 
 /// Rows drawn in the tree before asking the user to filter.
 const MAX_TREE_ROWS: usize = 400;
 
-const TEMPLATES: &[(&str, &str)] = &[
-    (
-        "Table",
-        "CREATE TABLE public.new_table (\n    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n    name        text NOT NULL,\n    created_at  timestamptz NOT NULL DEFAULT now()\n);\n",
-    ),
-    (
-        "View",
-        "CREATE VIEW public.new_view AS\nSELECT *\nFROM public.some_table\nWHERE true;\n",
-    ),
-    (
-        "Index",
-        "CREATE INDEX CONCURRENTLY new_index\n    ON public.some_table (some_column);\n",
-    ),
-    (
-        "Function",
-        "CREATE OR REPLACE FUNCTION public.new_function(arg integer)\nRETURNS integer\nLANGUAGE sql\nSTABLE\nAS $$\n    SELECT arg + 1;\n$$;\n",
-    ),
+/// Objects the explorer creates through a guided dialog.
+const NEW_OBJECT_DIALOGS: &[(&str, DialogKind)] = &[
+    ("Table", DialogKind::CreateTable),
+    ("View", DialogKind::CreateView),
+    ("Index", DialogKind::CreateIndex),
+    ("Schema", DialogKind::CreateSchema),
 ];
+
+/// Objects that still start from a SQL template.
+const TEMPLATES: &[(&str, &str)] = &[(
+    "Function",
+    "CREATE OR REPLACE FUNCTION public.new_function(arg integer)\nRETURNS integer\nLANGUAGE sql\nSTABLE\nAS $$\n    SELECT arg + 1;\n$$;\n",
+)];
 
 #[derive(Default)]
 pub(super) struct ObjectDetail {
@@ -483,6 +479,55 @@ impl NexqlDesktopApp {
                     ),
             );
         }
+        if let Some(prompt) = &self.passphrase_prompt {
+            let title = if prompt.wrong {
+                "That passphrase did not unlock the SSH key"
+            } else {
+                "The SSH key is protected by a passphrase"
+            };
+            list = list.child(
+                v_flex()
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded(px(RADIUS))
+                    .bg(bg0)
+                    .border_1()
+                    .border_color(warn)
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .items_center()
+                            .text_small()
+                            .text_color(warn)
+                            .child(Icon::new(LucideIcon::KeyRound).size(px(13.)))
+                            .child(title),
+                    )
+                    .child(div().text_small().child(prompt.key_path.clone()))
+                    .child(Input::new(&self.ssh_passphrase_input).small())
+                    .child(self.muted(
+                        "Kept in memory until NexQL quits, never saved. To skip this, add the key to ssh-agent with ssh-add.",
+                    ))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(
+                                self.button("unlock-key-btn", "Unlock and connect", Btn::Primary)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_ssh_passphrase(window, cx)
+                                    })),
+                            )
+                            .child(
+                                self.button("cancel-key-btn", "Cancel", Btn::Normal).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.cancel_ssh_passphrase(window, cx)
+                                    }),
+                                ),
+                            ),
+                    ),
+            );
+        }
         list
     }
 
@@ -577,22 +622,44 @@ impl NexqlDesktopApp {
         );
 
         let mut templates = h_flex().px_2().pb_1p5().gap_1().items_center().flex_wrap();
-        for (idx, (label, sql)) in TEMPLATES.iter().enumerate() {
-            let chip_hover = hover;
+        // New objects go in the schema of the selected object, else public.
+        let default_schema = self
+            .selected_object
+            .as_ref()
+            .map_or_else(|| "public".to_string(), |o| o.schema.clone());
+        let selected_table = self
+            .selected_object
+            .as_ref()
+            .filter(|o| {
+                matches!(
+                    o.kind,
+                    ObjectKind::Table | ObjectKind::PartitionedTable | ObjectKind::MaterializedView
+                )
+            })
+            .map(|o| o.name.clone())
+            .unwrap_or_default();
+        for (idx, (label, kind)) in NEW_OBJECT_DIALOGS.iter().enumerate() {
+            let (kind, schema) = (*kind, default_schema.clone());
+            let object = if kind == DialogKind::CreateIndex {
+                selected_table.clone()
+            } else {
+                String::new()
+            };
+            let schema = if kind == DialogKind::CreateSchema {
+                String::new()
+            } else {
+                schema
+            };
             templates = templates.child(
-                h_flex()
-                    .id(("new-object", idx))
-                    .h(px(20.))
-                    .px_1p5()
-                    .gap_1()
-                    .items_center()
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(self.c(self.palette.border))
-                    .cursor_pointer()
-                    .text_small()
-                    .text_color(self.c(self.palette.fg1))
-                    .hover(move |s| s.bg(chip_hover))
+                self.new_object_chip(("new-object-dialog", idx), label, hover)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_ddl_dialog(kind, &schema, &object, window, cx);
+                    })),
+            );
+        }
+        for (idx, (label, sql)) in TEMPLATES.iter().enumerate() {
+            templates = templates.child(
+                self.new_object_chip(("new-object", idx), label, hover)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_tab(
                             Some(format!("new_{}.sql", label.to_ascii_lowercase())),
@@ -601,9 +668,7 @@ impl NexqlDesktopApp {
                             cx,
                         );
                         this.active_rail = RailSection::Sql;
-                    }))
-                    .child(Icon::new(LucideIcon::Plus).size(px(11.)))
-                    .child(*label),
+                    })),
             );
         }
         tree = tree.child(templates);
@@ -642,9 +707,12 @@ impl NexqlDesktopApp {
         for (schema_ix, (schema, objects)) in schemas.into_iter().enumerate() {
             let expanded = !filter.is_empty() || self.expanded_schemas.contains(schema);
             let name = schema.to_string();
+            let alter_name = schema.to_string();
+            let schema_group: SharedString = format!("schema-{schema_ix}").into();
             tree = tree.child(
                 h_flex()
                     .id(("schema-row", schema_ix))
+                    .group(schema_group.clone())
                     .h(px(24.))
                     .pl_2()
                     .pr_2()
@@ -677,6 +745,33 @@ impl NexqlDesktopApp {
                         .text_color(self.c(self.palette.warn)),
                     )
                     .child(div().flex_1().text_ui().child(schema.to_string()))
+                    .child(
+                        div()
+                            .opacity(0.)
+                            .group_hover(schema_group, |s| s.opacity(1.))
+                            .child(
+                                self.icon_button_sized(
+                                    ("schema-alter", schema_ix),
+                                    LucideIcon::Pencil,
+                                    "Alter schema",
+                                    false,
+                                    20.,
+                                    12.,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_ddl_dialog(
+                                            DialogKind::AlterSchema,
+                                            &alter_name,
+                                            "",
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            ),
+                    )
                     .child(self.muted(objects.len().to_string())),
             );
             if !expanded {
@@ -772,6 +867,30 @@ impl NexqlDesktopApp {
         tree
     }
 
+    /// A "+ Table" style chip above the object tree.
+    fn new_object_chip(
+        &self,
+        id: impl Into<gpui_kit::ElementId>,
+        label: &'static str,
+        hover: gpui_kit::Hsla,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        h_flex()
+            .id(id)
+            .h(px(20.))
+            .px_1p5()
+            .gap_1()
+            .items_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(self.c(self.palette.border))
+            .cursor_pointer()
+            .text_small()
+            .text_color(self.c(self.palette.fg1))
+            .hover(move |s| s.bg(hover))
+            .child(Icon::new(LucideIcon::Plus).size(px(11.)))
+            .child(label)
+    }
+
     fn kind_icon(&self, kind: ObjectKind) -> (LucideIcon, gpui_kit::Hsla) {
         let p = &self.palette;
         match kind {
@@ -847,6 +966,38 @@ impl NexqlDesktopApp {
                     self.button("object-import-btn", "Import CSV", Btn::Normal)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.choose_import_file(import.clone(), window, cx);
+                        })),
+                );
+        }
+        if matches!(
+            object.kind,
+            ObjectKind::Table | ObjectKind::PartitionedTable
+        ) {
+            let (schema, table) = (object.schema.clone(), object.name.clone());
+            let (index_schema, index_table) = (schema.clone(), table.clone());
+            actions = actions
+                .child(
+                    self.button("object-alter-btn", "Alter table", Btn::Normal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_ddl_dialog(
+                                DialogKind::AlterTable,
+                                &schema,
+                                &table,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .child(
+                    self.button("object-index-btn", "Create index", Btn::Normal)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_ddl_dialog(
+                                DialogKind::CreateIndex,
+                                &index_schema,
+                                &index_table,
+                                window,
+                                cx,
+                            );
                         })),
                 );
         }

@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use gpui_kit::{Context, Window};
 use nexql_desktop_engine::{
-    EngineError, QueryEvent, build_edit_target, catalog, editable_table_oid, ensure_read_only,
-    split_statements,
+    EngineError, PoolerMode, QueryEvent, build_edit_target, catalog, editable_source_table,
+    editable_table_oid, ensure_read_only, infer_column_origins, split_statements,
 };
 use nexql_policy::AccessMode;
 use nexql_state::{NewAuditEntry, NewHistoryEntry, StateStore};
@@ -439,6 +439,43 @@ impl NexqlDesktopApp {
         else {
             return;
         };
+        // A transaction pooler does not report where columns come from, so
+        // the table is read from FROM and the columns from the select list.
+        let pooled = meta.capabilities().effective_mode == PoolerMode::Transaction
+            && schema.iter().all(|c| c.table_oid.is_none());
+        if pooled {
+            match editable_source_table(&sql) {
+                Err(why) => self.edit_blocked = format!("Read-only result: {why}."),
+                Ok(source) => {
+                    self.edit_blocked = "Checking the table's primary key...".into();
+                    self.env.runtime.spawn(async move {
+                        let target = async {
+                            let oid = catalog::resolve_relation_oid(
+                                &meta,
+                                source.schema.as_deref(),
+                                &source.name,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| format!("table {} was not found", source.name))?;
+                            let info = catalog::table_info(&meta, oid)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let mapped = infer_column_origins(&sql, &schema, &info)?;
+                            build_edit_target(&info, &mapped)
+                        }
+                        .await;
+                        let _ = events.send(UiEvent::EditTarget {
+                            generation,
+                            result_index,
+                            sql,
+                            target,
+                        });
+                    });
+                }
+            }
+            return;
+        }
         match editable_table_oid(&sql, &schema) {
             Err(why) => self.edit_blocked = format!("Read-only result: {why}."),
             Ok(oid) => {

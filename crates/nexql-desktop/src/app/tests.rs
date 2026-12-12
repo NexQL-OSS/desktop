@@ -15,6 +15,7 @@ use nexql_state::{PrivacyMode, StateStore};
 
 use super::connect::ConnState;
 use super::dba_view::DbaTab;
+use super::ddl_dialog::DialogKind;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
 use crate::notebook::CellRunStatus;
 use crate::settings::Settings;
@@ -574,5 +575,166 @@ user = "postgres"
         );
         assert_eq!(app.profile_groups.get("local"), None);
     });
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    // Every dialog lays out, prefilled or not.
+    for kind in [
+        DialogKind::CreateTable,
+        DialogKind::AlterTable,
+        DialogKind::CreateIndex,
+        DialogKind::CreateView,
+        DialogKind::CreateSchema,
+        DialogKind::AlterSchema,
+    ] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.open_ddl_dialog(kind, "public", "orders", window, cx);
+        });
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| {
+            assert_eq!(app.ddl_dialog.as_ref().map(|d| d.kind()), Some(kind));
+        });
+    }
+
+    // Create table starts with an identity key and a text column.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_ddl_dialog(DialogKind::CreateTable, "public", "", window, cx);
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        assert!(dialog.sql(cx).unwrap_err().contains("Table name"));
+        dialog.set_name("Order Lines", window, cx);
+    });
+    draw(&mut cx);
+    let tabs_before = app.read_with(&cx, |app, _| app.tabs.len());
+    app.update_in(&mut cx, |app, window, cx| {
+        assert_eq!(app.access_mode, AccessMode::Read);
+        // Run in READ mode only opens the tab: nothing is sent to a server.
+        app.finish_ddl_dialog(true, window, cx);
+    });
+    app.read_with(&cx, |app, cx| {
+        assert!(app.ddl_dialog.is_none());
+        assert!(app.running.is_none());
+        assert_eq!(app.tabs.len(), tabs_before + 1);
+        assert_eq!(app.tabs[app.active_tab].title, "create_table.sql");
+        let sql = app.editor.read(cx).value().to_string();
+        assert!(sql.starts_with("CREATE TABLE public.\"Order Lines\" (\n"));
+        assert!(sql.contains("id bigint GENERATED ALWAYS AS IDENTITY NOT NULL PRIMARY KEY"));
+        assert!(
+            app.messages
+                .last()
+                .unwrap()
+                .contains("Switch from READ to WRITE")
+        );
+    });
+
+    // Invalid input keeps the dialog open and says why.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_ddl_dialog(DialogKind::AlterTable, "public", "orders", window, cx);
+        app.finish_ddl_dialog(false, window, cx);
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(app.ddl_dialog.is_some());
+        assert!(app.messages.last().unwrap().contains("at least one change"));
+    });
+    app.update(&mut cx, |app, cx| app.close_ddl_dialog(cx));
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn vim_preset_edits_the_query_editor_modally(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let value = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, cx| app.editor.read(cx).value().to_string())
+    };
+    let status = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.vim.query.status());
+    let focus = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+            });
+        });
+        draw(cx);
+    };
+
+    // The Standard preset types straight into the editor.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("", window, cx));
+        });
+    });
+    focus(&mut cx);
+    cx.simulate_keystrokes("x");
+    assert_eq!(value(&mut cx), "x");
+
+    // With Vim, the editor starts in Normal mode.
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.env.settings.keymap_preset = "vim".into();
+            app.vim.reset();
+            app.editor
+                .update(cx, |editor, cx| editor.set_value("", window, cx));
+            cx.notify();
+        });
+    });
+    focus(&mut cx);
+    cx.simulate_keystrokes("x j");
+    assert_eq!(value(&mut cx), "", "Normal mode does not insert text");
+    assert_eq!(status(&mut cx), "-- NORMAL --");
+
+    cx.simulate_keystrokes("i s e l e c t space 1");
+    assert_eq!(status(&mut cx), "-- INSERT --");
+    assert_eq!(value(&mut cx), "select 1");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(status(&mut cx), "-- NORMAL --");
+
+    // Operators, counts and paste.
+    cx.simulate_keystrokes("0 d w");
+    assert_eq!(value(&mut cx), "1");
+    cx.simulate_keystrokes("y y p");
+    assert_eq!(value(&mut cx), "1\n1");
+    cx.simulate_keystrokes("g g c c 4 2 escape");
+    assert_eq!(value(&mut cx), "42\n1");
+    cx.simulate_keystrokes("shift-a , escape x");
+    assert_eq!(value(&mut cx), "42\n1");
+
+    // Undo goes back through the editor's history.
+    cx.simulate_keystrokes("u");
+    assert_ne!(value(&mut cx), "42\n1");
+    cx.simulate_keystrokes("ctrl-r");
+    assert_eq!(value(&mut cx), "42\n1");
+
+    // Visual mode selects through the editor.
+    cx.simulate_keystrokes("g g v l");
+    assert_eq!(status(&mut cx), "-- VISUAL --");
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.editor.read(cx).selected_range(), 0..2);
+    });
+    cx.simulate_keystrokes("d");
+    assert_eq!(value(&mut cx), "\n1");
+
+    // The tab's SQL follows the edits.
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.tabs[app.active_tab].sql, "\n1")
+    });
+
+    // Ex commands: `:q` closes the tab, unknown commands report an error.
+    let tabs_before = app.read_with(&cx, |app, _| app.tabs.len());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_tab(None, String::new(), window, cx));
+    });
+    assert_eq!(app.read_with(&cx, |app, _| app.tabs.len()), tabs_before + 1);
+    focus(&mut cx);
+    cx.simulate_keystrokes(": f o o");
+    assert_eq!(status(&mut cx), ":foo");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(status(&mut cx), "Not an editor command: foo");
+    cx.simulate_keystrokes(": q enter");
+    assert_eq!(app.read_with(&cx, |app, _| app.tabs.len()), tabs_before);
     draw(&mut cx);
 }

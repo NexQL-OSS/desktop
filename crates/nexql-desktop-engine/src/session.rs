@@ -167,6 +167,48 @@ fn may_return_rows(root: Option<&NodeEnum>) -> bool {
     )
 }
 
+/// Statements whose result types can be read with SQL-level `PREPARE` behind
+/// a transaction pooler: a SELECT (or VALUES) that does not create a table.
+fn describable_select(root: Option<&NodeEnum>) -> bool {
+    matches!(root, Some(NodeEnum::SelectStmt(select)) if select.into_clause.is_none())
+}
+
+/// One simple-query message that prepares `sql` under `name`, reads its result
+/// types and deallocates it again.
+///
+/// Transaction poolers such as PgBouncer give a client a server only for one
+/// transaction, so the protocol-level named statements that
+/// `tokio_postgres::Client::prepare` creates cannot be relied on. A single
+/// simple-query message runs on one server from start to end, so the statement
+/// exists exactly as long as it is needed. Nothing is executed: `PREPARE` only
+/// parses and plans. The result types are read through `to_jsonb` so servers
+/// before PostgreSQL 14 (no `result_types` column) return no rows instead of
+/// failing and leaving the statement behind.
+fn describe_types_sql(name: &str, sql: &str) -> String {
+    format!(
+        "PREPARE {name} AS\n{sql}\n;\n\
+         SELECT t.typname \
+         FROM pg_catalog.pg_prepared_statements p \
+         CROSS JOIN LATERAL pg_catalog.jsonb_array_elements_text(\
+             pg_catalog.to_jsonb(p) -> 'result_types') WITH ORDINALITY AS r(type_name, ord) \
+         JOIN pg_catalog.pg_type t ON t.oid = r.type_name::pg_catalog.regtype \
+         WHERE p.name = '{name}' \
+         ORDER BY r.ord;\n\
+         DEALLOCATE {name}"
+    )
+}
+
+/// Type names, in result column order, from the rows of [`describe_types_sql`].
+fn described_type_names(messages: &[SimpleQueryMessage]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Dedicated, non-pooled PostgreSQL session bound to one interactive SQL tab.
 pub struct PinnedSession {
     params: ConnectionParams,
@@ -419,6 +461,22 @@ impl PinnedSession {
             } else {
                 None
             };
+        // Behind a transaction pooler only the type names can be had, through
+        // SQL-level PREPARE. Column origins are worked out later from the
+        // statement itself (see `edit::infer_column_origins`).
+        let pooled_types = if described.is_none()
+            && !self.capabilities.supports_named_prepared
+            && describable_select(root.as_ref())
+        {
+            let name = format!("nexql_describe_{}", Uuid::new_v4().simple());
+            let messages = self
+                .client
+                .simple_query(&describe_types_sql(&name, &stmt.sql))
+                .await?;
+            described_type_names(&messages)
+        } else {
+            Vec::new()
+        };
 
         let stream = self.client.simple_query_raw(&stmt.sql).await?;
         pin_mut!(stream);
@@ -431,6 +489,9 @@ impl PinnedSession {
         while let Some(message) = stream.next().await {
             match message? {
                 SimpleQueryMessage::RowDescription(columns) => {
+                    // Ignored unless it lines up with the columns that came back.
+                    let pooled_types =
+                        (pooled_types.len() == columns.len()).then_some(&pooled_types);
                     schema = columns
                         .iter()
                         .enumerate()
@@ -440,6 +501,7 @@ impl PinnedSession {
                                 name: column.name().to_string(),
                                 pg_type: meta
                                     .map(|c| c.type_().name().to_string())
+                                    .or_else(|| pooled_types.map(|t| t[i].clone()))
                                     .unwrap_or_default(),
                                 table_oid: meta.and_then(|c| c.table_oid()).filter(|o| *o != 0),
                                 column_id: meta.and_then(|c| c.column_id()).filter(|c| *c > 0),
@@ -644,5 +706,30 @@ mod tests {
         assert_eq!(effect("SAVEPOINT a"), TxnEffect::Unchanged);
         assert_eq!(effect("ROLLBACK TO SAVEPOINT a"), TxnEffect::Unchanged);
         assert_eq!(effect("SELECT 1"), TxnEffect::Unchanged);
+    }
+
+    #[test]
+    fn pooled_describe_only_prepares_plain_selects() {
+        let describable = |sql: &str| describable_select(parsed_root(sql).as_ref());
+        assert!(describable("SELECT * FROM t"));
+        assert!(describable("VALUES (1), (2)"));
+        assert!(describable("SELECT a FROM t UNION SELECT b FROM u"));
+        assert!(!describable("SELECT * INTO copy FROM t"));
+        assert!(!describable("INSERT INTO t VALUES (1) RETURNING *"));
+        assert!(!describable("EXPLAIN SELECT 1"));
+        assert!(!describable("SHOW search_path"));
+    }
+
+    #[test]
+    fn pooled_describe_is_one_message_that_cleans_up() {
+        let sql = describe_types_sql("nexql_describe_abc", "SELECT 1 -- trailing comment");
+        // A trailing line comment must not swallow the rest of the message.
+        assert!(sql.contains("SELECT 1 -- trailing comment\n;"));
+        assert!(sql.starts_with("PREPARE nexql_describe_abc AS\n"));
+        assert!(sql.trim_end().ends_with("DEALLOCATE nexql_describe_abc"));
+        // Prepare, read, deallocate: exactly three statements.
+        let parsed = pg_query::parse(&sql).expect("describe SQL parses");
+        assert_eq!(parsed.protobuf.stmts.len(), 3);
+        assert!(!sql.contains("EXECUTE"));
     }
 }

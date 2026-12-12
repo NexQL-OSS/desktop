@@ -1,6 +1,7 @@
 mod app;
 mod completion;
 mod dba;
+mod ddl;
 mod diagnostics;
 mod grid;
 mod local_state;
@@ -11,6 +12,7 @@ mod profiles;
 mod psql;
 mod settings;
 mod staging;
+mod vim;
 
 use std::path::Path;
 use std::process::ExitCode;

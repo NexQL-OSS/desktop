@@ -12,7 +12,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Safety | Starts in READ mode (checked by the shared policy and by a read-only transaction on the server), per-profile access ceiling, audit log for writes |
 | Results | Paged grid that spills to an encrypted file, cell editing with SQL preview and commit, CSV and JSON export |
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
-| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, SQL templates, CSV export and import of whole tables |
+| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
 | AI Planner | PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
@@ -22,7 +22,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | MCP | Local socket server for AI tools, read-only, each client program approved by you |
 | Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
 | Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
-| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings |
+| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G` with counts, `d c y` with motions, `dd yy cc D C x X s S r p P`, `i a I A o O`, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>` |
 
 Documentation:
 
@@ -32,19 +32,20 @@ Documentation:
 Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
-- Vim modal command execution in editor, screen reader support, translations.
-- Guided create/alter dialogs (the explorer offers SQL templates instead).
-- ADR-002 pinned dependencies: the shared crates are still plain path dependencies.
+- Screen reader support, translations.
+- Vim preset: no `.` repeat, text objects (`iw`, `a(`), `f`/`t`, search, marks, macros, named registers or counted inserts yet.
+- Guided dialogs for functions, sequences and other objects (the explorer offers a SQL template for functions).
 
 Known limits:
 
-- Behind a transaction-mode pooler, column types are not shown and the grid is read-only.
-- SSH keys with a passphrase must be loaded into `ssh-agent`. Wildcard entries in `known_hosts` are not matched.
-- Saving from the Settings screen drops comments in `settings.json`.
+- Behind a transaction-mode pooler, column types are shown only for SELECT and VALUES. The grid can be edited only when the SELECT reads one table and lists plain columns or `*`. Expressions stay read-only. On servers older than PostgreSQL 14 no column types are shown.
+- A passphrase typed for an SSH key is kept in memory until NexQL quits. It is not saved, so you type it again after a restart, unless the key is in `ssh-agent`.
 
 ## Build
 
 Check out `mcp/` and `vsc-themes/` next to this directory.
+
+The shared `nexql-*` crates are pinned to an `nexql-oss/mcp` release tag in `Cargo.toml` (ADR-002). A `[patch]` section at the end of `Cargo.toml` builds them from `../mcp/crates/*` instead, so changes there show up here without a release. To build from the pinned tag alone, delete that section. When you bump the tag, change it in `Cargo.toml` and the `ref:` of the `mcp` checkout in both workflows.
 
 Linux needs clang/libclang, OpenSSL headers (for SQLCipher) and the Vulkan, Wayland, xkbcommon, xcb and D-Bus development libraries. The psql terminal and backup/restore use `psql`, `pg_dump` and `pg_restore` from your `PATH`.
 
@@ -61,7 +62,7 @@ cargo run --release -p nexql-desktop
 | Path | Contents |
 |---|---|
 | `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
-| `~/.config/nexql/settings.json` | Theme, privacy mode, result memory, autocomplete |
+| `~/.config/nexql/settings.json` | Theme, privacy mode, result memory, autocomplete. Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
 | `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}` |
 | `~/.config/nexql/themes/` | Custom themes |
 | `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
@@ -92,6 +93,10 @@ jump = "user@jump.example.com:22"     # optional
 | `Ctrl+S` | Save query |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Esc` | Close overlay |
+
+## Create and alter dialogs
+
+The `+ Table`, `+ View`, `+ Index` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement.
 
 ## MCP
 

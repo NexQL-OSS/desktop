@@ -6,7 +6,7 @@ use std::path::Path;
 
 use nexql_account::UpdateChannel;
 use nexql_ai::AiProviderConfig;
-use nexql_hub::{strip_jsonc, write_private_atomic};
+use nexql_hub::{patch_jsonc, strip_jsonc, write_atomic_keeping_mode};
 use nexql_state::PrivacyMode;
 use serde::{Deserialize, Serialize};
 
@@ -75,25 +75,44 @@ impl Settings {
         }
     }
 
-    /// Writes the file, keeping keys this version does not know about. Refuses
-    /// to replace a file it cannot parse.
+    /// Writes the file. An existing file is edited in place: only changed
+    /// values are rewritten, so comments, layout, key order and keys this
+    /// version does not know about are kept. Refuses to replace a file it
+    /// cannot parse.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let mut merged = match std::fs::read_to_string(path) {
-            Ok(raw) => serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-                &strip_jsonc(&raw),
-            )
-            .map_err(|e| format!("not saving over an invalid {}: {e}", path.display()))?,
-            Err(_) => serde_json::Map::new(),
+        let ours = match serde_json::to_value(self).map_err(|e| e.to_string())? {
+            serde_json::Value::Object(map) => map,
+            _ => return Err("settings did not serialize to an object".into()),
         };
-        let ours = serde_json::to_value(self).map_err(|e| e.to_string())?;
-        if let serde_json::Value::Object(ours) = ours {
-            merged.extend(ours);
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(&merged).map_err(|e| e.to_string())?;
-        write_private_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
+        let existing = match std::fs::read_to_string(path) {
+            Ok(raw) if !raw.trim().is_empty() => Some(raw),
+            Ok(_) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+        };
+        let text = match existing {
+            Some(raw) => {
+                let defaults = match serde_json::to_value(Self::default()) {
+                    Ok(serde_json::Value::Object(map)) => map,
+                    _ => serde_json::Map::new(),
+                };
+                let patched = patch_jsonc(&raw, &ours, &defaults)
+                    .map_err(|e| format!("not saving over an invalid {}: {e}", path.display()))?;
+                if patched == raw {
+                    return Ok(());
+                }
+                patched
+            }
+            None => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                let mut text = serde_json::to_string_pretty(&ours).map_err(|e| e.to_string())?;
+                text.push('\n');
+                text
+            }
+        };
+        write_atomic_keeping_mode(path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn results_budget_bytes(&self) -> usize {
@@ -173,6 +192,93 @@ mod tests {
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("future_option"));
         assert!(Settings::load(&path).0.onboarding_done);
+    }
+
+    const COMMENTED: &str = r#"// My NexQL settings.
+{
+  // Pick from themes/ or the built-in list.
+  "theme": "dracula", // dark at night
+
+  /* Spill big results early on this laptop. */
+  "results_memory_mb": 128,
+  "future_option": [1, 2,], // a newer version wrote this
+  "ai": {
+    "model": "llama3", // local
+  },
+}
+"#;
+
+    #[test]
+    fn saving_edits_only_changed_values_and_keeps_comments() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, COMMENTED).unwrap();
+        let (mut settings, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+
+        // Nothing changed: the file is not touched at all.
+        settings.save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), COMMENTED);
+
+        settings.theme = "nord".into();
+        settings.onboarding_done = true;
+        settings.ai.monthly_budget_usd = 40.0;
+        settings.save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let expected = COMMENTED
+            .replace(
+                r#""theme": "dracula", // dark at night"#,
+                r#""theme": "nord", // dark at night"#,
+            )
+            .replace(
+                "    \"model\": \"llama3\", // local\n",
+                "    \"model\": \"llama3\", // local\n    \"monthly_budget_usd\": 40.0,\n",
+            )
+            .replace("  },\n}\n", "  },\n  \"onboarding_done\": true,\n}\n");
+        assert_eq!(saved, expected);
+
+        let (reloaded, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+        assert_eq!(reloaded, settings);
+    }
+
+    #[test]
+    fn a_new_settings_file_is_written_in_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("settings.json");
+        Settings::default().save(&path).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("\"theme\""));
+        assert!(saved.ends_with("}\n"));
+        assert_eq!(Settings::load(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn saving_keeps_file_permissions_and_symlinks() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-settings.json");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&real, COMMENTED).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+
+        let (mut settings, _) = Settings::load(&path);
+        settings.autocomplete = false;
+        settings.save(&path).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let saved = std::fs::read_to_string(&real).unwrap();
+        assert!(saved.contains("// a newer version wrote this"));
+        assert!(!Settings::load(&path).0.autocomplete);
+        assert!(!dir.path().join("dotfiles-settings.json.tmp").exists());
     }
 
     #[test]

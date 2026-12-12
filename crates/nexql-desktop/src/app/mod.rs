@@ -4,6 +4,7 @@
 mod ai_view;
 mod connect;
 mod dba_view;
+mod ddl_dialog;
 mod erd_view;
 mod explain_view;
 mod explorer;
@@ -19,6 +20,7 @@ mod table_copy;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod vim_view;
 mod workspace_view;
 
 use std::cell::RefCell;
@@ -64,7 +66,7 @@ use crate::psql::PsqlTerminal;
 use crate::settings::Settings;
 use crate::staging::StagingBuffer;
 
-use connect::{ConnState, HostKeyPrompt};
+use connect::{ConnState, HostKeyPrompt, PassphrasePrompt};
 use dba_view::DbaState;
 use explorer::ObjectDetail;
 use query::{QueryFailure, Running};
@@ -211,6 +213,10 @@ pub struct NexqlDesktopApp {
     access_ceiling: AccessMode,
     host_key_prompt: Option<HostKeyPrompt>,
     confirmed_fingerprints: Vec<String>,
+    passphrase_prompt: Option<PassphrasePrompt>,
+    /// SSH key passphrases typed this run, by profile. Memory only.
+    ssh_passphrases: std::collections::HashMap<String, nexql_desktop_engine::SshPassphrase>,
+    ssh_passphrase_input: Entity<InputState>,
 
     running: Option<Running>,
     last_exec_ms: Option<u128>,
@@ -270,9 +276,13 @@ pub struct NexqlDesktopApp {
     notebook: NotebookDocument,
     notebook_editor: Entity<EditorState>,
     notebook_queue: VecDeque<usize>,
+    /// Vim modes for both editors, used with the `vim` keymap preset.
+    vim: vim_view::VimStates,
 
     dba: DbaState,
     ai: ai_view::AiDrawerState,
+    /// The open create/alter dialog, if any.
+    ddl_dialog: Option<ddl_dialog::DdlDialog>,
 
     psql: Option<PsqlTerminal>,
     psql_focus: FocusHandle,
@@ -371,6 +381,11 @@ impl NexqlDesktopApp {
                 .placeholder("postgres://user:password@host:5432/database")
                 .masked(true)
         });
+        let ssh_passphrase_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("SSH key passphrase")
+                .masked(true)
+        });
         let license_key_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("NXQL-XXXX-XXXX-XXXX or PGST-XXXX-XXXX-XXXX")
@@ -392,7 +407,7 @@ impl NexqlDesktopApp {
                 .cell_selectable(true)
         });
 
-        let subs = vec![
+        let mut subs = vec![
             cx.observe_window_bounds(window, |this, window, _| this.fit_psql(window)),
             cx.subscribe(&editor, |this, editor, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -438,6 +453,15 @@ impl NexqlDesktopApp {
                 }
                 _ => {}
             }),
+            cx.subscribe_in(
+                &ssh_passphrase_input,
+                window,
+                |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.submit_ssh_passphrase(window, cx);
+                    }
+                },
+            ),
             cx.subscribe(&cell_edit_input, |this, _, event, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.stage_selected_cell(false, cx);
@@ -455,6 +479,20 @@ impl NexqlDesktopApp {
                 },
             ),
         ];
+
+        // Runs before key bindings, so Vim sees Escape, Enter and every
+        // character before the editor or the workbench does.
+        let vim_target = cx.weak_entity();
+        subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let consumed = vim_target
+                .update(cx, |app, cx| {
+                    app.vim_keystroke(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if consumed {
+                cx.stop_propagation();
+            }
+        }));
 
         let (events, mut event_rx) = mpsc::unbounded_channel();
         cx.spawn_in(window, async move |this, cx| {
@@ -500,6 +538,9 @@ impl NexqlDesktopApp {
             access_ceiling: AccessMode::Read,
             host_key_prompt: None,
             confirmed_fingerprints: Vec::new(),
+            passphrase_prompt: None,
+            ssh_passphrases: std::collections::HashMap::new(),
+            ssh_passphrase_input: ssh_passphrase_input.clone(),
             running: None,
             last_exec_ms: None,
             last_error: None,
@@ -552,8 +593,10 @@ impl NexqlDesktopApp {
             notebook,
             notebook_editor,
             notebook_queue: VecDeque::new(),
+            vim: vim_view::VimStates::default(),
             dba,
             ai,
+            ddl_dialog: None,
             psql: None,
             psql_focus: cx.focus_handle(),
             psql_error: None,
@@ -772,6 +815,8 @@ impl Render for NexqlDesktopApp {
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.palette_open {
                     this.toggle_palette(window, cx);
+                } else if this.ddl_dialog.is_some() {
+                    this.close_ddl_dialog(cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &SaveActiveQuery, _, cx| {
@@ -807,6 +852,9 @@ impl Render for NexqlDesktopApp {
                     .child(div().flex_1().min_w_0().h_full().child(split)),
             )
             .child(self.render_status_bar(cx))
+            .when(self.ddl_dialog.is_some(), |el| {
+                el.child(self.render_ddl_dialog(cx))
+            })
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })

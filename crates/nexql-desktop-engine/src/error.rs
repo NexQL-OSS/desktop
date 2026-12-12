@@ -1,7 +1,19 @@
 use std::error::Error as StdError;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+
+fn ssh_key_passphrase_message(key_path: &Path, wrong: bool) -> String {
+    if wrong {
+        format!("the passphrase for SSH key {} is wrong", key_path.display())
+    } else {
+        format!(
+            "SSH key {} is protected by a passphrase (enter it, or load the key with ssh-add)",
+            key_path.display()
+        )
+    }
+}
 
 /// A server-reported PostgreSQL error with the fields a user needs to fix it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,6 +78,10 @@ pub enum EngineError {
         port: u16,
         fingerprint: String,
     },
+    /// The private key is encrypted and no (or a wrong) passphrase was given.
+    /// Carries the key's path only, never the passphrase.
+    #[error("{}", ssh_key_passphrase_message(key_path, *wrong))]
+    SshKeyPassphrase { key_path: PathBuf, wrong: bool },
     #[error("spill storage error: {0}")]
     Spill(String),
     #[error("io error: {0}")]

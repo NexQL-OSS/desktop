@@ -1,0 +1,1154 @@
+//! Guided create/alter dialogs. Each one collects plain values, shows the SQL
+//! that `crate::ddl` builds from them, and hands that SQL to a new editor tab.
+//! Running it is the editor's ordinary Run, so the access mode, the shared
+//! policy and the audit log apply exactly as for typed SQL.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::input::Escape as InputEscape;
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _, h_flex,
+    input::{Editor, EditorState, Input, InputState},
+    v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px, relative,
+};
+use nexql_policy::AccessMode;
+
+use super::ui::{Btn, RADIUS, TITLE_BAR_H, TextScale as _};
+use super::{NexqlDesktopApp, RailSection};
+use crate::ddl::{
+    self, AlterAction, ColumnSpec, FkAction, ForeignKeySpec, IndexColumn, IndexMethod,
+};
+use crate::profiles::mode_label;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DialogKind {
+    CreateTable,
+    AlterTable,
+    CreateIndex,
+    CreateView,
+    CreateSchema,
+    AlterSchema,
+}
+
+impl DialogKind {
+    fn title(self) -> &'static str {
+        match self {
+            Self::CreateTable => "Create table",
+            Self::AlterTable => "Alter table",
+            Self::CreateIndex => "Create index",
+            Self::CreateView => "Create view",
+            Self::CreateSchema => "Create schema",
+            Self::AlterSchema => "Alter schema",
+        }
+    }
+
+    fn tab_title(self) -> &'static str {
+        match self {
+            Self::CreateTable => "create_table.sql",
+            Self::AlterTable => "alter_table.sql",
+            Self::CreateIndex => "create_index.sql",
+            Self::CreateView => "create_view.sql",
+            Self::CreateSchema => "create_schema.sql",
+            Self::AlterSchema => "alter_schema.sql",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AlterKind {
+    AddColumn,
+    DropColumn,
+    RenameColumn,
+    ChangeType,
+    SetNotNull,
+    DropNotNull,
+    SetDefault,
+    DropDefault,
+    AddForeignKey,
+    RenameTable,
+}
+
+impl AlterKind {
+    const ALL: [AlterKind; 10] = [
+        Self::AddColumn,
+        Self::DropColumn,
+        Self::RenameColumn,
+        Self::ChangeType,
+        Self::SetNotNull,
+        Self::DropNotNull,
+        Self::SetDefault,
+        Self::DropDefault,
+        Self::AddForeignKey,
+        Self::RenameTable,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::AddColumn => "Add column",
+            Self::DropColumn => "Drop column",
+            Self::RenameColumn => "Rename column",
+            Self::ChangeType => "Change type",
+            Self::SetNotNull => "Set NOT NULL",
+            Self::DropNotNull => "Drop NOT NULL",
+            Self::SetDefault => "Set default",
+            Self::DropDefault => "Drop default",
+            Self::AddForeignKey => "Add foreign key",
+            Self::RenameTable => "Rename table",
+        }
+    }
+
+    /// Placeholders for the three text fields; `None` hides a field.
+    fn fields(self) -> [Option<&'static str>; 3] {
+        match self {
+            Self::AddColumn => [Some("column"), Some("type, e.g. text"), Some("default")],
+            Self::DropColumn | Self::SetNotNull | Self::DropNotNull | Self::DropDefault => {
+                [Some("column"), None, None]
+            }
+            Self::RenameColumn => [Some("column"), Some("new name"), None],
+            Self::ChangeType => [Some("column"), Some("new type"), Some("USING (optional)")],
+            Self::SetDefault => [Some("column"), Some("default expression"), None],
+            Self::AddForeignKey => [
+                Some("columns"),
+                Some("references schema.table"),
+                Some("referenced columns (optional)"),
+            ],
+            Self::RenameTable => [Some("new table name"), None, None],
+        }
+    }
+
+    /// Label of the toggle, if this change has one.
+    fn flag(self) -> Option<&'static str> {
+        match self {
+            Self::AddColumn => Some("NULL"),
+            Self::DropColumn => Some("CASCADE"),
+            _ => None,
+        }
+    }
+}
+
+struct ColumnRow {
+    name: Entity<InputState>,
+    data_type: Entity<InputState>,
+    default: Entity<InputState>,
+    nullable: bool,
+    primary_key: bool,
+    identity: bool,
+}
+
+struct FkRow {
+    columns: Entity<InputState>,
+    ref_table: Entity<InputState>,
+    ref_columns: Entity<InputState>,
+    on_delete: FkAction,
+    on_update: FkAction,
+}
+
+struct AlterRow {
+    kind: AlterKind,
+    inputs: [Entity<InputState>; 3],
+    flag: bool,
+}
+
+pub(super) struct DdlDialog {
+    kind: DialogKind,
+    schema: Entity<InputState>,
+    /// Table, index, view or schema name.
+    name: Entity<InputState>,
+    /// Indexed table, or a schema's new name.
+    target: Entity<InputState>,
+    /// Schema owner.
+    owner: Entity<InputState>,
+    index_columns: Entity<InputState>,
+    predicate: Entity<InputState>,
+    query: Entity<EditorState>,
+    columns: Vec<ColumnRow>,
+    foreign_keys: Vec<FkRow>,
+    changes: Vec<AlterRow>,
+    if_not_exists: bool,
+    or_replace: bool,
+    materialized: bool,
+    unique: bool,
+    concurrently: bool,
+    method: IndexMethod,
+}
+
+fn text_input(
+    placeholder: &'static str,
+    value: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<InputState> {
+    let value = value.to_string();
+    cx.new(|cx| {
+        InputState::new(window, cx)
+            .placeholder(placeholder)
+            .default_value(value)
+    })
+}
+
+fn value(input: &Entity<InputState>, cx: &App) -> String {
+    input.read(cx).value().to_string()
+}
+
+/// `a, b DESC` into names and sort orders.
+fn parse_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn index_columns(raw: &str) -> Vec<IndexColumn> {
+    parse_list(raw)
+        .into_iter()
+        .map(|entry| {
+            let lower = entry.to_ascii_lowercase();
+            if let Some(stripped) = lower.strip_suffix(" desc") {
+                IndexColumn {
+                    name: entry[..stripped.len()].trim_end().to_string(),
+                    descending: true,
+                }
+            } else if let Some(stripped) = lower.strip_suffix(" asc") {
+                IndexColumn {
+                    name: entry[..stripped.len()].trim_end().to_string(),
+                    descending: false,
+                }
+            } else {
+                IndexColumn {
+                    name: entry,
+                    descending: false,
+                }
+            }
+        })
+        .collect()
+}
+
+/// `schema.table` or `table`, split on the first dot.
+fn split_qualified(raw: &str) -> (String, String) {
+    match raw.trim().split_once('.') {
+        Some((schema, table)) => (schema.trim().to_string(), table.trim().to_string()),
+        None => (String::new(), raw.trim().to_string()),
+    }
+}
+
+fn next_fk_action(action: FkAction) -> FkAction {
+    let all = FkAction::ALL;
+    let at = all.iter().position(|a| *a == action).unwrap_or(0);
+    all[(at + 1) % all.len()]
+}
+
+impl DdlDialog {
+    pub(super) fn new(
+        kind: DialogKind,
+        schema: &str,
+        object: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let (name, target) = match kind {
+            DialogKind::CreateIndex => ("", object),
+            DialogKind::CreateSchema | DialogKind::AlterSchema => (schema, ""),
+            _ => (object, ""),
+        };
+        let query = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .default_value("SELECT *\nFROM ")
+        });
+        let mut dialog = Self {
+            kind,
+            schema: text_input("schema", schema, window, cx),
+            name: text_input(
+                match kind {
+                    DialogKind::CreateIndex => "index name (optional)",
+                    _ => "name",
+                },
+                name,
+                window,
+                cx,
+            ),
+            target: text_input(
+                match kind {
+                    DialogKind::AlterSchema => "new name (optional)",
+                    _ => "table",
+                },
+                target,
+                window,
+                cx,
+            ),
+            owner: text_input("owner (optional)", "", window, cx),
+            index_columns: text_input("columns, e.g. customer_id, created_at DESC", "", window, cx),
+            predicate: text_input("WHERE condition (optional)", "", window, cx),
+            query,
+            columns: Vec::new(),
+            foreign_keys: Vec::new(),
+            changes: Vec::new(),
+            if_not_exists: false,
+            or_replace: false,
+            materialized: false,
+            unique: false,
+            concurrently: false,
+            method: IndexMethod::Btree,
+        };
+        if kind == DialogKind::CreateTable {
+            dialog.add_column("id", "bigint", false, true, true, window, cx);
+            dialog.add_column("", "text", true, false, false, window, cx);
+        }
+        dialog
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn add_column(
+        &mut self,
+        name: &str,
+        data_type: &str,
+        nullable: bool,
+        primary_key: bool,
+        identity: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.columns.push(ColumnRow {
+            name: text_input("column", name, window, cx),
+            data_type: text_input("type", data_type, window, cx),
+            default: text_input("default", "", window, cx),
+            nullable,
+            primary_key,
+            identity,
+        });
+    }
+
+    fn add_foreign_key(&mut self, window: &mut Window, cx: &mut App) {
+        self.foreign_keys.push(FkRow {
+            columns: text_input("columns", "", window, cx),
+            ref_table: text_input("references schema.table", "", window, cx),
+            ref_columns: text_input("referenced columns (optional)", "", window, cx),
+            on_delete: FkAction::NoAction,
+            on_update: FkAction::NoAction,
+        });
+    }
+
+    fn add_change(&mut self, kind: AlterKind, window: &mut Window, cx: &mut App) {
+        let [a, b, c] = kind.fields();
+        self.changes.push(AlterRow {
+            kind,
+            inputs: [
+                text_input(a.unwrap_or(""), "", window, cx),
+                text_input(b.unwrap_or(""), "", window, cx),
+                text_input(c.unwrap_or(""), "", window, cx),
+            ],
+            flag: kind == AlterKind::AddColumn,
+        });
+    }
+
+    fn column_spec(row: &ColumnRow, cx: &App) -> ColumnSpec {
+        ColumnSpec {
+            name: value(&row.name, cx),
+            data_type: value(&row.data_type, cx),
+            nullable: row.nullable,
+            default: value(&row.default, cx),
+            primary_key: row.primary_key,
+            identity: row.identity,
+        }
+    }
+
+    fn fk_spec(row: &FkRow, cx: &App) -> ForeignKeySpec {
+        let (ref_schema, ref_table) = split_qualified(&value(&row.ref_table, cx));
+        ForeignKeySpec {
+            name: String::new(),
+            columns: parse_list(&value(&row.columns, cx)),
+            ref_schema,
+            ref_table,
+            ref_columns: parse_list(&value(&row.ref_columns, cx)),
+            on_delete: row.on_delete,
+            on_update: row.on_update,
+        }
+    }
+
+    fn alter_action(row: &AlterRow, cx: &App) -> AlterAction {
+        let [a, b, c] = row.inputs.each_ref().map(|i| value(i, cx));
+        match row.kind {
+            AlterKind::AddColumn => AlterAction::AddColumn(ColumnSpec {
+                name: a,
+                data_type: b,
+                nullable: row.flag,
+                default: c,
+                primary_key: false,
+                identity: false,
+            }),
+            AlterKind::DropColumn => AlterAction::DropColumn {
+                column: a,
+                cascade: row.flag,
+            },
+            AlterKind::RenameColumn => AlterAction::RenameColumn { column: a, to: b },
+            AlterKind::ChangeType => AlterAction::ChangeType {
+                column: a,
+                data_type: b,
+                using: c,
+            },
+            AlterKind::SetNotNull => AlterAction::SetNotNull(a),
+            AlterKind::DropNotNull => AlterAction::DropNotNull(a),
+            AlterKind::SetDefault => AlterAction::SetDefault { column: a, expr: b },
+            AlterKind::DropDefault => AlterAction::DropDefault(a),
+            AlterKind::AddForeignKey => {
+                let (ref_schema, ref_table) = split_qualified(&b);
+                AlterAction::AddForeignKey(ForeignKeySpec {
+                    name: String::new(),
+                    columns: parse_list(&a),
+                    ref_schema,
+                    ref_table,
+                    ref_columns: parse_list(&c),
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                })
+            }
+            AlterKind::RenameTable => AlterAction::RenameTable(a),
+        }
+    }
+
+    /// The SQL for the current field values, or what is wrong with them.
+    pub(super) fn sql(&self, cx: &App) -> Result<String, String> {
+        let schema = value(&self.schema, cx);
+        let name = value(&self.name, cx);
+        match self.kind {
+            DialogKind::CreateTable => ddl::create_table(&ddl::CreateTable {
+                schema,
+                name,
+                if_not_exists: self.if_not_exists,
+                columns: self
+                    .columns
+                    .iter()
+                    .map(|c| Self::column_spec(c, cx))
+                    .collect(),
+                foreign_keys: self
+                    .foreign_keys
+                    .iter()
+                    .map(|f| Self::fk_spec(f, cx))
+                    .collect(),
+            }),
+            DialogKind::AlterTable => ddl::alter_table(&ddl::AlterTable {
+                schema,
+                name,
+                actions: self
+                    .changes
+                    .iter()
+                    .map(|c| Self::alter_action(c, cx))
+                    .collect(),
+            }),
+            DialogKind::CreateIndex => ddl::create_index(&ddl::CreateIndex {
+                name,
+                schema,
+                table: value(&self.target, cx),
+                columns: index_columns(&value(&self.index_columns, cx)),
+                unique: self.unique,
+                method: self.method,
+                concurrently: self.concurrently,
+                if_not_exists: self.if_not_exists,
+                predicate: value(&self.predicate, cx),
+            }),
+            DialogKind::CreateView => ddl::create_view(&ddl::CreateView {
+                schema,
+                name,
+                or_replace: self.or_replace,
+                materialized: self.materialized,
+                query: self.query.read(cx).value().to_string(),
+            }),
+            DialogKind::CreateSchema => ddl::create_schema(&ddl::CreateSchema {
+                name,
+                if_not_exists: self.if_not_exists,
+                owner: value(&self.owner, cx),
+            }),
+            DialogKind::AlterSchema => ddl::alter_schema(&ddl::AlterSchema {
+                name,
+                rename_to: value(&self.target, cx),
+                owner: value(&self.owner, cx),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+impl DdlDialog {
+    pub(super) fn kind(&self) -> DialogKind {
+        self.kind
+    }
+
+    pub(super) fn set_name(&self, name: &str, window: &mut Window, cx: &mut App) {
+        let name = name.to_string();
+        self.name
+            .update(cx, |input, cx| input.set_value(name, window, cx));
+    }
+}
+
+impl NexqlDesktopApp {
+    /// Opens a dialog, prefilled from `schema` and `object` where they apply.
+    pub(super) fn open_ddl_dialog(
+        &mut self,
+        kind: DialogKind,
+        schema: &str,
+        object: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ddl_dialog = Some(DdlDialog::new(kind, schema, object, window, cx));
+        cx.notify();
+    }
+
+    pub(super) fn close_ddl_dialog(&mut self, cx: &mut Context<Self>) {
+        self.ddl_dialog = None;
+        cx.notify();
+    }
+
+    /// Puts the dialog's SQL in a new editor tab and, with `run`, runs that
+    /// tab exactly as the Run button would.
+    pub(super) fn finish_ddl_dialog(
+        &mut self,
+        run: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = &self.ddl_dialog else {
+            return;
+        };
+        let sql = match dialog.sql(cx) {
+            Ok(sql) => sql,
+            Err(why) => {
+                self.warn(why, cx);
+                return;
+            }
+        };
+        let title = dialog.kind.tab_title().to_string();
+        self.ddl_dialog = None;
+        self.active_rail = RailSection::Sql;
+        self.open_tab(Some(title), sql, window, cx);
+        if run {
+            if self.access_mode == AccessMode::Read {
+                self.warn(
+                    "The statement is in a new tab. Switch from READ to WRITE to run it.",
+                    cx,
+                );
+                return;
+            }
+            self.run_active_sql(cx);
+        }
+    }
+
+    fn dialog_mut(&mut self) -> Option<&mut DdlDialog> {
+        self.ddl_dialog.as_mut()
+    }
+
+    /// A small on/off chip.
+    fn toggle_chip(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        on: bool,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let hover = self.hover_bg();
+        h_flex()
+            .id(id)
+            .h(px(22.))
+            .px_1p5()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .border_1()
+            .cursor_pointer()
+            .text_small()
+            .whitespace_nowrap()
+            .when(on, |el| {
+                el.bg(self.ca(self.palette.accent, 0.16))
+                    .border_color(self.ca(self.palette.accent, 0.6))
+                    .text_color(self.c(self.palette.accent))
+            })
+            .when(!on, |el| {
+                el.border_color(self.c(self.palette.border))
+                    .text_color(self.c(self.palette.fg1))
+                    .hover(move |s| s.bg(hover))
+            })
+            .child(label.into())
+    }
+
+    fn field(&self, label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+        v_flex()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .child(self.label(label))
+            .child(Input::new(input).small())
+    }
+
+    fn remove_button(&self, id: impl Into<ElementId>) -> gpui_kit::Stateful<gpui_kit::Div> {
+        self.icon_button_sized(id, LucideIcon::Trash, "Remove", false, 22., 13.)
+    }
+
+    fn render_table_columns(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().gap_1().child(self.label("COLUMNS"));
+        for (idx, row) in dialog.columns.iter().enumerate() {
+            list = list.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().w(px(150.)).child(Input::new(&row.name).small()))
+                    .child(div().w(px(150.)).child(Input::new(&row.data_type).small()))
+                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .child(
+                        self.toggle_chip(("ddl-col-null", idx), "NULL", row.nullable)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) =
+                                    this.dialog_mut().and_then(|d| d.columns.get_mut(idx))
+                                {
+                                    r.nullable = !r.nullable;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.toggle_chip(("ddl-col-pk", idx), "PK", row.primary_key)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) =
+                                    this.dialog_mut().and_then(|d| d.columns.get_mut(idx))
+                                {
+                                    r.primary_key = !r.primary_key;
+                                    if r.primary_key {
+                                        r.nullable = false;
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.toggle_chip(("ddl-col-identity", idx), "IDENTITY", row.identity)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(r) =
+                                    this.dialog_mut().and_then(|d| d.columns.get_mut(idx))
+                                {
+                                    r.identity = !r.identity;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.remove_button(("ddl-col-remove", idx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut()
+                                    && idx < d.columns.len()
+                                {
+                                    d.columns.remove(idx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        list = list.child(
+            h_flex().child(
+                self.icon_label_button("ddl-add-col", LucideIcon::Plus, "Column", Btn::Normal)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.add_column("", "text", true, false, false, window, cx);
+                        }
+                        cx.notify();
+                    })),
+            ),
+        );
+
+        list = list.child(div().pt_2().child(self.label("FOREIGN KEYS")));
+        for (idx, row) in dialog.foreign_keys.iter().enumerate() {
+            list = list.child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .child(div().w(px(140.)).child(Input::new(&row.columns).small()))
+                    .child(self.muted("→"))
+                    .child(div().w(px(170.)).child(Input::new(&row.ref_table).small()))
+                    .child(div().flex_1().child(Input::new(&row.ref_columns).small()))
+                    .child(
+                        self.toggle_chip(
+                            ("ddl-fk-upd", idx),
+                            format!("ON UPDATE {}", row.on_update.sql()),
+                            row.on_update != FkAction::NoAction,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(r) =
+                                this.dialog_mut().and_then(|d| d.foreign_keys.get_mut(idx))
+                            {
+                                r.on_update = next_fk_action(r.on_update);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.toggle_chip(
+                            ("ddl-fk-del", idx),
+                            format!("ON DELETE {}", row.on_delete.sql()),
+                            row.on_delete != FkAction::NoAction,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(r) =
+                                this.dialog_mut().and_then(|d| d.foreign_keys.get_mut(idx))
+                            {
+                                r.on_delete = next_fk_action(r.on_delete);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        self.remove_button(("ddl-fk-remove", idx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut()
+                                    && idx < d.foreign_keys.len()
+                                {
+                                    d.foreign_keys.remove(idx);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        list.child(
+            h_flex().child(
+                self.icon_label_button("ddl-add-fk", LucideIcon::Plus, "Foreign key", Btn::Normal)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.add_foreign_key(window, cx);
+                        }
+                        cx.notify();
+                    })),
+            ),
+        )
+    }
+
+    fn render_alter_changes(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().gap_1().child(self.label("CHANGES, IN ORDER"));
+        if dialog.changes.is_empty() {
+            list = list.child(self.muted("Add a change below."));
+        }
+        for (idx, row) in dialog.changes.iter().enumerate() {
+            let mut line = h_flex().gap_1().items_center().child(
+                div()
+                    .w(px(110.))
+                    .flex_shrink_0()
+                    .text_small()
+                    .child(row.kind.label()),
+            );
+            for (field, input) in row.kind.fields().iter().zip(&row.inputs) {
+                if field.is_some() {
+                    line = line.child(div().flex_1().min_w_0().child(Input::new(input).small()));
+                }
+            }
+            if let Some(flag) = row.kind.flag() {
+                line = line.child(
+                    self.toggle_chip(("ddl-change-flag", idx), flag, row.flag)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(r) = this.dialog_mut().and_then(|d| d.changes.get_mut(idx))
+                            {
+                                r.flag = !r.flag;
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            list = list.child(
+                line.child(
+                    self.remove_button(("ddl-change-remove", idx))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(d) = this.dialog_mut()
+                                && idx < d.changes.len()
+                            {
+                                d.changes.remove(idx);
+                            }
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
+        let mut adders = h_flex().pt_1().gap_1().flex_wrap();
+        for (idx, kind) in AlterKind::ALL.into_iter().enumerate() {
+            adders = adders.child(
+                self.toggle_chip(
+                    ("ddl-add-change", idx),
+                    format!("+ {}", kind.label()),
+                    false,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(d) = this.ddl_dialog.as_mut() {
+                        d.add_change(kind, window, cx);
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        list.child(adders)
+    }
+
+    fn render_index_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let schema = value(&dialog.schema, cx);
+        let table = value(&dialog.target, cx);
+        let known: Vec<String> = self
+            .schema_index
+            .borrow()
+            .columns
+            .iter()
+            .filter(|c| c.table == table.trim() && c.schema == schema.trim())
+            .map(|c| c.name.clone())
+            .collect();
+        let mut chips = h_flex().gap_1().flex_wrap();
+        for (idx, column) in known.into_iter().enumerate() {
+            chips = chips.child(
+                self.toggle_chip(("ddl-index-col", idx), column.clone(), false)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_ref() {
+                            let current = value(&d.index_columns, cx);
+                            let next = if current.trim().is_empty() {
+                                column.clone()
+                            } else {
+                                format!("{}, {column}", current.trim_end())
+                            };
+                            d.index_columns.update(cx, |input, cx| {
+                                input.set_value(next, window, cx);
+                            });
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut methods = h_flex().gap_1().flex_wrap();
+        for (idx, method) in IndexMethod::ALL.into_iter().enumerate() {
+            methods = methods.child(
+                self.toggle_chip(
+                    ("ddl-index-method", idx),
+                    method.sql(),
+                    dialog.method == method,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(d) = this.dialog_mut() {
+                        d.method = method;
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(self.field("COLUMNS", &dialog.index_columns))
+            .child(chips)
+            .child(self.field("CONDITION", &dialog.predicate))
+            .child(v_flex().gap_1().child(self.label("METHOD")).child(methods))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        self.toggle_chip("ddl-index-unique", "UNIQUE", dialog.unique)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut() {
+                                    d.unique = !d.unique;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        self.toggle_chip("ddl-index-conc", "CONCURRENTLY", dialog.concurrently)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut() {
+                                    d.concurrently = !d.concurrently;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.if_not_exists_chip(dialog, cx)),
+            )
+            .when(dialog.concurrently, |el| {
+                el.child(self.muted(
+                    "CONCURRENTLY cannot run inside a transaction block: run it on its own.",
+                ))
+            })
+    }
+
+    fn if_not_exists_chip(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        self.toggle_chip("ddl-if-not-exists", "IF NOT EXISTS", dialog.if_not_exists)
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(d) = this.dialog_mut() {
+                    d.if_not_exists = !d.if_not_exists;
+                }
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn render_ddl_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(dialog) = &self.ddl_dialog else {
+            return div().into_any_element();
+        };
+        let border = self.c(self.palette.border);
+        let mono = cx.theme().mono_font_family.clone();
+
+        let mut body = v_flex().p_3().gap_2();
+        body = match dialog.kind {
+            DialogKind::CreateTable => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TABLE", &dialog.name)),
+                )
+                .child(h_flex().child(self.if_not_exists_chip(dialog, cx)))
+                .child(self.render_table_columns(dialog, cx)),
+            DialogKind::AlterTable => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TABLE", &dialog.name)),
+                )
+                .child(self.render_alter_changes(dialog, cx)),
+            DialogKind::CreateIndex => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TABLE", &dialog.target))
+                        .child(self.field("INDEX NAME", &dialog.name)),
+                )
+                .child(self.render_index_fields(dialog, cx)),
+            DialogKind::CreateView => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("VIEW", &dialog.name)),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            self.toggle_chip("ddl-view-replace", "OR REPLACE", dialog.or_replace)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.dialog_mut() {
+                                        d.or_replace = !d.or_replace;
+                                        d.materialized &= !d.or_replace;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            self.toggle_chip("ddl-view-mat", "MATERIALIZED", dialog.materialized)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(d) = this.dialog_mut() {
+                                        d.materialized = !d.materialized;
+                                        d.or_replace &= !d.materialized;
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(self.label("QUERY"))
+                .child(
+                    div()
+                        .h(px(140.))
+                        .rounded(px(RADIUS))
+                        .border_1()
+                        .border_color(border)
+                        .overflow_hidden()
+                        .child(Editor::new(&dialog.query).h(relative(1.0)).bordered(false)),
+                ),
+            DialogKind::CreateSchema => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.name))
+                        .child(self.field("OWNER", &dialog.owner)),
+                )
+                .child(h_flex().child(self.if_not_exists_chip(dialog, cx))),
+            DialogKind::AlterSchema => body.child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("SCHEMA", &dialog.name))
+                    .child(self.field("NEW NAME", &dialog.target))
+                    .child(self.field("NEW OWNER", &dialog.owner)),
+            ),
+        };
+
+        let preview = dialog.sql(cx);
+        let mut preview_block = v_flex()
+            .px_3()
+            .py_2()
+            .gap_0p5()
+            .border_t_1()
+            .border_color(border)
+            .bg(self.c(self.palette.bg0))
+            .child(self.label("SQL PREVIEW"));
+        match &preview {
+            Ok(sql) => {
+                let mut code = v_flex().text_small().font_family(mono);
+                for line in sql.lines() {
+                    code = code.child(div().child(line.to_string()));
+                }
+                preview_block = preview_block.child(code);
+            }
+            Err(why) => {
+                preview_block = preview_block.child(
+                    div()
+                        .text_small()
+                        .text_color(self.c(self.palette.warn))
+                        .child(why.clone()),
+                );
+            }
+        }
+        let ready = preview.is_ok();
+        let read_only = self.access_mode == AccessMode::Read;
+
+        div()
+            .id("ddl-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.25))
+            .flex()
+            .justify_center()
+            .items_start()
+            .pt(px(TITLE_BAR_H + 8.))
+            .on_click(cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx)))
+            .child(
+                v_flex()
+                    .id("ddl-box")
+                    .key_context("DdlDialog")
+                    .w(px(820.))
+                    .max_h(px(640.))
+                    .bg(self.c(self.palette.bg1))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(self.c(self.palette.border_strong))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                        cx.stop_propagation();
+                        this.close_ddl_dialog(cx);
+                    }))
+                    // Clicks inside must not close the dialog.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(border)
+                            .child(
+                                Icon::new(LucideIcon::Plus)
+                                    .size(px(14.))
+                                    .text_color(self.c(self.palette.accent)),
+                            )
+                            .child(div().flex_1().text_ui().child(dialog.kind.title()))
+                            .child(
+                                self.icon_button_sized(
+                                    "ddl-close",
+                                    LucideIcon::X,
+                                    "Close (Esc)",
+                                    false,
+                                    22.,
+                                    14.,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("ddl-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(body)
+                            .child(preview_block),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_3()
+                            .py_2()
+                            .gap_2()
+                            .items_center()
+                            .border_t_1()
+                            .border_color(border)
+                            .child(self.muted(format!(
+                                "Runs in a new tab in {} mode, with the usual checks and audit log.",
+                                mode_label(self.access_mode)
+                            )))
+                            .child(div().flex_1())
+                            .child(
+                                self.button("ddl-cancel", "Cancel", Btn::Normal)
+                                    .on_click(cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx))),
+                            )
+                            .child(
+                                self.button("ddl-open", "Open in editor", Btn::Normal)
+                                    .when(!ready, |el| el.opacity(0.5))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.finish_ddl_dialog(false, window, cx);
+                                    })),
+                            )
+                            .child(
+                                self.button(
+                                    "ddl-run",
+                                    "Run",
+                                    if ready && !read_only {
+                                        Btn::Primary
+                                    } else {
+                                        Btn::Normal
+                                    },
+                                )
+                                .when(!ready || read_only, |el| el.opacity(0.5))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.finish_ddl_dialog(true, window, cx);
+                                })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_column_lists_keep_sort_order_and_case() {
+        assert_eq!(
+            index_columns("customer_id, \"Created At\" DESC, Name asc,, "),
+            vec![
+                IndexColumn {
+                    name: "customer_id".into(),
+                    descending: false
+                },
+                IndexColumn {
+                    name: "\"Created At\"".into(),
+                    descending: true
+                },
+                IndexColumn {
+                    name: "Name".into(),
+                    descending: false
+                },
+            ]
+        );
+        assert_eq!(
+            split_qualified(" public . orders "),
+            ("public".into(), "orders".into())
+        );
+        assert_eq!(split_qualified("orders"), (String::new(), "orders".into()));
+    }
+
+    #[test]
+    fn fk_actions_cycle_through_every_option() {
+        let mut action = FkAction::NoAction;
+        for _ in 0..FkAction::ALL.len() {
+            action = next_fk_action(action);
+        }
+        assert_eq!(action, FkAction::NoAction);
+    }
+}

@@ -5289,6 +5289,7 @@ dependencies = [
  "tokio-postgres",
  "tracing",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 use nexql_conn::ConfigFile;
-use nexql_desktop_engine::{PinnedSession, ServerEvent, catalog};
+use nexql_desktop_engine::{PinnedSession, ServerEvent, SshPassphrase, catalog};
 use nexql_hub::read_desktop_profile;
 use nexql_policy::AccessMode;
 use tokio::sync::broadcast::error::RecvError;
@@ -33,6 +33,14 @@ pub(super) struct HostKeyPrompt {
     pub host: String,
     pub port: u16,
     pub fingerprint: String,
+}
+
+/// The profile's SSH key is encrypted and not loaded in `ssh-agent`.
+pub(super) struct PassphrasePrompt {
+    pub profile: String,
+    pub key_path: String,
+    /// The last passphrase given did not decrypt the key.
+    pub wrong: bool,
 }
 
 pub(super) fn load_config(path: &Path, messages: &mut Vec<String>) -> ConfigFile {
@@ -115,6 +123,7 @@ impl NexqlDesktopApp {
         self.access_mode = AccessMode::Read;
         self.access_ceiling = AccessMode::Read;
         self.host_key_prompt = None;
+        self.passphrase_prompt = None;
         self.last_exec_ms = None;
         self.last_error = None;
         self.notebook_queue.clear();
@@ -163,6 +172,7 @@ impl NexqlDesktopApp {
             profile,
             desktop,
             confirmed_fingerprints: self.confirmed_fingerprints.clone(),
+            ssh_passphrase: self.ssh_passphrases.get(name).cloned(),
         };
         let generation = self.generation;
         let registry = self.registry.clone();
@@ -223,6 +233,24 @@ impl NexqlDesktopApp {
                 self.sidebar_open = true;
                 self.conn = ConnState::Failed("Confirm the SSH host key to continue".into());
             }
+            ConnectError::KeyPassphrase { key_path, wrong } => {
+                let profile = self.active_profile.clone().unwrap_or_default();
+                // A passphrase that did not work is not kept.
+                self.ssh_passphrases.remove(&profile);
+                let key_path = key_path.display().to_string();
+                self.log(if wrong {
+                    format!("The passphrase for SSH key {key_path} is wrong.")
+                } else {
+                    format!("SSH key {key_path} needs its passphrase.")
+                });
+                self.passphrase_prompt = Some(PassphrasePrompt {
+                    profile,
+                    key_path,
+                    wrong,
+                });
+                self.sidebar_open = true;
+                self.conn = ConnState::Failed("Enter the SSH key passphrase to continue".into());
+            }
             ConnectError::Failed(message) => {
                 self.log(format!("Connect error: {message}"));
                 self.conn = ConnState::Failed(message);
@@ -235,6 +263,32 @@ impl NexqlDesktopApp {
             self.confirmed_fingerprints.push(prompt.fingerprint);
             self.connect_profile(&prompt.profile, cx);
         }
+    }
+
+    /// Uses the typed passphrase for this connection attempt and keeps it in
+    /// memory (never on disk) until the app quits, like `ssh-agent` would.
+    pub(super) fn submit_ssh_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.passphrase_prompt.take() else {
+            return;
+        };
+        let typed = self.ssh_passphrase_input.read(cx).value().to_string();
+        self.ssh_passphrase_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        if typed.is_empty() {
+            self.passphrase_prompt = Some(prompt);
+            cx.notify();
+            return;
+        }
+        self.ssh_passphrases
+            .insert(prompt.profile.clone(), SshPassphrase::new(typed));
+        self.connect_profile(&prompt.profile, cx);
+    }
+
+    pub(super) fn cancel_ssh_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.passphrase_prompt = None;
+        self.ssh_passphrase_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
     }
 
     pub(super) fn on_server_event(&mut self, event: ServerEvent) {

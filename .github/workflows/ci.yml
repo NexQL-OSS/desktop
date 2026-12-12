@@ -26,14 +26,16 @@ jobs:
     env:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      # The shared crates and the theme source are sibling path dependencies
-      # (ADR-002), so all three repositories sit next to each other.
+      # The shared crates are pinned to an mcp tag and overridden by a
+      # `[patch]` to the sibling `../mcp` checkout (ADR-002); the theme source
+      # is a sibling path dependency. Keep `ref` equal to the tag in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
+          ref: v0.6.0
           path: mcp
       - uses: actions/checkout@v4
         with:
@@ -68,4 +70,12 @@ jobs:
         working-directory: desktop
       - name: Test SSH tunnel
         run: scripts/test-ssh.sh
+        working-directory: desktop
+      # ADR-002 revisit trigger: the pinned tag must build on its own, without
+      # the `../mcp` override. Runs last because it rewrites Cargo.toml/.lock.
+      - name: Check pinned mcp tag without the local override
+        run: |
+          sed -i '/^# Co-development override (ADR-002)/,$d' Cargo.toml
+          ! grep -q '^\[patch' Cargo.toml
+          cargo check --workspace --all-targets
         working-directory: desktop

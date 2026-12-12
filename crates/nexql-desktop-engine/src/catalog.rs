@@ -307,6 +307,26 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
     })
 }
 
+/// OID of the relation a query names in `FROM`, resolved with this
+/// connection's `search_path`. `None` when there is no such relation.
+pub async fn resolve_relation_oid(
+    session: &PinnedSession,
+    schema: Option<&str>,
+    name: &str,
+) -> Result<Option<u32>, EngineError> {
+    let qualified = match schema {
+        Some(schema) => format!("{}.{}", quote_ident(schema), quote_ident(name)),
+        None => quote_ident(name),
+    };
+    let rows = session
+        .query_rows(&format!(
+            "SELECT pg_catalog.to_regclass({})::oid",
+            quote_literal(&qualified)
+        ))
+        .await?;
+    Ok(rows.first().and_then(|row| number(row, 0)))
+}
+
 /// Source of a view, materialized view or routine.
 pub async fn object_definition(
     session: &PinnedSession,
