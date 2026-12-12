@@ -104,7 +104,7 @@ impl From<&ThemeSpec> for ThemePalette {
 
 include!(concat!(env!("OUT_DIR"), "/generated_themes.rs"));
 
-/// Returns all built-in NexQL themes compiled from `vsc-themes/themes/manifest.json`.
+/// Returns all built-in NexQL themes compiled from `vsc-themes/package.json` (`contributes.themes`).
 pub fn builtin_themes() -> &'static [ThemeSpec] {
     BUILTIN_THEMES
 }
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(
             themes.len(),
             39,
-            "expected all 39 themes from manifest.json"
+            "expected all 39 themes from vsc-themes/package.json"
         );
 
         assert!(find_theme("nexql-sentinel-prod").is_some());
