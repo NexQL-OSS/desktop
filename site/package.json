@@ -1,0 +1,22 @@
+{
+  "name": "nexql-desktop-site",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview",
+    "check": "astro check"
+  },
+  "dependencies": {
+    "@astrojs/preact": "^6.0.1",
+    "@astrojs/sitemap": "^3.7.0",
+    "astro": "^7.4.7",
+    "preact": "^10.29.7"
+  },
+  "devDependencies": {
+    "@astrojs/check": "^0.9.10",
+    "typescript": "^6.0.3"
+  }
+}

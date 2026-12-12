@@ -1,0 +1,33 @@
+---
+/**
+ * Page shell for pages built from the NexQL design canvas: the shared design layer
+ * (styles/nexql-web.css) instead of the legacy styles, same <Head> as BaseLayout.
+ * The body is the theme root, so content outside the page component (e.g. a footer)
+ * sits on the same tokens.
+ */
+import "../styles/nexql-web.css";
+import "../canvas/canvas.css";
+import "../canvas/canvas.css";
+import Head from "./Head.astro";
+import type { Props as HeadProps } from "./Head.astro";
+
+type Props = HeadProps;
+const props: Props = Astro.props;
+---
+
+<!doctype html>
+<html lang="en">
+  <head>
+    <Head {...props}><slot name="head" slot="head" /></Head>
+    <style is:global>
+      html, body { margin: 0; }
+      body { min-height: 100vh; }
+      .skip { position: absolute; left: -9999px; top: 8px; z-index: 100; padding: 10px 14px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); }
+      .skip:focus { left: 12px; }
+    </style>
+  </head>
+  <body class="th site-desk">
+    <a class="skip" href="#main">Skip to content</a>
+    <main id="main" tabindex="-1"><slot /></main>
+  </body>
+</html>

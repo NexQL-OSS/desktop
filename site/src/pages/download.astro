@@ -1,0 +1,12 @@
+---
+// Built from the NexQL design canvas (DeskGet.dc.html) — see src/canvas/README.md.
+import CanvasLayout from "../layouts/CanvasLayout.astro";
+import Page from "../canvas/DeskGet.js";
+---
+
+<CanvasLayout
+  title="Download NexQL Desktop — public beta"
+  description="One file for Linux, macOS (Apple silicon) and Windows. Unpack, run --doctor, add a connection — it opens read-only."
+>
+  <Page client:load />
+</CanvasLayout>

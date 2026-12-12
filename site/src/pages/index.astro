@@ -1,0 +1,12 @@
+---
+// Built from the NexQL design canvas (DeskHome.dc.html) — see src/canvas/README.md.
+import CanvasLayout from "../layouts/CanvasLayout.astro";
+import Page from "../canvas/DeskHome.js";
+---
+
+<CanvasLayout
+  title="NexQL Desktop — Postgres at the speed of your keyboard"
+  description="A native PostgreSQL workbench in Rust, drawn on the GPU. READ mode by default, Visual EXPLAIN, a private AI assistant and one config shared with NexQL for VS Code and MCP. Public beta."
+>
+  <Page client:load />
+</CanvasLayout>
