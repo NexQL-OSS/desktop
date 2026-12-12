@@ -79,3 +79,73 @@ jobs:
           ! grep -q '^\[patch' Cargo.toml
           cargo check --workspace --all-targets
         working-directory: desktop
+
+  # Renders the app offscreen on Mesa's software Vulkan driver (lavapipe) and
+  # uploads the PNGs for review. With NEXQL_TEST_PG_URL set, the connected
+  # screens are captured too. Not gating while lavapipe rendering settles.
+  screenshots:
+    needs: check
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      # Force lavapipe; the runner has no GPU.
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+    steps:
+      # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
+      # the mcp tag in Cargo.toml.
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: v0.6.0
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+
+      - name: Install system libraries (with lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev \
+            mesa-vulkan-drivers
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+
+      - name: Capture screenshots
+        run: |
+          mkdir -p "$RUNNER_TEMP/shots"
+          NEXQL_SCREENSHOT_DIR="$RUNNER_TEMP/shots" cargo test -p nexql-desktop screenshots -- --ignored --nocapture
+        working-directory: desktop
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-screenshots
+          path: ${{ runner.temp }}/shots/*.png
+          if-no-files-found: warn
+          retention-days: 14

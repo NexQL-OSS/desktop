@@ -132,6 +132,8 @@ docker run --rm -d --name nexql-test-pg -e POSTGRES_HOST_AUTH_METHOD=trust -p 12
 NEXQL_TEST_PG_URL='postgres://postgres@127.0.0.1:55439/postgres?sslmode=disable' cargo test --workspace
 ```
 
+CI also runs the ignored screenshot test offscreen on lavapipe and uploads the PNGs as the `desktop-screenshots` workflow artifact (kept 14 days).
+
 The SSH tunnel test starts a throwaway `sshd` as your user:
 
 ```bash
