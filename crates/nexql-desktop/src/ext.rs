@@ -1,0 +1,318 @@
+//! Extension point for builds that add features to NexQL Desktop (ADR-001).
+//!
+//! The open-source binary runs with [`Extensions::default()`]. Another build
+//! links this crate as a library and passes its own extensions to
+//! [`crate::run`]. Today the only extension is the AI agent panel: when one is
+//! given, it replaces the built-in assistant drawer, and every "Ask AI" entry
+//! point (Explain error, Fix query, Optimize, Analyze plan) is routed to it.
+//!
+//! An extension talks to the window only through [`AgentHost`]. The host keeps
+//! the window's rules in force: tools run on a read-only connection, and SQL an
+//! agent proposes runs only after the person approves it, in a mode that
+//! allows it, with an audit log entry.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::{AnyView, App, WeakEntity, Window};
+use nexql_ai::AiProviderConfig;
+use nexql_conn::ConnectionParams;
+use nexql_planner::WhatIfResult;
+use nexql_policy::{AccessMode, PolicyCaps};
+use nexql_state::{PrivacyMode, StateStore};
+use nexql_theme::ThemePalette;
+use nexql_tools::{ConnectionInfo, ToolSession, policy_from_profile};
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
+
+use crate::app::NexqlDesktopApp;
+
+/// Features added by the build that starts the app.
+#[derive(Clone, Default)]
+pub struct Extensions {
+    pub agent: Option<Rc<dyn AgentExtension>>,
+}
+
+/// Builds the AI agent panel.
+pub trait AgentExtension {
+    /// Shown in the panel header, e.g. "Agent".
+    fn name(&self) -> &'static str;
+
+    /// Creates the panel. Called once, the first time the panel opens, while
+    /// the window itself is being updated: build the view here, but call
+    /// [`AgentHost`] methods only later (in `render`, `invoke` or a handler).
+    fn open(&self, host: AgentHost, window: &mut Window, cx: &mut App) -> Rc<dyn AgentPanel>;
+}
+
+/// A live agent panel.
+pub trait AgentPanel {
+    fn view(&self) -> AnyView;
+
+    /// Handles a request from elsewhere in the window. The window calls this
+    /// after its own update has finished, so the panel may call
+    /// [`AgentHost`] methods directly.
+    fn invoke(&self, intent: AgentIntent, window: &mut Window, cx: &mut App);
+}
+
+/// What another part of the window asks the assistant to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentIntent {
+    /// Focus the composer.
+    Focus,
+    /// Send this prompt as written.
+    Ask(String),
+    /// Explain why `sql` failed with `error`.
+    ExplainError { sql: String, error: String },
+    /// Propose a corrected version of `sql`.
+    FixQuery { sql: String, error: String },
+    /// Suggest a faster version of `sql`.
+    Optimize { sql: String },
+    /// Read the latest EXPLAIN plan for `sql` and suggest changes.
+    AnalyzePlan { sql: String, plan: String },
+    /// Test a candidate `CREATE INDEX` with hypopg.
+    TestIndex { ddl: String },
+}
+
+impl AgentIntent {
+    /// The prompt the built-in assistant sends for this intent. Extensions may
+    /// use it too, or build their own.
+    pub fn default_prompt(&self) -> Option<String> {
+        match self {
+            Self::Focus | Self::TestIndex { .. } => None,
+            Self::Ask(prompt) => Some(prompt.clone()),
+            Self::ExplainError { error, .. } => Some(format!(
+                "Explain why the query in the editor failed and how to fix it.\n\nError:\n{error}"
+            )),
+            Self::FixQuery { error, .. } => Some(format!(
+                "Rewrite the query in the editor so it runs. Reply with the corrected SQL in one ```sql block.\n\nError:\n{error}"
+            )),
+            Self::Optimize { .. } => {
+                Some("Optimize the query in the editor and check for missing indexes.".into())
+            }
+            Self::AnalyzePlan { .. } => Some(
+                "Explain the slowest operators in the latest EXPLAIN plan and propose concrete optimizations."
+                    .into(),
+            ),
+        }
+    }
+}
+
+/// The window's state, as an agent panel sees it.
+#[derive(Debug, Clone)]
+pub struct HostSnapshot {
+    pub palette: ThemePalette,
+    pub profile: Option<String>,
+    pub database: String,
+    pub connected: bool,
+    pub access_mode: AccessMode,
+    pub privacy: PrivacyMode,
+    pub ai: AiProviderConfig,
+    /// Text of the active SQL editor tab.
+    pub editor_sql: String,
+    /// The last statement error, if the last run failed.
+    pub last_error: Option<String>,
+    /// The latest EXPLAIN output, as shown in the Explain tab.
+    pub explain_text: Option<String>,
+    /// AI spend this month and the monthly limit, in US dollars.
+    pub ai_spent_usd: f64,
+    pub ai_budget_usd: f64,
+}
+
+/// A table, view or other object in the connected database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaObject {
+    pub schema: String,
+    pub name: String,
+    /// "table", "view", "function" and so on.
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaColumn {
+    pub name: String,
+    pub type_name: String,
+}
+
+/// Where agent tools connect: the window's live connection, read-only.
+#[derive(Debug, Clone)]
+pub struct ToolScope {
+    pub profile: String,
+    pub database: String,
+    params: ConnectionParams,
+    profile_config: Option<nexql_conn::ProfileConfig>,
+}
+
+/// Opens a [`ToolSession`] for `scope`. Its connections are always read-only,
+/// whatever the window's mode, so agent tools can never write.
+pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>, String> {
+    let info = ConnectionInfo {
+        id: scope.profile.clone(),
+        name: scope.profile.clone(),
+        host: scope.params.host.clone(),
+        port: scope.params.port,
+        database: Some(scope.database.clone()),
+        params: scope.params,
+        policy: policy_from_profile(
+            scope.profile_config.as_ref(),
+            AccessMode::Read,
+            PolicyCaps::default(),
+        ),
+    };
+    ToolSession::from_connections(vec![info], Some(scope.profile))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// SQL an agent proposes, waiting for the person to approve it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProposedSql {
+    pub title: String,
+    pub rationale: String,
+    pub sql: String,
+}
+
+/// The agent panel's handle on the window. Cheap to clone. Every method is a
+/// no-op (or returns `None`) once the window has closed.
+#[derive(Clone)]
+pub struct AgentHost {
+    app: WeakEntity<NexqlDesktopApp>,
+    runtime: Arc<Runtime>,
+    state_store: Arc<StateStore>,
+}
+
+impl AgentHost {
+    pub(crate) fn new(
+        app: WeakEntity<NexqlDesktopApp>,
+        runtime: Arc<Runtime>,
+        state_store: Arc<StateStore>,
+    ) -> Self {
+        Self {
+            app,
+            runtime,
+            state_store,
+        }
+    }
+
+    /// The app's async runtime, for network and database work.
+    pub fn runtime(&self) -> Arc<Runtime> {
+        Arc::clone(&self.runtime)
+    }
+
+    /// The encrypted local state database (ADR-007). Extensions keep their
+    /// own tables in it, prefixed with their name.
+    pub fn state_store(&self) -> Arc<StateStore> {
+        Arc::clone(&self.state_store)
+    }
+
+    pub fn snapshot(&self, cx: &App) -> Option<HostSnapshot> {
+        let app = self.app.upgrade()?;
+        Some(app.read(cx).host_snapshot(cx))
+    }
+
+    /// Objects in the connected database, from the explorer's catalog.
+    pub fn schema_objects(&self, cx: &App) -> Vec<SchemaObject> {
+        self.app
+            .upgrade()
+            .map(|app| app.read(cx).host_schema_objects())
+            .unwrap_or_default()
+    }
+
+    pub fn object_columns(&self, schema: &str, name: &str, cx: &App) -> Vec<SchemaColumn> {
+        self.app
+            .upgrade()
+            .map(|app| app.read(cx).host_object_columns(schema, name))
+            .unwrap_or_default()
+    }
+
+    /// The live connection, for [`read_only_tool_session`]. `None` when the
+    /// window is not connected.
+    pub fn tool_scope(&self, cx: &App) -> Option<ToolScope> {
+        let app = self.app.upgrade()?;
+        let (profile, database, params, profile_config) = app.read(cx).host_tool_scope()?;
+        Some(ToolScope {
+            profile,
+            database,
+            params,
+            profile_config,
+        })
+    }
+
+    /// Opens `sql` in a new editor tab.
+    pub fn open_in_new_tab(&self, sql: String, window: &mut Window, cx: &mut App) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| app.host_open_in_new_tab(sql, window, cx));
+        }
+    }
+
+    /// Replaces the text of the active editor tab with `sql`.
+    pub fn replace_editor_sql(&self, sql: String, window: &mut Window, cx: &mut App) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| app.host_replace_editor_sql(sql, window, cx));
+        }
+    }
+
+    /// Runs SQL the person has just approved. It goes through the approval
+    /// gate (WRITE mode for anything that is not read-only), the audit log
+    /// and the normal run path, so READ mode, the access ceiling and the
+    /// policy all apply. Call it only from the person's click on an approval
+    /// control, never on the agent's behalf.
+    pub fn run_approved(&self, proposal: ProposedSql, cx: &mut App) -> Result<(), String> {
+        let app = self.app.upgrade().ok_or("The window is closed.")?;
+        app.update(cx, |app, cx| app.host_run_approved(proposal, cx))
+    }
+
+    /// Tests a candidate `CREATE INDEX` with hypopg against the editor's
+    /// query, on the live connection. Nothing is created: hypopg indexes
+    /// exist only in the planner and are reset afterwards.
+    pub fn test_index(
+        &self,
+        ddl: String,
+        cx: &mut App,
+    ) -> Result<JoinHandle<Result<WhatIfResult, String>>, String> {
+        let app = self.app.upgrade().ok_or("The window is closed.")?;
+        app.update(cx, |app, cx| app.host_test_index(ddl, cx))
+    }
+
+    /// Records AI tokens spent against the monthly budget. Returns the cost
+    /// of this call in US dollars.
+    pub fn record_ai_usage(&self, input_tokens: usize, output_tokens: usize, cx: &mut App) -> f64 {
+        self.app
+            .upgrade()
+            .map(|app| {
+                app.update(cx, |app, cx| {
+                    app.host_record_ai_usage(input_tokens, output_tokens, cx)
+                })
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Saves a new AI provider and model to `settings.json`.
+    pub fn set_ai_config(&self, config: AiProviderConfig, cx: &mut App) -> Result<(), String> {
+        let app = self.app.upgrade().ok_or("The window is closed.")?;
+        app.update(cx, |app, cx| app.host_set_ai_config(config, cx))
+    }
+
+    /// Opens Settings at the AI section.
+    pub fn open_ai_settings(&self, cx: &mut App) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| app.host_open_ai_settings(cx));
+        }
+    }
+
+    /// Closes the agent panel.
+    pub fn close_panel(&self, cx: &mut App) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| app.host_close_panel(cx));
+        }
+    }
+
+    /// Adds a line to the window's Messages tab.
+    pub fn log(&self, message: String, cx: &mut App) {
+        if let Some(app) = self.app.upgrade() {
+            app.update(cx, |app, cx| {
+                app.host_log(message);
+                cx.notify();
+            });
+        }
+    }
+}

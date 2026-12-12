@@ -1,6 +1,7 @@
 //! The workbench window: state, event handling and the root layout. Each area
 //! of the screen lives in its own submodule.
 
+mod agent_host;
 mod ai_view;
 mod connect;
 mod dba_view;
@@ -8,6 +9,8 @@ mod ddl_dialog;
 mod erd_view;
 mod explain_view;
 mod explorer;
+#[cfg(feature = "test-support")]
+pub mod harness;
 mod notebook_view;
 mod persist;
 mod psql_view;
@@ -129,6 +132,8 @@ pub struct AppEnv {
     pub startup_messages: Vec<String>,
     pub smoke_mode: bool,
     pub startup_at: Instant,
+    /// Features added by the build that started the app.
+    pub extensions: crate::ext::Extensions,
 }
 
 pub(super) type CatalogSnapshot = (Vec<DbObject>, Vec<CatalogColumn>, Vec<ForeignKeyEdge>);
@@ -281,6 +286,8 @@ pub struct NexqlDesktopApp {
 
     dba: DbaState,
     ai: ai_view::AiDrawerState,
+    /// The extension's agent panel, once opened. Replaces the built-in drawer.
+    agent_panel: Option<std::rc::Rc<dyn crate::ext::AgentPanel>>,
     /// The open create/alter dialog, if any.
     ddl_dialog: Option<ddl_dialog::DdlDialog>,
 
@@ -471,7 +478,8 @@ impl NexqlDesktopApp {
                 &ai_prompt_input,
                 window,
                 |this, input, event, window, cx| {
-                    if matches!(event, InputEvent::PressEnter { .. }) {
+                    // Enter sends; Shift+Enter is a new line.
+                    if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                         let prompt = input.read(cx).value().to_string();
                         input.update(cx, |inp, cx| inp.set_value("", window, cx));
                         this.send_ai_prompt(prompt, cx);
@@ -596,6 +604,7 @@ impl NexqlDesktopApp {
             vim: vim_view::VimStates::default(),
             dba,
             ai,
+            agent_panel: None,
             ddl_dialog: None,
             psql: None,
             psql_focus: cx.focus_handle(),
@@ -788,11 +797,15 @@ impl Render for NexqlDesktopApp {
         };
         split = split.child(resizable_panel().child(center));
         if self.ai_drawer_open {
+            let drawer = match self.ensure_agent_panel(window, cx) {
+                Some(panel) => panel.view().into_any_element(),
+                None => self.render_ai_drawer(cx).into_any_element(),
+            };
             split = split.child(
                 resizable_panel()
-                    .size(px(320.))
-                    .size_range(px(240.)..px(560.))
-                    .child(self.render_ai_drawer(cx)),
+                    .size(px(360.))
+                    .size_range(px(280.)..px(640.))
+                    .child(drawer),
             );
         }
 

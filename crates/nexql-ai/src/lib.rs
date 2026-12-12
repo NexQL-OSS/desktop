@@ -14,5 +14,5 @@ pub use privacy::{
 };
 pub use provider::{
     AiClient, AiMessage, AiProviderConfig, AiProviderKind, AiResponse, BuiltAiRequest,
-    build_request_json, parse_response_json,
+    DEFAULT_TIMEOUT, build_request_json, parse_response_json, resolve_api_key,
 };

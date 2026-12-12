@@ -609,7 +609,74 @@ impl NexqlDesktopApp {
                             ),
                     );
                 }
-                scroll("messages-scroll").child(list).into_any_element()
+                let error_actions = self.last_error.as_ref().map(|_| {
+                    h_flex()
+                        .px_3()
+                        .py_1p5()
+                        .gap_1p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(self.c(self.palette.border))
+                        .bg(self.ca(self.palette.err, 0.05))
+                        .child(
+                            Icon::new(LucideIcon::CircleX)
+                                .size(px(13.))
+                                .text_color(self.c(self.palette.err)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(self.muted("The last statement failed.")),
+                        )
+                        .child(
+                            self.icon_label_button(
+                                "msg-explain-error",
+                                LucideIcon::Sparkles,
+                                "Explain error",
+                                Btn::Normal,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let sql = this.editor.read(cx).value().to_string();
+                                    let error = this.last_error.clone().unwrap_or_default();
+                                    this.open_assistant(
+                                        crate::ext::AgentIntent::ExplainError { sql, error },
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            self.icon_label_button(
+                                "msg-fix-query",
+                                LucideIcon::Wrench,
+                                "Fix query",
+                                Btn::Primary,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    let sql = this.editor.read(cx).value().to_string();
+                                    let error = this.last_error.clone().unwrap_or_default();
+                                    this.open_assistant(
+                                        crate::ext::AgentIntent::FixQuery { sql, error },
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                });
+                v_flex()
+                    .size_full()
+                    .children(error_actions)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .child(scroll("messages-scroll").child(list)),
+                    )
+                    .into_any_element()
             }
             ResultTab::Psql => self.render_psql_panel(cx).into_any_element(),
         }

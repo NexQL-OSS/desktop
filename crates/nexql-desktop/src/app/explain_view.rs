@@ -103,11 +103,12 @@ impl NexqlDesktopApp {
                             "Ask AI",
                             Btn::Primary,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.ai_drawer_open = true;
-                            this.send_ai_prompt(
-                                "Analyze this EXPLAIN plan and propose concrete optimizations."
-                                    .into(),
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let sql = this.editor.read(cx).value().to_string();
+                            let plan = this.explain_text.clone();
+                            this.open_assistant(
+                                crate::ext::AgentIntent::AnalyzePlan { sql, plan },
+                                window,
                                 cx,
                             );
                         })),
@@ -375,9 +376,14 @@ impl NexqlDesktopApp {
                                                 Btn::Primary,
                                             )
                                             .on_click(
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.ai_drawer_open = true;
-                                                    this.run_hypopg_what_if(sql_hypo.clone(), cx);
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_assistant(
+                                                        crate::ext::AgentIntent::TestIndex {
+                                                            ddl: sql_hypo.clone(),
+                                                        },
+                                                        window,
+                                                        cx,
+                                                    );
                                                 }),
                                             ),
                                         )

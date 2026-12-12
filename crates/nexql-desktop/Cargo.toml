@@ -31,6 +31,14 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
 vt100 = "=0.18.1"
+# Only with the `test-support` feature (see below).
+gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", optional = true }
+tempfile = { workspace = true, optional = true }
+
+[features]
+# An offscreen window harness (`nexql_desktop::testing`) for screenshot tests
+# in crates that extend the app. Never enabled in release builds.
+test-support = ["gpui-kit/test-support", "dep:gpui_wgpu", "dep:tempfile"]
 
 [dev-dependencies]
 nexql-conn = { workspace = true, features = ["isolated-credentials"] }

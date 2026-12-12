@@ -317,7 +317,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "toggle-ai-btn",
                             LucideIcon::PanelRight,
-                            "Toggle AI planner",
+                            "Toggle assistant",
                             self.ai_drawer_open,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -453,16 +453,12 @@ impl NexqlDesktopApp {
             )
             .child(div().flex_1())
             .child(
-                item(
-                    "rail-ai",
-                    LucideIcon::Bot,
-                    "AI planner",
-                    self.ai_drawer_open,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.ai_drawer_open = !this.ai_drawer_open;
-                    cx.notify();
-                })),
+                item("rail-ai", LucideIcon::Bot, "Assistant", self.ai_drawer_open).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.ai_drawer_open = !this.ai_drawer_open;
+                        cx.notify();
+                    }),
+                ),
             )
             .child(
                 item(

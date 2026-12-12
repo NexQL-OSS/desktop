@@ -64,6 +64,7 @@ fn open_app(
         startup_messages: Vec::new(),
         smoke_mode: false,
         startup_at: Instant::now(),
+        extensions: Default::default(),
     };
 
     cx.update(gpui_kit::init);

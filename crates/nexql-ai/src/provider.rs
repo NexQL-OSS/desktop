@@ -306,19 +306,25 @@ impl AiClient {
         system_prompt: &str,
         messages: &[AiMessage],
     ) -> Result<AiResponse, AiError> {
-        let env_name = if cfg.api_key_env.trim().is_empty() {
-            cfg.kind.default_api_key_env()
-        } else {
-            cfg.api_key_env.trim()
-        };
-        let api_key = if env_name.is_empty() {
-            None
-        } else {
-            std::env::var(env_name).ok().filter(|s| !s.is_empty())
-        };
-
+        let api_key = resolve_api_key(cfg);
         let built = build_request_json(cfg, system_prompt, messages, api_key.as_deref())?;
-        let payload = serde_json::to_vec(&built.body).map_err(|e| AiError::Json(e.to_string()))?;
+        let text = self
+            .post_json(&built.url, &built.headers, &built.body, DEFAULT_TIMEOUT)
+            .await?;
+        parse_response_json(cfg.kind, &text)
+    }
+
+    /// POSTs a JSON body and returns the response text. A status other than
+    /// 200 is an error that carries the body. Callers that build their own
+    /// provider payloads (tool calling, for instance) use this transport.
+    pub async fn post_json(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        body: &Value,
+        timeout: Duration,
+    ) -> Result<String, AiError> {
+        let payload = serde_json::to_vec(body).map_err(|e| AiError::Json(e.to_string()))?;
 
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_native_roots()
@@ -328,17 +334,22 @@ impl AiClient {
             .build();
         let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
 
-        let mut req_builder = Request::post(&built.url);
-        for (k, v) in built.headers {
+        let mut req_builder = Request::post(url);
+        for (k, v) in headers {
             req_builder = req_builder.header(k, v);
         }
         let req = req_builder
             .body(Full::new(Bytes::from(payload)))
             .map_err(|e| AiError::Http(e.to_string()))?;
 
-        let res = tokio::time::timeout(Duration::from_secs(45), client.request(req))
+        let res = tokio::time::timeout(timeout, client.request(req))
             .await
-            .map_err(|_| AiError::Http("AI provider request timed out after 45s".into()))?
+            .map_err(|_| {
+                AiError::Http(format!(
+                    "AI provider request timed out after {}s",
+                    timeout.as_secs()
+                ))
+            })?
             .map_err(|e| AiError::Http(e.to_string()))?;
 
         let status = res.status();
@@ -353,8 +364,25 @@ impl AiClient {
         if status != StatusCode::OK {
             return Err(AiError::Http(format!("HTTP {status}: {text}")));
         }
-        parse_response_json(cfg.kind, &text)
+        Ok(text)
     }
+}
+
+/// How long [`AiClient::complete`] waits for a reply.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// The API key for `cfg`, read from the environment variable it names (or the
+/// provider's default variable). Keys are never stored in settings.
+pub fn resolve_api_key(cfg: &AiProviderConfig) -> Option<String> {
+    let env_name = if cfg.api_key_env.trim().is_empty() {
+        cfg.kind.default_api_key_env()
+    } else {
+        cfg.api_key_env.trim()
+    };
+    if env_name.is_empty() {
+        return None;
+    }
+    std::env::var(env_name).ok().filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]

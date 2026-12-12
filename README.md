@@ -14,7 +14,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
 | Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| AI Planner | PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
+| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
 | DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
 | psql | Built-in terminal running your `psql` |
@@ -101,6 +101,12 @@ The `+ Table`, `+ View`, `+ Index` and `+ Schema` chips above the object tree, t
 ## MCP
 
 Point your AI tool at the command `nexql-desktop` with the argument `attach` while the app is running. The first connection from a new program is refused until you approve it in Settings.
+
+## Assistant
+
+The assistant panel opens from the title bar, the activity bar or the command palette. `Explain error` and `Fix query` appear in the Messages tab when a statement fails, and the Explain tab has `Ask AI` and `Test hypopg`. Prompts leave the machine only through the privacy boundary, and SQL the assistant proposes runs only after you approve it, through the normal run path (READ mode, access ceiling, policy and audit log all apply).
+
+Other builds can replace the panel through `nexql_desktop::ext` (ADR-001): the app is also a library, `nexql_desktop::run(Extensions)` starts it, and an `AgentExtension` gets an `AgentHost` with the window's state, a read-only tool session, and `run_approved` for SQL the person approves. Panels draw with `nexql_desktop::kit` so they match the window. The `test-support` feature adds an offscreen window (`nexql_desktop::testing`) for their screenshot tests.
 
 ## Tests
 

@@ -53,6 +53,7 @@ fn env_for(dir: &Path, config: &str) -> AppEnv {
         startup_messages: Vec::new(),
         smoke_mode: false,
         startup_at: Instant::now(),
+        extensions: Default::default(),
     }
 }
 
@@ -192,4 +193,37 @@ fn screenshots() {
         app.show_result_tab(ResultTab::Results);
     });
     s.shoot("06-panel-maximized");
+
+    s.update(|app, _, _| {
+        app.panel_maximized = false;
+        app.ai_drawer_open = true;
+    });
+    s.shoot("07-ai-panel");
+
+    s.update(|app, _, _| {
+        use super::ai_view::AiChatEntry;
+        app.ai.messages = vec![
+            AiChatEntry {
+                role: "user",
+                body: "Why is the orders report slow?".into(),
+                candidate_index: None,
+                meta: Some("~420 tok · 0 redacted".into()),
+            },
+            AiChatEntry {
+                role: "assistant",
+                body: "The plan scans `orders` sequentially and filters 98% of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\nTest it with hypopg before creating it.".into(),
+                candidate_index: Some("CREATE INDEX orders_customer_id_idx ON orders (customer_id)".into()),
+                meta: Some("Offline rule engine".into()),
+            },
+        ];
+        app.ai.pending_approval = Some(nexql_planner::ApprovalCard {
+            id: uuid::Uuid::nil(),
+            title: "Add an index on orders.customer_id".into(),
+            rationale: "hypopg: cost 1834.2 → 12.6 (-99.3%), reads 1204 → 4".into(),
+            sql: "CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into(),
+            plan_diff: None,
+            requires_mode: nexql_policy::AccessMode::Write,
+        });
+    });
+    s.shoot("08-ai-thread");
 }
