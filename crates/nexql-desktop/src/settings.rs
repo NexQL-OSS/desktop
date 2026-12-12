@@ -25,6 +25,8 @@ pub struct Settings {
     pub pg_tools_dir: Option<String>,
     pub keymap_preset: String,
     pub update_channel: UpdateChannel,
+    /// Skips entrance transitions and sliding controls.
+    pub reduce_motion: bool,
     pub ai: AiProviderConfig,
 }
 
@@ -44,6 +46,7 @@ impl Default for Settings {
             pg_tools_dir: None,
             keymap_preset: default_keymap_preset(),
             update_channel: UpdateChannel::Stable,
+            reduce_motion: false,
             ai: AiProviderConfig::default(),
         }
     }
@@ -170,9 +173,70 @@ pub fn load_keymap(
     (keys, problems)
 }
 
+/// Binds `command` to `keystrokes` in `keymap.json`, editing the file in place
+/// so comments and other entries are kept. Setting a command back to its
+/// default key is how a binding is reset.
+pub fn set_keymap_entry(path: &Path, command: &str, keystrokes: &str) -> Result<(), String> {
+    if !DEFAULT_KEYS.iter().any(|(c, _)| *c == command) {
+        return Err(format!("unknown command \"{command}\""));
+    }
+    let keystrokes = keystrokes.split_whitespace().collect::<Vec<_>>().join(" ");
+    if keystrokes.is_empty() {
+        return Err("enter a key combination, e.g. ctrl-shift-r".into());
+    }
+    let existing = match std::fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => Some(raw),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let text = match existing {
+        Some(raw) => {
+            let mut map: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&strip_jsonc(&raw))
+                    .map_err(|e| format!("not saving over an invalid {}: {e}", path.display()))?;
+            map.insert(command.into(), keystrokes.into());
+            patch_jsonc(&raw, &map, &serde_json::Map::new())?
+        }
+        None => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut map = serde_json::Map::new();
+            map.insert(command.into(), keystrokes.into());
+            let mut text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
+            text.push('\n');
+            text
+        }
+    };
+    write_atomic_keeping_mode(path, text.as_bytes()).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keymap_entries_are_written_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.json");
+        set_keymap_entry(&path, "run", "f5").unwrap();
+        let (keys, problems) = load_keymap(&path, |_| true);
+        assert!(problems.is_empty());
+        assert_eq!(keys["run"], "f5");
+
+        std::fs::write(&path, "{\n  // mine\n  \"run\": \"f5\",\n}\n").unwrap();
+        set_keymap_entry(&path, "palette", "ctrl-p").unwrap();
+        set_keymap_entry(&path, "run", "  ctrl-r  ").unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// mine"));
+        let (keys, _) = load_keymap(&path, |_| true);
+        assert_eq!(keys["run"], "ctrl-r");
+        assert_eq!(keys["palette"], "ctrl-p");
+
+        assert!(set_keymap_entry(&path, "nope", "f1").is_err());
+        assert!(set_keymap_entry(&path, "run", "   ").is_err());
+    }
 
     #[test]
     fn settings_load_with_comments_and_keep_unknown_keys_on_save() {

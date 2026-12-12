@@ -17,6 +17,7 @@ mod psql_view;
 mod query;
 #[cfg(test)]
 mod screenshots;
+mod settings_pages;
 mod settings_view;
 mod shell;
 mod table_copy;
@@ -41,9 +42,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, Styled as _, Subscription, Window, actions, div,
-    prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, AppContext as _, Context, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Styled as _,
+    Subscription, Window, actions, div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use nexql_ai::AiResponse;
 use nexql_conn::ConfigFile;
@@ -304,6 +305,8 @@ pub struct NexqlDesktopApp {
     device_id: String,
     account_tier: nexql_account::AccountTier,
     settings_note: String,
+    settings_page: settings_view::SettingsPage,
+    settings_form: settings_view::SettingsForm,
 
     workspace_dirty: bool,
     smoke_scheduled: bool,
@@ -398,6 +401,9 @@ impl NexqlDesktopApp {
                 .placeholder("NXQL-XXXX-XXXX-XXXX or PGST-XXXX-XXXX-XXXX")
                 .masked(true)
         });
+        crate::kit::set_reduce_motion(env.settings.reduce_motion);
+        let settings_form =
+            settings_view::SettingsForm::new(&env.settings, &env.config_dir, window, cx);
         let device_id = nexql_account::load_or_create_device_id(&env.data_dir)
             .unwrap_or_else(|_| "ephemeral-device".to_string());
         let account_tier = nexql_account::AccountTier::Free;
@@ -491,6 +497,19 @@ impl NexqlDesktopApp {
         // Runs before key bindings, so Vim sees Escape, Enter and every
         // character before the editor or the workbench does.
         let vim_target = cx.weak_entity();
+        // Settings shows Save / Apply only once a field changes, so redraw on input.
+        for input in settings_form.inputs().into_iter().chain([
+            connection_name_input.clone(),
+            connection_url_input.clone(),
+            license_key_input.clone(),
+        ]) {
+            subs.push(cx.subscribe(&input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) && this.active_rail == RailSection::Settings
+                {
+                    cx.notify();
+                }
+            }));
+        }
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
             let consumed = vim_target
                 .update(cx, |app, cx| {
@@ -617,6 +636,8 @@ impl NexqlDesktopApp {
             device_id,
             account_tier,
             settings_note: String::new(),
+            settings_page: settings_view::SettingsPage::General,
+            settings_form,
             workspace_dirty: false,
             smoke_scheduled: false,
             _subs: subs,
@@ -783,7 +804,8 @@ impl Render for NexqlDesktopApp {
         }
 
         let mut split = h_resizable("desktop-main-split");
-        if self.sidebar_open {
+        // Settings is a full page of its own; the explorer would only crowd it.
+        if self.sidebar_open && self.active_rail != RailSection::Settings {
             split = split.child(
                 resizable_panel()
                     .size(px(280.))
@@ -795,6 +817,19 @@ impl Render for NexqlDesktopApp {
             RailSection::Settings => self.render_settings(cx).into_any_element(),
             _ => self.render_center(cx).into_any_element(),
         };
+        let rail_no = self.active_rail as usize;
+        let center = div().size_full().child(center).with_animation(
+            ("rail-transition", rail_no),
+            Animation::new(std::time::Duration::from_millis(crate::kit::TRANSITION_MS))
+                .with_easing(ease_out_quint()),
+            |el, t| {
+                if crate::kit::reduce_motion() {
+                    el
+                } else {
+                    el.opacity(0.35 + 0.65 * t)
+                }
+            },
+        );
         split = split.child(resizable_panel().child(center));
         if self.ai_drawer_open {
             let drawer = match self.ensure_agent_panel(window, cx) {

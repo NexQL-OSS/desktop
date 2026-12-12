@@ -99,6 +99,12 @@ impl NexqlDesktopApp {
             PaletteAction::ToggleEditMode => self.edit_mode = !self.edit_mode,
             PaletteAction::RefreshSchema => self.load_catalog(),
             PaletteAction::OpenSettings => self.active_rail = RailSection::Settings,
+            PaletteAction::OpenSettingsPage(key) => {
+                self.active_rail = RailSection::Settings;
+                if let Some(page) = super::settings_view::SettingsPage::from_key(key) {
+                    self.settings_page = page;
+                }
+            }
             PaletteAction::OpenNotebooks => self.active_rail = RailSection::Notebooks,
             PaletteAction::OpenNotebookFile => {
                 self.active_rail = RailSection::Notebooks;

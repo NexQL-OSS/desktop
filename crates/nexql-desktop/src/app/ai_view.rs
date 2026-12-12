@@ -602,6 +602,7 @@ impl NexqlDesktopApp {
                                 .child("Choose a model")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_rail = super::RailSection::Settings;
+                                    this.settings_page = super::settings_view::SettingsPage::Ai;
                                     cx.notify();
                                 })),
                         ),

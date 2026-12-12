@@ -137,6 +137,16 @@ impl Harness {
     /// Writes the window to `path` as PNG.
     pub fn shoot(&mut self, path: &Path) {
         self.settle();
+        // Paint once to start any entrance transitions, let them finish, then
+        // paint the frame that is captured.
+        for _ in 0..2 {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .expect("window open");
+            self.cx
+                .advance_clock(Duration::from_millis(crate::kit::TRANSITION_MS * 4));
+            self.settle();
+        }
         self.cx
             .update_window(self.window, |_, window, cx| window.render_frame(cx))
             .expect("window open");

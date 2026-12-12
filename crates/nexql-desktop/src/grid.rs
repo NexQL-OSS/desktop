@@ -116,6 +116,12 @@ pub struct ResultGridDelegate {
 }
 
 impl ResultGridDelegate {
+    /// Memory kept per result set before rows spill to disk. Applies to the
+    /// next result set; open ones keep the budget they started with.
+    pub fn set_spill_budget(&mut self, budget_bytes: usize) {
+        self.spill.budget_bytes = budget_bytes;
+    }
+
     pub fn empty(palette: &ThemePalette, spill: SpillConfig) -> Self {
         Self {
             results: Vec::new(),

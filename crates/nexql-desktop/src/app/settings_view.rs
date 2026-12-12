@@ -1,19 +1,23 @@
-//! Settings: first-run guide, adding and importing connections, MCP client
-//! approval and preferences.
+//! Settings: the page frame and navigation, first-run guide, updates and
+//! files, adding and importing connections, MCP client approval, account and
+//! help. The other pages are in `settings_pages`.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use gpui_kit::component::{Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
+use std::time::Duration;
+
 use gpui_kit::{
-    Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window,
+    div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use nexql_account::{
     AccountTier, PaidFeature, UpdateChannel, detect_package_manager, hash_license_key,
     open_sync_envelope, require_feature, seal_sync_envelope,
 };
-use nexql_ai::AiProviderKind;
 use nexql_conn::{params_from_url, store_profile_password};
 use nexql_hub::{
     ImportSource, ImportedConnection, SharedProfileUpdate, import_database_url,
@@ -22,10 +26,12 @@ use nexql_hub::{
 };
 
 use super::connect::{load_config, load_profile_groups, sorted_profile_names};
+pub(super) use super::settings_pages::{SettingsForm, SettingsPage};
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
 use crate::completion::SqlCompletion;
+use crate::kit::{TRANSITION_MS, enter};
 
 const IMPORTS: &[(ImportSource, &str)] = &[
     (ImportSource::VsCode, "VS Code settings.json"),
@@ -229,7 +235,7 @@ impl NexqlDesktopApp {
         }
     }
 
-    fn toggle_autocomplete(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_autocomplete(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.env.settings.autocomplete;
         self.env.settings.autocomplete = enabled;
         for editor in [&self.editor, &self.notebook_editor] {
@@ -243,50 +249,410 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    /// A settings card: rounded, raised, with a title row.
-    fn section(&self, title: &'static str) -> gpui_kit::Div {
+    /// A settings card in the extension's Settings Hub style: a header band
+    /// with the title and a one-line description, then a padded body that
+    /// the caller's children fill.
+    pub(super) fn section(&self, title: &'static str, description: &'static str) -> gpui_kit::Div {
+        self.kit().card(title, Some(description.into()))
+    }
+
+    /// A monospace, uppercase group label (`.pg-mono-label`).
+    pub(super) fn mono_label(&self, text: &'static str, cx: &Context<Self>) -> gpui_kit::Div {
+        div()
+            .text_label()
+            .font_family(cx.theme().mono_font_family.clone())
+            .text_color(self.c(self.palette.fg_muted))
+            .child(text.to_uppercase())
+    }
+
+    /// One setting: a title and a description on the left, its control on
+    /// the right. Rows after the first in a card get a hairline above.
+    pub(super) fn setting_row(
+        &self,
+        title: impl Into<gpui_kit::SharedString>,
+        description: impl Into<gpui_kit::SharedString>,
+        control: impl IntoElement,
+    ) -> gpui_kit::Div {
+        h_flex()
+            .w_full()
+            .gap_8()
+            .items_center()
+            .py_2p5()
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_ui()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg0))
+                            .child(title.into()),
+                    )
+                    .child(self.muted(description.into())),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1p5()
+                    .items_center()
+                    .child(control),
+            )
+    }
+
+    /// A hairline between rows inside a card.
+    pub(super) fn divider(&self) -> gpui_kit::Div {
+        div().w_full().h(px(1.)).bg(self.c(self.palette.border))
+    }
+
+    /// A segmented control: mutually exclusive options in one tray.
+    pub(super) fn choice<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        options: &[(T, &'static str)],
+        current: T,
+        cx: &mut Context<Self>,
+        on_pick: impl Fn(&mut Self, T, &mut Window, &mut Context<Self>) + Clone + 'static,
+    ) -> gpui_kit::Div {
+        let kit = self.kit();
+        let mut tray = kit.segmented();
+        for (idx, (value, label)) in options.iter().enumerate() {
+            let value = *value;
+            let on_pick = on_pick.clone();
+            tray = tray.child(kit.segment((id, idx), *label, value == current).on_click(
+                cx.listener(move |this, _, window, cx| {
+                    on_pick(this, value, window, cx);
+                    cx.notify();
+                }),
+            ));
+        }
+        tray
+    }
+
+    /// An on/off switch bound to a boolean setting.
+    pub(super) fn toggle(
+        &self,
+        id: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+        on_change: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let animate = self.settings_form.just_toggled == Some(id);
+        self.kit()
+            .switch(id, on, animate)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.settings_form.just_toggled = Some(id);
+                on_change(this, !on, window, cx);
+                cx.notify();
+            }))
+    }
+
+    /// A figure tile (`.pg-stat`): a mono label over a value.
+    pub(super) fn stat_tile(
+        &self,
+        label: &'static str,
+        value: impl Into<gpui_kit::SharedString>,
+        color: Option<u32>,
+        cx: &Context<Self>,
+    ) -> gpui_kit::Div {
         v_flex()
-            .p_4()
-            .gap_2p5()
+            .flex_1()
+            .min_w(px(150.))
+            .gap_1()
+            .px_3p5()
+            .py_3()
             .rounded(px(8.))
             .bg(self.c(self.palette.bg1))
             .border_1()
             .border_color(self.c(self.palette.border))
+            .shadow_sm()
+            .child(self.mono_label(label, cx))
             .child(
                 div()
-                    .text_size(px(14.))
+                    .text_ui()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(title),
+                    .truncate()
+                    .text_color(self.c(color.unwrap_or(self.palette.fg0)))
+                    .child(value.into()),
             )
     }
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut page = v_flex()
-            .w_full()
-            .max_w(px(880.))
-            .mx_auto()
-            .px_6()
-            .py_6()
-            .gap_4()
+        let page = self.settings_page;
+        let page_no = SettingsPage::ALL
+            .iter()
+            .position(|p| *p == page)
+            .unwrap_or(0);
+        let mut nav = v_flex()
+            .id("settings-nav")
+            .w(px(236.))
+            .flex_shrink_0()
+            .h_full()
+            .overflow_y_scroll()
+            .pt_6()
+            .pb_6()
+            .px_3()
+            .gap_0p5()
+            .bg(self.ca(self.palette.bg1, 0.9))
+            .border_r_1()
+            .border_color(self.c(self.palette.border))
             .child(
                 v_flex()
-                    .gap_1()
+                    .px_2()
+                    .pb_2()
+                    .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(22.))
+                            .text_size(px(18.))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
-                    .child(self.muted(
-                        "Connections, appearance, editor behaviour and the MCP hub. Stored in ~/.config/nexql.",
-                    )),
+                    .child(self.muted("Saved as you go")),
             );
+        let mut group = "";
+        for (idx, item) in SettingsPage::ALL.into_iter().enumerate() {
+            if item.group() != group {
+                group = item.group();
+                nav = nav.child(
+                    div()
+                        .px_2()
+                        .pt_5()
+                        .pb_1p5()
+                        .child(self.mono_label(group, cx)),
+                );
+            }
+            let active = item == page;
+            let badge = self.settings_badge(item);
+            let hover = self.hover_bg();
+            let fg0 = self.c(self.palette.fg0);
+            let accent = self.c(self.palette.accent);
+            nav = nav.child(
+                h_flex()
+                    .id(("settings-nav-item", idx))
+                    .relative()
+                    .gap_3()
+                    .px_3()
+                    .h(px(36.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .cursor_pointer()
+                    .text_ui()
+                    .when(active, |el| {
+                        el.bg(self.ca(self.palette.accent, 0.13))
+                            .text_color(fg0)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .w(px(3.))
+                                    .rounded(px(2.))
+                                    .bg(accent)
+                                    .with_animation(
+                                        ("settings-nav-bar", idx),
+                                        Animation::new(Duration::from_millis(TRANSITION_MS))
+                                            .with_easing(ease_out_quint()),
+                                        |bar, t| {
+                                            let t =
+                                                if crate::kit::reduce_motion() { 1. } else { t };
+                                            let inset = 18. - 10. * t;
+                                            bar.top(px(inset)).bottom(px(inset)).opacity(t)
+                                        },
+                                    ),
+                            )
+                    })
+                    .when(!active, |el| {
+                        el.text_color(self.c(self.palette.fg1))
+                            .hover(move |el| el.bg(hover).text_color(fg0))
+                    })
+                    .child(Icon::new(item.icon()).size(px(16.)).text_color(if active {
+                        self.c(self.palette.accent)
+                    } else {
+                        self.c(self.palette.fg_muted)
+                    }))
+                    .child(div().flex_1().child(item.label()))
+                    .when_some(badge, |el, color| el.child(self.dot(self.c(color), 7.)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.settings_page != item {
+                            this.settings_page = item;
+                            this.settings_note.clear();
+                            this.settings_form.just_toggled = None;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
 
+        let header = v_flex()
+            .w_full()
+            .gap_1p5()
+            .pb_5()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(36.))
+                            .rounded(px(10.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(self.ca(self.palette.accent, 0.14))
+                            .child(
+                                Icon::new(page.icon())
+                                    .size(px(18.))
+                                    .text_color(self.c(self.palette.accent)),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(page.label()),
+                            )
+                            .child(
+                                div()
+                                    .text_ui()
+                                    .text_color(self.c(self.palette.fg_muted))
+                                    .child(page.blurb()),
+                            ),
+                    ),
+            )
+            .child(div().pt_4().child(self.kit().ribbon(3.)));
+
+        let sections: Vec<gpui_kit::AnyElement> = match page {
+            SettingsPage::General => self.render_general_page(cx),
+            SettingsPage::Appearance => self.render_appearance_page(cx),
+            SettingsPage::Editor => self.render_editor_page(cx),
+            SettingsPage::Connections => self.render_connections_page(cx),
+            SettingsPage::Privacy => self.render_privacy_page(cx),
+            SettingsPage::Ai => self.render_ai_settings_section(cx),
+            SettingsPage::Integrations => vec![
+                self.render_mcp_section(cx).into_any_element(),
+                self.render_tools_section(cx).into_any_element(),
+            ],
+            SettingsPage::Account => self.render_account_section(cx),
+            SettingsPage::Help => self.render_help_section(cx),
+        };
+
+        let mut body = v_flex()
+            .w_full()
+            .max_w(px(840.))
+            .mx_auto()
+            .px_10()
+            .pt_10()
+            .pb_16()
+            .gap_5()
+            .child(enter(header, ("settings-header", page_no), 0));
+        if !self.settings_note.is_empty() {
+            let note_id = {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                self.settings_note.hash(&mut h);
+                h.finish() as usize
+            };
+            body = body.child(enter(
+                self.render_settings_note(cx),
+                ("settings-note", note_id),
+                0,
+            ));
+        }
+        for (idx, section) in sections.into_iter().enumerate() {
+            body = body.child(enter(
+                div().w_full().child(section),
+                ("settings-section", page_no * 64 + idx),
+                idx + 1,
+            ));
+        }
+
+        h_flex()
+            .size_full()
+            .bg(self.c(self.palette.bg0))
+            .child(nav)
+            .child(
+                div()
+                    .id("settings-scroll")
+                    .flex_1()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+
+    /// The message under the page header, with an accent edge.
+    fn render_settings_note(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        h_flex()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .gap_3()
+            .pl_5()
+            .pr_2()
+            .py_2p5()
+            .rounded(px(8.))
+            .items_center()
+            .bg(self.ca(self.palette.accent, 0.08))
+            .border_1()
+            .border_color(self.ca(self.palette.accent, 0.28))
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(3.))
+                    .bg(self.c(self.palette.accent)),
+            )
+            .child(
+                Icon::new(LucideIcon::Info)
+                    .size(px(15.))
+                    .text_color(self.c(self.palette.accent)),
+            )
+            .child(div().flex_1().text_ui().child(self.settings_note.clone()))
+            .child(
+                self.icon_button("settings-note-close", LucideIcon::X, "Dismiss", false)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.settings_note.clear();
+                        cx.notify();
+                    })),
+            )
+    }
+
+    /// A dot on a nav entry that needs attention.
+    fn settings_badge(&self, page: SettingsPage) -> Option<u32> {
+        match page {
+            SettingsPage::General if !self.env.settings.onboarding_done => {
+                Some(self.palette.accent)
+            }
+            SettingsPage::Integrations
+                if self.env.hub.is_some() && !self.env.allowlist.pending().is_empty() =>
+            {
+                Some(self.palette.warn)
+            }
+            SettingsPage::Ai
+                if !self.env.settings.ai.kind.is_local()
+                    && !self.env.settings.ai.api_key_env.is_empty()
+                    && std::env::var_os(&self.env.settings.ai.api_key_env).is_none() =>
+            {
+                Some(self.palette.warn)
+            }
+            _ => None,
+        }
+    }
+
+    fn render_general_page(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        use gpui_kit::IntoElement as _;
+        let mut out = Vec::new();
         if !self.env.settings.onboarding_done {
-            page = page.child(
-                self.section("Welcome to NexQL Desktop")
+            out.push(
+                self.section("Welcome to NexQL Desktop", "Three steps to your first query.")
                     .child(div().text_ui().child(
-                        "1. Add a PostgreSQL connection below, or import the ones you already have.",
+                        "1. Add a PostgreSQL connection, or import the ones you already have.",
                     ))
                     .child(div().text_ui().child(
                         "2. Every connection opens in READ mode. Switch to WRITE in the top bar when you mean to change data.",
@@ -295,23 +661,186 @@ impl NexqlDesktopApp {
                         "3. Press Ctrl+K for commands, themes and objects.",
                     ))
                     .child(
-                        h_flex().child(
-                            self.button("onboarding-done-btn", "Start using NexQL", Btn::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.finish_onboarding();
-                                    this.active_rail = RailSection::Sql;
-                                    cx.notify();
-                                })),
-                        ),
-                    ),
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                self.button("onboarding-add-btn", "Add a connection", Btn::Primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_page = SettingsPage::Connections;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                self.button("onboarding-done-btn", "Start using NexQL", Btn::Normal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.finish_onboarding();
+                                        this.active_rail = RailSection::Sql;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .into_any_element(),
             );
         }
 
-        let mut imports = h_flex()
-            .flex_wrap()
-            .gap_1p5()
-            .items_center()
-            .child(self.muted("Import:"));
+        let settings = &self.env.settings;
+        let pm_guard = std::env::current_exe()
+            .ok()
+            .as_deref()
+            .and_then(detect_package_manager)
+            .map(|pm| pm.label());
+        let channels: Vec<(UpdateChannel, &'static str)> = UpdateChannel::ALL
+            .into_iter()
+            .map(|c| (c, c.label()))
+            .collect();
+        out.push(
+            self.section("Updates", "Where new versions come from.")
+                .child(self.setting_row(
+                    "Update channel",
+                    match pm_guard {
+                        Some(pm) => format!(
+                            "Installed with {pm}: updates come from the package manager, not the app."
+                        ),
+                        None => "Self-update is enabled for this install.".to_string(),
+                    },
+                    self.choice(
+                        "update-channel-btn",
+                        &channels,
+                        settings.update_channel,
+                        cx,
+                        |this, channel, _, _| {
+                            this.env.settings.update_channel = channel;
+                            this.save_settings();
+                            this.log(format!("Update channel set to {}", channel.as_str()));
+                        },
+                    ),
+                ))
+                .into_any_element(),
+        );
+
+        out.push(
+            self.section("Telemetry & diagnostics", "Nothing leaves this device unless you turn it on.")
+                .child(self.setting_row(
+                    "Usage telemetry",
+                    "Allowlisted counters only. Never SQL, results, hostnames or PHI. Off by default.",
+                    self.toggle(
+                        "telemetry-btn",
+                        settings.telemetry_opt_in,
+                        cx,
+                        |this, on, _, _| {
+                            this.env.settings.telemetry_opt_in = on;
+                            this.save_settings();
+                        },
+                    ),
+                ))
+                .child(self.divider())
+                .child(self.setting_row(
+                    "Diagnostics bundle",
+                    "A sanitized JSON report (versions, settings, tool paths) for bug reports. Written with 0600 permissions.",
+                    self.kit().action("export-diag-btn", Some(LucideIcon::FileBraces), "Export", Btn::Normal).on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.export_diagnostics_bundle_action(
+                                &format!(
+                                    "nexql-diagnostics-{}.json",
+                                    chrono::Utc::now().format("%Y%m%d_%H%M%S")
+                                ),
+                                cx,
+                            );
+                        },
+                    )),
+                ))
+                .into_any_element(),
+        );
+
+        let files: [(&'static str, &'static str, PathBuf); 6] = [
+            (
+                "Connections",
+                "Shared with the MCP server and the extension.",
+                self.env.config_path.clone(),
+            ),
+            (
+                "Settings",
+                "Comments and unknown keys are kept on save.",
+                self.env.config_dir.join("settings.json"),
+            ),
+            (
+                "Keyboard shortcuts",
+                "Overrides such as {\"run\": \"f5\"}.",
+                self.env.config_dir.join("keymap.json"),
+            ),
+            (
+                "Custom themes",
+                "VS Code colour theme JSON files.",
+                self.env.config_dir.join("themes"),
+            ),
+            (
+                "App data",
+                "History, notebooks, backups, exports, spill files.",
+                self.env.data_dir.clone(),
+            ),
+            (
+                "Schema index",
+                "Shared with the MCP server and the extension.",
+                self.env.data_dir.join("dbindex"),
+            ),
+        ];
+        let mono = cx.theme().mono_font_family.clone();
+        let mut where_section = self.section(
+            "Files & folders",
+            "Plain files you can version, sync or edit by hand.",
+        );
+        for (idx, (title, desc, path)) in files.into_iter().enumerate() {
+            let shown = path.display().to_string();
+            if idx > 0 {
+                where_section = where_section.child(self.divider());
+            }
+            where_section = where_section.child(
+                h_flex()
+                    .gap_4()
+                    .py_1p5()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_baseline()
+                                    .child(
+                                        div()
+                                            .text_ui()
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .child(title),
+                                    )
+                                    .child(self.muted(desc)),
+                            )
+                            .child(
+                                div()
+                                    .text_small()
+                                    .font_family(mono.clone())
+                                    .text_color(self.c(self.palette.fg1))
+                                    .truncate()
+                                    .child(shown.clone()),
+                            ),
+                    )
+                    .child(self.copy_button(
+                        ("copy-path", idx),
+                        format!("path-{idx}"),
+                        shown.clone(),
+                        "Copy path",
+                        cx,
+                    )),
+            );
+        }
+        out.push(where_section.into_any_element());
+        out
+    }
+
+    fn render_connections_page(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        use gpui_kit::IntoElement as _;
+        let mut imports = h_flex().flex_wrap().gap_1p5().items_center();
         for (idx, (source, label)) in IMPORTS.iter().enumerate() {
             let source = *source;
             imports = imports.child(
@@ -319,178 +848,148 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_import(source, cx))),
             );
         }
-        page = page.child(
-            self.section("Connections")
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(160.))
-                                .child(Input::new(&self.connection_name_input).small()),
-                        )
-                        .child(
-                            div()
-                                .w(px(140.))
-                                .child(Input::new(&self.connection_group_input).small()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&self.connection_url_input).small()),
-                        )
-                        .child(
-                            self.button("save-connection-btn", "Add", Btn::Primary)
-                                .on_click(cx.listener(|this, _, _, cx| this.add_connection(cx))),
-                        ),
-                )
-                .child(imports)
-                .when(!self.settings_note.is_empty(), |el| {
-                    el.child(div().text_ui().child(self.settings_note.clone()))
+        let add = self
+            .section(
+                "Add a connection",
+                "Paste a postgres:// URL. The password goes to your keyring, never into the file.",
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(160.))
+                            .child(Input::new(&self.connection_name_input).small()),
+                    )
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .child(Input::new(&self.connection_group_input).small()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.connection_url_input).small()),
+                    )
+                    .child(
+                        self.kit()
+                            .action(
+                                "save-connection-btn",
+                                Some(LucideIcon::Plus),
+                                "Add",
+                                if self
+                                    .connection_name_input
+                                    .read(cx)
+                                    .value()
+                                    .trim()
+                                    .is_empty()
+                                    || self.connection_url_input.read(cx).value().trim().is_empty()
+                                {
+                                    Btn::Disabled
+                                } else {
+                                    Btn::Primary
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.add_connection(cx))),
+                    ),
+            )
+            .child(self.muted("New connections open in READ mode."));
+        let import = self
+            .section(
+                "Import",
+                "Bring in connections from other tools. Passwords are never imported; you are asked on first connect.",
+            )
+            .child(imports);
+
+        let mut list = self.section(
+            "Saved connections",
+            "Every profile in config.toml, with its access mode.",
+        );
+        if self.profile_names.is_empty() {
+            list = list.child(self.muted("No connections yet."));
+        }
+        for (idx, name) in self.profile_names.iter().enumerate() {
+            let profile = self.config.profiles.get(name);
+            let mode = profile
+                .and_then(|p| p.access_mode.clone())
+                .unwrap_or_else(|| "read".to_string());
+            let group = self.profile_groups.get(name).cloned();
+            let target = profile
+                .map(|p| {
+                    let host = p.host.clone().unwrap_or_default();
+                    let db = p.dbname.clone().unwrap_or_default();
+                    match (host.is_empty(), db.is_empty(), p.url.is_some()) {
+                        (false, false, _) => format!("{host} / {db}"),
+                        (false, true, _) => host,
+                        (true, _, true) => "from URL".to_string(),
+                        _ => "PG environment / service".to_string(),
+                    }
                 })
-                .child(self.muted(format!(
-                    "Stored in {} (shared with the NexQL MCP server). Passwords go to your keyring.",
-                    self.env.config_path.display()
-                ))),
-        );
-
-        page = page.child(self.render_mcp_section(cx));
-        page = page.child(self.render_ai_settings_section(cx));
-        page = page.child(self.render_account_section(cx));
-
-        let settings = &self.env.settings;
-        page = page.child(
-            self.section("Preferences")
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(self.muted(format!("Theme: {}", self.palette.label)))
-                        .child(
-                            self.button("pick-theme-btn", "Change...", Btn::Normal)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_palette_with(":", window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(self.muted(format!("Keymap preset: {}", settings.keymap_preset)))
-                        .child(
-                            self.button(
-                                "keymap-standard-btn",
-                                "Standard",
-                                if settings.keymap_preset != "vim" {
-                                    Btn::Active
-                                } else {
-                                    Btn::Normal
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.env.settings.keymap_preset = "standard".to_string();
-                                this.vim.reset();
-                                this.save_settings();
-                                this.log("Keymap preset set to standard");
-                                cx.notify();
+                .unwrap_or_default();
+            let connected = self.active_profile.as_deref() == Some(name.as_str());
+            let connect = name.clone();
+            list = list.child(
+                h_flex()
+                    .gap_2()
+                    .py_1()
+                    .items_center()
+                    .px_3()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(self.c(self.palette.border))
+                    .bg(self.c(self.palette.bg0))
+                    .child(
+                        Icon::new(LucideIcon::Database)
+                            .size(px(14.))
+                            .text_color(self.c(if connected {
+                                self.palette.ok
+                            } else {
+                                self.palette.fg_muted
                             })),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_ui().child(name.clone()))
+                            .child(self.muted(match &group {
+                                Some(g) => format!("{target}   ·   {g}"),
+                                None => target,
+                            })),
+                    )
+                    .child(self.kit().chip(
+                        mode.to_uppercase(),
+                        match mode.as_str() {
+                            "write" => self.palette.err,
+                            "admin" => self.palette.warn,
+                            _ => self.palette.ok,
+                        },
+                    ))
+                    .child(
+                        self.button(
+                            ("settings-connect", idx),
+                            if connected { "Connected" } else { "Connect" },
+                            if connected { Btn::Active } else { Btn::Normal },
                         )
-                        .child(
-                            self.button(
-                                "keymap-vim-btn",
-                                "Vim",
-                                if settings.keymap_preset == "vim" {
-                                    Btn::Active
-                                } else {
-                                    Btn::Normal
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.env.settings.keymap_preset = "vim".to_string();
-                                this.vim.reset();
-                                this.save_settings();
-                                this.log("Keymap preset set to vim");
-                                cx.notify();
-                            })),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(self.muted("Autocomplete"))
-                        .child(
-                            self.button(
-                                "toggle-autocomplete-btn",
-                                if settings.autocomplete { "On" } else { "Off" },
-                                if settings.autocomplete {
-                                    Btn::Active
-                                } else {
-                                    Btn::Normal
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_autocomplete(cx))),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(self.muted("Telemetry"))
-                        .child(
-                            self.button(
-                                "toggle-telemetry-btn",
-                                if settings.telemetry_opt_in {
-                                    "On (allowlisted counters, zero SQL/PHI)"
-                                } else {
-                                    "Off (default)"
-                                },
-                                if settings.telemetry_opt_in {
-                                    Btn::Active
-                                } else {
-                                    Btn::Normal
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.env.settings.telemetry_opt_in =
-                                    !this.env.settings.telemetry_opt_in;
-                                this.save_settings();
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            self.button("export-diag-btn", "Export diagnostics bundle", Btn::Normal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_diagnostics_bundle_action(
-                                        &format!(
-                                            "nexql-diagnostics-{}.json",
-                                            chrono::Utc::now().format("%Y%m%d_%H%M%S")
-                                        ),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(self.muted(format!(
-                    "Results kept in memory: {} MB. Privacy mode: {:?}. Change these in settings.json, then restart.",
-                    settings.results_memory_mb, settings.privacy
-                )))
-                .child(self.muted(format!(
-                    "settings.json, keymap.json and themes/ live in {}",
-                    self.env.config_dir.display()
-                ))),
-        );
-
-        page = page.child(self.render_help_section(cx));
-
-        div()
-            .id("settings-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(self.c(self.palette.bg0))
-            .child(page)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.active_rail = RailSection::Sql;
+                            this.sidebar_open = true;
+                            this.connect_profile(&connect, cx);
+                            cx.notify();
+                        })),
+                    ),
+            );
+        }
+        list = list.child(self.muted(format!(
+            "Stored in {}. Edit it for SSL, password commands, schema filters and access modes.",
+            self.env.config_path.display()
+        )));
+        vec![
+            add.into_any_element(),
+            import.into_any_element(),
+            list.into_any_element(),
+        ]
     }
 
     fn render_mcp_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -498,17 +997,41 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|_| PathBuf::from("nexql-desktop"))
             .display()
             .to_string();
-        let mut section = self.section("AI clients (MCP)");
+        let mut section = self.section("AI clients (MCP hub)", "Each program that connects through this app needs your approval once. Access is read-only.");
         if self.env.hub.is_none() {
             return section.child(self.muted(self.env.hub_note.clone()));
         }
-        section = section
-            .child(self.muted(
-                "AI tools can query your connections, read-only, through this app. Each program needs your approval once.",
-            ))
-            .child(div().text_ui().child(format!(
-                "MCP server command: {command}   argument: attach"
-            )));
+        let mono = cx.theme().mono_font_family.clone();
+        let copy = format!("{command} attach");
+        section = section.child(
+            h_flex()
+                .gap_2()
+                .pl_3()
+                .pr_1()
+                .py_1()
+                .items_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(self.c(self.palette.border))
+                .bg(self.c(self.palette.bg0))
+                .child(self.mono_label("Command", cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_small()
+                        .font_family(mono)
+                        .child(copy.clone()),
+                )
+                .child(self.copy_button(
+                    "mcp-copy-command",
+                    "mcp".into(),
+                    copy,
+                    "Copy command",
+                    cx,
+                )),
+        );
 
         for (idx, client) in self.env.allowlist.pending().into_iter().enumerate() {
             let approve = client.key.clone();
@@ -561,208 +1084,171 @@ impl NexqlDesktopApp {
         section
     }
 
-    fn render_ai_settings_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let ai = &self.env.settings.ai;
-        let mut providers = h_flex().flex_wrap().gap_1p5().items_center();
-        for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
-            let active = ai.kind == kind;
-            providers = providers.child(
-                self.button(
-                    ("ai-prov", idx),
-                    kind.label(),
-                    if active { Btn::Active } else { Btn::Normal },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.env.settings.ai.kind = kind;
-                    this.env.settings.ai.model = kind.default_model().into();
-                    this.env.settings.ai.base_url = kind.default_base_url().into();
-                    this.env.settings.ai.api_key_env = kind.default_api_key_env().into();
-                    this.save_settings();
-                    cx.notify();
-                })),
-            );
-        }
-
-        self.section("AI Planner")
-            .child(self.muted(
-                "Outbound prompts enforce PrivacyBoundary (SQL literals scrubbed, PHI redacted). API keys come from environment variables only.",
-            ))
-            .child(providers)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(self.muted(format!(
-                        "Model: {}   Env var: {}",
-                        ai.model,
-                        if ai.api_key_env.is_empty() {
-                            "(none)"
-                        } else {
-                            ai.api_key_env.as_str()
-                        }
-                    )))
-                    .child(
-                        self.button(
-                            "ai-cloud-hipaa-btn",
-                            if ai.allow_cloud_under_hipaa {
-                                "Cloud under HIPAA: Allowed"
-                            } else {
-                                "Cloud under HIPAA: Blocked"
-                            },
-                            if ai.allow_cloud_under_hipaa {
-                                Btn::Danger
-                            } else {
-                                Btn::Active
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.env.settings.ai.allow_cloud_under_hipaa =
-                                !this.env.settings.ai.allow_cloud_under_hipaa;
-                            this.save_settings();
-                            cx.notify();
-                        })),
-                    ),
+    fn check_license_hash(&mut self, cx: &mut Context<Self>) {
+        let raw = self.license_key_input.read(cx).value().to_string();
+        self.settings_note = if raw.trim().is_empty() {
+            "Enter a license key (NXQL-... or PGST-...) first.".to_string()
+        } else {
+            let digest = hash_license_key(&raw);
+            let short = &digest[..12.min(digest.len())];
+            format!(
+                "Normalized key SHA-256 prefix: {short}... (ready for offline Ed25519 envelope verification)"
             )
+        };
+        cx.notify();
     }
 
-    fn render_account_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tiers = [
+    fn test_sync_seal(&mut self, cx: &mut Context<Self>) {
+        const PASS: &str = "local-verification-passphrase";
+        self.settings_note = match require_feature(self.account_tier, PaidFeature::CloudSync) {
+            Ok(()) => {
+                let sample = br#"{"scope":"settings","ok":true}"#;
+                match seal_sync_envelope(&self.device_id, "settings", 1, PASS, sample)
+                    .and_then(|env| open_sync_envelope(&env, PASS))
+                {
+                    Ok(_) => {
+                        "Zero-knowledge sync envelope verified (HKDF-SHA256 + ChaCha20-Poly1305)."
+                            .to_string()
+                    }
+                    Err(err) => format!("Sync test failed: {err}"),
+                }
+            }
+            Err(err) => format!("Sync requires a Sponsor or Singularity license ({err})."),
+        };
+        cx.notify();
+    }
+
+    fn render_account_section(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let tiers: Vec<(AccountTier, &'static str)> = [
             AccountTier::Free,
             AccountTier::Sponsor,
             AccountTier::Singularity,
-        ];
-        let mut tier_row = h_flex().gap_1p5().items_center().flex_wrap();
-        for (idx, tier) in tiers.into_iter().enumerate() {
-            let active = self.account_tier == tier;
-            tier_row = tier_row.child(
-                self.button(
-                    ("account-tier-preview", idx),
-                    tier.label(),
-                    if active { Btn::Active } else { Btn::Normal },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.account_tier = tier;
-                    this.settings_note = format!("Previewing {} tier gates locally.", tier.label());
-                    cx.notify();
-                })),
-            );
-        }
-
-        let gates = [
-            ("Cloud Sync", PaidFeature::CloudSync),
-            ("Multi-Device Vault", PaidFeature::MultiDeviceVault),
-            ("Shared Notebooks", PaidFeature::TeamSharedNotebooks),
-            ("Priority AI Gateway", PaidFeature::PriorityAiGateway),
         ]
         .into_iter()
-        .map(|(label, feat)| {
-            let state = if feat.is_enabled(self.account_tier) {
-                "Enabled"
-            } else {
-                "Locked"
-            };
-            format!("{label}: {state}")
-        })
-        .collect::<Vec<_>>()
-        .join("   |   ");
+        .map(|t| (t, t.label()))
+        .collect();
+        let sync_on = PaidFeature::CloudSync.is_enabled(self.account_tier);
+        let short_device: String = self.device_id.chars().take(8).collect();
+        let tiles = h_flex()
+            .gap_3()
+            .flex_wrap()
+            .child(self.stat_tile(
+                "Tier",
+                self.account_tier.label(),
+                Some(self.palette.accent),
+                cx,
+            ))
+            .child(self.stat_tile("Device", format!("{short_device}..."), None, cx))
+            .child(self.stat_tile(
+                "Cloud sync",
+                if sync_on { "Available" } else { "Locked" },
+                Some(if sync_on {
+                    self.palette.ok
+                } else {
+                    self.palette.fg_muted
+                }),
+                cx,
+            ));
 
-        let current_channel = self.env.settings.update_channel;
-        let mut channel_row = h_flex().gap_1p5().items_center().flex_wrap();
-        channel_row = channel_row.child(self.muted("Update channel:"));
-        for (idx, channel) in UpdateChannel::ALL.into_iter().enumerate() {
-            let active = current_channel == channel;
-            channel_row = channel_row.child(
-                self.button(
-                    ("update-channel-btn", idx),
-                    channel.label(),
-                    if active { Btn::Active } else { Btn::Normal },
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.env.settings.update_channel = channel;
-                    this.save_settings();
-                    this.log(format!("Update channel set to {}", channel.as_str()));
-                    cx.notify();
-                })),
-            );
-        }
-        let pm_guard = std::env::current_exe()
-            .ok()
-            .as_deref()
-            .and_then(detect_package_manager)
-            .map_or("none (self-update enabled)", |pm| pm.label());
-        channel_row = channel_row.child(self.muted(format!("Package guard: {pm_guard}")));
-
-        self.section("Account, License & Sync")
-            .child(self.muted(format!(
-                "Device ID: {}   Tier: {}",
-                self.device_id,
-                self.account_tier.label()
-            )))
-            .child(self.muted(gates))
-            .child(tier_row)
-            .child(channel_row)
+        let license = self
+            .section(
+                "License",
+                "Keys are verified offline against an Ed25519 envelope. Only a hash is ever compared.",
+            )
             .child(
                 h_flex()
                     .gap_2()
                     .items_center()
                     .child(div().flex_1().child(Input::new(&self.license_key_input).small()))
                     .child(
-                        self.button("license-verify-btn", "Check key hash", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let raw = this.license_key_input.read(cx).value().to_string();
-                                if raw.trim().is_empty() {
-                                    this.settings_note =
-                                        "Enter a license key (NXQL-... or PGST-...) first."
-                                            .to_string();
-                                } else {
-                                    let digest = hash_license_key(&raw);
-                                    let short = &digest[..12.min(digest.len())];
-                                    this.settings_note = format!(
-                                        "Normalized key SHA-256 prefix: {short}... (ready for offline Ed25519 envelope verification)"
-                                    );
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        self.button("sync-seal-test-btn", "Test Sync Seal", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                match require_feature(this.account_tier, PaidFeature::CloudSync) {
-                                    Ok(()) => {
-                                        let sample = br#"{"scope":"settings","ok":true}"#;
-                                        match seal_sync_envelope(
-                                            &this.device_id,
-                                            "settings",
-                                            1,
-                                            "local-verification-passphrase",
-                                            sample,
-                                        )
-                                        .and_then(|env| {
-                                            open_sync_envelope(
-                                                &env,
-                                                "local-verification-passphrase",
-                                            )
-                                        }) {
-                                            Ok(_) => {
-                                                this.settings_note =
-                                                    "Zero-knowledge sync envelope verified (HKDF-SHA256 + ChaCha20-Poly1305)."
-                                                        .to_string();
-                                            }
-                                            Err(err) => {
-                                                this.settings_note = format!("Sync test failed: {err}");
-                                            }
-                                        }
-                                    }
-                                    Err(err) => {
-                                        this.settings_note = format!(
-                                            "Sync requires Sponsor or Singularity license ({err})."
-                                        );
-                                    }
-                                }
-                                cx.notify();
-                            })),
+                        self.kit().action(
+                            "license-verify-btn",
+                            Some(LucideIcon::KeyRound),
+                            "Check key",
+                            if self.license_key_input.read(cx).value().trim().is_empty() {
+                                Btn::Disabled
+                            } else {
+                                Btn::Primary
+                            },
+                        )
+                            .on_click(cx.listener(|this, _, _, cx| this.check_license_hash(cx))),
                     ),
             )
+            .child(self.divider())
+            .child(self.setting_row(
+                "Preview tier",
+                "Try the feature gates of another tier locally. Nothing is purchased or unlocked.",
+                self.choice(
+                    "account-tier-preview",
+                    &tiers,
+                    self.account_tier,
+                    cx,
+                    |this, tier, _, _| {
+                        this.account_tier = tier;
+                        this.settings_note =
+                            format!("Previewing {} tier gates locally.", tier.label());
+                    },
+                ),
+            ));
+
+        let mut features = self.section(
+            "Paid features",
+            "What the current tier includes. Everything else in NexQL Desktop is free.",
+        );
+        for (idx, (label, desc, feat)) in [
+            (
+                "Cloud sync",
+                "Settings and saved queries, end-to-end encrypted.",
+                PaidFeature::CloudSync,
+            ),
+            (
+                "Multi-device vault",
+                "Connection secrets shared across your devices.",
+                PaidFeature::MultiDeviceVault,
+            ),
+            (
+                "Shared notebooks",
+                "Team notebooks with review history.",
+                PaidFeature::TeamSharedNotebooks,
+            ),
+            (
+                "Priority AI gateway",
+                "Hosted models without your own key.",
+                PaidFeature::PriorityAiGateway,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let on = feat.is_enabled(self.account_tier);
+            if idx > 0 {
+                features = features.child(self.divider());
+            }
+            features = features.child(self.setting_row(
+                label,
+                desc,
+                self.kit().pill(
+                    if on { "Included" } else { "Locked" },
+                    if on {
+                        self.palette.ok
+                    } else {
+                        self.palette.fg_muted
+                    },
+                ),
+            ));
+        }
+        features = features.child(self.divider()).child(self.setting_row(
+            "Sync self-test",
+            "Seals and opens a sample envelope on this device (HKDF-SHA256 + ChaCha20-Poly1305).",
+            self.kit().action("sync-seal-test-btn", Some(LucideIcon::FlaskConical), "Run test", Btn::Normal)
+                .on_click(cx.listener(|this, _, _, cx| this.test_sync_seal(cx))),
+        ));
+
+        vec![
+            tiles.into_any_element(),
+            license.into_any_element(),
+            features.into_any_element(),
+        ]
     }
 
     fn export_diagnostics_bundle_action(&mut self, filename: &str, cx: &mut Context<Self>) {
@@ -784,53 +1270,96 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    fn render_help_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.section("Help, Keyboard Cheat Sheet & Support")
-            .child(self.muted(format!(
-                "Active keymap preset: {}   (overrides supported in keymap.json)",
-                self.env.settings.keymap_preset
-            )))
-            .child(self.muted(
-                "Ctrl+K Palette   |   Ctrl+Enter Run   |   Ctrl+Shift+Enter Explain   |   Ctrl+S Save",
-            ))
-            .child(self.muted(
-                "Ctrl+T / Ctrl+W New / Close Tab   |   Ctrl+B Sidebar   |   Ctrl+J Panel   |   Esc Close Overlay",
-            ))
-            .child(self.muted(
-                "Vim preset: i a I A o O, v V, d c y + motion, dd yy cc, x p P u Ctrl+R   |   :w Save   :q Close Tab   :run Run   :explain Explain",
-            ))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(
-                        self.button(
-                            "export-diagnostics-btn",
-                            "Export Diagnostics (0600)",
-                            Btn::Normal,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_diagnostics_bundle_action(
-                                "nexql-diagnostics-latest.json",
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        self.button("copy-issue-prefill-btn", "Copy Issue Prefill", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let md = crate::diagnostics::issue_prefill_markdown(
-                                    &this.env.settings,
-                                );
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(md));
-                                this.settings_note =
-                                    "Copied secret-free GitHub issue template to clipboard."
-                                        .to_string();
-                                cx.notify();
-                            })),
-                    ),
+    fn render_help_section(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let shortcut_grid = |rows: &[(&'static str, &'static str)]| {
+            let mut grid = h_flex().flex_wrap().gap_x_6().gap_y_2();
+            for (keys, what) in rows {
+                grid = grid.child(
+                    h_flex()
+                        .w(px(340.))
+                        .gap_3()
+                        .items_center()
+                        .child(div().w(px(150.)).flex().child(self.kbd(*keys)))
+                        .child(
+                            div()
+                                .text_ui()
+                                .text_color(self.c(self.palette.fg1))
+                                .child(*what),
+                        ),
+                );
+            }
+            grid
+        };
+        let shortcuts = self
+            .section(
+                "Shortcuts",
+                "Defaults. Change any of them under Editor & keys.",
             )
+            .child(shortcut_grid(&[
+                ("Ctrl K", "Command palette"),
+                ("Ctrl Enter", "Run query"),
+                ("Ctrl Shift Enter", "Explain query"),
+                ("Ctrl S", "Save query"),
+                ("Ctrl T", "New tab"),
+                ("Ctrl W", "Close tab"),
+                ("Ctrl B", "Toggle sidebar"),
+                ("Ctrl J", "Toggle results panel"),
+                ("Escape", "Close overlay"),
+            ]));
+        let vim = self
+            .section(
+                "Vim preset",
+                "Active when the keymap preset is Vim. The status bar shows the mode and pending keys.",
+            )
+            .child(shortcut_grid(&[
+                ("i a I A o O", "Insert"),
+                ("v V", "Visual, Visual line"),
+                ("d c y + motion", "Delete, change, yank"),
+                ("dd yy cc x p P", "Line edits and paste"),
+                ("u  Ctrl R  .", "Undo, redo, repeat"),
+                ("/ ? n N * #", "Search"),
+                ("m{a-z}  '{a-z}", "Set and jump to marks"),
+                ("\"{reg}", "Named registers"),
+                ("iw aw i( a\"", "Text objects"),
+                (":w :q :run :explain", "Save, close, run, explain"),
+            ]));
+        let support = self
+            .section(
+                "Support",
+                "Both outputs are secret-free: no SQL, hostnames, passwords or keys.",
+            )
+            .child(self.setting_row(
+                "Diagnostics bundle",
+                "Writes nexql-diagnostics-latest.json to the app data folder with 0600 permissions.",
+                self.kit().action("export-diagnostics-btn", Some(LucideIcon::FileBraces), "Export", Btn::Normal).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.export_diagnostics_bundle_action("nexql-diagnostics-latest.json", cx);
+                    }),
+                ),
+            ))
+            .child(self.divider())
+            .child(self.setting_row(
+                "Report an issue",
+                "Copies a GitHub issue template with your versions and settings filled in.",
+                self.kit().action(
+                    "copy-issue-prefill-btn",
+                    Some(LucideIcon::Copy),
+                    "Copy template",
+                    Btn::Normal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    let md = crate::diagnostics::issue_prefill_markdown(&this.env.settings);
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(md));
+                    this.settings_note =
+                        "Copied secret-free GitHub issue template to clipboard.".to_string();
+                    cx.notify();
+                })),
+            ));
+        vec![
+            shortcuts.into_any_element(),
+            vim.into_any_element(),
+            support.into_any_element(),
+        ]
     }
 }
 

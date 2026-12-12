@@ -106,6 +106,16 @@ impl Shooter {
 
     fn shoot(&mut self, name: &str) {
         self.settle();
+        // Paint once to start any entrance transitions, let them finish, then
+        // paint the frame that is captured.
+        for _ in 0..2 {
+            self.cx
+                .update_window(self.window, |_, window, cx| window.render_frame(cx))
+                .unwrap();
+            self.cx
+                .advance_clock(Duration::from_millis(crate::kit::TRANSITION_MS * 4));
+            self.settle();
+        }
         self.cx
             .update_window(self.window, |_, window, cx| window.render_frame(cx))
             .unwrap();
@@ -186,6 +196,19 @@ fn screenshots() {
 
     s.update(|app, _, _| app.active_rail = RailSection::Settings);
     s.shoot("05-settings");
+    for page in super::settings_view::SettingsPage::ALL {
+        s.update(|app, _, _| app.settings_page = page);
+        s.shoot(&format!("05-settings-{}", page.key()));
+    }
+    // An edited AI field shows the Save / Discard bar.
+    s.update(|app, window, cx| {
+        app.settings_page = super::settings_view::SettingsPage::Ai;
+        let input = app.settings_form.inputs()[6].clone();
+        input.update(cx, |input, cx| input.set_value("40", window, cx));
+        cx.notify();
+    });
+    s.shoot("05-settings-ai-unsaved");
+    s.update(|app, _, _| app.settings_page = super::settings_view::SettingsPage::General);
 
     s.update(|app, _, _| {
         app.active_rail = RailSection::Sql;

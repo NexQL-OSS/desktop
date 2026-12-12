@@ -18,6 +18,8 @@ pub enum PaletteAction {
     SaveQuery,
     RefreshSchema,
     OpenSettings,
+    /// A page of Settings, by its key (`appearance`, `editor`, `ai`, ...).
+    OpenSettingsPage(&'static str),
     OpenDashboard,
     OpenErd,
     OpenLocks,
@@ -111,7 +113,42 @@ const ACTIONS: &[(PaletteAction, &str, &str)] = &[
     (
         PaletteAction::OpenSettings,
         "Open settings",
-        "Connections, MCP clients, preferences",
+        "Every preference, connection and integration",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("appearance"),
+        "Settings: Appearance",
+        "Theme gallery and custom themes",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("editor"),
+        "Settings: Editor & keys",
+        "Vim preset, autocomplete, keyboard shortcuts",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("connections"),
+        "Settings: Connections",
+        "Add, import and open connections",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("privacy"),
+        "Settings: Privacy & data",
+        "Privacy mode and result memory",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("ai"),
+        "Settings: AI assistant",
+        "Provider, model, API key variable, budget",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("integrations"),
+        "Settings: Integrations",
+        "MCP clients and pg_dump / psql tools",
+    ),
+    (
+        PaletteAction::OpenSettingsPage("account"),
+        "Settings: Account",
+        "License tier and sync",
     ),
     (
         PaletteAction::OpenNotebooks,

@@ -168,6 +168,7 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         cx.stop_propagation();
                         this.active_rail = RailSection::Settings;
+                        this.settings_page = super::settings_view::SettingsPage::Connections;
                         cx.notify();
                     })),
                 ),
@@ -361,6 +362,7 @@ impl NexqlDesktopApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.active_rail = RailSection::Settings;
+                            this.settings_page = super::settings_view::SettingsPage::Connections;
                             cx.notify();
                         })),
                     ),

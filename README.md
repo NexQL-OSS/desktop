@@ -22,6 +22,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | MCP | Local socket server for AI tools, read-only, each client program approved by you |
 | Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
 | Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
+| Settings | Nine pages, each also in the palette (`Settings: ...`): General (update channel, telemetry, diagnostics, every config path), Appearance (theme gallery, custom theme reload), Editor & keys (Vim / Standard, autocomplete, shortcut editor writing `keymap.json`), Connections (add, import, open), Privacy & data (HIPAA strict / Standard with confirmation, result memory), AI assistant (provider, model, base URL, key variable name with set / not-set status, budget, cloud-under-HIPAA consent), Integrations (MCP clients, `pg_tools_dir` with a tool check), Account, Help |
 | Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G f F t T ; ,` with counts, `d c y` with motions and text objects, `dd yy cc D C x X s S r p P`, `i a I A o O` (with counts), `.`, `/ ? n N * #`, marks, named registers, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>`. See [Vim preset](#vim-preset) |
 
 Documentation:
@@ -62,8 +63,8 @@ cargo run --release -p nexql-desktop
 | Path | Contents |
 |---|---|
 | `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
-| `~/.config/nexql/settings.json` | Theme, privacy mode, result memory, autocomplete. Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
-| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}` |
+| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
+| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place; changes apply on the next launch |
 | `~/.config/nexql/themes/` | Custom themes |
 | `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
 | `~/.local/share/nexql/` | Encrypted state database (history, saved queries, open tabs, audit log) |

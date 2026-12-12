@@ -9,9 +9,12 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Div, ElementId, Hsla, InteractiveElement as _, ParentElement as _, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, div, px,
+    Animation, AnimationExt as _, Div, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, div,
+    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
 };
+use std::time::Duration;
+
 use nexql_theme::{ThemePalette, rgba_to_hsla, with_alpha};
 
 /// Heights of the fixed chrome rows.
@@ -23,6 +26,12 @@ pub const PANEL_HEADER_H: f32 = 34.;
 pub const STATUS_BAR_H: f32 = 24.;
 pub const CONTROL_H: f32 = 26.;
 pub const RADIUS: f32 = 5.;
+
+/// The NexQL brand ribbon (`nexql.ribbon.*` in the VS Code extension): blue,
+/// indigo, purple, magenta, orange, amber. The same in every theme kind.
+pub const RIBBON: [u32; 6] = [
+    0x3D6FE0FF, 0x6C4CD6FF, 0xA23BC9FF, 0xE0388FFF, 0xF26B3AFF, 0xF5B23AFF,
+];
 
 /// Text sizes on the window's scale.
 pub trait TextScale: Styled + Sized {
@@ -51,6 +60,50 @@ pub enum Btn {
     Danger,
     /// No border or fill until hovered, for low-emphasis actions.
     Ghost,
+    /// Shown but not usable yet, e.g. Save before anything changed.
+    Disabled,
+}
+
+/// How long view and page transitions take.
+pub const TRANSITION_MS: u64 = 220;
+
+static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns transitions off (or back on) for the whole window.
+pub fn set_reduce_motion(reduce: bool) {
+    REDUCE_MOTION.store(reduce, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether transitions are off.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Fades an element in and lifts it a few pixels into place. `index`
+/// staggers siblings so a page's cards arrive one after another. The
+/// animation runs when `id` first appears, so key it by what changed (the
+/// page, the tab) to replay it on navigation.
+pub fn enter<E: Styled + gpui_kit::IntoElement + 'static>(
+    element: E,
+    id: impl Into<ElementId>,
+    index: usize,
+) -> gpui_kit::AnimationElement<E> {
+    let delay = (index as f32 * 0.07).min(0.42);
+    let reduce = reduce_motion();
+    element.relative().with_animation(
+        id,
+        Animation::new(Duration::from_millis(
+            TRANSITION_MS + index.min(6) as u64 * 30,
+        ))
+        .with_easing(ease_out_quint()),
+        move |el, t| {
+            if reduce {
+                return el;
+            }
+            let t = ((t - delay) / (1. - delay)).clamp(0., 1.);
+            el.opacity(t).top(px(10. * (1. - t)))
+        },
+    )
 }
 
 /// Draws controls in the active theme's colours.
@@ -155,6 +208,11 @@ impl<'a> Kit<'a> {
                     .text_color(self.c(self.palette.fg1))
                     .hover(move |s| s.bg(hover).text_color(fg))
             }
+            Btn::Disabled => base
+                .cursor_default()
+                .bg(self.ca(self.palette.fg0, 0.03))
+                .border_color(self.c(self.palette.border))
+                .text_color(self.ca(self.palette.fg_muted, 0.7)),
         }
     }
 
@@ -205,6 +263,204 @@ impl<'a> Kit<'a> {
                 gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
             })
             .child(Icon::new(icon).size(px(icon_size)))
+    }
+
+    /// The brand ribbon: a thin bar running through the six ribbon colours.
+    /// High-contrast themes get a solid border-coloured bar instead, as in
+    /// the extension.
+    pub fn ribbon(&self, height: f32) -> Div {
+        let bar = div()
+            .flex()
+            .w_full()
+            .h(px(height))
+            .rounded(px(height))
+            .overflow_hidden();
+        if self.palette.kind.is_high_contrast() {
+            return bar.bg(self.c(self.palette.border_strong));
+        }
+        RIBBON.windows(2).fold(bar, |bar, pair| {
+            bar.child(div().flex_1().h_full().bg(linear_gradient(
+                90.,
+                linear_color_stop(rgba_to_hsla(pair[0]), 0.),
+                linear_color_stop(rgba_to_hsla(pair[1]), 1.),
+            )))
+        })
+    }
+
+    /// An on/off switch. With `animate` the knob glides across, for the
+    /// switch the user just flipped; otherwise it is drawn at rest. The caller
+    /// adds `on_click`.
+    pub fn switch(&self, id: impl Into<ElementId>, on: bool, animate: bool) -> Stateful<Div> {
+        let id: ElementId = id.into();
+        let (track, border) = if on {
+            (self.c(self.palette.accent), self.c(self.palette.accent))
+        } else {
+            (
+                self.ca(self.palette.fg0, 0.08),
+                self.c(self.palette.border_strong),
+            )
+        };
+        let knob = if on {
+            self.c(self.palette.accent_fg)
+        } else {
+            self.c(self.palette.fg_muted)
+        };
+        let (from, to) = if on { (3., 17.) } else { (17., 3.) };
+        div()
+            .id(id.clone())
+            .relative()
+            .w(px(36.))
+            .h(px(20.))
+            .flex_shrink_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(border)
+            .bg(track)
+            .cursor_pointer()
+            .child({
+                let knob = div()
+                    .absolute()
+                    .top(px(3.))
+                    .size(px(12.))
+                    .rounded(px(6.))
+                    .bg(knob)
+                    .shadow_sm();
+                if animate && !reduce_motion() {
+                    knob.with_animation(
+                        ElementId::NamedChild(
+                            std::sync::Arc::new(id),
+                            if on { "on" } else { "off" }.into(),
+                        ),
+                        Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
+                        move |knob, t| knob.left(px(from + (to - from) * t)),
+                    )
+                    .into_any_element()
+                } else {
+                    knob.left(px(to)).into_any_element()
+                }
+            })
+    }
+
+    /// A comfortable, purpose-built action: 30px tall with an optional
+    /// leading icon. Use for the main action of a card or a form.
+    pub fn action(
+        &self,
+        id: impl Into<ElementId>,
+        icon: Option<LucideIcon>,
+        label: impl Into<SharedString>,
+        kind: Btn,
+    ) -> Stateful<Div> {
+        let button = self
+            .button_base(id, kind)
+            .h(px(30.))
+            .px_3p5()
+            .gap_1p5()
+            .rounded(px(RADIUS + 1.))
+            .font_weight(gpui_kit::FontWeight::MEDIUM);
+        match icon {
+            Some(icon) => button
+                .child(Icon::new(icon).size(px(14.)))
+                .child(label.into()),
+            None => button.child(label.into()),
+        }
+    }
+
+    /// The tray of a segmented control; fill it with [`Kit::segment`]s.
+    pub fn segmented(&self) -> Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(2.))
+            .p(px(2.))
+            .rounded(px(RADIUS + 2.))
+            .border_1()
+            .border_color(self.c(self.palette.border))
+            .bg(self.c(self.palette.bg0))
+    }
+
+    /// One option of a segmented control. The caller adds `on_click`.
+    pub fn segment(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        active: bool,
+    ) -> Stateful<Div> {
+        let hover = self.hover_bg();
+        let fg = self.c(self.palette.fg0);
+        let base = div()
+            .id(id)
+            .h(px(CONTROL_H - 4.))
+            .px_2p5()
+            .flex()
+            .items_center()
+            .rounded(px(RADIUS))
+            .text_small()
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .border_1()
+            .child(label.into());
+        if active {
+            base.bg(self.ca(self.palette.accent, 0.16))
+                .border_color(self.ca(self.palette.accent, 0.45))
+                .text_color(self.c(self.palette.accent))
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+        } else {
+            base.border_color(gpui_kit::transparent_black())
+                .text_color(self.c(self.palette.fg1))
+                .hover(move |s| s.bg(hover).text_color(fg))
+        }
+    }
+
+    /// A rounded badge, e.g. `Custom` or `Restart needed`, tinted with `color`.
+    pub fn pill(&self, text: impl Into<SharedString>, color: u32) -> Div {
+        self.chip(text, color).rounded(px(9.)).px_2()
+    }
+
+    /// A raised settings card: a header band with a title and an optional
+    /// description, then a padded body. Children appended by the caller land
+    /// in the body.
+    pub fn card(&self, title: impl Into<SharedString>, description: Option<SharedString>) -> Div {
+        let header = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .mx(px(-20.))
+            .mb_1()
+            .px_5()
+            .py_3p5()
+            .bg(self.ca(self.palette.bg0, 0.45))
+            .border_b_1()
+            .border_color(self.c(self.palette.border))
+            .child(
+                div()
+                    .text_ui()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(self.c(self.palette.fg0))
+                    .child(title.into()),
+            )
+            .when_some(description, |el, d| {
+                el.child(
+                    div()
+                        .text_small()
+                        .text_color(self.c(self.palette.fg_muted))
+                        .child(d),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .px_5()
+            .pb_5()
+            .gap_3()
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(self.c(self.palette.bg1))
+            .border_1()
+            .border_color(self.c(self.palette.border))
+            .shadow_sm()
+            .child(header)
     }
 
     pub fn muted(&self, text: impl Into<SharedString>) -> Div {

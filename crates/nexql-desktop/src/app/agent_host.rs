@@ -239,6 +239,7 @@ impl NexqlDesktopApp {
 
     pub(crate) fn host_open_ai_settings(&mut self, cx: &mut Context<Self>) {
         self.active_rail = RailSection::Settings;
+        self.settings_page = super::settings_view::SettingsPage::Ai;
         cx.notify();
     }
 
