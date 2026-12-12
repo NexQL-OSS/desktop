@@ -5,8 +5,29 @@ use std::path::{Path, PathBuf};
 use serde::Deserialize;
 use serde_json::Value;
 
+/// One `contributes.themes` entry from `vsc-themes/package.json`.
+///
+/// `package.json` is committed and regenerated from the same `DIRECTIONS` list
+/// as the site's `themes/manifest.json`, in the same order. The manifest is a
+/// gitignored site-build output, so a fresh checkout doesn't have it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ContributedTheme {
+    label: String,
+    path: String,
+    ui_theme: String,
+}
+
+#[derive(Deserialize)]
+struct Contributes {
+    themes: Vec<ContributedTheme>,
+}
+
+#[derive(Deserialize)]
+struct ExtensionManifest {
+    contributes: Contributes,
+}
+
 struct ManifestEntry {
     label: String,
     filename: String,
@@ -46,15 +67,33 @@ fn theme_kind_expr(ui_theme: &str) -> &'static str {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let themes_dir = manifest_dir.join("../../../vsc-themes/themes");
-    let manifest_path = themes_dir.join("manifest.json");
+    let themes_root = manifest_dir.join("../../../vsc-themes");
+    let themes_dir = themes_root.join("themes");
+    let manifest_path = themes_root.join("package.json");
 
     println!("cargo:rerun-if-changed={}", manifest_path.display());
 
     let manifest_raw = fs::read_to_string(&manifest_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
-    let entries: Vec<ManifestEntry> =
-        serde_json::from_str(&manifest_raw).expect("manifest.json must be valid JSON");
+    let manifest: ExtensionManifest = serde_json::from_str(&manifest_raw)
+        .expect("vsc-themes/package.json must have contributes.themes");
+    let entries: Vec<ManifestEntry> = manifest
+        .contributes
+        .themes
+        .into_iter()
+        .map(|t| {
+            let filename = Path::new(&t.path)
+                .file_name()
+                .and_then(|f| f.to_str())
+                .unwrap_or_else(|| panic!("bad theme path {:?} in vsc-themes/package.json", t.path))
+                .to_string();
+            ManifestEntry {
+                label: t.label,
+                filename,
+                ui_theme: t.ui_theme,
+            }
+        })
+        .collect();
 
     let mut out = String::from("pub static BUILTIN_THEMES: &[ThemeSpec] = &[\n");
 
