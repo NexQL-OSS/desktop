@@ -1,6 +1,6 @@
 // Generated from the NexQL design canvas (Header.dc.html) by dc2preact. Edit the canvas or this file, not both.
 import { h, Fragment } from 'preact';
-import { DCLogic, R, brandOf } from './runtime.js';
+import { DCLogic, R } from './runtime.js';
 
 
 class Component extends DCLogic {
