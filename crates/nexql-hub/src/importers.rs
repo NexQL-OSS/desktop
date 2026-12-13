@@ -16,6 +16,7 @@ pub enum ImportSource {
     DBeaver,
     #[default]
     DatabaseUrl,
+    EnvFile,
     PgPass,
     VsCode,
 }
@@ -240,6 +241,54 @@ pub fn import_database_url(name: &str, url: &str) -> Result<ImportedConnection, 
         source: ImportSource::DatabaseUrl,
         ..Default::default()
     })
+}
+
+/// Extracts PostgreSQL connection candidates from a `.env` file (`DATABASE_URL`,
+/// `POSTGRES_URL`, or any `KEY=postgres[ql]://...` entry), stripping passwords.
+pub fn import_env_file(raw: &str) -> Vec<ImportedConnection> {
+    let mut out: Vec<ImportedConnection> = Vec::new();
+    for raw_line in raw.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim().trim_matches('"').trim_matches('\'').trim();
+        if !(val.starts_with("postgres://") || val.starts_with("postgresql://")) {
+            continue;
+        }
+        let Ok(mut conn) = import_database_url(key, val) else {
+            continue;
+        };
+        let derived = key
+            .strip_suffix("_DATABASE_URL")
+            .or_else(|| key.strip_suffix("_POSTGRES_URL"))
+            .or_else(|| key.strip_suffix("_PG_URL"))
+            .map(|prefix| prefix.to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                conn.database
+                    .clone()
+                    .or_else(|| conn.host.clone())
+                    .unwrap_or_else(|| key.to_ascii_lowercase())
+            });
+        let mut name = derived.clone();
+        let mut suffix = 2;
+        while out.iter().any(|c| c.name == name) {
+            name = format!("{derived}-{suffix}");
+            suffix += 1;
+        }
+        conn.name = name;
+        conn.source = ImportSource::EnvFile;
+        out.push(conn);
+    }
+    out
 }
 
 /// Splits a `.pgpass` line on unescaped colons.
@@ -522,5 +571,23 @@ sslmode=require
         assert_eq!(parsed.host.as_deref(), Some("ep-cool-pooler.neon.tech"));
         assert_eq!(parsed.database.as_deref(), Some("neondb"));
         assert_eq!(parsed.sslmode.as_deref(), Some("verify-full"));
+    }
+
+    #[test]
+    fn imports_env_file_urls_without_leaking_passwords() {
+        let raw = r#"
+# comment
+PORT=3000
+export DATABASE_URL="postgresql://app:s3cret@db.internal:5432/orders?sslmode=require"
+ANALYTICS_DATABASE_URL='postgres://ro:pw@analytics.internal:6432/warehouse'
+"#;
+        let parsed = import_env_file(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "orders");
+        assert_eq!(parsed[0].host.as_deref(), Some("db.internal"));
+        assert_eq!(parsed[0].sslmode.as_deref(), Some("require"));
+        assert_eq!(parsed[1].name, "analytics");
+        assert_eq!(parsed[1].port, Some(6432));
+        assert!(!format!("{parsed:?}").contains("s3cret"));
     }
 }

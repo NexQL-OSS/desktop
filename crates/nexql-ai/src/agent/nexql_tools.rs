@@ -1,0 +1,96 @@
+//! In-process `ToolBackend` backed directly by `nexql-tools::ToolRouter`.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use nexql_tools::{ToolName, ToolProfile, ToolRouter as NexqlToolRouter, ToolSpec};
+use serde_json::Value;
+
+use super::backend::ToolBackend;
+use super::types::{ToolDef, ToolResult};
+
+/// Returns true for tools whose output may include table rows (blocked under HipaaStrict).
+pub fn tool_returns_rows(name: ToolName) -> bool {
+    matches!(
+        name,
+        ToolName::RunSelect
+            | ToolName::SampleValues
+            | ToolName::ExportQuery
+            | ToolName::ExecuteSql
+            | ToolName::EditRow
+            | ToolName::ImportData
+    )
+}
+
+pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
+    let hints = spec.name.hints();
+    ToolDef {
+        name: spec.name.as_str().to_string(),
+        description: spec.description.to_string(),
+        input_schema: spec.input_schema.clone(),
+        server: "nexql".to_string(),
+        read_only: hints.read_only,
+        returns_rows: tool_returns_rows(spec.name),
+    }
+}
+
+/// Exposes `nexql_tools::ToolRouter` as a [`ToolBackend`] with zero subprocess overhead.
+pub struct NexqlToolsBackend {
+    router: Arc<NexqlToolRouter>,
+    tools: Vec<ToolDef>,
+}
+
+impl NexqlToolsBackend {
+    pub fn new(router: Arc<NexqlToolRouter>) -> Self {
+        let tools = router.specs().iter().map(spec_to_tool_def).collect();
+        Self { router, tools }
+    }
+
+    /// Estimates the schema token cost of a `ToolProfile` (4 chars/token heuristic).
+    pub fn profile_token_estimate(profile: ToolProfile) -> usize {
+        nexql_tools::tools_for_profile(profile)
+            .iter()
+            .map(|s| (s.description.len() + s.input_schema.to_string().len()) / 4)
+            .sum()
+    }
+}
+
+#[async_trait]
+impl ToolBackend for NexqlToolsBackend {
+    fn tools(&self) -> Vec<ToolDef> {
+        self.tools.clone()
+    }
+
+    async fn call(&self, name: &str, args: Value) -> ToolResult {
+        let outcome = self.router.call(name, args).await;
+        if outcome.is_error {
+            ToolResult::err(outcome.text)
+        } else {
+            ToolResult::ok(outcome.text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_read_only_and_row_flags() {
+        let specs = nexql_tools::tools_for_profile(ToolProfile::Full);
+        let defs: Vec<ToolDef> = specs.iter().map(spec_to_tool_def).collect();
+        let select = defs.iter().find(|d| d.name == "run_select").unwrap();
+        assert!(select.read_only);
+        assert!(select.returns_rows);
+        let exec = defs.iter().find(|d| d.name == "execute_sql").unwrap();
+        assert!(!exec.read_only);
+        assert!(exec.returns_rows);
+        let explain = defs.iter().find(|d| d.name == "explain_query").unwrap();
+        assert!(explain.read_only);
+        assert!(!explain.returns_rows);
+        assert!(
+            NexqlToolsBackend::profile_token_estimate(ToolProfile::Query)
+                < NexqlToolsBackend::profile_token_estimate(ToolProfile::Full)
+        );
+    }
+}

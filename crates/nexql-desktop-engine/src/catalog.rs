@@ -111,6 +111,20 @@ fn number<T: std::str::FromStr>(row: &[Option<String>], i: usize) -> Option<T> {
     row.get(i)?.as_deref()?.parse().ok()
 }
 
+/// Non-template, connectable databases on the server.
+pub async fn list_databases(session: &PinnedSession) -> Result<Vec<String>, EngineError> {
+    let sql = "SELECT datname \
+               FROM pg_catalog.pg_database \
+               WHERE NOT datistemplate AND datallowconn \
+               ORDER BY datname";
+    let rows = session.query_rows(sql).await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| row.into_iter().next().flatten())
+        .filter(|name| !name.is_empty())
+        .collect())
+}
+
 /// Every table, view, sequence and routine outside the system schemas.
 pub async fn list_objects(session: &PinnedSession) -> Result<Vec<DbObject>, EngineError> {
     let sql = format!(

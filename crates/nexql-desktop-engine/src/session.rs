@@ -265,11 +265,35 @@ async fn open_client(
     if connection_needs_tls(params) {
         let tls = build_rustls_connector(params)?;
         let (client, conn) = pg_cfg.connect(tls).await?;
-        Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())))
-    } else {
-        let (client, conn) = pg_cfg.connect(NoTls).await?;
-        Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())))
+        return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
     }
+    if matches!(
+        params
+            .sslmode
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("disable")
+    ) {
+        let (client, conn) = pg_cfg.connect(NoTls).await?;
+        return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
+    }
+
+    // `prefer` / `allow` / unset: attempt TLS first (matching libpq `prefer`)
+    // and fall back to plaintext if the server refuses SSL negotiation.
+    let mut tls_params = params.clone();
+    tls_params.sslmode = Some("require".to_string());
+    if let Ok(tls) = build_rustls_connector(&tls_params) {
+        match pg_cfg.clone().connect(tls).await {
+            Ok((client, conn)) => {
+                return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
+            }
+            Err(err) if err.as_db_error().is_some() => return Err(err.into()),
+            Err(_) => {}
+        }
+    }
+    let (client, conn) = pg_cfg.connect(NoTls).await?;
+    Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())))
 }
 
 impl PinnedSession {
@@ -324,6 +348,15 @@ impl PinnedSession {
     /// local forwarder's.
     pub fn params(&self) -> &ConnectionParams {
         &self.params
+    }
+
+    /// Sets `statement_timeout` (in milliseconds; `0` disables) on this session.
+    pub async fn apply_statement_timeout(&self, timeout_ms: u32) -> Result<(), EngineError> {
+        let _guard = self.run_lock.lock().await;
+        self.client
+            .batch_execute(&format!("SET statement_timeout = {timeout_ms}"))
+            .await?;
+        Ok(())
     }
 
     pub fn is_tunneled(&self) -> bool {

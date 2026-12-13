@@ -5198,6 +5198,7 @@ dependencies = [
 name = "nexql-ai"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "bytes",
  "http",
  "http-body-util",
@@ -5205,16 +5206,19 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "nexql-state",
+ "nexql-tools",
  "pg_query",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "toml 0.8.23",
+ "tracing",
 ]
 
 [[package]]
 name = "nexql-conn"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5238,6 +5242,7 @@ name = "nexql-desktop"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "gpui-kit",
  "gpui-pre-wgpu",
@@ -5315,7 +5320,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5343,7 +5348,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "pg_query",
  "serde",
@@ -5354,7 +5359,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5404,7 +5409,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

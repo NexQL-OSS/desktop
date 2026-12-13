@@ -1,0 +1,850 @@
+//! Structured PostgreSQL connection editor (platform presets, URL autofill,
+//! host/port/db/user/password, environment & access mode, SSL/TLS, SSH tunnel,
+//! query limits, and live Test Connection).
+
+use std::path::Path;
+use std::time::Instant;
+
+use gpui_kit::component::input::InputState;
+use gpui_kit::{AppContext as _, Context, Entity, Window};
+use nexql_conn::{ProfileConfig, params_from_url, store_profile_password};
+use nexql_hub::{
+    DesktopProfile, SharedProfileUpdate, SshProfile, delete_profile_lossless,
+    load_and_update_profile_lossless, read_desktop_profile, set_default_profile_lossless,
+};
+
+use super::{NexqlDesktopApp, RailSection, SettingsTab, UiEvent};
+use crate::profiles::{self, ConnectRequest};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum PlatformPreset {
+    #[default]
+    Vanilla,
+    Neon,
+    Supabase,
+    Timescale,
+    Yugabyte,
+    Rds,
+    Aurora,
+    CloudSql,
+    AlloyDb,
+    AzureFlexible,
+}
+
+impl PlatformPreset {
+    pub const ALL: [Self; 10] = [
+        Self::Vanilla,
+        Self::Neon,
+        Self::Supabase,
+        Self::Timescale,
+        Self::Yugabyte,
+        Self::Rds,
+        Self::Aurora,
+        Self::CloudSql,
+        Self::AlloyDb,
+        Self::AzureFlexible,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vanilla => "PostgreSQL",
+            Self::Neon => "Neon",
+            Self::Supabase => "Supabase",
+            Self::Timescale => "TimescaleDB",
+            Self::Yugabyte => "YugabyteDB",
+            Self::Rds => "AWS RDS",
+            Self::Aurora => "AWS Aurora",
+            Self::CloudSql => "Cloud SQL",
+            Self::AlloyDb => "AlloyDB",
+            Self::AzureFlexible => "Azure PG",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Vanilla => "Self-hosted, Docker, or any standard PostgreSQL server.",
+            Self::Neon => {
+                "Use the direct endpoint (or -pooler with Transaction pooler mode). SSL required."
+            }
+            Self::Supabase => {
+                "Prefer direct connection or session pooler (5432). Use Transaction mode for port 6543."
+            }
+            Self::Timescale => {
+                "Timescale Cloud or self-hosted extension — full PostgreSQL compatibility."
+            }
+            Self::Yugabyte => "YSQL wire protocol (default port 5433).",
+            Self::Rds => "Use the RDS instance endpoint. SSL Mode require.",
+            Self::Aurora => "Cluster writer endpoint recommended. SSL Mode require.",
+            Self::CloudSql => "Use Cloud SQL Auth Proxy or SSL client certs.",
+            Self::AlloyDb => {
+                "AlloyDB for PostgreSQL — use instance IP or Auth Proxy. SSL Mode require."
+            }
+            Self::AzureFlexible => {
+                "Flexible Server endpoint from the Azure portal. SSL Mode require."
+            }
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Yugabyte => 5433,
+            _ => 5432,
+        }
+    }
+
+    pub fn default_sslmode(self) -> &'static str {
+        match self {
+            Self::Vanilla | Self::Yugabyte => "",
+            _ => "require",
+        }
+    }
+}
+
+pub(super) const SSL_MODES: &[(&str, &str)] = &[
+    ("", "Prefer (default)"),
+    ("disable", "Disable"),
+    ("allow", "Allow"),
+    ("prefer", "Prefer"),
+    ("require", "Require"),
+    ("verify-ca", "Verify CA"),
+    ("verify-full", "Verify Full"),
+];
+
+pub(super) const ENVIRONMENTS: &[(&str, &str)] = &[
+    ("", "None"),
+    ("development", "Development"),
+    ("staging", "Staging"),
+    ("production", "Production"),
+];
+
+pub(super) const ACCESS_MODES: &[(&str, &str)] = &[
+    ("read", "Read-only"),
+    ("write", "Read / Write"),
+    ("admin", "Admin"),
+];
+
+pub(super) const POOLER_MODES: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("session", "Session"),
+    ("transaction", "Transaction"),
+];
+
+pub(super) struct ConnectionFormState {
+    pub open: bool,
+    pub editing_profile: Option<String>,
+    pub preset: PlatformPreset,
+    pub url_paste_input: Entity<InputState>,
+    pub name_input: Entity<InputState>,
+    pub group_input: Entity<InputState>,
+    pub host_input: Entity<InputState>,
+    pub port_input: Entity<InputState>,
+    pub database_input: Entity<InputState>,
+    pub username_input: Entity<InputState>,
+    pub password_input: Entity<InputState>,
+    pub environment: String,
+    pub access_mode: String,
+    pub pooler_mode: String,
+    pub sslmode: String,
+    pub sslrootcert_input: Entity<InputState>,
+    pub sslcert_input: Entity<InputState>,
+    pub sslkey_input: Entity<InputState>,
+    pub ssh_enabled: bool,
+    pub ssh_host_input: Entity<InputState>,
+    pub ssh_port_input: Entity<InputState>,
+    pub ssh_user_input: Entity<InputState>,
+    pub ssh_key_input: Entity<InputState>,
+    pub ssh_jump_input: Entity<InputState>,
+    pub max_rows_input: Entity<InputState>,
+    pub statement_timeout_input: Entity<InputState>,
+    pub ssl_section_open: bool,
+    pub ssh_section_open: bool,
+    pub limits_section_open: bool,
+    pub testing: bool,
+    pub saving: bool,
+    pub status_message: Option<(bool, String)>,
+}
+
+fn text_input(
+    placeholder: &'static str,
+    window: &mut Window,
+    cx: &mut Context<NexqlDesktopApp>,
+) -> Entity<InputState> {
+    cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+}
+
+impl ConnectionFormState {
+    pub fn new(window: &mut Window, cx: &mut Context<NexqlDesktopApp>) -> Self {
+        let url_paste_input = text_input(
+            "postgresql://user:password@host:5432/database?sslmode=require",
+            window,
+            cx,
+        );
+        let name_input = text_input("e.g. production-db", window, cx);
+        let group_input = text_input("Optional folder (e.g. Healthcare)", window, cx);
+        let host_input = text_input("localhost", window, cx);
+        let port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("5432")
+                .default_value("5432")
+        });
+        let database_input = text_input("postgres", window, cx);
+        let username_input = text_input("postgres", window, cx);
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("•••••••• (stored in keyring)")
+                .masked(true)
+        });
+        let sslrootcert_input = text_input("/path/to/ca-certificate.crt", window, cx);
+        let sslcert_input = text_input("/path/to/client-cert.crt", window, cx);
+        let sslkey_input = text_input("/path/to/client-key.key", window, cx);
+        let ssh_host_input = text_input("bastion.example.com", window, cx);
+        let ssh_port_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("22")
+                .default_value("22")
+        });
+        let ssh_user_input = text_input("ubuntu", window, cx);
+        let ssh_key_input = text_input("~/.ssh/id_ed25519 (blank = ssh-agent)", window, cx);
+        let ssh_jump_input = text_input("Optional [user@]jump-host[:port]", window, cx);
+        let max_rows_input = text_input("e.g. 5000 (blank = unlimited)", window, cx);
+        let statement_timeout_input = text_input("e.g. 30000 ms (blank = none)", window, cx);
+
+        Self {
+            open: false,
+            editing_profile: None,
+            preset: PlatformPreset::Vanilla,
+            url_paste_input,
+            name_input,
+            group_input,
+            host_input,
+            port_input,
+            database_input,
+            username_input,
+            password_input,
+            environment: String::new(),
+            access_mode: "write".to_string(),
+            pooler_mode: "auto".to_string(),
+            sslmode: String::new(),
+            sslrootcert_input,
+            sslcert_input,
+            sslkey_input,
+            ssh_enabled: false,
+            ssh_host_input,
+            ssh_port_input,
+            ssh_user_input,
+            ssh_key_input,
+            ssh_jump_input,
+            max_rows_input,
+            statement_timeout_input,
+            ssl_section_open: false,
+            ssh_section_open: false,
+            limits_section_open: false,
+            testing: false,
+            saving: false,
+            status_message: None,
+        }
+    }
+}
+
+fn non_empty(input: &Entity<InputState>, cx: &gpui_kit::App) -> Option<String> {
+    let val = input.read(cx).value().trim().to_string();
+    (!val.is_empty()).then_some(val)
+}
+
+fn set_input(
+    input: &Entity<InputState>,
+    val: impl Into<String>,
+    window: &mut Window,
+    cx: &mut Context<NexqlDesktopApp>,
+) {
+    let text = val.into();
+    input.update(cx, |state, cx| state.set_value(text, window, cx));
+}
+
+pub(super) struct ParsedConnectionForm {
+    pub name: String,
+    pub password: Option<String>,
+    pub profile: ProfileConfig,
+    pub desktop: DesktopProfile,
+}
+
+impl NexqlDesktopApp {
+    pub(super) fn open_new_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_rail = RailSection::Settings;
+        self.settings_ui.active_tab = SettingsTab::Connections;
+        self.conn_form.open = true;
+        self.conn_form.editing_profile = None;
+        self.conn_form.preset = PlatformPreset::Vanilla;
+        self.conn_form.environment.clear();
+        self.conn_form.access_mode = "write".into();
+        self.conn_form.pooler_mode = "auto".into();
+        self.conn_form.sslmode.clear();
+        self.conn_form.ssh_enabled = false;
+        self.conn_form.ssl_section_open = false;
+        self.conn_form.ssh_section_open = false;
+        self.conn_form.limits_section_open = false;
+        self.conn_form.testing = false;
+        self.conn_form.saving = false;
+        self.conn_form.status_message = None;
+
+        for input in [
+            &self.conn_form.url_paste_input,
+            &self.conn_form.name_input,
+            &self.conn_form.group_input,
+            &self.conn_form.host_input,
+            &self.conn_form.database_input,
+            &self.conn_form.username_input,
+            &self.conn_form.password_input,
+            &self.conn_form.sslrootcert_input,
+            &self.conn_form.sslcert_input,
+            &self.conn_form.sslkey_input,
+            &self.conn_form.ssh_host_input,
+            &self.conn_form.ssh_user_input,
+            &self.conn_form.ssh_key_input,
+            &self.conn_form.ssh_jump_input,
+            &self.conn_form.max_rows_input,
+            &self.conn_form.statement_timeout_input,
+        ] {
+            set_input(input, "", window, cx);
+        }
+        set_input(&self.conn_form.port_input, "5432", window, cx);
+        set_input(&self.conn_form.ssh_port_input, "22", window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn open_connection_editor_for(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(profile) = self.config.profiles.get(name).cloned() else {
+            self.settings_note = format!("Profile \"{name}\" was not found.");
+            cx.notify();
+            return;
+        };
+        let desktop = read_desktop_profile(&self.env.config_path, name).unwrap_or_default();
+        let url_parsed = profile.url.as_deref().and_then(|u| params_from_url(u).ok());
+
+        let host = profile
+            .host
+            .clone()
+            .or_else(|| url_parsed.as_ref().and_then(|p| p.host.clone()))
+            .unwrap_or_default();
+        let port = profile
+            .port
+            .or_else(|| url_parsed.as_ref().and_then(|p| p.port))
+            .unwrap_or(5432);
+        let dbname = profile
+            .dbname
+            .clone()
+            .or_else(|| url_parsed.as_ref().and_then(|p| p.dbname.clone()))
+            .unwrap_or_default();
+        let user = profile
+            .user
+            .clone()
+            .or_else(|| url_parsed.as_ref().and_then(|p| p.user.clone()))
+            .unwrap_or_default();
+        let sslmode = profile
+            .sslmode
+            .clone()
+            .or_else(|| url_parsed.as_ref().and_then(|p| p.sslmode.clone()))
+            .unwrap_or_default();
+
+        self.active_rail = RailSection::Settings;
+        self.settings_ui.active_tab = SettingsTab::Connections;
+        self.conn_form.open = true;
+        self.conn_form.editing_profile = Some(name.to_string());
+        self.conn_form.preset = PlatformPreset::Vanilla;
+        self.conn_form.environment = desktop.environment.clone().unwrap_or_default();
+        self.conn_form.access_mode = profile
+            .access_mode
+            .as_deref()
+            .unwrap_or("write")
+            .to_ascii_lowercase();
+        self.conn_form.pooler_mode = desktop
+            .pooler_mode
+            .clone()
+            .unwrap_or_else(|| "auto".to_string());
+        self.conn_form.sslmode = sslmode.clone();
+        self.conn_form.testing = false;
+        self.conn_form.saving = false;
+        self.conn_form.status_message = None;
+
+        set_input(&self.conn_form.url_paste_input, "", window, cx);
+        set_input(&self.conn_form.name_input, name, window, cx);
+        set_input(
+            &self.conn_form.group_input,
+            desktop.group.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(&self.conn_form.host_input, host, window, cx);
+        set_input(&self.conn_form.port_input, port.to_string(), window, cx);
+        set_input(&self.conn_form.database_input, dbname, window, cx);
+        set_input(&self.conn_form.username_input, user, window, cx);
+        set_input(&self.conn_form.password_input, "", window, cx);
+        set_input(
+            &self.conn_form.sslrootcert_input,
+            profile.sslrootcert.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(
+            &self.conn_form.sslcert_input,
+            profile.sslcert.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(
+            &self.conn_form.sslkey_input,
+            profile.sslkey.clone().unwrap_or_default(),
+            window,
+            cx,
+        );
+        self.conn_form.ssl_section_open = !sslmode.is_empty()
+            || profile.sslrootcert.is_some()
+            || profile.sslcert.is_some()
+            || profile.sslkey.is_some();
+
+        if let Some(ssh) = desktop.ssh {
+            self.conn_form.ssh_enabled = true;
+            self.conn_form.ssh_section_open = true;
+            set_input(&self.conn_form.ssh_host_input, ssh.host, window, cx);
+            set_input(
+                &self.conn_form.ssh_port_input,
+                ssh.port.unwrap_or(22).to_string(),
+                window,
+                cx,
+            );
+            set_input(
+                &self.conn_form.ssh_user_input,
+                ssh.user.unwrap_or_default(),
+                window,
+                cx,
+            );
+            set_input(
+                &self.conn_form.ssh_key_input,
+                ssh.identity_file.unwrap_or_default(),
+                window,
+                cx,
+            );
+            set_input(
+                &self.conn_form.ssh_jump_input,
+                ssh.jump.unwrap_or_default(),
+                window,
+                cx,
+            );
+        } else {
+            self.conn_form.ssh_enabled = false;
+            self.conn_form.ssh_section_open = false;
+            set_input(&self.conn_form.ssh_host_input, "", window, cx);
+            set_input(&self.conn_form.ssh_port_input, "22", window, cx);
+            set_input(&self.conn_form.ssh_user_input, "", window, cx);
+            set_input(&self.conn_form.ssh_key_input, "", window, cx);
+            set_input(&self.conn_form.ssh_jump_input, "", window, cx);
+        }
+
+        set_input(
+            &self.conn_form.max_rows_input,
+            profile.max_rows.map(|v| v.to_string()).unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(
+            &self.conn_form.statement_timeout_input,
+            profile
+                .statement_timeout_ms
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        self.conn_form.limits_section_open =
+            profile.max_rows.is_some() || profile.statement_timeout_ms.is_some();
+        cx.notify();
+    }
+
+    pub(super) fn apply_platform_preset(
+        &mut self,
+        preset: PlatformPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conn_form.preset = preset;
+        set_input(
+            &self.conn_form.port_input,
+            preset.default_port().to_string(),
+            window,
+            cx,
+        );
+        self.conn_form.sslmode = preset.default_sslmode().to_string();
+        if !self.conn_form.sslmode.is_empty() {
+            self.conn_form.ssl_section_open = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn apply_url_to_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self
+            .conn_form
+            .url_paste_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.conn_form.status_message = Some((
+                true,
+                "Paste a postgres:// or postgresql:// URL first.".into(),
+            ));
+            cx.notify();
+            return;
+        }
+        match params_from_url(&raw) {
+            Ok(params) => {
+                if let Some(host) = &params.host {
+                    set_input(&self.conn_form.host_input, host.clone(), window, cx);
+                }
+                if let Some(port) = params.port {
+                    set_input(&self.conn_form.port_input, port.to_string(), window, cx);
+                }
+                if let Some(db) = &params.dbname {
+                    set_input(&self.conn_form.database_input, db.clone(), window, cx);
+                }
+                if let Some(user) = &params.user {
+                    set_input(&self.conn_form.username_input, user.clone(), window, cx);
+                }
+                if let Some(pw) = &params.password {
+                    set_input(&self.conn_form.password_input, pw.clone(), window, cx);
+                }
+                if let Some(ssl) = &params.sslmode {
+                    self.conn_form.sslmode = ssl.clone();
+                    self.conn_form.ssl_section_open = true;
+                }
+                if self.conn_form.editing_profile.is_none()
+                    && non_empty(&self.conn_form.name_input, cx).is_none()
+                {
+                    let suggested = params
+                        .dbname
+                        .clone()
+                        .or_else(|| params.host.clone())
+                        .unwrap_or_else(|| "postgres".into());
+                    set_input(&self.conn_form.name_input, suggested, window, cx);
+                }
+                self.conn_form.status_message = Some((
+                    false,
+                    "Parsed URL into fields below. Review and Test or Save.".into(),
+                ));
+            }
+            Err(err) => {
+                self.conn_form.status_message = Some((true, format!("Invalid URL: {err}")));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn build_profile_from_form(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Result<ParsedConnectionForm, String> {
+        let name = if let Some(ref existing) = self.conn_form.editing_profile {
+            existing.clone()
+        } else {
+            non_empty(&self.conn_form.name_input, cx)
+                .ok_or_else(|| "Connection Name is required.".to_string())?
+        };
+        let host = non_empty(&self.conn_form.host_input, cx)
+            .ok_or_else(|| "Host is required.".to_string())?;
+        let port_raw = non_empty(&self.conn_form.port_input, cx).unwrap_or_else(|| "5432".into());
+        let port: u16 = port_raw
+            .parse()
+            .map_err(|_| format!("Port \"{port_raw}\" must be a number between 1 and 65535."))?;
+        if port == 0 {
+            return Err("Port must be greater than 0.".into());
+        }
+
+        let dbname = non_empty(&self.conn_form.database_input, cx);
+        let user = non_empty(&self.conn_form.username_input, cx);
+        let password = non_empty(&self.conn_form.password_input, cx);
+
+        let sslmode = (!self.conn_form.sslmode.trim().is_empty())
+            .then(|| self.conn_form.sslmode.trim().to_string());
+        let sslrootcert = non_empty(&self.conn_form.sslrootcert_input, cx);
+        let sslcert = non_empty(&self.conn_form.sslcert_input, cx);
+        let sslkey = non_empty(&self.conn_form.sslkey_input, cx);
+        if sslcert.is_some() != sslkey.is_some() {
+            return Err("Both Client Cert and Client Key paths must be provided together.".into());
+        }
+
+        let ssh = if self.conn_form.ssh_enabled {
+            let ssh_host = non_empty(&self.conn_form.ssh_host_input, cx)
+                .ok_or_else(|| "SSH Host is required when SSH Tunnel is enabled.".to_string())?;
+            let ssh_port = match non_empty(&self.conn_form.ssh_port_input, cx) {
+                Some(p) => Some(
+                    p.parse::<u16>()
+                        .map_err(|_| format!("SSH Port \"{p}\" is invalid."))?,
+                ),
+                None => Some(22),
+            };
+            Some(SshProfile {
+                host: ssh_host,
+                port: ssh_port,
+                user: non_empty(&self.conn_form.ssh_user_input, cx),
+                identity_file: non_empty(&self.conn_form.ssh_key_input, cx),
+                jump: non_empty(&self.conn_form.ssh_jump_input, cx),
+            })
+        } else {
+            None
+        };
+
+        let max_rows = match non_empty(&self.conn_form.max_rows_input, cx) {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .map_err(|_| format!("Max Rows \"{raw}\" must be a positive integer."))?,
+            ),
+            None => None,
+        };
+        let statement_timeout_ms = match non_empty(&self.conn_form.statement_timeout_input, cx) {
+            Some(raw) => Some(
+                raw.parse::<u32>()
+                    .map_err(|_| format!("Statement Timeout \"{raw}\" must be milliseconds."))?,
+            ),
+            None => None,
+        };
+
+        let existing = self.config.profiles.get(&name);
+        let profile = ProfileConfig {
+            url: None,
+            host: Some(host),
+            port: Some(port),
+            dbname,
+            user,
+            password: None,
+            password_command: existing.and_then(|p| p.password_command.clone()),
+            password_file: existing.and_then(|p| p.password_file.clone()),
+            credential_provider: existing.and_then(|p| p.credential_provider.clone()),
+            sslmode,
+            sslcert,
+            sslkey,
+            sslrootcert,
+            access_mode: Some(self.conn_form.access_mode.clone()),
+            max_rows,
+            statement_timeout_ms,
+            ..Default::default()
+        };
+        let desktop = DesktopProfile {
+            pooler_mode: (self.conn_form.pooler_mode != "auto")
+                .then(|| self.conn_form.pooler_mode.clone()),
+            ssh,
+            group: non_empty(&self.conn_form.group_input, cx),
+            environment: (!self.conn_form.environment.is_empty())
+                .then(|| self.conn_form.environment.clone()),
+        };
+        Ok(ParsedConnectionForm {
+            name,
+            password,
+            profile,
+            desktop,
+        })
+    }
+
+    pub(super) fn save_connection_form(&mut self, cx: &mut Context<Self>) {
+        let parsed = match self.build_profile_from_form(cx) {
+            Ok(p) => p,
+            Err(why) => {
+                self.conn_form.status_message = Some((true, why));
+                cx.notify();
+                return;
+            }
+        };
+        let is_new = self.conn_form.editing_profile.is_none();
+        if is_new && self.config.profiles.contains_key(&parsed.name) {
+            self.conn_form.status_message = Some((
+                true,
+                format!("A connection named \"{}\" already exists.", parsed.name),
+            ));
+            cx.notify();
+            return;
+        }
+        self.conn_form.saving = true;
+        self.conn_form.status_message = Some((false, "Saving connection…".into()));
+
+        let config_path = self.env.config_path.clone();
+        let events = self.events.clone();
+        self.env.runtime.spawn_blocking(move || {
+            let res = save_profile_to_disk(&config_path, parsed).map(|name| (name, is_new));
+            let _ = events.send(UiEvent::ConnectionSaved(res));
+        });
+        cx.notify();
+    }
+
+    pub(super) fn on_connection_saved(
+        &mut self,
+        result: Result<(String, bool), String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.conn_form.saving = false;
+        self.reload_profiles();
+        match result {
+            Ok((name, is_new)) => {
+                self.conn_form.open = false;
+                self.conn_form.editing_profile = None;
+                self.conn_form.status_message = None;
+                set_input(&self.conn_form.password_input, "", window, cx);
+                self.settings_note = if is_new {
+                    format!("Added \"{name}\".")
+                } else {
+                    format!("Updated \"{name}\".")
+                };
+                self.finish_onboarding();
+                self.sidebar_open = true;
+                self.connect_profile(&name, cx);
+            }
+            Err(why) => {
+                self.conn_form.status_message = Some((true, why));
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn test_connection_form(&mut self, cx: &mut Context<Self>) {
+        let mut parsed = match self.build_profile_from_form(cx) {
+            Ok(p) => p,
+            Err(why) => {
+                self.conn_form.status_message = Some((true, why));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(pw) = parsed.password.take() {
+            parsed.profile.password = Some(pw);
+        }
+        self.conn_form.testing = true;
+        self.conn_form.status_message = Some((false, "Testing connection…".into()));
+
+        let request = ConnectRequest {
+            name: parsed.name,
+            profile: parsed.profile,
+            desktop: parsed.desktop,
+            confirmed_fingerprints: self.confirmed_fingerprints.clone(),
+            database_override: None,
+        };
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let started = Instant::now();
+            let res = match profiles::test_connection(request).await {
+                Ok(version) => {
+                    let ms = started.elapsed().as_millis();
+                    let short = version.split(" on ").next().unwrap_or(&version);
+                    Ok(format!("Connected in {ms} ms — {short}"))
+                }
+                Err(profiles::ConnectError::UnknownHost {
+                    host,
+                    port,
+                    fingerprint,
+                }) => Err(format!(
+                    "Untrusted SSH host {host}:{port} ({fingerprint}). Save and connect via the sidebar to trust its host key."
+                )),
+                Err(profiles::ConnectError::Failed(msg)) => Err(msg),
+            };
+            let _ = events.send(UiEvent::ConnectionTestDone(res));
+        });
+        cx.notify();
+    }
+
+    pub(super) fn on_connection_test_done(&mut self, result: Result<String, String>) {
+        self.conn_form.testing = false;
+        self.conn_form.status_message = Some(match result {
+            Ok(msg) => (false, msg),
+            Err(err) => (true, err),
+        });
+    }
+
+    pub(super) fn delete_connection_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.active_profile.as_deref() == Some(name) {
+            self.disconnect(cx);
+            self.active_profile = None;
+            self.workspace_dirty = true;
+        }
+        if self.conn_form.editing_profile.as_deref() == Some(name) {
+            self.conn_form.open = false;
+            self.conn_form.editing_profile = None;
+        }
+        match delete_profile_lossless(&self.env.config_path, name) {
+            Ok(true) => {
+                let _ = nexql_conn::delete_keyring_password(name);
+                self.reload_profiles();
+                self.settings_note = format!("Deleted connection \"{name}\".");
+            }
+            Ok(false) => {
+                self.settings_note = format!("Connection \"{name}\" was not found.");
+            }
+            Err(err) => {
+                self.settings_note = format!("Could not delete \"{name}\": {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_default_connection_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        match set_default_profile_lossless(&self.env.config_path, Some(name)) {
+            Ok(()) => {
+                self.reload_profiles();
+                self.settings_note = format!("\"{name}\" is now the default connection.");
+            }
+            Err(err) => {
+                self.settings_note = format!("Could not set default: {err}");
+            }
+        }
+        cx.notify();
+    }
+}
+
+pub(super) fn save_profile_to_disk(
+    config_path: &Path,
+    parsed: ParsedConnectionForm,
+) -> Result<String, String> {
+    let stored = match parsed.password.filter(|p| !p.is_empty()) {
+        Some(pw) => Some(
+            store_profile_password(&parsed.name, &pw)
+                .map_err(|e| format!("Could not store password securely: {e}"))?,
+        ),
+        None => None,
+    };
+
+    let update = SharedProfileUpdate {
+        host: parsed.profile.host,
+        port: parsed.profile.port,
+        dbname: parsed.profile.dbname,
+        user: parsed.profile.user,
+        access_mode: parsed.profile.access_mode,
+        sslmode: parsed.profile.sslmode.clone(),
+        sslcert: parsed.profile.sslcert.clone(),
+        sslkey: parsed.profile.sslkey.clone(),
+        sslrootcert: parsed.profile.sslrootcert.clone(),
+        max_rows: parsed.profile.max_rows,
+        statement_timeout_ms: parsed.profile.statement_timeout_ms,
+        desktop_pooler_mode: parsed.desktop.pooler_mode.clone(),
+        desktop_ssh: parsed.desktop.ssh.clone(),
+        desktop_group: parsed.desktop.group.clone(),
+        desktop_environment: parsed.desktop.environment.clone(),
+        credential_provider: stored.as_ref().map(|s| s.provider.clone()),
+        password_file: stored.and_then(|s| s.password_file),
+        clear_url: true,
+        clear_access_mode: false,
+        clear_sslmode: parsed.profile.sslmode.is_none(),
+        clear_ssl_certs: parsed.profile.sslcert.is_none() && parsed.profile.sslrootcert.is_none(),
+        clear_limits: parsed.profile.max_rows.is_none()
+            && parsed.profile.statement_timeout_ms.is_none(),
+        clear_desktop_pooler_mode: parsed.desktop.pooler_mode.is_none(),
+        clear_desktop_ssh: parsed.desktop.ssh.is_none(),
+        clear_desktop_group: parsed.desktop.group.is_none(),
+        clear_desktop_environment: parsed.desktop.environment.is_none(),
+    };
+
+    load_and_update_profile_lossless(config_path, &parsed.name, &update)
+        .map_err(|e| e.to_string())?;
+    Ok(parsed.name)
+}

@@ -247,6 +247,17 @@ impl PrivacyBoundary {
         Self { mode, allow_cloud }
     }
 
+    /// Provider-level gate shared by every outbound call (chat and agent loop).
+    pub fn check_provider(&self, provider: AiProviderKind) -> Result<(), AiError> {
+        if self.mode == PrivacyMode::HipaaStrict && !provider.is_local() && !self.allow_cloud {
+            return Err(AiError::PrivacyBlocked(format!(
+                "Cloud provider `{}` is blocked under HipaaStrict; enable explicit cloud consent in Settings or switch to Local/Offline",
+                provider.label()
+            )));
+        }
+        Ok(())
+    }
+
     pub fn prepare_outbound(
         &self,
         provider: AiProviderKind,

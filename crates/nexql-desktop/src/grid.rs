@@ -143,6 +143,10 @@ impl ResultGridDelegate {
         self.muted_color = rgba_to_hsla(palette.fg_muted);
     }
 
+    pub fn set_spill_budget_bytes(&mut self, budget_bytes: usize) {
+        self.spill.budget_bytes = budget_bytes;
+    }
+
     pub fn clear(&mut self) {
         self.results.clear();
         self.active = 0;

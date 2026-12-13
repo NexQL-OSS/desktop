@@ -9,6 +9,7 @@ description = "NexQL Desktop — fast native GPUI PostgreSQL workbench"
 
 [dependencies]
 anyhow = "=1.0.105"
+async-trait = { workspace = true }
 chrono = { workspace = true }
 gpui-kit = { workspace = true }
 lsp-types = "=0.97.0"

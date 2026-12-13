@@ -20,12 +20,27 @@ pub struct SharedProfileUpdate {
     pub user: Option<String>,
     pub access_mode: Option<String>,
     pub sslmode: Option<String>,
+    pub sslcert: Option<String>,
+    pub sslkey: Option<String>,
+    pub sslrootcert: Option<String>,
+    pub max_rows: Option<u32>,
+    pub statement_timeout_ms: Option<u32>,
     pub desktop_pooler_mode: Option<String>,
     pub desktop_ssh: Option<SshProfile>,
     pub desktop_group: Option<String>,
+    pub desktop_environment: Option<String>,
     /// Where the password was stored (never the password itself).
     pub credential_provider: Option<String>,
     pub password_file: Option<String>,
+    pub clear_url: bool,
+    pub clear_access_mode: bool,
+    pub clear_sslmode: bool,
+    pub clear_ssl_certs: bool,
+    pub clear_limits: bool,
+    pub clear_desktop_pooler_mode: bool,
+    pub clear_desktop_ssh: bool,
+    pub clear_desktop_group: bool,
+    pub clear_desktop_environment: bool,
 }
 
 /// `[profiles.<name>.desktop.ssh]`: how to reach the database through SSH.
@@ -46,6 +61,7 @@ pub struct DesktopProfile {
     pub pooler_mode: Option<String>,
     pub ssh: Option<SshProfile>,
     pub group: Option<String>,
+    pub environment: Option<String>,
 }
 
 /// Reads the desktop-only settings of one profile. Missing file, profile or
@@ -96,6 +112,7 @@ pub fn read_desktop_profile(
         pooler_mode: string(desktop, "pooler_mode"),
         ssh,
         group: string(desktop, "group"),
+        environment: string(desktop, "environment"),
     })
 }
 
@@ -152,6 +169,9 @@ pub fn load_and_update_profile_lossless(
             .as_table_mut()
             .ok_or_else(|| HubError::Config("profile entry must be a TOML table".into()))?;
 
+        if update.clear_url {
+            prof.remove("url");
+        }
         if let Some(ref host) = update.host {
             prof["host"] = value(host.as_str());
         }
@@ -164,11 +184,35 @@ pub fn load_and_update_profile_lossless(
         if let Some(ref user) = update.user {
             prof["user"] = value(user.as_str());
         }
+        if update.clear_access_mode {
+            prof.remove("access_mode");
+        }
         if let Some(ref mode) = update.access_mode {
             prof["access_mode"] = value(mode.as_str());
         }
+        if update.clear_sslmode {
+            prof.remove("sslmode");
+        }
+        if update.clear_ssl_certs {
+            for key in ["sslcert", "sslkey", "sslrootcert"] {
+                prof.remove(key);
+            }
+        }
+        if update.clear_limits {
+            prof.remove("max_rows");
+            prof.remove("statement_timeout_ms");
+        }
+        if let Some(max_rows) = update.max_rows {
+            prof["max_rows"] = value(i64::from(max_rows));
+        }
+        if let Some(timeout_ms) = update.statement_timeout_ms {
+            prof["statement_timeout_ms"] = value(i64::from(timeout_ms));
+        }
         for (key, field) in [
             ("sslmode", &update.sslmode),
+            ("sslcert", &update.sslcert),
+            ("sslkey", &update.sslkey),
+            ("sslrootcert", &update.sslrootcert),
             ("credential_provider", &update.credential_provider),
             ("password_file", &update.password_file),
         ] {
@@ -176,17 +220,42 @@ pub fn load_and_update_profile_lossless(
                 prof[key] = value(text.as_str());
             }
         }
+        if update.clear_desktop_pooler_mode
+            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
+        {
+            desktop.remove("pooler_mode");
+        }
+        if update.clear_desktop_group
+            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
+        {
+            desktop.remove("group");
+        }
+        if update.clear_desktop_environment
+            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
+        {
+            desktop.remove("environment");
+        }
+        if update.clear_desktop_ssh
+            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
+        {
+            desktop.remove("ssh");
+        }
         if let Some(ref pooler) = update.desktop_pooler_mode {
             child_table(prof, "desktop")?["pooler_mode"] = value(pooler.as_str());
         }
         if let Some(ref group) = update.desktop_group {
             child_table(prof, "desktop")?["group"] = value(group.as_str());
         }
+        if let Some(ref environment) = update.desktop_environment {
+            child_table(prof, "desktop")?["environment"] = value(environment.as_str());
+        }
         if let Some(ref ssh) = update.desktop_ssh {
             let table = child_table(child_table(prof, "desktop")?, "ssh")?;
             table["host"] = value(ssh.host.as_str());
             if let Some(port) = ssh.port {
                 table["port"] = value(i64::from(port));
+            } else {
+                table.remove("port");
             }
             for (key, field) in [
                 ("user", &ssh.user),
@@ -195,6 +264,8 @@ pub fn load_and_update_profile_lossless(
             ] {
                 if let Some(text) = field {
                     table[key] = value(text.as_str());
+                } else {
+                    table.remove(key);
                 }
             }
         }
@@ -202,6 +273,97 @@ pub fn load_and_update_profile_lossless(
         let rendered = doc.to_string();
         write_private_atomic(config_path, rendered.as_bytes())?;
         Ok(rendered)
+    })();
+
+    let _ = FileExt::unlock(&lock_file);
+    res
+}
+
+/// Losslessly removes `[profiles.<profile_name>]` from `config_path`, reassigning
+/// `default_profile` if it pointed at the deleted profile.
+pub fn delete_profile_lossless(
+    config_path: impl AsRef<Path>,
+    profile_name: &str,
+) -> Result<bool, HubError> {
+    let config_path = config_path.as_ref();
+    if !config_path.exists() {
+        return Ok(false);
+    }
+    let lock_path = config_path.with_extension("toml.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    FileExt::lock_exclusive(&lock_file)?;
+
+    let res = (|| -> Result<bool, HubError> {
+        let existing = fs::read_to_string(config_path)?;
+        let mut doc = existing.parse::<DocumentMut>()?;
+        let removed = doc
+            .get_mut("profiles")
+            .and_then(Item::as_table_mut)
+            .is_some_and(|tbl| tbl.remove(profile_name).is_some());
+        if !removed {
+            return Ok(false);
+        }
+        if doc.get("default_profile").and_then(Item::as_str) == Some(profile_name) {
+            let mut remaining: Vec<String> = doc
+                .get("profiles")
+                .and_then(Item::as_table)
+                .map(|tbl| tbl.iter().map(|(k, _)| k.to_string()).collect())
+                .unwrap_or_default();
+            remaining.sort();
+            if let Some(next) = remaining.first() {
+                doc["default_profile"] = value(next.as_str());
+            } else {
+                doc.remove("default_profile");
+            }
+        }
+        let rendered = doc.to_string();
+        write_private_atomic(config_path, rendered.as_bytes())?;
+        Ok(true)
+    })();
+
+    let _ = FileExt::unlock(&lock_file);
+    res
+}
+
+/// Losslessly sets or clears `default_profile` in `config_path`.
+pub fn set_default_profile_lossless(
+    config_path: impl AsRef<Path>,
+    profile_name: Option<&str>,
+) -> Result<(), HubError> {
+    let config_path = config_path.as_ref();
+    if let Some(parent) = config_path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let lock_path = config_path.with_extension("toml.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    FileExt::lock_exclusive(&lock_file)?;
+
+    let res = (|| -> Result<(), HubError> {
+        let existing = if config_path.exists() {
+            fs::read_to_string(config_path)?
+        } else {
+            String::new()
+        };
+        let mut doc = existing.parse::<DocumentMut>()?;
+        match profile_name {
+            Some(name) => doc["default_profile"] = value(name),
+            None => {
+                doc.remove("default_profile");
+            }
+        }
+        let rendered = doc.to_string();
+        write_private_atomic(config_path, rendered.as_bytes())?;
+        Ok(())
     })();
 
     let _ = FileExt::unlock(&lock_file);
@@ -471,5 +633,64 @@ mod tests {
 
         let reparsed = PgsqlNotebook::from_json_str_sanitized(&serialized).unwrap();
         assert_eq!(reparsed, nb);
+    }
+
+    #[test]
+    fn lossless_edit_clears_optional_fields_and_deletes_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, include_str!("../../../interop-fixtures/config.toml")).unwrap();
+
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                desktop_environment: Some("production".into()),
+                desktop_ssh: Some(SshProfile {
+                    host: "bastion.internal".into(),
+                    port: Some(22),
+                    user: Some("deploy".into()),
+                    identity_file: None,
+                    jump: None,
+                }),
+                max_rows: Some(500),
+                statement_timeout_ms: Some(15_000),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let desktop = read_desktop_profile(&path, "prod").unwrap();
+        assert_eq!(desktop.environment.as_deref(), Some("production"));
+        assert!(desktop.ssh.is_some());
+
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                clear_desktop_ssh: true,
+                clear_desktop_environment: true,
+                clear_limits: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let desktop = read_desktop_profile(&path, "prod").unwrap();
+        assert!(desktop.ssh.is_none());
+        assert!(desktop.environment.is_none());
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(cfg.profiles["prod"].max_rows, None);
+        assert_eq!(cfg.profiles["prod"].statement_timeout_ms, None);
+        assert!(fs::read_to_string(&path).unwrap().contains("Healthcare"));
+
+        set_default_profile_lossless(&path, Some("prod")).unwrap();
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(cfg.default_profile.as_deref(), Some("prod"));
+
+        assert!(delete_profile_lossless(&path, "prod").unwrap());
+        assert!(!delete_profile_lossless(&path, "prod").unwrap());
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert!(!cfg.profiles.contains_key("prod"));
     }
 }
