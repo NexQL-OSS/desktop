@@ -17,6 +17,7 @@ mod palette;
 mod pg_tools;
 mod profiles;
 mod psql;
+mod result_analysis;
 mod settings;
 mod sql_pretty;
 mod staging;

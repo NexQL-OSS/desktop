@@ -19,6 +19,7 @@ mod object_view;
 mod persist;
 mod psql_view;
 mod query;
+mod result_view;
 #[cfg(test)]
 mod screenshots;
 mod sessions_view;
@@ -209,6 +210,10 @@ enum UiEvent {
     },
 }
 
+/// What the cached result snapshot was taken from: the run, the active
+/// set, how many sets and how many rows had arrived.
+type SnapshotKey = (u64, usize, usize, usize);
+
 pub struct NexqlDesktopApp {
     env: AppEnv,
     palette: ThemePalette,
@@ -298,6 +303,17 @@ pub struct NexqlDesktopApp {
     notebook_queue: VecDeque<Uuid>,
     notebook_ui: notebook_view::NotebookUi,
     notebook_focus: FocusHandle,
+    /// How each result is looked at: the panel's (`None`) and each
+    /// notebook cell's.
+    result_views: std::collections::HashMap<Option<Uuid>, result_view::ResultViewState>,
+    /// Filters the rows of the result whose filter box is open.
+    result_filter_input: Entity<InputState>,
+    result_filter_target: Option<Option<Uuid>>,
+    /// Bumped whenever the results panel is cleared for a new run.
+    results_gen: u64,
+    result_snapshot: RefCell<Option<(SnapshotKey, Rc<crate::notebook::CellOutput>)>>,
+    /// What the last finished run sent, for `INSERT` exports of its rows.
+    last_sql: String,
     notebook_scroll: ScrollHandle,
     /// Vim modes for both editors, used with the `vim` keymap preset.
     vim: vim_view::VimStates,
@@ -413,6 +429,7 @@ impl NexqlDesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let filter_input = input("Filter objects...", cx);
+        let result_filter_input = input("Filter rows", cx);
         let palette_input = input("Type > action, : theme, # connection, @ object", cx);
         let cell_edit_input = input("New value for the selected cell", cx);
         let connection_name_input = input("Name, e.g. staging", cx);
@@ -491,6 +508,17 @@ impl NexqlDesktopApp {
                     let text = editor.read(cx).value().to_string();
                     this.notebook.apply_text(&text);
                     this.workspace_dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&result_filter_input, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change)
+                    && let Some(target) = this.result_filter_target
+                {
+                    let text = input.read(cx).value().to_string();
+                    let view = this.result_views.entry(target).or_default();
+                    view.filter = text;
+                    view.shown = result_view::PAGE_ROWS;
                     cx.notify();
                 }
             }),
@@ -683,6 +711,12 @@ impl NexqlDesktopApp {
             notebook_text_editor,
             notebook_queue: VecDeque::new(),
             notebook_ui: notebook_view::NotebookUi::default(),
+            result_views: Default::default(),
+            result_filter_input,
+            result_filter_target: None,
+            results_gen: 0,
+            result_snapshot: RefCell::new(None),
+            last_sql: String::new(),
             notebook_focus: cx.focus_handle(),
             notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),

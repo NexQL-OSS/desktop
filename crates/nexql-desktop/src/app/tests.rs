@@ -635,6 +635,24 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         let saved = app.notebook.to_pgsql_string_sanitized().unwrap();
         assert!(!saved.contains("started_at\":") && !saved.contains("\"output"));
     });
+    // The results panel charts, transposes, sums and pivots its rows too.
+    for mode in super::result_view::ResultMode::ALL {
+        app.update(&mut cx, |app, _| {
+            app.result_views.entry(None).or_default().mode = mode;
+            app.active_result_tab = ResultTab::Results;
+            app.panel_open = true;
+        });
+        draw(&mut cx);
+    }
+    app.update(&mut cx, |app, cx| {
+        let out = app
+            .active_snapshot(cx)
+            .expect("a snapshot of the panel's rows");
+        assert!(!out.columns.is_empty());
+        // The snapshot is cached until the results change.
+        assert!(std::rc::Rc::ptr_eq(&out, &app.active_snapshot(cx).unwrap()));
+        app.result_views.entry(None).or_default().mode = super::result_view::ResultMode::Table;
+    });
     // A failing cell shows its error and stops the rest.
     app.update_in(&mut cx, |app, window, cx| {
         app.notebook.cells[1].cell.value = "SELECT * FROM ui_missing_nb".into();
@@ -1189,4 +1207,126 @@ fn notebook_cells_work_like_vscode(cx: &mut TestAppContext) {
     assert_eq!(cells(&mut cx).len(), 5);
     assert_eq!((active(&mut cx), editing(&mut cx)), (4, true));
     draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
+    use super::result_view::{ResultMode, Strip};
+    use crate::notebook::CellOutput;
+    use crate::result_analysis::{ChartKind, CopyFormat};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let rows: Vec<Vec<Option<String>>> = (0..30)
+        .map(|i| {
+            vec![
+                Some(["paid", "open", "void"][i % 3].to_string()),
+                Some(format!("2026-0{}-01", 1 + i % 4)),
+                Some(format!("{}.50", i * 10)),
+                (i % 5 != 0).then(|| i.to_string()),
+            ]
+        })
+        .collect();
+    let id = app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        let cell = &mut app.notebook.cells[1];
+        cell.status = CellRunStatus::Ok {
+            rows: 30,
+            duration_ms: 3,
+        };
+        cell.output = Some(CellOutput::new(
+            vec!["status".into(), "day".into(), "total".into(), "qty".into()],
+            vec![
+                "text".into(),
+                "date".into(),
+                "numeric".into(),
+                "int4".into(),
+            ],
+            rows,
+            30,
+            "SELECT status, day, total, qty FROM public.orders".into(),
+        ));
+        app.select_notebook_cell(1, window, cx);
+        app.leave_notebook_cell(window, cx);
+        cell_id(app)
+    });
+    fn cell_id(app: &NexqlDesktopApp) -> uuid::Uuid {
+        app.notebook.cells[1].id
+    }
+
+    // Every view draws, and each keeps its own settings per cell.
+    for mode in super::result_view::ResultMode::ALL {
+        app.update(&mut cx, |app, _| {
+            app.result_views.entry(Some(id)).or_default().mode = mode;
+        });
+        draw(&mut cx);
+    }
+    for kind in ChartKind::ALL {
+        app.update(&mut cx, |app, _| {
+            let view = app.result_views.entry(Some(id)).or_default();
+            view.mode = ResultMode::Chart;
+            view.chart = Some(crate::result_analysis::ChartSpec {
+                kind,
+                x: 1,
+                ys: vec![2, 3],
+                agg: crate::result_analysis::Agg::Sum,
+            });
+        });
+        draw(&mut cx);
+    }
+
+    // Filtering and sorting decide which rows are copied.
+    app.update(&mut cx, |app, cx| {
+        let view = app.result_views.entry(Some(id)).or_default();
+        view.mode = ResultMode::Table;
+        view.filter = "void".into();
+        view.sort = Some((2, false));
+        app.export_view_rows(Some(id), CopyFormat::Csv, Strip::Copy, cx);
+    });
+    draw(&mut cx);
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("copied text");
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines[0], "status,day,total,qty");
+    assert_eq!(lines.len(), 11, "{copied}");
+    assert!(lines[1].starts_with("void,") && lines[1].contains("290.50"));
+    assert!(lines[1..].iter().all(|l| l.starts_with("void,")));
+
+    // SQL INSERT targets the table the cell read.
+    app.update(&mut cx, |app, cx| {
+        app.export_view_rows(Some(id), CopyFormat::SqlInsert, Strip::Copy, cx);
+    });
+    let insert = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(insert.starts_with("INSERT INTO public.orders"), "{insert}");
+
+    // Saving writes a private file under the exports folder.
+    app.update(&mut cx, |app, cx| {
+        app.export_view_rows(Some(id), CopyFormat::Json, Strip::Save, cx);
+    });
+    let exports = dir.path().join("data").join("exports");
+    let saved: Vec<_> = std::fs::read_dir(&exports).unwrap().flatten().collect();
+    assert_eq!(saved.len(), 1);
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 10);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = saved[0].metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Clicking a mode button switches the view.
+    app.update(&mut cx, |app, _| {
+        app.result_views.entry(Some(id)).or_default().filter.clear();
+    });
+    draw(&mut cx);
+    let selector: &'static str =
+        Box::leak(format!("rv-mode-stats-{}", id.as_u128() as usize).into_boxed_str());
+    let stats = cx.debug_bounds(selector).expect("the stats button");
+    cx.simulate_click(stats.center(), gpui_kit::Modifiers::none());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.result_view_state(Some(id)).mode, ResultMode::Stats);
+    });
 }

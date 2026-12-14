@@ -21,6 +21,7 @@ use nexql_hub::ClientAllowlist;
 use nexql_state::{PrivacyMode, StateStore};
 
 use super::dba_view::DbaTab;
+use super::result_view::ResultMode;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
 use crate::settings::Settings;
 
@@ -334,9 +335,52 @@ fn screenshots() {
         s.shoot("09-notebook-editing");
         s.update(|app, window, cx| app.toggle_notebook_view(window, cx));
         s.shoot("09-notebook-plain-sql");
+        s.update(|app, window, cx| app.toggle_notebook_view(window, cx));
+        // A grouped result, charted, summed, pivoted and transposed.
         s.update(|app, window, cx| {
-            app.toggle_notebook_view(window, cx);
+            app.notebook.add_cell(nexql_hub::PgsqlCell::sql(
+                "SELECT c.country, o.status, count(*) AS orders,\n       \
+                 sum(o.total) AS revenue, avg(o.total) AS avg_order\n\
+                 FROM orders o JOIN customers c ON c.id = o.customer_id\n\
+                 GROUP BY 1, 2\nORDER BY 1, 2;\n",
+            ));
+            let last = app.notebook.cells.len() - 1;
+            app.select_notebook_cell(last, window, cx);
+            app.run_notebook_cell(last, cx);
+        });
+        s.wait("the grouped cell", |app, _| app.running.is_none());
+        for (mode, name) in [
+            (ResultMode::Chart, "09-notebook-chart"),
+            (ResultMode::Stats, "09-notebook-stats"),
+            (ResultMode::Pivot, "09-notebook-pivot"),
+            (ResultMode::Transpose, "09-notebook-transpose"),
+        ] {
+            s.update(move |app, window, cx| {
+                let last = app.notebook.cells.len() - 1;
+                let id = app.notebook.cells[last].id;
+                app.result_views.entry(Some(id)).or_default().mode = mode;
+                app.select_notebook_cell(last, window, cx);
+                app.leave_notebook_cell(window, cx);
+            });
+            s.shoot(name);
+        }
+        // The same views in the results panel.
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Sql;
             app.panel_open = true;
+            app.panel_maximized = true;
+            app.show_result_tab(ResultTab::Results);
+            app.result_views.entry(None).or_default().mode = ResultMode::Chart;
+        });
+        s.shoot("02-results-chart");
+        s.update(|app, _, _| {
+            app.result_views.entry(None).or_default().mode = ResultMode::Stats;
+        });
+        s.shoot("02-results-stats");
+        s.update(|app, _, _| {
+            app.result_views.entry(None).or_default().mode = ResultMode::Table;
+            app.panel_maximized = false;
+            app.active_rail = RailSection::Notebooks;
         });
         s.update(|app, _, _| {
             app.active_rail = RailSection::Erd;

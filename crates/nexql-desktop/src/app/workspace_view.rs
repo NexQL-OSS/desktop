@@ -18,8 +18,12 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use uuid::Uuid;
 
+use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
+
+/// Element ids of the results panel's own result view.
+const PANEL_VIEW_SLOT: usize = 1_000_000;
 use crate::completion::SyntaxProblem;
 
 /// Underlines the syntax error, if any, in the editor.
@@ -456,6 +460,10 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_0p5()
                     .items_center()
+                    .when(
+                        self.active_result_tab == ResultTab::Results && has_results,
+                        |el| el.child(self.render_result_modes(cx)),
+                    )
                     .child(
                         self.icon_label_button(
                             "edit-mode-toggle-btn",
@@ -475,6 +483,9 @@ impl NexqlDesktopApp {
                         .mr_1()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.edit_mode = !this.edit_mode;
+                            if this.edit_mode {
+                                this.result_views.entry(None).or_default().mode = ResultMode::Table;
+                            }
                             cx.notify();
                         })),
                     )
@@ -547,6 +558,35 @@ impl NexqlDesktopApp {
                     )
                     .into_any_element()
                 }
+            }
+            ResultTab::Results
+                if self.result_view_state(None).mode != ResultMode::Table
+                    && !self.edit_mode
+                    && self.staging.is_empty() =>
+            {
+                let picker = if self.table.read(cx).delegate().results().len() > 1 {
+                    Some(self.render_result_picker(cx).into_any_element())
+                } else {
+                    None
+                };
+                let body = match self.active_snapshot(cx) {
+                    Some(out) => {
+                        self.result_view(None, PANEL_VIEW_SLOT, &out, None, Vec::new(), cx)
+                    }
+                    None => self
+                        .empty_state(
+                            LucideIcon::Table2,
+                            "This statement returned no rows",
+                            "Chart, transpose, statistics and pivot work on results with columns.",
+                        )
+                        .into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .bg(self.c(self.palette.bg0))
+                    .children(picker)
+                    .child(div().flex_1().min_h_0().child(body))
+                    .into_any_element()
             }
             ResultTab::Results => v_flex()
                 .size_full()
@@ -680,6 +720,64 @@ impl NexqlDesktopApp {
             }
             ResultTab::Psql => self.render_psql_panel(cx).into_any_element(),
         }
+    }
+
+    /// Table, transpose, chart, statistics and pivot for the panel's rows.
+    fn render_result_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.result_view_state(None).mode;
+        let mut row = h_flex()
+            .gap_0p5()
+            .mr_1()
+            .pr_1()
+            .border_r_1()
+            .border_color(self.c(self.palette.border));
+        for (mode, id, icon, tip) in [
+            (
+                ResultMode::Table,
+                "panel-mode-table",
+                LucideIcon::Table2,
+                "Table (editable)",
+            ),
+            (
+                ResultMode::Transpose,
+                "panel-mode-transpose",
+                LucideIcon::ArrowLeftRight,
+                "Transpose: columns as rows",
+            ),
+            (
+                ResultMode::Chart,
+                "panel-mode-chart",
+                LucideIcon::ChartColumn,
+                "Chart",
+            ),
+            (
+                ResultMode::Stats,
+                "panel-mode-stats",
+                LucideIcon::Sigma,
+                "Column statistics",
+            ),
+            (
+                ResultMode::Pivot,
+                "panel-mode-pivot",
+                LucideIcon::Grid3x3,
+                "Pivot table",
+            ),
+        ] {
+            row = row.child(self.icon_button(id, icon, tip, current == mode).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if mode != ResultMode::Table && (this.edit_mode || !this.staging.is_empty()) {
+                        if !this.staging.is_empty() {
+                            this.warn("Commit or discard staged edits first.", cx);
+                            return;
+                        }
+                        this.edit_mode = false;
+                    }
+                    this.result_views.entry(None).or_default().mode = mode;
+                    cx.notify();
+                }),
+            ));
+        }
+        row
     }
 
     fn render_result_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {

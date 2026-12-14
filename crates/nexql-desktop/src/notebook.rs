@@ -5,6 +5,8 @@ use nexql_hub::{PgsqlCell, PgsqlNotebook};
 use serde_json::Value;
 use uuid::Uuid;
 
+use crate::result_analysis::{ColumnKind, column_kinds};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CellRunStatus {
     Idle,
@@ -13,18 +15,50 @@ pub enum CellRunStatus {
     Error(String),
 }
 
-/// The first rows of a cell's last result, shown under the cell. Kept in
-/// memory only: outputs are never written to the `.pgsql` file (ADR-006).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The first rows of a cell's last result, shown under the cell and charted,
+/// transposed and summed from there. Kept in memory only: outputs are never
+/// written to the `.pgsql` file (ADR-006).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CellOutput {
     pub columns: Vec<String>,
+    /// PostgreSQL type names, empty where unknown.
+    pub types: Vec<String>,
+    pub kinds: Vec<ColumnKind>,
     pub rows: Vec<Vec<Option<String>>>,
-    /// Rows the statement returned; `rows` holds the first few.
+    /// Rows the statement returned; `rows` holds the first `OUTPUT_ROWS`.
     pub total: usize,
+    /// The statement that returned the rows, for `INSERT` exports.
+    pub sql: String,
 }
 
-/// Rows kept for a cell's output.
-pub const OUTPUT_ROWS: usize = 10;
+impl CellOutput {
+    pub fn new(
+        columns: Vec<String>,
+        types: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+        total: usize,
+        sql: String,
+    ) -> Self {
+        let kinds = column_kinds(&types, columns.len(), &rows);
+        Self {
+            columns,
+            types,
+            kinds,
+            rows,
+            total,
+            sql,
+        }
+    }
+
+    /// Not every row the statement returned is here.
+    pub fn partial(&self) -> bool {
+        self.rows.len() < self.total
+    }
+}
+
+/// Rows kept for a cell's output: enough to chart and sum, small enough to
+/// hold for every cell.
+pub const OUTPUT_ROWS: usize = 2_000;
 
 #[derive(Debug, Clone)]
 pub struct NotebookCellRuntime {
@@ -311,11 +345,13 @@ mod tests {
             .cell
             .metadata
             .insert("from_vscode".into(), Value::Bool(true));
-        doc.cells[1].output = Some(CellOutput {
-            columns: vec!["db".into()],
-            rows: vec![vec![Some("shop".into())]],
-            total: 1,
-        });
+        doc.cells[1].output = Some(CellOutput::new(
+            vec!["db".into()],
+            vec!["name".into()],
+            vec![vec![Some("shop".into())]],
+            1,
+            "SELECT current_database()".into(),
+        ));
         let id = doc.cells[1].id;
         let text = doc.to_text();
         doc.apply_text(&text);

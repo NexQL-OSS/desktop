@@ -13,8 +13,8 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::EditorState;
 use gpui_kit::component::{ActiveTheme as _, h_flex, input::Editor, text::TextView, v_flex};
 use gpui_kit::{
-    AnyElement, ClickEvent, Context, Entity, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, KeyDownEvent, Keystroke, ParentElement as _, PathPromptOptions, SharedString,
+    AnyElement, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    KeyDownEvent, Keystroke, ParentElement as _, PathPromptOptions, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
     relative,
 };
@@ -44,9 +44,6 @@ Ctrl+S  save the notebook";
 /// The most lines a cell's editor shows before it scrolls.
 const EDITOR_MAX_ROWS: usize = 40;
 
-/// The widest a value in a cell's output is drawn.
-const OUTPUT_CHARS: usize = 60;
-
 #[derive(Default)]
 pub(super) struct NotebookUi {
     /// The plain-SQL view instead of cells.
@@ -57,6 +54,8 @@ pub(super) struct NotebookUi {
     pub pending_delete: bool,
     /// The cell whose rows the results panel holds.
     pub last_run: Option<Uuid>,
+    /// Open the rows of this cell for editing once its run finishes.
+    pub edit_after: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,26 +110,6 @@ impl CellKey {
             ("enter", false, true) => Some(Self::RunInsert),
             _ => None,
         }
-    }
-}
-
-/// `value` on one line and cut to `OUTPUT_CHARS`.
-fn output_value(value: &str) -> String {
-    let flat: String = value
-        .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    if flat.chars().count() > OUTPUT_CHARS {
-        let cut: String = flat.chars().take(OUTPUT_CHARS - 1).collect();
-        format!("{cut}…")
-    } else {
-        flat
     }
 }
 
@@ -977,9 +956,9 @@ impl NexqlDesktopApp {
             (CellRunStatus::Ok { .. }, Some(out)) if !out.columns.is_empty() => {
                 Some(self.output_view(
                     key,
+                    cell.id,
                     out,
                     self.notebook_ui.last_run == Some(cell.id),
-                    &mono,
                     cx,
                 ))
             }
@@ -1138,98 +1117,76 @@ impl NexqlDesktopApp {
             .into_any_element()
     }
 
-    /// The first rows of a cell's result, as a small table.
+    /// A cell's result: its rows, chart, statistics and pivot, with a way
+    /// to edit the rows or see all of them in the results panel.
     fn output_view(
         &self,
         key: usize,
+        id: Uuid,
         out: &CellOutput,
         latest: bool,
-        mono: &SharedString,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let p = &self.palette;
-        let muted = self.c(p.fg_muted);
-        let line = self.ca(p.border, 0.5);
-        let col_w = px(160.);
-        let mut header = h_flex().border_b_1().border_color(line);
-        for name in &out.columns {
-            header = header.child(
-                div()
-                    .w(col_w)
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_1()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(output_value(name)),
-            );
-        }
-        let mut table = v_flex().child(header);
-        for row in &out.rows {
-            let mut r = h_flex().border_b_1().border_color(line);
-            for value in row {
-                let cell = div()
-                    .w(col_w)
-                    .flex_shrink_0()
-                    .px_2()
-                    .py_0p5()
-                    .overflow_hidden()
-                    .whitespace_nowrap();
-                r = r.child(match value {
-                    Some(v) => cell.child(output_value(v)),
-                    None => cell.text_color(muted).italic().child("NULL"),
-                });
-            }
-            table = table.child(r);
-        }
-        let shown = out.rows.len();
-        let unit = if out.total == 1 { "row" } else { "rows" };
-        let summary = if shown < out.total {
-            format!("First {shown} of {} {unit}", out.total)
-        } else {
-            format!("{} {unit}", out.total)
-        };
-        v_flex()
-            .border_t_1()
-            .border_color(line)
-            .child(
-                div()
-                    .id(("nb-out", key))
-                    .overflow_x_scroll()
-                    .px_1()
-                    .font_family(mono.clone())
-                    .text_small()
-                    .child(table),
+        let edit = self
+            .icon_button_sized(
+                ("nb-edit-rows", key),
+                LucideIcon::SquarePen,
+                "Edit these rows in the results panel",
+                false,
+                24.,
+                13.,
             )
-            .child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1()
-                    .items_center()
-                    .text_small()
-                    .text_color(muted)
-                    .child(div().flex_1().child(summary))
-                    .when(latest, |el| {
-                        el.child(
-                            self.icon_button_sized(
-                                ("nb-open-results", key),
-                                LucideIcon::Maximize2,
-                                "Show every row in the results panel",
-                                false,
-                                22.,
-                                13.,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.panel_open = true;
-                                this.show_result_tab(ResultTab::Results);
-                                cx.notify();
-                            })),
-                        )
-                    }),
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.edit_notebook_rows(id, cx);
+            }))
+            .into_any_element();
+        let open = latest.then(|| {
+            self.icon_button_sized(
+                ("nb-open-results", key),
+                LucideIcon::Maximize2,
+                "Show every row in the results panel",
+                false,
+                24.,
+                13.,
             )
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.panel_open = true;
+                this.show_result_tab(ResultTab::Results);
+                cx.notify();
+            }))
             .into_any_element()
+        });
+        let mut extra = vec![edit];
+        extra.extend(open);
+        self.result_view(Some(id), key, out, Some(px(380.)), extra, cx)
+    }
+
+    /// Opens the rows of cell `id` for editing in the results panel, running
+    /// the cell first when the panel holds another result.
+    pub(super) fn edit_notebook_rows(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.notebook_ui.last_run == Some(id) && self.running.is_none() {
+            self.open_rows_for_edit(cx);
+            return;
+        }
+        let Some(index) = self.notebook.index_of(id) else {
+            return;
+        };
+        if self.start_notebook_cell(index, cx) {
+            self.notebook_queue.clear();
+            self.notebook_ui.edit_after = Some(id);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn open_rows_for_edit(&mut self, cx: &mut Context<Self>) {
+        self.panel_open = true;
+        self.edit_mode = true;
+        self.show_result_tab(ResultTab::Results);
+        if let Some(view) = self.result_views.get_mut(&None) {
+            view.mode = super::result_view::ResultMode::Table;
+        }
+        cx.notify();
     }
 }
