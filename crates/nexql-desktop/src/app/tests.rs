@@ -400,6 +400,29 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(app.last_error.as_deref().unwrap().contains("ui_missing"));
     });
 
+    // History: rows are picked, opened and filtered with keys, and a past
+    // query reopens in a new tab.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::history_view::HistoryKey;
+        app.show_result_tab(ResultTab::History);
+        let newest = app.history_rows[0].clone();
+        assert!(newest.sql_text.contains("ui_missing") && !newest.succeeded);
+        assert!(app.history_key(HistoryKey::Down, window, cx));
+        assert_eq!(app.history_ui.selected.as_ref(), Some(&newest.id));
+        assert!(app.history_key(HistoryKey::Toggle, window, cx));
+        assert_eq!(app.history_ui.expanded.as_ref(), Some(&newest.id));
+        assert!(app.history_key(HistoryKey::FailedOnly, window, cx));
+        assert!(app.shown_history().iter().all(|e| !e.succeeded));
+        assert!(app.history_key(HistoryKey::FailedOnly, window, cx));
+        assert!(app.history_key(HistoryKey::Close, window, cx));
+        assert_eq!(app.history_ui.expanded, None);
+        let tabs = app.tabs.len();
+        assert!(app.history_key(HistoryKey::Open, window, cx));
+        assert_eq!(app.tabs.len(), tabs + 1);
+        assert_eq!(app.tabs.last().unwrap().sql, newest.sql_text);
+    });
+    draw(&mut cx);
+
     // Explorer, object properties, export.
     app.update(&mut cx, |app, _| app.load_catalog());
     wait_until(&mut cx, &app, "catalog", |app, _| !app.catalog_loading);
@@ -467,11 +490,119 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // Dashboard and activity come from the second connection.
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
     wait_until(&mut cx, &app, "dashboard", |app, _| {
-        !app.dba.dashboard.is_empty()
+        app.dba.dash.has_data() && app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+    });
+    // A second sample makes the first point on the graphs.
+    app.update(&mut cx, |app, _| app.refresh_dashboard());
+    wait_until(&mut cx, &app, "dashboard graphs", |app, _| {
+        app.dba.dash.history.len() >= 1
+    });
+    app.read_with(&cx, |app, _| {
+        let dash = &app.dba.dash;
+        assert!(dash.error.is_none(), "{:?}", dash.error);
+        let p = dash.history.latest().unwrap();
+        assert!(p.commits >= 0.0 && p.hits >= 0.0, "{p:?}");
+        for (key, data) in &dash.panels {
+            assert!(
+                !matches!(data, super::dashboard_view::PanelData::Error(_)),
+                "panel {key}: {data:?}"
+            );
+        }
     });
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Activity, cx));
     wait_until(&mut cx, &app, "activity", |app, _| {
-        !app.dba.activity.is_empty()
+        !app.dba.sessions.activity.is_empty()
+    });
+
+    // A running statement shows on the Activity tab and is cancelled from
+    // its own row.
+    set_sql(&mut cx, &app, "SELECT pg_sleep(30) AS from_activity_tab");
+    app.update(&mut cx, |app, cx| {
+        app.active_rail = RailSection::Dashboard;
+        app.access_mode = AccessMode::Write;
+        app.run_active_sql(cx);
+    });
+    let mut sleeper = None;
+    for _ in 0..100 {
+        app.update(&mut cx, |app, _| {
+            app.dba.sessions.last_read = None;
+            app.refresh_sessions();
+        });
+        wait_until(&mut cx, &app, "activity reply", |app, _| {
+            !app.dba.sessions.in_flight
+        });
+        sleeper = app.read_with(&cx, |app, _| {
+            app.dba
+                .sessions
+                .activity
+                .iter()
+                .find(|s| s.state == "active" && s.query.contains("from_activity_tab"))
+                .map(|s| s.pid)
+        });
+        if sleeper.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = sleeper.expect("the running statement is listed");
+    draw(&mut cx);
+    let row = cx
+        .debug_bounds(Box::leak(format!("activity-row-{pid}").into_boxed_str()))
+        .expect("the session has a row");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        Some(pid),
+        "clicking a row opens its details"
+    );
+    // WRITE can cancel but not terminate.
+    assert!(
+        cx.debug_bounds(Box::leak(
+            format!("activity-terminate-{pid}").into_boxed_str()
+        ))
+        .is_none()
+    );
+    let cancel = cx
+        .debug_bounds(Box::leak(format!("activity-cancel-{pid}").into_boxed_str()))
+        .expect("an active session can be cancelled");
+    cx.simulate_click(cancel.center(), gpui_kit::Modifiers::none());
+    wait_until(&mut cx, &app, "cancel from the row", |app, _| {
+        app.running.is_none()
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(
+            app.dba.sessions.expanded,
+            Some(pid),
+            "the button is not a row click"
+        );
+        assert!(
+            app.dba
+                .log
+                .iter()
+                .any(|l| l.contains(&format!("pg_cancel_backend({pid})"))),
+            "{:?}",
+            app.dba.log
+        );
+    });
+    // The row click focused the table, so its keys work: Esc hides the
+    // query, Enter shows it again, E opens it in the editor, laid out.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(app.read_with(&cx, |a, _| a.dba.sessions.expanded), None);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        Some(pid)
+    );
+    let tabs = app.read_with(&cx, |a, _| a.tabs.len());
+    cx.simulate_keystrokes("e");
+    app.update(&mut cx, |app, _| {
+        assert_eq!(app.tabs.len(), tabs + 1);
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, format!("pid_{pid}.sql"));
+        assert_eq!(tab.sql, "SELECT pg_sleep(30) AS from_activity_tab");
+        assert_eq!(app.active_rail, RailSection::Sql);
+        app.active_rail = RailSection::Dashboard;
     });
 
     // A running query can be cancelled.
@@ -785,4 +916,148 @@ fn vim_preset_edits_the_query_editor_modally(cx: &mut TestAppContext) {
     cx.simulate_keystrokes(": q enter");
     assert_eq!(app.read_with(&cx, |app, _| app.tabs.len()), tabs_before);
     draw(&mut cx);
+}
+
+/// A one-request-per-connection OpenAI-compatible server that answers each
+/// request after `delay` with `content`. Returns its URL.
+fn slow_openai_server(delay: Duration, content: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Headers, then the body by content-length.
+                loop {
+                    let Ok(n) = sock.read(&mut chunk) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let body = serde_json::json!({
+                    "model": "mock",
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+                })
+                .to_string();
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    url
+}
+
+/// Points the assistant at `url`, as a local (Ollama-style) provider, which
+/// HIPAA-strict privacy allows without cloud consent.
+fn use_mock_provider(cx: &mut VisualTestContext, app: &App, url: String) {
+    app.update(cx, |app, _| {
+        app.env.settings.ai = nexql_ai::AiProviderConfig {
+            kind: nexql_ai::AiProviderKind::LocalOllama,
+            base_url: url,
+            ..Default::default()
+        };
+    });
+}
+
+#[gpui_kit::test]
+fn drawer_reply_survives_a_reconnect_and_busy_sends_are_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    use_mock_provider(
+        &mut cx,
+        &app,
+        slow_openai_server(Duration::from_millis(400), "Hello"),
+    );
+
+    app.update(&mut cx, |app, cx| {
+        assert!(app.send_ai_prompt("Why is it slow?".into(), cx));
+        assert!(app.ai.busy, "{:?}", app.ai.messages.last().map(|m| &m.body));
+        // A second message while answering is refused, not swallowed: the
+        // caller keeps it in the composer.
+        assert!(!app.send_ai_prompt("And now?".into(), cx));
+        // The connection changes while the answer is on its way.
+        app.disconnect(cx);
+    });
+    wait_until(&mut cx, &app, "the reply", |app, _| !app.ai.busy);
+    app.read_with(&cx, |app, _| {
+        let last = app.ai.messages.last().unwrap();
+        assert_eq!(last.role, "assistant", "{:?}", last.body);
+        assert_eq!(last.body, "Hello");
+    });
+    draw(&mut cx);
+
+    // Clearing the chat drops the answer still on its way, and frees the chat.
+    app.update(&mut cx, |app, cx| {
+        assert!(app.send_ai_prompt("Another".into(), cx));
+        app.clear_ai_chat(cx);
+        assert!(!app.ai.busy);
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    cx.run_until_parked();
+    app.read_with(&cx, |app, _| assert!(app.ai.messages.is_empty()));
+}
+
+#[gpui_kit::test]
+fn privacy_can_be_switched_from_hipaa_to_standard_by_clicking(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.active_rail = RailSection::Settings;
+            app.settings_page = super::settings_view::SettingsPage::Privacy;
+            cx.notify();
+        })
+    });
+    draw(&mut cx);
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.env.settings.privacy),
+        PrivacyMode::HipaaStrict
+    );
+    let card = cx
+        .debug_bounds("privacy-standard-btn")
+        .expect("Standard card is drawn");
+    cx.simulate_click(card.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    cx.run_until_parked();
+    let confirm = cx
+        .debug_bounds("privacy-downgrade-confirm")
+        .expect("clicking Standard asks to confirm");
+    let window = cx.update(|window, _| window.bounds().size);
+    assert!(
+        confirm.right() <= window.width,
+        "the confirm button is inside the window: {confirm:?} in {window:?}"
+    );
+    cx.simulate_click(confirm.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.env.settings.privacy),
+        PrivacyMode::Standard
+    );
 }

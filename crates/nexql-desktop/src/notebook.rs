@@ -13,17 +13,6 @@ pub enum CellRunStatus {
     Error(String),
 }
 
-impl CellRunStatus {
-    pub fn badge_text(&self) -> String {
-        match self {
-            Self::Idle => "IDLE".into(),
-            Self::Running => "RUNNING".into(),
-            Self::Ok { rows, duration_ms } => format!("OK · {rows} rows · {duration_ms} ms"),
-            Self::Error(err) => format!("ERR · {err}"),
-        }
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct NotebookCellRuntime {
     pub id: Uuid,

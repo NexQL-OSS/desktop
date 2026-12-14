@@ -785,6 +785,7 @@ impl NexqlDesktopApp {
                          selected: bool| {
             let mut card = v_flex()
                 .id(id)
+                .debug_selector(|| id.to_string())
                 .flex_1()
                 .min_w(px(260.))
                 .gap_2()
@@ -904,36 +905,54 @@ impl NexqlDesktopApp {
                     ),
             );
         if self.settings_form.confirm_privacy_downgrade {
+            // The text wraps and the buttons sit on their own row, so the
+            // confirm button stays inside the column at any width.
             privacy = privacy.child(
-                h_flex()
+                v_flex()
                     .gap_2()
                     .p_2()
                     .rounded(px(6.))
-                    .items_center()
                     .bg(self.ca(self.palette.err, 0.10))
                     .border_1()
                     .border_color(self.ca(self.palette.err, 0.4))
                     .child(
-                        Icon::new(LucideIcon::TriangleAlert)
-                            .size(px(14.))
-                            .text_color(self.c(self.palette.err)),
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(px(14.))
+                                    .mt(px(2.))
+                                    .flex_shrink_0()
+                                    .text_color(self.c(self.palette.err)),
+                            )
+                            .child(div().flex_1().min_w_0().text_ui().child(
+                                "Standard mode writes full SQL, including literal values, to history on this device. Only switch if no regulated data passes through NexQL.",
+                            )),
                     )
-                    .child(div().flex_1().text_ui().child(
-                        "Standard mode writes full SQL, including literal values, to history on this device. Only switch if no regulated data passes through NexQL.",
-                    ))
                     .child(
-                        self.button("privacy-downgrade-confirm", "Switch to Standard", Btn::Danger)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.set_privacy(PrivacyMode::Standard);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        self.button("privacy-downgrade-cancel", "Keep strict", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_form.confirm_privacy_downgrade = false;
-                                cx.notify();
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                self.button(
+                                    "privacy-downgrade-confirm",
+                                    "Switch to Standard",
+                                    Btn::Danger,
+                                )
+                                .debug_selector(|| "privacy-downgrade-confirm".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_privacy(PrivacyMode::Standard);
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                self.button("privacy-downgrade-cancel", "Keep strict", Btn::Normal)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_form.confirm_privacy_downgrade = false;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             );
         }

@@ -92,6 +92,11 @@ impl Shooter {
         self.settle();
     }
 
+    fn read<T>(&mut self, f: impl Fn(&NexqlDesktopApp) -> T) -> T {
+        let app = self.app.clone();
+        self.cx.update(|cx| f(app.read(cx)))
+    }
+
     fn wait(&mut self, what: &str, ready: impl Fn(&NexqlDesktopApp, &gpui_kit::App) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -187,12 +192,141 @@ fn screenshots() {
 
     s.update(|app, _, _| app.show_result_tab(ResultTab::History));
     s.shoot("03-history");
+    s.update(|app, _, _| {
+        if let Some(id) = app.history_rows.first().map(|e| e.id.clone()) {
+            app.history_ui.selected = Some(id.clone());
+            app.history_ui.expanded = Some(id);
+        }
+    });
+    s.shoot("03-history-details");
+    s.update(|app, _, _| app.history_ui.expanded = None);
+
+    if app_is_live(&mut s) {
+        // The Object panel for a table with keys and indexes.
+        let orders = s.read(|app| {
+            app.schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.name == "orders")
+                .cloned()
+        });
+        if let Some(orders) = orders {
+            s.update(move |app, window, cx| app.select_object(orders, window, cx));
+            s.wait("object detail", |app, _| app.object_detail.is_some());
+            s.shoot("03-object");
+        }
+        // An analysed plan.
+        s.update(|app, window, cx| {
+            let sql = "SELECT c.name, sum(o.total) AS spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.status = 'paid'\nGROUP BY c.name\nORDER BY spent DESC\nLIMIT 20;\n";
+            app.editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.explain_active_sql(true, cx);
+        });
+        s.wait("the plan", |app, _| {
+            app.running.is_none() && app.explain_plan.is_some()
+        });
+        s.update(|app, _, _| app.show_result_tab(ResultTab::Explain));
+        s.shoot("03-explain");
+        s.update(|app, _, _| app.show_result_tab(ResultTab::Results));
+    }
 
     s.update(|app, _, cx| {
         app.active_rail = RailSection::Dashboard;
         app.open_dba_tab(DbaTab::Dashboard, cx);
     });
+    if app_is_live(&mut s) {
+        // A few samples so the graphs have lines.
+        for n in 1..=6 {
+            std::thread::sleep(Duration::from_millis(400));
+            s.update(|app, _, _| app.refresh_dashboard());
+            s.wait("a dashboard sample", move |app, _| {
+                app.dba.dash.history.len() >= n
+            });
+        }
+        s.wait("dashboard panels", |app, _| {
+            app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+        });
+    }
     s.shoot("04-dba");
+    s.update(|app, _, _| app.panel_open = false);
+    s.shoot("04-dba-full");
+    // The other DBA tabs, with the results pane closed so they get the room.
+    let live = app_is_live(&mut s);
+    // ADMIN shows the per-row Cancel and Terminate buttons.
+    let mode = s.read(|app| app.access_mode);
+    s.update(|app, _, _| app.access_mode = nexql_policy::AccessMode::Admin);
+    for (tab, name) in [
+        (DbaTab::Activity, "04-dba-activity"),
+        (DbaTab::Locks, "04-dba-locks"),
+        (DbaTab::Maintenance, "04-dba-maintenance"),
+        (DbaTab::Backup, "04-dba-backup"),
+    ] {
+        s.update(move |app, _, cx| app.open_dba_tab(tab, cx));
+        if live {
+            match tab {
+                DbaTab::Activity => s.wait("activity rows", |app, _| {
+                    !app.dba.sessions.activity.is_empty()
+                }),
+                // Locks only has rows when something is blocked.
+                DbaTab::Locks => {
+                    for _ in 0..30 {
+                        s.update(|app, _, _| app.refresh_sessions());
+                        std::thread::sleep(Duration::from_millis(100));
+                        s.settle();
+                        if s.read(|app| !app.dba.sessions.locks.is_empty()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.shoot(name);
+        if live && tab == DbaTab::Activity {
+            // One row opened, showing its whole query and details.
+            s.update(|app, _, _| {
+                let sessions = &app.dba.sessions.activity;
+                // The longest running query shows the layout best.
+                app.dba.sessions.expanded = sessions
+                    .iter()
+                    .filter(|r| !r.is_idle())
+                    .max_by_key(|r| r.query.len())
+                    .map(|r| r.pid);
+                app.dba.sessions.selected = app.dba.sessions.expanded;
+            });
+            s.shoot("04-dba-activity-details");
+            s.update(|app, _, _| {
+                app.dba.sessions.expanded = None;
+                app.dba.sessions.selected = None;
+            });
+        }
+    }
+    s.update(move |app, _, cx| {
+        app.access_mode = mode;
+        app.open_dba_tab(DbaTab::Dashboard, cx);
+        app.panel_open = true;
+    });
+
+    if live {
+        // A notebook run to the end, with one failing cell.
+        s.update(|app, window, cx| {
+            app.active_rail = RailSection::Notebooks;
+            app.notebook.add_cell(nexql_hub::PgsqlCell::sql(
+                "SELECT count(*) FROM no_such_table;\n",
+            ));
+            app.select_notebook_cell(1, window, cx);
+            app.run_all_notebook_cells(cx);
+        });
+        s.wait("the notebook run", |app, _| {
+            app.running.is_none() && app.notebook_queue.is_empty()
+        });
+        s.shoot("09-notebook");
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Erd;
+            app.erd_selected = Some("public.orders".into());
+        });
+        s.shoot("10-erd");
+    }
 
     s.update(|app, _, _| app.active_rail = RailSection::Settings);
     s.shoot("05-settings");
@@ -249,4 +383,9 @@ fn screenshots() {
         });
     });
     s.shoot("08-ai-thread");
+}
+
+fn app_is_live(s: &mut Shooter) -> bool {
+    let app = s.app.clone();
+    s.cx.update(|cx| app.read(cx).live().is_some())
 }

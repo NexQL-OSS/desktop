@@ -3,6 +3,7 @@
 
 mod app;
 mod completion;
+mod dashboard;
 mod dba;
 mod ddl;
 mod diagnostics;
@@ -16,6 +17,7 @@ mod pg_tools;
 mod profiles;
 mod psql;
 mod settings;
+mod sql_pretty;
 mod staging;
 mod vim;
 

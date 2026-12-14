@@ -21,13 +21,21 @@ use super::{NexqlDesktopApp, RailSection, ResultTab, UiEvent};
 const MAX_TREE_ROWS: usize = 400;
 
 /// Objects the explorer creates through a guided dialog.
-const NEW_OBJECT_DIALOGS: &[(&str, DialogKind)] = &[
-    ("Table", DialogKind::CreateTable),
-    ("View", DialogKind::CreateView),
-    ("Index", DialogKind::CreateIndex),
-    ("Sequence", DialogKind::CreateSequence),
-    ("Function", DialogKind::CreateFunction),
-    ("Schema", DialogKind::CreateSchema),
+const NEW_OBJECT_DIALOGS: &[(LucideIcon, &str, DialogKind)] = &[
+    (LucideIcon::Table, "New table", DialogKind::CreateTable),
+    (LucideIcon::Eye, "New view", DialogKind::CreateView),
+    (
+        LucideIcon::ListTree,
+        "New index on the selected table",
+        DialogKind::CreateIndex,
+    ),
+    (LucideIcon::Hash, "New sequence", DialogKind::CreateSequence),
+    (
+        LucideIcon::SquareFunction,
+        "New function",
+        DialogKind::CreateFunction,
+    ),
+    (LucideIcon::Folder, "New schema", DialogKind::CreateSchema),
 ];
 
 #[derive(Default)]
@@ -90,7 +98,12 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    fn preview_rows(&mut self, object: &DbObject, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn preview_rows(
+        &mut self,
+        object: &DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sql = format!("SELECT *\nFROM {}\nLIMIT 100;\n", object.qualified_name());
         self.open_tab(Some(object.name.clone()), sql, window, cx);
         self.active_rail = RailSection::Sql;
@@ -619,12 +632,23 @@ impl NexqlDesktopApp {
             ),
         );
 
-        let mut templates = h_flex().px_2().pb_1p5().gap_1().items_center().flex_wrap();
         // New objects go in the schema of the selected object, else public.
         let default_schema = self
             .selected_object
             .as_ref()
             .map_or_else(|| "public".to_string(), |o| o.schema.clone());
+        let mut templates = h_flex()
+            .px_2()
+            .pb_1p5()
+            .gap_0p5()
+            .items_center()
+            .child(self.hint_icon(
+                "new-object-hint",
+                LucideIcon::Plus,
+                format!("Create an object in {default_schema}"),
+                fg_muted,
+            ))
+            .child(div().w(px(2.)));
         let selected_table = self
             .selected_object
             .as_ref()
@@ -636,7 +660,7 @@ impl NexqlDesktopApp {
             })
             .map(|o| o.name.clone())
             .unwrap_or_default();
-        for (idx, (label, kind)) in NEW_OBJECT_DIALOGS.iter().enumerate() {
+        for (idx, (icon, tip, kind)) in NEW_OBJECT_DIALOGS.iter().enumerate() {
             let (kind, schema) = (*kind, default_schema.clone());
             let object = if kind == DialogKind::CreateIndex {
                 selected_table.clone()
@@ -649,7 +673,7 @@ impl NexqlDesktopApp {
                 schema
             };
             templates = templates.child(
-                self.new_object_chip(("new-object-dialog", idx), label, hover)
+                self.icon_button_sized(("new-object-dialog", idx), *icon, tip, false, 22., 13.)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ddl_dialog(kind, &schema, &object, window, cx);
                     })),
@@ -851,31 +875,7 @@ impl NexqlDesktopApp {
         tree
     }
 
-    /// A "+ Table" style chip above the object tree.
-    fn new_object_chip(
-        &self,
-        id: impl Into<gpui_kit::ElementId>,
-        label: &'static str,
-        hover: gpui_kit::Hsla,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
-        h_flex()
-            .id(id)
-            .h(px(20.))
-            .px_1p5()
-            .gap_1()
-            .items_center()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(self.c(self.palette.border))
-            .cursor_pointer()
-            .text_small()
-            .text_color(self.c(self.palette.fg1))
-            .hover(move |s| s.bg(hover))
-            .child(Icon::new(LucideIcon::Plus).size(px(11.)))
-            .child(label)
-    }
-
-    fn kind_icon(&self, kind: ObjectKind) -> (LucideIcon, gpui_kit::Hsla) {
+    pub(super) fn kind_icon(&self, kind: ObjectKind) -> (LucideIcon, gpui_kit::Hsla) {
         let p = &self.palette;
         match kind {
             ObjectKind::Table => (LucideIcon::Table, self.c(p.accent)),
@@ -887,172 +887,5 @@ impl NexqlDesktopApp {
             ObjectKind::Function => (LucideIcon::SquareFunction, self.c(p.warn)),
             ObjectKind::Procedure => (LucideIcon::Workflow, self.c(p.warn)),
         }
-    }
-
-    pub(super) fn render_object_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(object) = &self.selected_object else {
-            return v_flex()
-                .p_3()
-                .child(self.muted("Select a table, view or function in the sidebar."));
-        };
-        let mut panel = v_flex().p_3().gap_2().child(
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .text_sm()
-                        .child(format!("{}.{}", object.schema, object.name)),
-                )
-                .child(self.muted(object.kind.label()))
-                .when_some(object.row_estimate, |el, rows| {
-                    el.child(self.muted(format!("about {rows} rows")))
-                }),
-        );
-
-        let mut actions = h_flex().gap_1p5();
-        if object.kind.is_relation() && object.kind != ObjectKind::Sequence {
-            let target = object.clone();
-            actions = actions.child(
-                self.button("object-preview-btn", "Preview rows", Btn::Primary)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.preview_rows(&target, window, cx);
-                    })),
-            );
-        }
-        let definition = self
-            .object_detail
-            .as_ref()
-            .and_then(|d| d.definition.clone());
-        if let Some(sql) = definition.clone() {
-            let title = format!("{}.sql", object.name);
-            actions = actions.child(
-                self.button("object-definition-btn", "Open definition", Btn::Normal)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tab(Some(title.clone()), sql.clone(), window, cx);
-                        this.active_rail = RailSection::Sql;
-                    })),
-            );
-        }
-        if matches!(
-            object.kind,
-            ObjectKind::Table | ObjectKind::PartitionedTable
-        ) {
-            let (export, import) = (object.clone(), object.clone());
-            actions = actions
-                .child(
-                    self.button("object-export-btn", "Export CSV", Btn::Normal)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_export_file(export.clone(), window, cx);
-                        })),
-                )
-                .child(
-                    self.button("object-import-btn", "Import CSV", Btn::Normal)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_import_file(import.clone(), window, cx);
-                        })),
-                );
-        }
-        if matches!(
-            object.kind,
-            ObjectKind::Table | ObjectKind::PartitionedTable
-        ) {
-            let (schema, table) = (object.schema.clone(), object.name.clone());
-            let (index_schema, index_table) = (schema.clone(), table.clone());
-            actions = actions
-                .child(
-                    self.button("object-alter-btn", "Alter table", Btn::Normal)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_ddl_dialog(
-                                DialogKind::AlterTable,
-                                &schema,
-                                &table,
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-                .child(
-                    self.button("object-index-btn", "Create index", Btn::Normal)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_ddl_dialog(
-                                DialogKind::CreateIndex,
-                                &index_schema,
-                                &index_table,
-                                window,
-                                cx,
-                            );
-                        })),
-                );
-        }
-        if object.kind == ObjectKind::Sequence {
-            let (schema, sequence) = (object.schema.clone(), object.name.clone());
-            actions = actions.child(
-                self.button("object-alter-seq-btn", "Alter sequence", Btn::Normal)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_ddl_dialog(
-                            DialogKind::AlterSequence,
-                            &schema,
-                            &sequence,
-                            window,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        panel = panel.child(actions);
-
-        let Some(detail) = &self.object_detail else {
-            return panel.child(self.muted("Loading..."));
-        };
-        if let Some(error) = &detail.error {
-            panel = panel.child(
-                div()
-                    .text_ui()
-                    .text_color(self.c(self.palette.err))
-                    .child(error.clone()),
-            );
-        }
-        if let Some(info) = &detail.info {
-            panel = panel.child(self.muted(format!("COLUMNS ({})", info.columns.len())));
-            for column in &info.columns {
-                let mut notes = Vec::new();
-                if info.primary_key.contains(&column.attnum) {
-                    notes.push("primary key".to_string());
-                }
-                if column.not_null {
-                    notes.push("not null".into());
-                }
-                if let Some(default) = &column.default {
-                    notes.push(format!("default {default}"));
-                }
-                panel = panel.child(
-                    h_flex()
-                        .gap_3()
-                        .child(div().w(px(200.)).text_ui().child(column.name.clone()))
-                        .child(div().w(px(180.)).text_ui().child(column.type_name.clone()))
-                        .child(self.muted(notes.join(", "))),
-                );
-            }
-            for (title, entries) in [
-                ("INDEXES", &info.indexes),
-                ("CONSTRAINTS", &info.constraints),
-            ] {
-                if entries.is_empty() {
-                    continue;
-                }
-                panel = panel.child(self.muted(title));
-                for (name, definition) in entries {
-                    panel = panel.child(div().text_ui().child(format!("{name}: {definition}")));
-                }
-            }
-        }
-        if let Some(definition) = definition {
-            panel = panel.child(self.muted("DEFINITION"));
-            for line in definition.lines() {
-                panel = panel.child(div().text_ui().child(line.to_string()));
-            }
-        }
-        panel
     }
 }

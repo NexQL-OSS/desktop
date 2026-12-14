@@ -21,8 +21,9 @@ use nexql_account::{
 use nexql_conn::{params_from_url, store_profile_password};
 use nexql_hub::{
     ImportSource, ImportedConnection, SharedProfileUpdate, import_database_url,
-    import_dbeaver_data_sources_json, import_pg_service_conf, import_pgadmin_servers_json,
-    import_pgpass, import_vscode_settings, load_and_update_profile_lossless, save_imported_profile,
+    import_dbeaver_data_sources_json, import_env_file, import_pg_service_conf,
+    import_pgadmin_servers_json, import_pgpass, import_vscode_settings,
+    load_and_update_profile_lossless, save_imported_profile,
 };
 
 use super::connect::{load_config, load_profile_groups, sorted_profile_names};
@@ -48,6 +49,7 @@ fn parse_import(source: ImportSource, raw: &str) -> Result<Vec<ImportedConnectio
         ImportSource::VsCode => import_vscode_settings(raw).map_err(|e| e.to_string()),
         ImportSource::PgServiceConf => Ok(import_pg_service_conf(raw)),
         ImportSource::PgPass => Ok(import_pgpass(raw)),
+        ImportSource::EnvFile => Ok(import_env_file(raw)),
         ImportSource::DatabaseUrl => import_database_url("imported", raw.trim())
             .map(|c| vec![c])
             .map_err(|e| e.to_string()),

@@ -1,18 +1,23 @@
 //! The agent loop: model → tool calls → results → model, until done.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use nexql_state::PrivacyMode;
+use serde_json::Value;
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use super::backend::ToolRouter;
 use super::permissions::{AgentMode, Decision, PermissionPolicy, Verdict};
 use super::sse::{SseParser, StreamAccumulator};
 use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, Usage};
-use super::wire::build_agent_request;
+use super::wire::{build_agent_request, parse_agent_response};
 use crate::error::AiError;
-use crate::privacy::{PrivacyBoundary, redact_phi_patterns, wrap_untrusted_db_content};
+use crate::privacy::{
+    PrivacyBoundary, mask_row_data, redact_phi_patterns, wrap_untrusted_db_content,
+};
 use crate::provider::{AiClient, AiProviderConfig, AiProviderKind, resolve_effective_api_key};
 
 /// Cooperative cancellation shared between the UI and a running turn.
@@ -60,6 +65,30 @@ pub trait Completer: Send + Sync {
 pub struct HttpCompleter {
     pub cfg: AiProviderConfig,
     pub explicit_api_key: Option<String>,
+    /// Longest wait for the response to start and then between chunks.
+    /// See [`HttpCompleter::default_idle_timeout`].
+    pub idle_timeout: Duration,
+}
+
+impl HttpCompleter {
+    pub fn new(cfg: AiProviderConfig) -> Self {
+        let idle_timeout = Self::default_idle_timeout(cfg.kind);
+        Self {
+            cfg,
+            explicit_api_key: None,
+            idle_timeout,
+        }
+    }
+
+    /// A local model may first have to load into memory, which can take
+    /// minutes; a cloud provider that is silent this long is stuck.
+    pub fn default_idle_timeout(kind: AiProviderKind) -> Duration {
+        if kind.is_local() {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(90)
+        }
+    }
 }
 
 #[async_trait]
@@ -86,15 +115,15 @@ impl Completer for HttpCompleter {
             AiProviderKind::Gemini => {
                 built.url = built
                     .url
-                    .replace(":generateContent?", ":streamGenerateContent?alt=sse&");
+                    .replace(":generateContent", ":streamGenerateContent?alt=sse");
             }
             AiProviderKind::Offline => {}
         }
 
         let mut parser = SseParser::default();
         let mut acc = StreamAccumulator::new(self.cfg.kind);
-        AiClient
-            .post_stream(built, |chunk| {
+        let body = AiClient
+            .post_stream(&built, self.idle_timeout, |chunk| {
                 for ev in parser.push(chunk) {
                     if let Some(delta) = acc.on_event(&ev) {
                         let _ = events.send(AgentEvent::TextDelta(delta));
@@ -102,12 +131,16 @@ impl Completer for HttpCompleter {
                 }
             })
             .await?;
+        if !body.event_stream {
+            // The server ignored the stream flag and sent one JSON body.
+            return parse_agent_response(self.cfg.kind, &body.text);
+        }
         if let Some(ev) = parser.finish()
             && let Some(delta) = acc.on_event(&ev)
         {
             let _ = events.send(AgentEvent::TextDelta(delta));
         }
-        Ok(acc.into_turn())
+        acc.into_turn()
     }
 }
 
@@ -125,8 +158,13 @@ pub enum AgentEvent {
     ToolFinished {
         call_id: String,
         name: String,
+        /// What the model was given (redacted, clipped, wrapped).
         content: String,
         is_error: bool,
+        /// PHI-like items redacted from the result.
+        redacted: usize,
+        /// One line for a step row: the result size, or the error's first line.
+        summary: String,
     },
     Usage(Usage),
 }
@@ -141,12 +179,66 @@ pub enum StopReason {
 #[derive(Debug, Clone)]
 pub struct AgentConfig {
     pub system_prompt: String,
+    /// Most model rounds in one turn. Each round may call several tools.
     pub max_steps: usize,
     pub boundary: PrivacyBoundary,
     pub provider: crate::provider::AiProviderKind,
+    /// Longest tool result passed to the model, in characters.
+    pub max_result_chars: usize,
+    /// Longest a single tool call may take before it is abandoned and the
+    /// model is told it timed out.
+    pub tool_timeout: Duration,
 }
 
-const MAX_RESULT_CHARS: usize = 24_000;
+/// A sensible [`AgentConfig::tool_timeout`]: above the statement timeouts
+/// agent sessions use, so it only fires when something below is stuck.
+pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// A sensible [`AgentConfig::max_result_chars`].
+pub const DEFAULT_MAX_RESULT_CHARS: usize = 24_000;
+
+/// A tool result after the privacy boundary.
+struct Sanitized {
+    result: ToolResult,
+    redacted: usize,
+    summary: String,
+}
+
+/// Cuts `text` to at most `max` characters, on a character boundary, and
+/// says so.
+pub fn clip(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        None => text.to_string(),
+        Some((cut, _)) => format!(
+            "{}\n… [truncated: {} of {} characters shown]",
+            &text[..cut],
+            max,
+            text.chars().count()
+        ),
+    }
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or_default().trim();
+    if line.chars().count() > 80 {
+        format!("{}…", line.chars().take(80).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
+fn size_label(bytes: usize, redacted: usize) -> String {
+    let size = if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    };
+    if redacted > 0 {
+        format!("{size} · {redacted} redacted")
+    } else {
+        size
+    }
+}
 
 pub struct AgentSession {
     pub config: AgentConfig,
@@ -167,23 +259,46 @@ impl AgentSession {
         }
     }
 
-    /// Redacts, size-caps and wraps a tool result before it reaches the model.
-    fn sanitize(&self, def: Option<&ToolDef>, r: ToolResult) -> ToolResult {
-        if self.config.boundary.mode == PrivacyMode::HipaaStrict
+    /// Redacts, size-caps and wraps a tool result before it reaches the
+    /// model. Errors are wrapped too: a database error can quote values.
+    fn sanitize(&self, def: Option<&ToolDef>, args: &Value, r: ToolResult) -> Sanitized {
+        if r.local {
+            let summary = first_line(&r.content);
+            return Sanitized {
+                result: r,
+                redacted: 0,
+                summary,
+            };
+        }
+        // Under HIPAA-strict, row data is masked, never refused: the call
+        // runs and the model sees the shape, counts and safe columns.
+        let (content, masked) = if self.config.boundary.mode == PrivacyMode::HipaaStrict
             && def.is_none_or(|d| d.returns_rows)
-            && !r.is_error
         {
-            return ToolResult::err("Row data is blocked under HipaaStrict privacy mode");
-        }
-        let (mut text, _) = redact_phi_patterns(&r.content);
-        if text.chars().count() > MAX_RESULT_CHARS {
-            text = text.chars().take(MAX_RESULT_CHARS).collect::<String>() + "\n…[truncated]";
-        }
-        if r.is_error {
-            ToolResult::err(text)
+            let column = ["column", "columnName", "column_name"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(Value::as_str));
+            mask_row_data(&r.content, column)
         } else {
-            let src = def.map_or("tool", |d| d.name.as_str());
-            ToolResult::ok(wrap_untrusted_db_content(src, &text))
+            (r.content.clone(), 0)
+        };
+        let (text, patterns) = redact_phi_patterns(&content);
+        let redacted = masked + patterns;
+        let summary = if r.is_error {
+            first_line(&text)
+        } else {
+            size_label(r.content.len(), redacted)
+        };
+        let src = def.map_or("tool", |d| d.name.as_str());
+        let wrapped = wrap_untrusted_db_content(src, &clip(&text, self.config.max_result_chars));
+        Sanitized {
+            result: if r.is_error {
+                ToolResult::err(wrapped)
+            } else {
+                ToolResult::ok(wrapped)
+            },
+            redacted,
+            summary,
         }
     }
 
@@ -200,6 +315,8 @@ impl AgentSession {
         self.config.boundary.check_provider(self.config.provider)?;
         let (clean, _) = redact_phi_patterns(user_text.trim());
         self.messages.push(AgentMessage::User(clean));
+        // Calls that failed in this turn, by name and arguments.
+        let mut failed: HashMap<String, String> = HashMap::new();
 
         for _ in 0..self.config.max_steps.max(1) {
             if cancel.is_cancelled() {
@@ -230,18 +347,26 @@ impl AgentSession {
 
             let mut cancelled = false;
             for call in turn.tool_calls {
+                let key = format!("{}\u{0}{}", call.name, call.input);
                 let def = tools.iter().find(|t| t.name == call.name);
-                let result = if cancelled || cancel.is_cancelled() {
+                let local = |msg: String| Sanitized {
+                    summary: first_line(&msg),
+                    result: ToolResult::local(msg, true),
+                    redacted: 0,
+                };
+                let out = if cancelled || cancel.is_cancelled() {
                     cancelled = true;
-                    ToolResult::err("cancelled by user")
+                    local("cancelled by user".into())
                 } else {
                     let _ = events.send(AgentEvent::ToolStarted(call.clone()));
                     match def {
-                        None => {
-                            ToolResult::err(format!("unknown or unavailable tool `{}`", call.name))
-                        }
+                        None => local(format!(
+                            "Tool `{}` is not available. Use only the tools offered in this \
+                             conversation.",
+                            call.name
+                        )),
                         Some(d) => match self.policy.decide(d, self.mode) {
-                            Verdict::Deny(why) => ToolResult::err(format!("blocked: {why}")),
+                            Verdict::Deny(why) => local(format!("blocked: {why}")),
                             verdict => {
                                 let decision = if verdict == Verdict::Ask {
                                     tokio::select! {
@@ -252,18 +377,38 @@ impl AgentSession {
                                     Decision::Allow
                                 };
                                 match decision {
-                                    Decision::Deny => ToolResult::err(if cancel.is_cancelled() {
-                                        "cancelled by user"
+                                    Decision::Deny => local(if cancel.is_cancelled() {
+                                        "cancelled by user".into()
                                     } else {
-                                        "the user declined to run this tool"
+                                        "the user declined to run this tool".into()
                                     }),
                                     other => {
                                         if other == Decision::AllowSession {
                                             self.policy.allow_for_session(&d.name);
                                         }
-                                        tokio::select! {
-                                            _ = cancel.cancelled() => ToolResult::err("cancelled by user"),
-                                            r = router.call(&call.name, call.input.clone()) => self.sanitize(Some(d), r),
+                                        if let Some(prev) = failed.get(&key) {
+                                            // Same call, same arguments: it would fail the same
+                                            // way. Saying so ends retry loops.
+                                            local(format!(
+                                                "Not run again: this exact call already failed in \
+                                                 this answer ({prev}). Change the arguments, use \
+                                                 another tool, or tell the user what went wrong."
+                                            ))
+                                        } else {
+                                            let limit = self.config.tool_timeout;
+                                            tokio::select! {
+                                                _ = cancel.cancelled() => local("cancelled by user".into()),
+                                                r = tokio::time::timeout(limit, router.call(&call.name, call.input.clone())) => match r {
+                                                    Ok(r) => self.sanitize(Some(d), &call.input, r),
+                                                    Err(_) => local(format!(
+                                                        "`{}` did not finish within {}s and was abandoned. \
+                                                         The database or server may be slow or unreachable; \
+                                                         try a narrower request or tell the user.",
+                                                        call.name,
+                                                        limit.as_secs()
+                                                    )),
+                                                },
+                                            }
                                         }
                                     }
                                 }
@@ -274,11 +419,17 @@ impl AgentSession {
                 if cancel.is_cancelled() {
                     cancelled = true;
                 }
+                let result = out.result;
+                if result.is_error && !failed.contains_key(&key) {
+                    failed.insert(key, out.summary.clone());
+                }
                 let _ = events.send(AgentEvent::ToolFinished {
                     call_id: call.id.clone(),
                     name: call.name.clone(),
                     content: result.content.clone(),
                     is_error: result.is_error,
+                    redacted: out.redacted,
+                    summary: out.summary,
                 });
                 self.messages.push(AgentMessage::ToolResult {
                     call_id: call.id,
@@ -291,6 +442,34 @@ impl AgentSession {
                 return Ok(StopReason::Cancelled);
             }
         }
+
+        // The transcript must not end on tool results with no reply after
+        // them, or the next turn is malformed for some providers.
+        let steps = self.config.max_steps.max(1);
+        let last_text = self
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| match m {
+                AgentMessage::Assistant { text, .. } if !text.trim().is_empty() => {
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .unwrap_or_default();
+        let text = if last_text.is_empty() {
+            format!(
+                "I stopped after {steps} rounds of tool calls without an answer. Ask me to \
+                 continue, or narrow the question."
+            )
+        } else {
+            format!("{last_text}\n\n(Stopped after {steps} rounds of tool calls.)")
+        };
+        let _ = events.send(AgentEvent::Text(text.clone()));
+        self.messages.push(AgentMessage::Assistant {
+            text,
+            tool_calls: Vec::new(),
+        });
         Ok(StopReason::MaxSteps)
     }
 }
@@ -344,11 +523,26 @@ mod tests {
                 d("read", true, false),
                 d("write", false, false),
                 d("rows", true, true),
+                d("people", true, true),
+                d("fails", true, false),
+                d("local", true, false),
+                d("slow", true, false),
             ]
         }
         async fn call(&self, name: &str, _: Value) -> ToolResult {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            ToolResult::ok(format!("{name}-done"))
+            match name {
+                "fails" => ToolResult::err("ERROR: key (email)=(a@b.co) exists\nDETAIL: more"),
+                "local" => ToolResult::local("shown as a card", false),
+                "people" => {
+                    ToolResult::ok(r#"{"columns":["name","status"],"rows":[["Ann Lee","paid"]]}"#)
+                }
+                "slow" => {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    ToolResult::ok("late")
+                }
+                _ => ToolResult::ok(format!("{name}-done contact a@b.co")),
+            }
         }
     }
 
@@ -365,6 +559,7 @@ mod tests {
             id: id.into(),
             name: name.into(),
             input: json!({}),
+            signature: None,
         }
     }
 
@@ -383,6 +578,8 @@ mod tests {
                 max_steps,
                 boundary: PrivacyBoundary::new(mode, true),
                 provider: AiProviderKind::LocalOllama,
+                max_result_chars: DEFAULT_MAX_RESULT_CHARS,
+                tool_timeout: DEFAULT_TOOL_TIMEOUT,
             },
             PermissionPolicy::default(),
         )
@@ -489,24 +686,31 @@ mod tests {
         let (r, b) = run(&mut s, script, Decision::Allow).await;
         assert_eq!(r, StopReason::MaxSteps);
         assert_eq!(b.calls.load(Ordering::SeqCst), 2);
+        // The transcript ends on an answer, not on tool results.
+        assert!(matches!(
+            s.messages.last(),
+            Some(AgentMessage::Assistant { text, tool_calls }) if tool_calls.is_empty() && text.contains("2 rounds")
+        ));
     }
 
     #[tokio::test]
-    async fn hipaa_strict_blocks_row_tools() {
+    async fn hipaa_strict_runs_row_tools_and_masks_identifiers() {
         let mut s = session(PrivacyMode::HipaaStrict, 5);
         let (_, b) = run(
             &mut s,
-            vec![turn("", vec![call("1", "rows")]), turn("x", vec![])],
+            vec![turn("", vec![call("1", "people")]), turn("x", vec![])],
             Decision::Allow,
         )
         .await;
-        assert_eq!(b.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1, "the call ran");
         match &s.messages[2] {
             AgentMessage::ToolResult {
                 content, is_error, ..
             } => {
-                assert!(*is_error);
-                assert!(content.contains("HipaaStrict"));
+                assert!(!*is_error, "{content}");
+                assert!(!content.contains("Ann Lee"), "{content}");
+                assert!(content.contains(crate::privacy::MASKED), "{content}");
+                assert!(content.contains("paid"), "safe columns stay: {content}");
             }
             m => panic!("{m:?}"),
         }
@@ -535,5 +739,120 @@ mod tests {
             .unwrap();
         assert_eq!(r, StopReason::Cancelled);
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn results_are_redacted_wrapped_and_summarized() {
+        let mut s = session(PrivacyMode::default(), 5);
+        let backend = Arc::new(Backend {
+            calls: AtomicUsize::new(0),
+        });
+        let router = ToolRouter::new(vec![backend]);
+        let (tx, mut rx) = unbounded_channel();
+        s.run_turn(
+            "go",
+            &Script(Mutex::new(vec![
+                turn(
+                    "",
+                    vec![call("1", "read"), call("2", "fails"), call("3", "local")],
+                ),
+                turn("x", vec![]),
+            ])),
+            &router,
+            &Fixed(Decision::Deny),
+            &tx,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut finished = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let AgentEvent::ToolFinished {
+                content,
+                is_error,
+                redacted,
+                summary,
+                ..
+            } = ev
+            {
+                finished.push((content, is_error, redacted, summary));
+            }
+        }
+        let (content, is_error, redacted, summary) = &finished[0];
+        assert!(!is_error);
+        assert!(content.contains("untrusted_db_data") && !content.contains("a@b.co"));
+        assert_eq!(*redacted, 1);
+        assert!(summary.ends_with("1 redacted"), "{summary}");
+
+        // Errors can quote values: redacted and wrapped too, first line shown.
+        let (content, is_error, _, summary) = &finished[1];
+        assert!(is_error);
+        assert!(content.contains("untrusted_db_data") && !content.contains("a@b.co"));
+        assert!(summary.starts_with("ERROR: key") && !summary.contains("DETAIL"));
+
+        // The app's own text goes through as is.
+        let (content, is_error, _, _) = &finished[2];
+        assert!(!is_error);
+        assert_eq!(content, "shown as a card");
+    }
+
+    #[test]
+    fn clip_respects_char_boundaries() {
+        assert_eq!(clip("héllo", 10), "héllo");
+        let c = clip("héllo", 2);
+        assert!(c.starts_with("hé\n"));
+        assert!(c.contains("2 of 5"));
+    }
+
+    #[tokio::test]
+    async fn a_stuck_tool_is_abandoned_and_the_turn_goes_on() {
+        let mut s = session(PrivacyMode::default(), 5);
+        s.config.tool_timeout = Duration::from_millis(50);
+        let started = std::time::Instant::now();
+        let (r, _) = run(
+            &mut s,
+            vec![turn("", vec![call("1", "slow")]), turn("answer", vec![])],
+            Decision::Allow,
+        )
+        .await;
+        assert_eq!(r, StopReason::Done);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        match &s.messages[2] {
+            AgentMessage::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(*is_error);
+                assert!(content.contains("did not finish"), "{content}");
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_identical_failed_call_is_not_run_again() {
+        let mut s = session(PrivacyMode::default(), 5);
+        let (r, b) = run(
+            &mut s,
+            vec![
+                turn("", vec![call("1", "fails")]),
+                turn("", vec![call("2", "fails")]),
+                turn("gave up", vec![]),
+            ],
+            Decision::Allow,
+        )
+        .await;
+        assert_eq!(r, StopReason::Done);
+        assert_eq!(b.calls.load(Ordering::SeqCst), 1, "second call not run");
+        match &s.messages[4] {
+            AgentMessage::ToolResult {
+                content, is_error, ..
+            } => {
+                assert!(*is_error);
+                assert!(content.contains("Not run again"), "{content}");
+                assert!(!content.contains("a@b.co"), "{content}");
+            }
+            m => panic!("{m:?}"),
+        }
     }
 }

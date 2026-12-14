@@ -4,6 +4,7 @@
 mod agent_host;
 mod ai_view;
 mod connect;
+mod dashboard_view;
 mod dba_view;
 mod ddl_dialog;
 mod erd_view;
@@ -11,12 +12,16 @@ mod explain_view;
 mod explorer;
 #[cfg(feature = "test-support")]
 pub mod harness;
+mod history_view;
+mod maint_view;
 mod notebook_view;
+mod object_view;
 mod persist;
 mod psql_view;
 mod query;
 #[cfg(test)]
 mod screenshots;
+mod sessions_view;
 mod settings_pages;
 mod settings_view;
 mod shell;
@@ -25,6 +30,7 @@ mod table_copy;
 mod tests;
 mod ui;
 mod vim_view;
+mod widgets;
 mod workspace_view;
 
 use std::cell::RefCell;
@@ -193,10 +199,11 @@ enum UiEvent {
     Copied(String),
     ConnectionAdded(Result<String, String>),
     AiReply {
-        generation: u64,
+        request: u64,
         result: Result<AiResponse, String>,
     },
     WhatIfDone {
+        request: u64,
         generation: u64,
         result: Box<Result<WhatIfResult, String>>,
     },
@@ -269,6 +276,9 @@ pub struct NexqlDesktopApp {
     erd_selected: Option<String>,
     messages: Vec<String>,
     history_rows: Vec<HistoryEntry>,
+    history_ui: history_view::HistoryUi,
+    history_focus: FocusHandle,
+    object_focus: FocusHandle,
 
     edit_mode: bool,
     edit_target: Option<EditTarget>,
@@ -487,8 +497,10 @@ impl NexqlDesktopApp {
                     // Enter sends; Shift+Enter is a new line.
                     if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
                         let prompt = input.read(cx).value().to_string();
-                        input.update(cx, |inp, cx| inp.set_value("", window, cx));
-                        this.send_ai_prompt(prompt, cx);
+                        // Kept in the box when not sent (an answer is coming).
+                        if this.send_ai_prompt(prompt, cx) {
+                            input.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
                     }
                 },
             ),
@@ -609,6 +621,9 @@ impl NexqlDesktopApp {
             erd_selected: None,
             messages,
             history_rows,
+            history_ui: Default::default(),
+            history_focus: cx.focus_handle(),
+            object_focus: cx.focus_handle(),
             edit_mode: false,
             edit_target: None,
             edit_blocked: "Run a query on one table to edit its rows.".into(),
@@ -647,6 +662,7 @@ impl NexqlDesktopApp {
         if !smoke_mode {
             let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
             app.start_background_ticks(cx);
+            app.start_dashboard_ticker(cx);
             if let Some(profile) = app.active_profile.clone() {
                 app.connect_profile(&profile, cx);
             }
@@ -734,11 +750,28 @@ impl NexqlDesktopApp {
             UiEvent::ToolFinished => self.dba.tool_running = false,
             UiEvent::Copied(message) => self.warn(message, cx),
             UiEvent::ConnectionAdded(result) => self.on_connection_added(result, window, cx),
-            UiEvent::AiReply { generation, result } if generation == self.generation => {
+            UiEvent::AiReply { request, result } if request == self.ai.request => {
                 self.on_ai_reply(result, cx);
             }
-            UiEvent::WhatIfDone { generation, result } if generation == self.generation => {
-                self.on_what_if_done(*result, cx);
+            UiEvent::WhatIfDone {
+                request,
+                generation,
+                result,
+            } if request == self.ai.request => {
+                if generation == self.generation {
+                    self.on_what_if_done(*result, cx);
+                } else {
+                    // Measured on a connection that has since been replaced.
+                    self.ai.busy = false;
+                    self.ai.messages.push(ai_view::AiChatEntry {
+                        role: "error",
+                        body: "The connection changed before the what-if test finished, so its \
+                               result was discarded. Run it again."
+                            .into(),
+                        candidate_index: None,
+                        meta: None,
+                    });
+                }
             }
             // From a connection that has since been replaced.
             _ => return,

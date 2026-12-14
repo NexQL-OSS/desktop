@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::backend::ToolBackend;
 use super::types::{ToolDef, ToolResult};
 
-/// Returns true for tools whose output may include table rows (blocked under HipaaStrict).
+/// Returns true for tools whose output may include table rows (masked under HipaaStrict).
 pub fn tool_returns_rows(name: ToolName) -> bool {
     matches!(
         name,

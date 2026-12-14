@@ -614,7 +614,7 @@ impl NexqlDesktopApp {
                 self.status_item("status-mcp")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_rail = RailSection::Settings;
-                        this.settings_ui.active_tab = super::SettingsTab::Mcp;
+                        this.settings_page = super::settings_view::SettingsPage::Integrations;
                         cx.notify();
                     }))
                     .child(Icon::new(LucideIcon::Cable).size(px(12.)))

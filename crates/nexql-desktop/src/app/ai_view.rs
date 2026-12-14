@@ -40,6 +40,9 @@ pub(super) struct AiDrawerState {
     pub messages: Vec<AiChatEntry>,
     pub prompt_input: Entity<TextareaState>,
     pub busy: bool,
+    /// Id of the request in flight. A reply for any other id (one sent
+    /// before the chat was cleared) is dropped.
+    pub request: u64,
     pub pending_approval: Option<ApprovalCard>,
     pub what_if: Option<WhatIfResult>,
     pub budget: BudgetTracker,
@@ -57,6 +60,7 @@ impl AiDrawerState {
             messages: Vec::new(),
             prompt_input,
             busy: false,
+            request: 0,
             pending_approval: None,
             what_if: None,
             budget: BudgetTracker::new(budget_usd),
@@ -93,10 +97,12 @@ impl NexqlDesktopApp {
         lines.join("\n")
     }
 
-    pub(super) fn send_ai_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
+    /// Sends `prompt`. Returns false when it was not taken (empty, or an
+    /// answer is still coming), so the caller can leave it in the composer.
+    pub(super) fn send_ai_prompt(&mut self, prompt: String, cx: &mut Context<Self>) -> bool {
         let trimmed = prompt.trim().to_string();
         if trimmed.is_empty() || self.ai.busy {
-            return;
+            return false;
         }
         let cfg = self.env.settings.ai.clone();
         if !cfg.kind.is_local() && self.ai.budget.status() == BudgetStatus::Exceeded {
@@ -110,7 +116,7 @@ impl NexqlDesktopApp {
                 meta: None,
             });
             cx.notify();
-            return;
+            return true;
         }
 
         let sql = self.editor.read(cx).value().to_string();
@@ -138,7 +144,7 @@ impl NexqlDesktopApp {
                     meta: Some("PrivacyBoundary".into()),
                 });
                 cx.notify();
-                return;
+                return true;
             }
         };
 
@@ -170,12 +176,13 @@ impl NexqlDesktopApp {
                 meta: Some("Offline rule engine".into()),
             });
             cx.notify();
-            return;
+            return true;
         }
 
         self.ai.busy = true;
+        self.ai.request += 1;
+        let request = self.ai.request;
         let events = self.events.clone();
-        let generation = self.generation;
         let system_prompt = sanitized.system_prompt;
         let user_msg = sanitized.user_message;
 
@@ -192,9 +199,12 @@ impl NexqlDesktopApp {
                 )
                 .await
                 .map_err(|e| e.to_string());
-            let _ = events.send(UiEvent::AiReply { generation, result });
+            // Not tied to the connection: a reconnect while waiting must
+            // not strand the chat.
+            let _ = events.send(UiEvent::AiReply { request, result });
         });
         cx.notify();
+        true
     }
 
     pub(super) fn on_ai_reply(
@@ -272,6 +282,8 @@ impl NexqlDesktopApp {
             return;
         }
         self.ai.busy = true;
+        self.ai.request += 1;
+        let request = self.ai.request;
         let events = self.events.clone();
         let generation = self.generation;
         self.env.runtime.spawn(async move {
@@ -279,6 +291,7 @@ impl NexqlDesktopApp {
                 .await
                 .map_err(|e| e.to_string());
             let _ = events.send(UiEvent::WhatIfDone {
+                request,
                 generation,
                 result: Box::new(result),
             });
@@ -365,6 +378,9 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn clear_ai_chat(&mut self, cx: &mut Context<Self>) {
+        // A reply still on its way belongs to the old chat.
+        self.ai.request += 1;
+        self.ai.busy = false;
         self.ai.messages.clear();
         self.ai.pending_approval = None;
         self.ai.what_if = None;
@@ -923,10 +939,11 @@ impl NexqlDesktopApp {
             .child(Icon::new(LucideIcon::ArrowUp).size(px(15.)))
             .on_click(cx.listener(|this, _, window, cx| {
                 let prompt = this.ai.prompt_input.read(cx).value().to_string();
-                this.ai
-                    .prompt_input
-                    .update(cx, |i, cx| i.set_value("", window, cx));
-                this.send_ai_prompt(prompt, cx);
+                if this.send_ai_prompt(prompt, cx) {
+                    this.ai
+                        .prompt_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                }
             }));
         div().p_2().flex_shrink_0().child(
             v_flex()

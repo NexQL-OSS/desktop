@@ -54,14 +54,19 @@ impl NexqlDesktopApp {
                     .gap_2()
                     .items_center()
                     .child(
-                        self.button(
+                        self.icon_button(
                             "explain-view-toggle",
                             if self.explain_raw_mode {
-                                "Visual Tree"
+                                LucideIcon::Network
                             } else {
-                                "Raw JSON"
+                                LucideIcon::Braces
                             },
-                            Btn::Normal,
+                            if self.explain_raw_mode {
+                                "Show the plan as a tree"
+                            } else {
+                                "Show the raw JSON plan"
+                            },
+                            false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.explain_raw_mode = !this.explain_raw_mode;
@@ -69,18 +74,15 @@ impl NexqlDesktopApp {
                         })),
                     )
                     .child(
-                        self.button(
+                        self.icon_button(
                             "explain-pin-baseline",
+                            LucideIcon::Pin,
                             if self.baseline_plan.is_some() {
-                                "Repin Baseline"
+                                "Pin this plan as the new baseline"
                             } else {
-                                "Pin Baseline"
+                                "Pin this plan as a baseline to compare later plans with"
                             },
-                            if self.baseline_plan.is_some() {
-                                Btn::Active
-                            } else {
-                                Btn::Normal
-                            },
+                            self.baseline_plan.is_some(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.baseline_plan = this.explain_plan.clone();
@@ -89,11 +91,16 @@ impl NexqlDesktopApp {
                     )
                     .when(self.baseline_plan.is_some(), |el| {
                         el.child(
-                            self.button("explain-clear-baseline", "Clear Diff", Btn::Normal)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.baseline_plan = None;
-                                    cx.notify();
-                                })),
+                            self.icon_button(
+                                "explain-clear-baseline",
+                                LucideIcon::PinOff,
+                                "Stop comparing with the baseline",
+                                false,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.baseline_plan = None;
+                                cx.notify();
+                            })),
                         )
                     })
                     .child(
@@ -118,18 +125,42 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(self.muted(format!("Cost {:.1}", plan.root.total_cost)))
+                    .child(self.icon_chip(
+                        "explain-cost",
+                        LucideIcon::Coins,
+                        format!("{:.1}", plan.root.total_cost),
+                        "Estimated total cost",
+                        self.c(self.palette.fg_muted),
+                    ))
                     .when_some(plan.planning_time_ms, |el, ms| {
-                        el.child(self.muted(format!("Plan {ms:.2} ms")))
+                        el.child(self.icon_chip(
+                            "explain-plan-ms",
+                            LucideIcon::Timer,
+                            format!("{ms:.2} ms"),
+                            "Planning time",
+                            self.c(self.palette.fg_muted),
+                        ))
                     })
                     .when_some(plan.execution_time_ms, |el, ms| {
-                        el.child(self.muted(format!("Exec {ms:.2} ms")))
+                        el.child(self.icon_chip(
+                            "explain-exec-ms",
+                            LucideIcon::Gauge,
+                            format!("{ms:.2} ms"),
+                            "Execution time",
+                            self.c(self.palette.accent),
+                        ))
                     })
-                    .child(self.muted(format!(
-                        "Hit {} · Read {}",
-                        plan.total_shared_hit_blocks(),
-                        plan.total_shared_read_blocks()
-                    ))),
+                    .child(self.icon_chip(
+                        "explain-buffers",
+                        LucideIcon::HardDrive,
+                        format!(
+                            "{} / {}",
+                            plan.total_shared_hit_blocks(),
+                            plan.total_shared_read_blocks()
+                        ),
+                        "Shared buffers: hit in cache / read from disk",
+                        self.c(self.palette.fg_muted),
+                    )),
             );
 
         let mut body = v_flex().size_full().child(header);
@@ -356,8 +387,23 @@ impl NexqlDesktopApp {
                                     .gap_1p5()
                                     .items_center()
                                     .child(
-                                        self.button(("diag-open", idx), "Open SQL", Btn::Normal)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .p_1p5()
+                                            .rounded(px(4.))
+                                            .bg(self.c(self.palette.bg0))
+                                            .child(self.sql_line(&sql, mono.clone())),
+                                    )
+                                    .child(
+                                        self.icon_button(
+                                            ("diag-open", idx),
+                                            LucideIcon::SquarePen,
+                                            "Open this SQL in the editor",
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.open_tab(
                                                     Some("fix.sql".into()),
                                                     sql_copy.clone(),
@@ -366,14 +412,16 @@ impl NexqlDesktopApp {
                                                 );
                                                 this.active_rail = RailSection::Sql;
                                                 this.show_result_tab(ResultTab::Results);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .when(is_create_index, |el| {
                                         el.child(
-                                            self.button(
+                                            self.icon_button(
                                                 ("diag-hypo", idx),
-                                                "Test hypopg",
-                                                Btn::Primary,
+                                                LucideIcon::FlaskConical,
+                                                "Test this index with hypopg, without building it",
+                                                false,
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, window, cx| {

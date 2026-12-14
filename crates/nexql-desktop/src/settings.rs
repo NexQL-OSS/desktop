@@ -367,3 +367,37 @@ mod tests {
         assert_eq!(problems.len(), 2);
     }
 }
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
+
+    #[test]
+    fn switching_to_standard_survives_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        for start in [
+            None,
+            Some("{}\n"),
+            Some("{\n  // mine\n  \"theme\": \"x\"\n}\n"),
+            Some("{\n  \"privacy\": \"hipaa_strict\"\n}\n"),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            if let Some(raw) = start {
+                std::fs::write(&path, raw).unwrap();
+            }
+            let (mut s, warn) = Settings::load(&path);
+            assert!(warn.is_none(), "{warn:?}");
+            s.privacy = PrivacyMode::Standard;
+            s.save(&path).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let (back, warn) = Settings::load(&path);
+            assert!(warn.is_none(), "{warn:?}");
+            assert_eq!(
+                back.privacy,
+                PrivacyMode::Standard,
+                "start={start:?}\nfile:\n{raw}"
+            );
+        }
+    }
+}

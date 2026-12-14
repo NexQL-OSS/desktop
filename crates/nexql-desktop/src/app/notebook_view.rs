@@ -3,7 +3,8 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
-use gpui_kit::component::{h_flex, input::Editor, v_flex};
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{ActiveTheme as _, h_flex, input::Editor, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -206,27 +207,85 @@ impl NexqlDesktopApp {
         let accent = self.c(self.palette.accent);
         let ok = self.c(self.palette.ok);
         let err = self.c(self.palette.err);
+        let warn = self.c(self.palette.warn);
+        let muted = self.c(self.palette.fg_muted);
+        let mono = cx.theme().mono_font_family.clone();
+        let busy = self.running.is_some();
 
         let mut cells = v_flex().gap_1().p_2();
         for (idx, cell) in self.notebook.cells.iter().enumerate() {
             let active = idx == self.notebook.active_cell;
-            let preview: String = cell
+            let first = cell
                 .cell
                 .value
                 .lines()
-                .next()
-                .unwrap_or("(empty)")
-                .chars()
-                .take(36)
-                .collect();
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let (status_icon, status_color, status_tip): (LucideIcon, _, String) =
+                match &cell.status {
+                    CellRunStatus::Idle => (LucideIcon::Circle, muted, "Not run yet".into()),
+                    CellRunStatus::Running => (LucideIcon::LoaderCircle, warn, "Running".into()),
+                    CellRunStatus::Ok { rows, duration_ms } => (
+                        LucideIcon::CircleCheck,
+                        ok,
+                        format!("Ran: {rows} rows in {duration_ms} ms"),
+                    ),
+                    CellRunStatus::Error(e) => (
+                        LucideIcon::CircleX,
+                        err,
+                        format!("Failed: {}", e.chars().take(300).collect::<String>()),
+                    ),
+                };
+            let summary: Option<String> = match &cell.status {
+                CellRunStatus::Ok { rows, duration_ms } => {
+                    let unit = if *rows == 1 { "row" } else { "rows" };
+                    Some(format!("{rows} {unit} · {duration_ms} ms"))
+                }
+                CellRunStatus::Error(e) => {
+                    Some(e.lines().next().unwrap_or("").chars().take(48).collect())
+                }
+                _ => None,
+            };
             let failed = matches!(cell.status, CellRunStatus::Error(_));
-            let badge: String = cell.status.badge_text().chars().take(40).collect();
+            let (kind_icon, kind_tip) = if cell.is_sql() {
+                (LucideIcon::Code, "SQL cell")
+            } else {
+                (LucideIcon::StickyNote, "Note cell")
+            };
+            let preview = if first.is_empty() {
+                div()
+                    .text_ui()
+                    .text_color(muted)
+                    .child("(empty)")
+                    .into_any_element()
+            } else if cell.is_sql() {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ui()
+                    .child(self.sql_line(&first, mono.clone()))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ui()
+                    .child(first.trim_start_matches('#').trim().to_string())
+                    .into_any_element()
+            };
+            let row_id = cell.id.as_u128() as usize;
             cells = cells.child(
                 v_flex()
-                    .id(("nb-cell-row", cell.id.as_u128() as usize))
+                    .id(("nb-cell-row", row_id))
                     .px_2()
                     .py_1()
-                    .gap_1()
+                    .gap_0p5()
                     .cursor_pointer()
                     .bg(if active { bg2 } else { bg1 })
                     .border_1()
@@ -234,61 +293,139 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_notebook_cell(idx, window, cx);
                     }))
-                    .child(div().text_ui().child(format!("{}. {preview}", idx + 1)))
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                div()
+                                    .w(px(18.))
+                                    .text_small()
+                                    .text_color(muted)
+                                    .child(format!("{}", idx + 1)),
+                            )
+                            .child(self.hint_icon(("nb-kind", row_id), kind_icon, kind_tip, muted))
+                            .child(preview)
+                            .child(self.hint_icon(
+                                ("nb-status", row_id),
+                                status_icon,
+                                status_tip,
+                                status_color,
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
                             .items_center()
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_ui()
-                                    .text_color(if failed { err } else { ok })
-                                    .child(badge),
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .pl(px(24.))
+                                    .text_small()
+                                    .text_color(if failed { err } else { muted })
+                                    .children(summary),
                             )
                             .when(cell.is_sql(), |el| {
                                 el.child(
-                                    self.button(("nb-run-cell", idx), "Run", Btn::Primary)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    self.icon_button_sized(
+                                        ("nb-run-cell", idx),
+                                        LucideIcon::Play,
+                                        "Run cell (Ctrl+Enter)",
+                                        false,
+                                        22.,
+                                        13.,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            cx.stop_propagation();
                                             this.run_notebook_cell(idx, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                             })
-                            .child(self.button(("nb-up-cell", idx), "↑", Btn::Normal).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    if this.running.is_none() {
-                                        this.notebook.move_cell_up(idx);
-                                        let active = this.notebook.active_cell;
-                                        this.select_notebook_cell(active, window, cx);
-                                    }
-                                }),
-                            ))
                             .child(
-                                self.button(("nb-down-cell", idx), "↓", Btn::Normal)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                self.icon_button_sized(
+                                    ("nb-up-cell", idx),
+                                    LucideIcon::ArrowUp,
+                                    "Move up",
+                                    false,
+                                    22.,
+                                    13.,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if this.running.is_none() {
+                                            this.notebook.move_cell_up(idx);
+                                            let active = this.notebook.active_cell;
+                                            this.select_notebook_cell(active, window, cx);
+                                        }
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.icon_button_sized(
+                                    ("nb-down-cell", idx),
+                                    LucideIcon::ArrowDown,
+                                    "Move down",
+                                    false,
+                                    22.,
+                                    13.,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         if this.running.is_none() {
                                             this.notebook.move_cell_down(idx);
                                             let active = this.notebook.active_cell;
                                             this.select_notebook_cell(active, window, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                self.button(("nb-del-cell", idx), "×", Btn::Normal)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                self.icon_button_sized(
+                                    ("nb-del-cell", idx),
+                                    LucideIcon::Trash,
+                                    "Delete cell",
+                                    false,
+                                    22.,
+                                    13.,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         if this.running.is_none() {
                                             this.notebook.delete_cell(idx);
                                             let active = this.notebook.active_cell;
                                             this.select_notebook_cell(active, window, cx);
                                         }
-                                    })),
+                                    },
+                                )),
                             ),
                     ),
             );
         }
+
+        let ran = self
+            .notebook
+            .cells
+            .iter()
+            .filter(|c| matches!(c.status, CellRunStatus::Ok { .. }))
+            .count();
+        let failed = self
+            .notebook
+            .cells
+            .iter()
+            .filter(|c| matches!(c.status, CellRunStatus::Error(_)))
+            .count();
+        let saved_tip = match &self.notebook.path {
+            Some(path) => format!("Saved at {}", path.display()),
+            None => "Not saved to a file yet".to_string(),
+        };
 
         let header = h_flex()
             .h(px(32.))
@@ -299,43 +436,86 @@ impl NexqlDesktopApp {
             .bg(bg1)
             .border_b_1()
             .border_color(border)
-            .child(div().text_ui().child(format!(
-                "{} ({} cells)",
-                self.notebook.title,
-                self.notebook.cells.len()
-            )))
+            .child(self.hint_icon("nb-title-icon", LucideIcon::NotebookPen, saved_tip, accent))
+            .child(div().text_ui().child(self.notebook.title.clone()))
+            .child(self.icon_chip(
+                "nb-cells-chip",
+                LucideIcon::Rows3,
+                self.notebook.cells.len().to_string(),
+                "Cells",
+                muted,
+            ))
+            .when(ran > 0, |el| {
+                el.child(self.icon_chip(
+                    "nb-ok-chip",
+                    LucideIcon::CircleCheck,
+                    ran.to_string(),
+                    "Cells that ran",
+                    ok,
+                ))
+            })
+            .when(failed > 0, |el| {
+                el.child(self.icon_chip(
+                    "nb-err-chip",
+                    LucideIcon::CircleX,
+                    failed.to_string(),
+                    "Cells that failed",
+                    err,
+                ))
+            })
+            .child(div().w(px(6.)))
             .child(
-                self.button("nb-add-sql-btn", "+ SQL", Btn::Normal)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let idx = this.notebook.add_cell(PgsqlCell::sql("SELECT 1;\n"));
-                        this.select_notebook_cell(idx, window, cx);
-                    })),
+                self.icon_button(
+                    "nb-add-sql-btn",
+                    LucideIcon::SquareCode,
+                    "Add SQL cell",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let idx = this.notebook.add_cell(PgsqlCell::sql("SELECT 1;\n"));
+                    this.select_notebook_cell(idx, window, cx);
+                })),
             )
             .child(
-                self.button("nb-add-md-btn", "+ Note", Btn::Normal)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let idx = this.notebook.add_cell(PgsqlCell::markdown("## Note\n"));
-                        this.select_notebook_cell(idx, window, cx);
-                    })),
+                self.icon_button(
+                    "nb-add-md-btn",
+                    LucideIcon::StickyNote,
+                    "Add note cell",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let idx = this.notebook.add_cell(PgsqlCell::markdown("## Note\n"));
+                    this.select_notebook_cell(idx, window, cx);
+                })),
             )
             .child(div().flex_1())
             .child(
-                self.button("nb-run-all-btn", "Run all", Btn::Primary)
-                    .on_click(cx.listener(|this, _, _, cx| this.run_all_notebook_cells(cx))),
-            )
-            .child(
-                self.button("nb-new-btn", "New", Btn::Normal)
+                self.icon_button("nb-new-btn", LucideIcon::FilePlus, "New notebook", false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.replace_notebook(NotebookDocument::new_scratch(), window, cx);
                     })),
             )
             .child(
-                self.button("nb-open-btn", "Open...", Btn::Normal)
-                    .on_click(cx.listener(|this, _, window, cx| this.pick_notebook(window, cx))),
+                self.icon_button(
+                    "nb-open-btn",
+                    LucideIcon::FolderOpen,
+                    "Open a .pgsql file",
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.pick_notebook(window, cx))),
             )
             .child(
-                self.button("nb-save-btn", "Save", Btn::Normal)
+                self.icon_button("nb-save-btn", LucideIcon::Save, "Save (Ctrl+S)", false)
                     .on_click(cx.listener(|this, _, _, cx| this.save_notebook(cx))),
+            )
+            .child(
+                self.icon_label_button(
+                    "nb-run-all-btn",
+                    LucideIcon::Play,
+                    "Run all",
+                    if busy { Btn::Disabled } else { Btn::Primary },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.run_all_notebook_cells(cx))),
             );
 
         v_flex().size_full().bg(bg0).child(header).child(

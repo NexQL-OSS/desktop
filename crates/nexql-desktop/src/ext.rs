@@ -18,7 +18,7 @@ use gpui_kit::{AnyView, App, WeakEntity, Window};
 use nexql_ai::AiProviderConfig;
 use nexql_conn::ConnectionParams;
 use nexql_planner::WhatIfResult;
-use nexql_policy::{AccessMode, PolicyCaps};
+use nexql_policy::{AGENT_STATEMENT_TIMEOUT_MS, AccessMode, PolicyCaps};
 use nexql_state::{PrivacyMode, StateStore};
 use nexql_theme::ThemePalette;
 use nexql_tools::{ConnectionInfo, ToolSession, policy_from_profile};
@@ -142,6 +142,58 @@ pub struct ToolScope {
     profile_config: Option<nexql_conn::ProfileConfig>,
 }
 
+impl ToolScope {
+    /// A scope for `database` reached with `params`. The window builds its own
+    /// with [`AgentHost::tool_scope`]; this is for tests and tools that bring
+    /// their own connection. Sessions opened from it are read-only either way.
+    pub fn new(
+        profile: impl Into<String>,
+        database: impl Into<String>,
+        params: ConnectionParams,
+        profile_config: Option<nexql_conn::ProfileConfig>,
+    ) -> Self {
+        Self {
+            profile: profile.into(),
+            database: database.into(),
+            params,
+            profile_config,
+        }
+    }
+
+    /// Identifies where sessions from this scope connect, so a caller can
+    /// keep one session open across answers and open a new one when the
+    /// target changes. A hash: no part of the connection, credentials
+    /// included, can be read back from it.
+    pub fn target_key(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let p = &self.params;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&self.profile, &self.database).hash(&mut h);
+        format!("{:?}", p.engine).hash(&mut h);
+        (&p.host, p.port, &p.dbname, &p.user, &p.password, &p.url).hash(&mut h);
+        (&p.sslmode, &p.sslcert, &p.sslkey, &p.sslrootcert).hash(&mut h);
+        format!("{:?}", self.profile_config).hash(&mut h);
+        h.finish()
+    }
+}
+
+/// The policy for agent tool sessions: read-only, and statements capped at
+/// [`AGENT_STATEMENT_TIMEOUT_MS`]. A chat waits on every tool call, so a
+/// profile's longer interactive timeout (up to an hour) must not apply here.
+fn agent_policy(profile: Option<&nexql_conn::ProfileConfig>) -> nexql_tools::ConnectionPolicy {
+    let mut policy = policy_from_profile(
+        profile,
+        AccessMode::Read,
+        PolicyCaps::default().with_statement_timeout_ms(AGENT_STATEMENT_TIMEOUT_MS),
+    );
+    policy.access_mode = AccessMode::Read;
+    policy.caps.statement_timeout_ms = policy
+        .caps
+        .statement_timeout_ms
+        .min(AGENT_STATEMENT_TIMEOUT_MS);
+    policy
+}
+
 /// Opens a [`ToolSession`] for `scope`. Its connections are always read-only,
 /// whatever the window's mode, so agent tools can never write.
 pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>, String> {
@@ -152,11 +204,7 @@ pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>
         port: scope.params.port,
         database: Some(scope.database.clone()),
         params: scope.params,
-        policy: policy_from_profile(
-            scope.profile_config.as_ref(),
-            AccessMode::Read,
-            PolicyCaps::default(),
-        ),
+        policy: agent_policy(scope.profile_config.as_ref()),
     };
     ToolSession::from_connections(vec![info], Some(scope.profile))
         .await
@@ -314,5 +362,54 @@ impl AgentHost {
                 cx.notify();
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_sessions_are_read_only_with_a_short_timeout() {
+        let profile = nexql_conn::ProfileConfig {
+            access_mode: Some("write".into()),
+            statement_timeout_ms: Some(600_000),
+            ..Default::default()
+        };
+        let policy = agent_policy(Some(&profile));
+        assert_eq!(policy.access_mode, AccessMode::Read);
+        assert_eq!(policy.caps.statement_timeout_ms, AGENT_STATEMENT_TIMEOUT_MS);
+
+        let tighter = nexql_conn::ProfileConfig {
+            statement_timeout_ms: Some(1_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            agent_policy(Some(&tighter)).caps.statement_timeout_ms,
+            1_000
+        );
+        assert_eq!(
+            agent_policy(None).caps.statement_timeout_ms,
+            AGENT_STATEMENT_TIMEOUT_MS
+        );
+    }
+
+    #[test]
+    fn target_key_follows_the_target_and_hides_it() {
+        let params = |password: &str| ConnectionParams {
+            host: Some("db.internal".into()),
+            port: Some(5432),
+            user: Some("app".into()),
+            password: Some(password.into()),
+            ..Default::default()
+        };
+        let a = ToolScope::new("prod", "shop", params("s3cret"), None);
+        let same = ToolScope::new("prod", "shop", params("s3cret"), None);
+        let other_db = ToolScope::new("prod", "billing", params("s3cret"), None);
+        let new_password = ToolScope::new("prod", "shop", params("rotated"), None);
+        assert_eq!(a.target_key(), same.target_key());
+        assert_ne!(a.target_key(), other_db.target_key());
+        assert_ne!(a.target_key(), new_password.target_key());
+        assert!(!a.target_key().to_string().contains("s3cret"));
     }
 }

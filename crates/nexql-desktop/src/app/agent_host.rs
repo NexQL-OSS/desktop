@@ -41,8 +41,13 @@ impl NexqlDesktopApp {
             }
             AgentIntent::TestIndex { ddl } => self.run_hypopg_what_if(ddl, cx),
             other => {
-                if let Some(prompt) = other.default_prompt() {
-                    self.send_ai_prompt(prompt, cx);
+                if let Some(prompt) = other.default_prompt()
+                    && !self.send_ai_prompt(prompt.clone(), cx)
+                {
+                    // An answer is still coming: keep the request in the
+                    // composer for the person to send when it is done.
+                    let input = self.ai.prompt_input.clone();
+                    input.update(cx, |input, cx| input.set_value(prompt, window, cx));
                 }
             }
         }

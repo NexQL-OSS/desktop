@@ -211,7 +211,7 @@ impl StateStore {
             "SELECT id, profile_id, database_name, sql_text, statement_count,
                     duration_ms, row_count, succeeded, error_code, created_at
              FROM history
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -486,7 +486,7 @@ impl StateStore {
             "SELECT id, actor, profile_id, database_name, access_mode,
                     action, sql_text, approved_by, created_at
              FROM audit_log
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {

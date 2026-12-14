@@ -14,8 +14,8 @@ pub use attach::attach_stream;
 pub use error::HubError;
 pub use importers::{
     ImportSource, ImportedConnection, import_database_url, import_dbeaver_data_sources_json,
-    import_pg_service_conf, import_pgadmin_servers_json, import_pgpass, import_vscode_settings,
-    save_imported_profile,
+    import_env_file, import_pg_service_conf, import_pgadmin_servers_json, import_pgpass,
+    import_vscode_settings, save_imported_profile,
 };
 pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
 pub use interop::{

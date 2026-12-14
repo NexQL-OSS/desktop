@@ -18,9 +18,9 @@ pub use mcp::{
 pub use nexql_tools::{NexqlToolsBackend, spec_to_tool_def, tool_returns_rows};
 pub use permissions::{AgentMode, Decision, PermissionPolicy, Rule, Verdict};
 pub use session::{
-    AgentConfig, AgentEvent, AgentSession, Approver, CancelToken, Completer, HttpCompleter,
-    StopReason,
+    AgentConfig, AgentEvent, AgentSession, Approver, CancelToken, Completer,
+    DEFAULT_MAX_RESULT_CHARS, DEFAULT_TOOL_TIMEOUT, HttpCompleter, StopReason, clip,
 };
 pub use sse::{SseEvent, SseParser, StreamAccumulator};
 pub use types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, Usage};
-pub use wire::{build_agent_request, parse_agent_response};
+pub use wire::{build_agent_request, gemini_schema, parse_agent_response, provider_error};
