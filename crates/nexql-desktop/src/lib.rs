@@ -12,6 +12,7 @@ mod grid;
 pub mod kit;
 mod local_state;
 mod notebook;
+mod notebook_text;
 mod palette;
 mod pg_tools;
 mod profiles;

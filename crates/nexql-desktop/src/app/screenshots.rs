@@ -320,7 +320,24 @@ fn screenshots() {
         s.wait("the notebook run", |app, _| {
             app.running.is_none() && app.notebook_queue.is_empty()
         });
+        // Outputs show under each cell, so the results panel can go.
+        s.update(|app, window, cx| {
+            app.panel_open = false;
+            app.select_notebook_cell(2, window, cx);
+            app.leave_notebook_cell(window, cx);
+        });
         s.shoot("09-notebook");
+        s.update(|app, window, cx| {
+            app.select_notebook_cell(1, window, cx);
+            app.edit_notebook_cell(window, cx);
+        });
+        s.shoot("09-notebook-editing");
+        s.update(|app, window, cx| app.toggle_notebook_view(window, cx));
+        s.shoot("09-notebook-plain-sql");
+        s.update(|app, window, cx| {
+            app.toggle_notebook_view(window, cx);
+            app.panel_open = true;
+        });
         s.update(|app, _, _| {
             app.active_rail = RailSection::Erd;
             app.erd_selected = Some("public.orders".into());

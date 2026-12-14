@@ -6,7 +6,7 @@ use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    div, px,
+    div, prelude::FluentBuilder as _, px,
 };
 
 use super::NexqlDesktopApp;
@@ -139,11 +139,34 @@ impl NexqlDesktopApp {
                 .id(SharedString::from(id))
                 .child(self.muted("No query."));
         }
-        let text = text.trim_end().replace('\t', "    ");
+        let body = self.code_lines(text.trim_end(), true);
+        div()
+            .id(SharedString::from(id))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .rounded(px(4.))
+            .bg(self.c(p.bg0))
+            .border_1()
+            .border_color(self.c(p.border))
+            .font_family(mono)
+            .text_small()
+            .line_height(px(18.))
+            .child(body)
+    }
+
+    /// `text` coloured as SQL, line by line, keeping its layout; with line
+    /// numbers when `numbers`. No frame, so callers place it.
+    pub(super) fn code_lines(&self, text: &str, numbers: bool) -> gpui_kit::Div {
+        let p = &self.palette;
+        let text = text.replace('\t', "    ");
         let marks = sql_pretty::highlights(&text);
         let style = |kind: Kind| self.sql_style(kind);
         let lines: Vec<&str> = text.split('\n').collect();
-        let gutter = format!("{}", lines.len()).len() as f32 * 8. + 10.;
+        let gutter = if numbers {
+            format!("{}", lines.len()).len() as f32 * 8. + 10.
+        } else {
+            0.
+        };
         let mut body = v_flex().py_1p5();
         let mut start = 0;
         for (n, line) in lines.iter().enumerate() {
@@ -163,15 +186,18 @@ impl NexqlDesktopApp {
             body = body.child(
                 h_flex()
                     .items_start()
-                    .child(
-                        div()
-                            .w(px(gutter))
-                            .flex_shrink_0()
-                            .pr_2()
-                            .text_right()
-                            .text_color(self.ca(p.fg_muted, 0.6))
-                            .child((n + 1).to_string()),
-                    )
+                    .min_h(px(18.))
+                    .when(numbers, |el| {
+                        el.child(
+                            div()
+                                .w(px(gutter))
+                                .flex_shrink_0()
+                                .pr_2()
+                                .text_right()
+                                .text_color(self.ca(p.fg_muted, 0.6))
+                                .child((n + 1).to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -182,17 +208,6 @@ impl NexqlDesktopApp {
             );
             start = end + 1;
         }
-        div()
-            .id(SharedString::from(id))
-            .max_h(px(320.))
-            .overflow_y_scroll()
-            .rounded(px(4.))
-            .bg(self.c(p.bg0))
-            .border_1()
-            .border_color(self.c(p.border))
-            .font_family(mono)
-            .text_small()
-            .line_height(px(18.))
-            .child(body)
+        body
     }
 }

@@ -291,7 +291,14 @@ pub struct NexqlDesktopApp {
 
     notebook: NotebookDocument,
     notebook_editor: Entity<EditorState>,
-    notebook_queue: VecDeque<usize>,
+    /// Edits the active note cell; notes get no SQL colouring.
+    notebook_md_editor: Entity<EditorState>,
+    /// The whole notebook as one SQL text, in the plain view.
+    notebook_text_editor: Entity<EditorState>,
+    notebook_queue: VecDeque<Uuid>,
+    notebook_ui: notebook_view::NotebookUi,
+    notebook_focus: FocusHandle,
+    notebook_scroll: ScrollHandle,
     /// Vim modes for both editors, used with the `vim` keymap preset.
     vim: vim_view::VimStates,
 
@@ -387,6 +394,20 @@ impl NexqlDesktopApp {
             }
             state
         });
+        let notebook_md_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(false)
+                .soft_wrap(true)
+        });
+        let notebook_text_editor = cx.new(|cx| {
+            let mut state = EditorState::new(window, cx).language("sql");
+            if autocomplete {
+                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
+                    index: Rc::clone(&schema_index),
+                }));
+            }
+            state
+        });
 
         let mut input = |placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -444,10 +465,31 @@ impl NexqlDesktopApp {
                 }
             }),
             cx.subscribe(&notebook_editor, |this, editor, event, cx| {
-                if matches!(event, InputEvent::Change) {
+                if matches!(event, InputEvent::Change)
+                    && this.notebook.active_cell().is_some_and(|c| c.is_sql())
+                {
                     let sql = editor.read(cx).value().to_string();
                     let active = this.notebook.active_cell;
                     this.notebook.update_cell_value(active, sql);
+                    this.workspace_dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&notebook_md_editor, |this, editor, event, cx| {
+                if matches!(event, InputEvent::Change)
+                    && this.notebook.active_cell().is_some_and(|c| c.is_markdown())
+                {
+                    let text = editor.read(cx).value().to_string();
+                    let active = this.notebook.active_cell;
+                    this.notebook.update_cell_value(active, text);
+                    this.workspace_dirty = true;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&notebook_text_editor, |this, editor, event, cx| {
+                if matches!(event, InputEvent::Change) && this.notebook_ui.text_view {
+                    let text = editor.read(cx).value().to_string();
+                    this.notebook.apply_text(&text);
                     this.workspace_dirty = true;
                     cx.notify();
                 }
@@ -523,9 +565,12 @@ impl NexqlDesktopApp {
             }));
         }
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            // Notebook cell keys (Esc, Shift+Enter, Alt+Enter) come first, so
+            // the editor does not take them as text.
             let consumed = vim_target
                 .update(cx, |app, cx| {
-                    app.vim_keystroke(&event.keystroke, window, cx)
+                    app.notebook_edit_keystroke(&event.keystroke, window, cx)
+                        || app.vim_keystroke(&event.keystroke, window, cx)
                 })
                 .unwrap_or(false);
             if consumed {
@@ -634,7 +679,12 @@ impl NexqlDesktopApp {
             committing: false,
             notebook,
             notebook_editor,
+            notebook_md_editor,
+            notebook_text_editor,
             notebook_queue: VecDeque::new(),
+            notebook_ui: notebook_view::NotebookUi::default(),
+            notebook_focus: cx.focus_handle(),
+            notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),
             dba,
             ai,
@@ -883,9 +933,9 @@ impl Render for NexqlDesktopApp {
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &RunActiveQuery, _, cx| {
+            .on_action(cx.listener(|this, _: &RunActiveQuery, window, cx| {
                 if this.active_rail == RailSection::Notebooks {
-                    this.run_notebook_cell(this.notebook.active_cell, cx);
+                    this.run_notebook_from_key(window, cx);
                 } else {
                     this.run_active_sql(cx);
                 }

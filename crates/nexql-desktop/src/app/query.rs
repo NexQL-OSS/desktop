@@ -24,7 +24,8 @@ use crate::staging::preview_sql;
 pub(super) enum Origin {
     Editor,
     Explain,
-    Notebook(usize),
+    /// A notebook cell, by id so moving cells during a run is safe.
+    Notebook(Uuid),
     /// Maintenance commands started from the DBA panel.
     Maintenance,
 }
@@ -345,12 +346,14 @@ impl NexqlDesktopApp {
                     self.refresh_parsed_explain();
                 }
                 Origin::Editor => self.resolve_edit_target(cx),
-                Origin::Notebook(cell) => {
-                    if let Some(cell) = self.notebook.cells.get_mut(cell) {
+                Origin::Notebook(id) => {
+                    let output = self.cell_output(cx);
+                    if let Some(cell) = self.notebook.cells.iter_mut().find(|c| c.id == id) {
                         cell.status = CellRunStatus::Ok {
                             rows: running.rows,
                             duration_ms: elapsed,
                         };
+                        cell.output = output;
                     }
                     self.resolve_edit_target(cx);
                     self.run_next_notebook_cell(cx);
@@ -365,9 +368,10 @@ impl NexqlDesktopApp {
                 self.last_error = Some(failure.message.clone());
                 match running.origin {
                     Origin::Explain => self.explain_text = failure.message.clone(),
-                    Origin::Notebook(cell) => {
-                        if let Some(cell) = self.notebook.cells.get_mut(cell) {
+                    Origin::Notebook(id) => {
+                        if let Some(cell) = self.notebook.cells.iter_mut().find(|c| c.id == id) {
                             cell.status = CellRunStatus::Error(failure.message.clone());
+                            cell.output = None;
                         }
                         self.notebook_queue.clear();
                     }
@@ -380,6 +384,33 @@ impl NexqlDesktopApp {
                 }
             }
         }
+    }
+
+    /// The first rows of the last result with columns, for a notebook
+    /// cell's output.
+    fn cell_output(&self, cx: &Context<Self>) -> Option<crate::notebook::CellOutput> {
+        let table = self.table.read(cx);
+        let set = table
+            .delegate()
+            .results()
+            .iter()
+            .rev()
+            .find(|r| !r.schema.is_empty())?;
+        let total = set.total_rows();
+        let shown = total.min(crate::notebook::OUTPUT_ROWS);
+        let columns: Vec<String> = set.schema.iter().map(|c| c.name.clone()).collect();
+        let rows = (0..shown)
+            .map(|r| {
+                (0..columns.len())
+                    .map(|c| set.value(r, c).flatten())
+                    .collect()
+            })
+            .collect();
+        Some(crate::notebook::CellOutput {
+            columns,
+            rows,
+            total,
+        })
     }
 
     /// The text of statement `index` in what was last sent.

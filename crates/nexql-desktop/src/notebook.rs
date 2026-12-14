@@ -13,14 +13,44 @@ pub enum CellRunStatus {
     Error(String),
 }
 
+/// The first rows of a cell's last result, shown under the cell. Kept in
+/// memory only: outputs are never written to the `.pgsql` file (ADR-006).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CellOutput {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    /// Rows the statement returned; `rows` holds the first few.
+    pub total: usize,
+}
+
+/// Rows kept for a cell's output.
+pub const OUTPUT_ROWS: usize = 10;
+
 #[derive(Debug, Clone)]
 pub struct NotebookCellRuntime {
     pub id: Uuid,
     pub cell: PgsqlCell,
     pub status: CellRunStatus,
+    pub output: Option<CellOutput>,
+    /// The order of the last run, shown as `[n]` the way VS Code does.
+    pub exec: Option<u32>,
 }
 
 impl NotebookCellRuntime {
+    pub fn new(cell: PgsqlCell) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            cell,
+            status: CellRunStatus::Idle,
+            output: None,
+            exec: None,
+        }
+    }
+
+    pub fn is_markdown(&self) -> bool {
+        self.cell.kind == "markdown"
+    }
+
     pub fn is_sql(&self) -> bool {
         self.cell.kind == "sql"
     }
@@ -35,16 +65,14 @@ pub struct NotebookDocument {
     pub metadata: BTreeMap<String, Value>,
     pub nexql_desktop: Option<Value>,
     pub extra: BTreeMap<String, Value>,
+    /// Runs so far, for each cell's `[n]`.
+    pub runs: u32,
 }
 
 impl NotebookDocument {
     /// Creates an in-memory scratch `.pgsql` notebook with Markdown + SQL cells.
     pub fn new_scratch() -> Self {
-        let runtime = |cell| NotebookCellRuntime {
-            id: Uuid::new_v4(),
-            cell,
-            status: CellRunStatus::Idle,
-        };
+        let runtime = NotebookCellRuntime::new;
         Self {
             title: "scratch.pgsql".into(),
             path: None,
@@ -63,6 +91,7 @@ impl NotebookDocument {
             metadata: BTreeMap::new(),
             nexql_desktop: None,
             extra: BTreeMap::new(),
+            runs: 0,
         }
     }
 
@@ -71,11 +100,7 @@ impl NotebookDocument {
         let cells: Vec<NotebookCellRuntime> = parsed
             .cells
             .into_iter()
-            .map(|cell| NotebookCellRuntime {
-                id: Uuid::new_v4(),
-                cell,
-                status: CellRunStatus::Idle,
-            })
+            .map(NotebookCellRuntime::new)
             .collect();
         let active_cell = cells
             .iter()
@@ -89,6 +114,7 @@ impl NotebookDocument {
             metadata: parsed.metadata,
             nexql_desktop: parsed.nexql_desktop,
             extra: parsed.extra,
+            runs: 0,
         })
     }
 
@@ -118,14 +144,79 @@ impl NotebookDocument {
         self.cells.get(self.active_cell)
     }
 
+    #[cfg(test)]
     pub fn add_cell(&mut self, cell: PgsqlCell) -> usize {
-        self.cells.push(NotebookCellRuntime {
-            id: Uuid::new_v4(),
-            cell,
-            status: CellRunStatus::Idle,
-        });
-        self.active_cell = self.cells.len() - 1;
-        self.active_cell
+        self.insert_cell(self.cells.len(), cell)
+    }
+
+    /// Puts `cell` at `at` (clamped) and makes it the active cell.
+    pub fn insert_cell(&mut self, at: usize, cell: PgsqlCell) -> usize {
+        let at = at.min(self.cells.len());
+        self.cells.insert(at, NotebookCellRuntime::new(cell));
+        self.active_cell = at;
+        at
+    }
+
+    /// Turns cell `idx` into a note or a SQL cell, keeping its text. Its
+    /// output goes, since a note has none.
+    pub fn set_kind(&mut self, idx: usize, markdown: bool) {
+        let Some(c) = self.cells.get_mut(idx) else {
+            return;
+        };
+        let kind = if markdown { "markdown" } else { "sql" };
+        if c.cell.kind == kind {
+            return;
+        }
+        c.cell.kind = kind.into();
+        c.cell.language = kind.into();
+        c.status = CellRunStatus::Idle;
+        c.output = None;
+        c.exec = None;
+    }
+
+    pub fn index_of(&self, id: Uuid) -> Option<usize> {
+        self.cells.iter().position(|c| c.id == id)
+    }
+
+    /// The whole notebook as one SQL text (see `notebook_text`).
+    pub fn to_text(&self) -> String {
+        crate::notebook_text::join(
+            self.cells
+                .iter()
+                .map(|c| (c.is_markdown(), c.cell.value.as_str())),
+        )
+    }
+
+    /// Takes the cells from the plain-SQL view. A cell in the same place
+    /// and of the same kind keeps its id, metadata and fields from other
+    /// tools, and its output while its text is unchanged.
+    pub fn apply_text(&mut self, text: &str) {
+        let parsed = crate::notebook_text::split(text);
+        let mut cells = Vec::with_capacity(parsed.len().max(1));
+        for (i, t) in parsed.into_iter().enumerate() {
+            let kind = if t.markdown { "markdown" } else { "sql" };
+            match self.cells.get(i) {
+                Some(old) if old.cell.kind == kind => {
+                    let mut kept = old.clone();
+                    if kept.cell.value != t.value {
+                        kept.cell.value = t.value;
+                        kept.status = CellRunStatus::Idle;
+                        kept.output = None;
+                    }
+                    cells.push(kept);
+                }
+                _ => cells.push(NotebookCellRuntime::new(if t.markdown {
+                    PgsqlCell::markdown(t.value)
+                } else {
+                    PgsqlCell::sql(t.value)
+                })),
+            }
+        }
+        if cells.is_empty() {
+            cells.push(NotebookCellRuntime::new(PgsqlCell::sql("")));
+        }
+        self.cells = cells;
+        self.active_cell = self.active_cell.min(self.cells.len() - 1);
     }
 
     pub fn delete_cell(&mut self, idx: usize) {
@@ -211,6 +302,58 @@ mod tests {
         let opened = NotebookDocument::open(&path).unwrap();
         assert_eq!(opened.title, "n.pgsql");
         assert_eq!(opened.sql_cells_in_order().len(), 2);
+    }
+
+    #[test]
+    fn the_text_view_keeps_metadata_and_outputs() {
+        let mut doc = NotebookDocument::new_scratch();
+        doc.cells[1]
+            .cell
+            .metadata
+            .insert("from_vscode".into(), Value::Bool(true));
+        doc.cells[1].output = Some(CellOutput {
+            columns: vec!["db".into()],
+            rows: vec![vec![Some("shop".into())]],
+            total: 1,
+        });
+        let id = doc.cells[1].id;
+        let text = doc.to_text();
+        doc.apply_text(&text);
+        assert_eq!(doc.cells.len(), 3);
+        assert_eq!(doc.cells[1].id, id);
+        assert!(doc.cells[1].cell.metadata.contains_key("from_vscode"));
+        assert!(doc.cells[1].output.is_some());
+
+        // Edited text drops the stale output; a new cell is added.
+        let edited =
+            text.replace("current_user AS role", "session_user AS role") + "-- %% md\n-- Done\n";
+        doc.apply_text(&edited);
+        assert_eq!(doc.cells.len(), 4);
+        assert_eq!(doc.cells[1].id, id);
+        assert!(doc.cells[1].output.is_none());
+        assert!(doc.cells[3].is_markdown());
+        assert_eq!(doc.cells[3].cell.value, "Done");
+
+        // Clearing the text leaves one empty SQL cell.
+        doc.apply_text("");
+        assert_eq!(doc.cells.len(), 1);
+        assert!(doc.cells[0].is_sql());
+        assert_eq!(doc.active_cell, 0);
+    }
+
+    #[test]
+    fn cells_insert_anywhere_and_change_kind() {
+        let mut doc = NotebookDocument::new_scratch();
+        let at = doc.insert_cell(0, PgsqlCell::sql("SELECT 0;"));
+        assert_eq!((at, doc.active_cell), (0, 0));
+        assert_eq!(doc.cells[0].cell.value, "SELECT 0;");
+        doc.set_kind(0, true);
+        assert!(doc.cells[0].is_markdown());
+        assert_eq!(doc.cells[0].cell.language, "markdown");
+        assert_eq!(doc.index_of(doc.cells[2].id), Some(2));
+        let saved = doc.to_pgsql_string_sanitized().unwrap();
+        let back = NotebookDocument::from_pgsql_str("n.pgsql", &saved).unwrap();
+        assert_eq!(back.cells[0].cell.kind, "markdown");
     }
 
     #[test]

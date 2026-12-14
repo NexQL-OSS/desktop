@@ -607,6 +607,11 @@ impl Vim {
     }
 
     /// Something typed in Normal mode still waits for more keys.
+    /// In Normal mode with no keys pending, where Esc has nothing to undo.
+    pub fn is_idle(&self) -> bool {
+        self.mode == Mode::Normal && !self.has_pending() && self.command_line.is_empty()
+    }
+
     fn has_pending(&self) -> bool {
         self.count.is_some()
             || self.operator.is_some()

@@ -618,13 +618,36 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.running.is_none() && app.notebook_queue.is_empty()
     });
     app.read_with(&cx, |app, _| {
-        for cell in app.notebook.cells.iter().filter(|c| c.is_sql()) {
+        let sql: Vec<_> = app.notebook.cells.iter().filter(|c| c.is_sql()).collect();
+        for (n, cell) in sql.iter().enumerate() {
             assert!(
                 matches!(cell.status, CellRunStatus::Ok { .. }),
                 "{:?}",
                 cell.status
             );
+            // Each cell keeps its own rows and run number, like VS Code.
+            let out = cell.output.as_ref().expect("an output");
+            assert!(!out.columns.is_empty() && out.rows.len() <= crate::notebook::OUTPUT_ROWS);
+            assert_eq!(cell.exec.map(|e| e as usize), Some(n + 1));
         }
+        assert_eq!(sql[0].output.as_ref().unwrap().columns[0], "db");
+        // Outputs never reach the saved file.
+        let saved = app.notebook.to_pgsql_string_sanitized().unwrap();
+        assert!(!saved.contains("started_at\":") && !saved.contains("\"output"));
+    });
+    // A failing cell shows its error and stops the rest.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.notebook.cells[1].cell.value = "SELECT * FROM ui_missing_nb".into();
+        app.select_notebook_cell(1, window, cx);
+        app.run_all_notebook_cells(cx);
+    });
+    wait_until(&mut cx, &app, "failing notebook", |app, _| {
+        app.running.is_none() && app.notebook_queue.is_empty()
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(matches!(&app.notebook.cells[1].status, CellRunStatus::Error(m) if m.contains("ui_missing_nb")));
+        assert!(app.notebook.cells[1].output.is_none());
+        assert_eq!(app.notebook.cells[2].status, CellRunStatus::Idle);
     });
     visit_every_screen(&mut cx, &app);
     run_and_wait(&mut cx, &app, "DROP TABLE ui_t");
@@ -1060,4 +1083,110 @@ fn privacy_can_be_switched_from_hipaa_to_standard_by_clicking(cx: &mut TestAppCo
         app.read_with(&cx, |a, _| a.env.settings.privacy),
         PrivacyMode::Standard
     );
+}
+
+#[gpui_kit::test]
+fn notebook_cells_work_like_vscode(cx: &mut TestAppContext) {
+    use super::notebook_view::CellKey;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        app.select_notebook_cell(0, window, cx);
+        app.leave_notebook_cell(window, cx);
+    });
+    draw(&mut cx);
+    let cells = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            app.notebook
+                .cells
+                .iter()
+                .map(|c| (c.cell.kind.clone(), c.cell.value.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let active = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.notebook.active_cell);
+    let editing = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.notebook_ui.editing);
+    assert_eq!(cells(&mut cx).len(), 3);
+
+    // Command mode: J/K move, B adds a SQL cell below and starts editing it.
+    cx.simulate_keystrokes("j j k");
+    assert_eq!(active(&mut cx), 1);
+    cx.simulate_keystrokes("b");
+    assert_eq!((active(&mut cx), editing(&mut cx)), (2, true));
+    assert_eq!(cells(&mut cx).len(), 4);
+    draw(&mut cx);
+    cx.simulate_keystrokes("s e l e c t space 4 2");
+    assert_eq!(cells(&mut cx)[2], ("sql".into(), "select 42".into()));
+    // Esc leaves the editor; the text stays.
+    cx.simulate_keystrokes("escape");
+    assert!(!editing(&mut cx));
+    assert_eq!(cells(&mut cx)[2].1, "select 42");
+
+    // M makes it a note, Y back to SQL; Alt+Up moves it.
+    cx.simulate_keystrokes("m");
+    assert_eq!(cells(&mut cx)[2].0, "markdown");
+    cx.simulate_keystrokes("y alt-up");
+    assert_eq!(cells(&mut cx)[1], ("sql".into(), "select 42".into()));
+    assert_eq!(active(&mut cx), 1);
+
+    // One D only arms the delete; D D deletes.
+    cx.simulate_keystrokes("d");
+    assert_eq!(cells(&mut cx).len(), 4);
+    cx.simulate_keystrokes("j");
+    cx.simulate_keystrokes("d");
+    assert_eq!(cells(&mut cx).len(), 4, "another key disarms it");
+    cx.simulate_keystrokes("d d");
+    assert_eq!(cells(&mut cx).len(), 3);
+
+    // Clicking a SQL cell edits it; clicking a note only selects it.
+    draw(&mut cx);
+    let sql = cx.debug_bounds("nb-content-1").expect("cell 1 is drawn");
+    cx.simulate_click(sql.center(), gpui_kit::Modifiers::none());
+    assert_eq!((active(&mut cx), editing(&mut cx)), (1, true));
+    draw(&mut cx);
+    let note = cx.debug_bounds("nb-content-0").expect("cell 0 is drawn");
+    cx.simulate_click(note.center(), gpui_kit::Modifiers::none());
+    assert_eq!((active(&mut cx), editing(&mut cx)), (0, false));
+
+    // The plain-SQL view shows every cell and its edits come back.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_notebook_view(window, cx)
+    });
+    draw(&mut cx);
+    let text = app.read_with(&cx, |app, cx| {
+        app.notebook_text_editor.read(cx).value().to_string()
+    });
+    assert!(
+        text.starts_with("-- %% md\n-- # NexQL Scratch Notebook"),
+        "{text}"
+    );
+    assert!(text.contains("-- %%\nselect 42\n"), "{text}");
+    app.update_in(&mut cx, |app, window, cx| {
+        let edited = text.replace("select 42", "select 43") + "-- %%\nSELECT 'new cell';\n";
+        app.notebook_text_editor
+            .update(cx, |editor, cx| editor.set_value(edited, window, cx));
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_notebook_view(window, cx)
+    });
+    draw(&mut cx);
+    let now = cells(&mut cx);
+    assert_eq!(now.len(), 4);
+    assert_eq!(now[1].1, "select 43");
+    assert_eq!(now[3], ("sql".into(), "SELECT 'new cell';".into()));
+
+    // Shift+Enter on the last cell adds a new one, like VS Code.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_notebook_cell(3, window, cx);
+        app.notebook_cell_key(CellKey::Edit, window, cx);
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, _, _| {
+        app.notebook.cells[3].cell.kind = "markdown".into()
+    });
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(cells(&mut cx).len(), 5);
+    assert_eq!((active(&mut cx), editing(&mut cx)), (4, true));
+    draw(&mut cx);
 }
