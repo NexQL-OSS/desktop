@@ -251,8 +251,13 @@ impl NexqlDesktopApp {
             .when_some(count, |el, n| el.child(self.muted(n.to_string())))
     }
 
+    /// Folders that start closed: for these the set holds the open ones.
+    fn closed_by_default(key: &str) -> bool {
+        matches!(key, "db-saved" | "db-system" | "ext-objects")
+    }
+
     pub(super) fn section_open(&self, key: &'static str) -> bool {
-        !self.collapsed_sections.contains(key)
+        self.collapsed_sections.contains(key) == Self::closed_by_default(key)
     }
 
     pub(super) fn toggle_section(&mut self, key: &'static str, cx: &mut Context<Self>) {
@@ -262,12 +267,15 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    /// A level of the tree: its rows indented under a guide line.
+    /// A level of the tree. Every row is `pl(4)` + a 14px chevron slot + 4px
+    /// gap + a 14px icon, so the guide line at x = 11 runs under the parent's
+    /// chevron and each level steps right by 17px.
     pub(super) fn nest(&self) -> gpui_kit::Div {
         v_flex()
-            .ml(px(10.))
+            .ml(px(11.))
+            .pl(px(5.))
             .border_l_1()
-            .border_color(self.ca(self.palette.fg_muted, 0.25))
+            .border_color(self.ca(self.palette.fg_muted, 0.4))
     }
 
     /// The one tree: connection, then its databases, then the schemas and
@@ -538,7 +546,7 @@ impl NexqlDesktopApp {
         h_flex()
             .id(("conn-group", idx))
             .h(px(22.))
-            .pl(px(16.))
+            .pl(px(20.))
             .pr_2()
             .gap_1p5()
             .items_center()
@@ -571,7 +579,7 @@ impl NexqlDesktopApp {
     ) -> gpui_kit::Div {
         let list = list.child(self.render_connection_row(idx, name, indent_px, cx));
         if self.active_profile.as_deref() == Some(name) && self.section_open("active-connection") {
-            list.child(self.render_connection_children(cx))
+            list.child(self.render_connection_children(indent_px, cx))
         } else {
             list
         }
@@ -579,9 +587,18 @@ impl NexqlDesktopApp {
 
     /// What hangs off the active connection: its databases (the connected
     /// one open into schemas and objects), then the server's own groups.
-    fn render_connection_children(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_connection_children(
+        &self,
+        indent_px: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let filter = &self.table_filter;
-        let mut level = self.nest().pb_1().child(self.render_connection_notices(cx));
+        // Row margin (4) + its indent + half the chevron slot.
+        let mut level = self
+            .nest()
+            .ml(px(4. + indent_px + 7.))
+            .pb_1()
+            .child(self.render_connection_notices(cx));
         if matches!(self.conn, ConnState::Live(_) | ConnState::Connecting) {
             level = level
                 .child(self.render_databases(filter, cx))
@@ -613,7 +630,7 @@ impl NexqlDesktopApp {
             );
         } else if self.profile_groups.is_empty() {
             for (idx, name) in self.profile_names.iter().enumerate() {
-                list = self.push_connection(list, idx, name, 8., cx);
+                list = self.push_connection(list, idx, name, 4., cx);
             }
         } else {
             let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -811,7 +828,7 @@ impl NexqlDesktopApp {
             .h(px(24.))
             .pl(px(indent_px))
             .pr_1()
-            .gap_2()
+            .gap_1()
             .items_center()
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
@@ -885,16 +902,15 @@ impl NexqlDesktopApp {
         let fg_muted = self.c(self.palette.fg_muted);
         let hover = self.hover_bg();
         let selected_bg = self.selected_bg();
-        let guide = self.ca(self.palette.fg_muted, 0.25);
         let index = self.schema_index.borrow();
 
         let mut tree = self.nest().pb_1();
         if self.live().is_none() {
             return tree.child(
                 h_flex()
-                    .px_3()
+                    .pl(px(4.))
                     .h(px(24.))
-                    .gap_1p5()
+                    .gap_1()
                     .items_center()
                     .text_color(fg_muted)
                     .child(Icon::new(LucideIcon::LoaderCircle).size(px(13.)))
@@ -907,7 +923,7 @@ impl NexqlDesktopApp {
             .as_ref()
             .map_or_else(|| "public".to_string(), |o| o.schema.clone());
         let mut templates = h_flex()
-            .px_2()
+            .pl(px(1.))
             .pb_1p5()
             .gap_0p5()
             .items_center()
@@ -952,9 +968,9 @@ impl NexqlDesktopApp {
         if self.catalog_loading && index.objects.is_empty() {
             tree = tree.child(
                 h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1p5()
+                    .pl(px(4.))
+                    .h(px(24.))
+                    .gap_1()
                     .items_center()
                     .text_color(fg_muted)
                     .child(Icon::new(LucideIcon::LoaderCircle).size(px(13.)))
@@ -970,7 +986,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .id("db-saved-folder")
                     .h(px(24.))
-                    .pl_2()
+                    .pl(px(4.))
                     .pr_2()
                     .gap_1()
                     .items_center()
@@ -995,9 +1011,9 @@ impl NexqlDesktopApp {
                     .child(self.muted(saved.len().to_string())),
             );
             if open {
-                let mut rows = self.nest().ml(px(18.));
+                let mut rows = self.nest();
                 for (idx, query) in saved.into_iter().enumerate() {
-                    rows = rows.child(self.saved_query_row("db-saved-query", idx, query, 8., cx));
+                    rows = rows.child(self.saved_query_row("db-saved-query", idx, query, 22., cx));
                 }
                 tree = tree.child(rows);
             }
@@ -1038,11 +1054,16 @@ impl NexqlDesktopApp {
         let system_loaded = matches!(self.server_tree.system_objects, Some(Ok(_)));
         let system_count: usize = system_schemas.values().map(Vec::len).sum();
         if schemas.is_empty() && extension_schemas.is_empty() && !self.catalog_loading {
-            tree = tree.child(div().px_4().py_1().child(self.muted(if filter.is_empty() {
-                "This database has no user objects."
-            } else {
-                "Nothing matches the filter."
-            })));
+            tree = tree.child(
+                div()
+                    .pl(px(22.))
+                    .py_1()
+                    .child(self.muted(if filter.is_empty() {
+                        "This database has no user objects."
+                    } else {
+                        "Nothing matches the filter."
+                    })),
+            );
         }
 
         let mut drawn = 0;
@@ -1080,7 +1101,7 @@ impl NexqlDesktopApp {
                         .id(("schema-row", schema_ix))
                         .group(schema_group.clone())
                         .h(px(24.))
-                        .pl_2()
+                        .pl(px(4.))
                         .pr_2()
                         .gap_1()
                         .items_center()
@@ -1146,7 +1167,7 @@ impl NexqlDesktopApp {
                 if !expanded || truncated {
                     continue;
                 }
-                let mut children = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+                let mut children = self.nest();
                 for (group, group_icon, kinds) in OBJECT_GROUPS {
                     let members: Vec<&DbObject> = objects
                         .iter()
@@ -1157,24 +1178,24 @@ impl NexqlDesktopApp {
                         continue;
                     }
                     let group_open = !filter.is_empty()
-                        || !self
+                        || self
                             .table_tree
-                            .closed_groups
+                            .open_groups
                             .contains(&(key_of(schema), group));
                     let toggle = (key_of(schema), *group);
                     children = children.child(
                         h_flex()
                             .id(SharedString::from(format!("group-{schema_ix}-{group}")))
-                            .h(px(22.))
-                            .pl_1()
+                            .h(px(24.))
+                            .pl(px(4.))
                             .pr_2()
                             .gap_1()
                             .items_center()
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.table_tree.closed_groups.remove(&toggle) {
-                                    this.table_tree.closed_groups.insert(toggle.clone());
+                                if !this.table_tree.open_groups.remove(&toggle) {
+                                    this.table_tree.open_groups.insert(toggle.clone());
                                 }
                                 cx.notify();
                             }))
@@ -1184,22 +1205,22 @@ impl NexqlDesktopApp {
                                 } else {
                                     LucideIcon::ChevronRight
                                 })
-                                .size(px(12.))
+                                .size(px(14.))
                                 .text_color(fg_muted),
                             )
-                            .child(Icon::new(*group_icon).size(px(13.)).text_color(fg_muted))
+                            .child(Icon::new(*group_icon).size(px(14.)).text_color(fg_muted))
                             .child(div().flex_1().text_ui().child(*group))
                             .child(self.muted(members.len().to_string())),
                     );
                     if !group_open {
                         continue;
                     }
-                    let mut rows = v_flex().ml(px(10.)).border_l_1().border_color(guide);
+                    let mut rows = self.nest();
                     for object in members {
                         if drawn == MAX_TREE_ROWS {
                             truncated = true;
                             rows =
-                                rows.child(div().px_4().py_1().child(
+                                rows.child(div().pl(px(22.)).py_1().child(
                                     self.muted("More objects: type in the filter to narrow."),
                                 ));
                             break;
@@ -1220,7 +1241,7 @@ impl NexqlDesktopApp {
                         let toggled = object.clone();
                         let chevron = div()
                             .id(("obj-open", object.oid as usize))
-                            .w(px(12.))
+                            .w(px(14.))
                             .flex_shrink_0()
                             .when(opens, |el| {
                                 el.child(
@@ -1229,7 +1250,7 @@ impl NexqlDesktopApp {
                                     } else {
                                         LucideIcon::ChevronRight
                                     })
-                                    .size(px(12.))
+                                    .size(px(14.))
                                     .text_color(fg_muted),
                                 )
                                 .on_click(cx.listener(
@@ -1244,9 +1265,9 @@ impl NexqlDesktopApp {
                                 .id(("obj-row", object.oid as usize))
                                 .group(group.clone())
                                 .h(px(24.))
-                                .pl_2()
+                                .pl(px(4.))
                                 .pr_1()
-                                .gap_1p5()
+                                .gap_1()
                                 .items_center()
                                 .cursor_pointer()
                                 .when(selected, |el| el.bg(selected_bg))
@@ -1355,7 +1376,7 @@ impl NexqlDesktopApp {
                         group = group.child(match note {
                             Some(note) => self
                                 .nest()
-                                .child(div().px_2().py_1().child(self.muted(note))),
+                                .child(div().pl(px(22.)).py_1().child(self.muted(note))),
                             None => self.nest().child(built),
                         });
                     }

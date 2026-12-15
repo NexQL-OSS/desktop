@@ -31,6 +31,8 @@ pub struct Settings {
     pub pg_tools_dir: Option<String>,
     pub keymap_preset: String,
     pub update_channel: UpdateChannel,
+    /// Looks for a new release a few seconds after start and every few hours.
+    pub auto_update_check: bool,
     /// Skips entrance transitions and sliding controls.
     pub reduce_motion: bool,
     pub ai: AiProviderConfig,
@@ -53,6 +55,7 @@ impl Default for Settings {
             pg_tools_dir: None,
             keymap_preset: default_keymap_preset(),
             update_channel: UpdateChannel::Stable,
+            auto_update_check: true,
             reduce_motion: false,
             ai: AiProviderConfig::default(),
         }

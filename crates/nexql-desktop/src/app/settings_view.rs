@@ -617,6 +617,27 @@ impl NexqlDesktopApp {
                         },
                     ),
                 ))
+                .child(self.divider())
+                .child(self.setting_row(
+                    "Check automatically",
+                    "Asks GitHub for new releases a few seconds after start and every few hours. Sends nothing about you.",
+                    self.toggle(
+                        "auto-update-btn",
+                        settings.auto_update_check,
+                        cx,
+                        |this, on, _, _| {
+                            this.env.settings.auto_update_check = on;
+                            this.save_settings();
+                        },
+                    ),
+                ))
+                .child(self.divider())
+                .child(self.setting_row(
+                    "Check now",
+                    self.update_status_line(),
+                    self.button("update-check-btn", "Check for updates", Btn::Normal)
+                        .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
+                ))
                 .into_any_element(),
         );
 

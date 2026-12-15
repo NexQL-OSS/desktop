@@ -40,6 +40,7 @@ mod table_tree;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod update_ui;
 mod vim_view;
 mod viz_view;
 mod welcome_view;
@@ -207,6 +208,7 @@ enum UiEvent {
         generation: u64,
         reply: dba_view::DbaReply,
     },
+    Update(update_ui::UpdateEvent),
     /// The columns, indexes, constraints and triggers of a table opened in
     /// the explorer.
     TableParts {
@@ -400,6 +402,9 @@ pub struct NexqlDesktopApp {
 
     /// What the assistant just did, shown briefly under the title bar.
     agent_note: Option<(String, Instant)>,
+    update: update_ui::UpdateState,
+    /// Release whose notification was closed with Later.
+    update_dismissed: Option<String>,
     /// An assistant call waiting for the query it started to finish.
     agent_wait: Option<(
         Uuid,
@@ -849,6 +854,8 @@ impl NexqlDesktopApp {
             settings_form,
             ai_setup,
             agent_note: None,
+            update: update_ui::UpdateState::Idle,
+            update_dismissed: None,
             agent_wait: None,
             workspace_dirty: false,
             sidebar_w: ui.sidebar_w,
@@ -868,6 +875,7 @@ impl NexqlDesktopApp {
         if !smoke_mode {
             let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
             app.start_background_ticks(cx);
+            app.start_update_checks(cx);
             app.scan_ai_keys(cx);
             app.start_dashboard_ticker(cx);
             if let Some(profile) = app.active_profile.clone() {
@@ -972,6 +980,7 @@ impl NexqlDesktopApp {
             UiEvent::Dba { generation, reply } if generation == self.generation => {
                 self.on_dba_reply(reply);
             }
+            UiEvent::Update(event) => self.on_update_event(event, cx),
             UiEvent::ToolLog(line) => self.dba.log(line),
             UiEvent::ToolFinished => self.dba.tool_running = false,
             UiEvent::Copied(message) => self.warn(message, cx),
@@ -1183,5 +1192,6 @@ impl Render for NexqlDesktopApp {
                 el.child(self.render_palette_overlay(cx))
             })
             .children(self.render_agent_note())
+            .children(self.render_update_card(cx))
     }
 }

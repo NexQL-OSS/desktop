@@ -31,6 +31,7 @@ mod settings;
 mod sql_pretty;
 mod staging;
 mod telemetry;
+pub mod updater;
 mod vim;
 mod window_state;
 

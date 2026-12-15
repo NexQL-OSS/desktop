@@ -321,7 +321,7 @@ impl NexqlDesktopApp {
         h_flex()
             .id(("server-group", group as usize))
             .h(px(24.))
-            .pl(px(8.))
+            .pl(px(4.))
             .pr_2()
             .gap_1()
             .items_center()
@@ -350,14 +350,14 @@ impl NexqlDesktopApp {
         match state {
             None => Some(
                 div()
-                    .pl(px(28.))
+                    .pl(px(22.))
                     .h(px(22.))
                     .child(self.muted("Reading…"))
                     .into_any_element(),
             ),
             Some(Err(err)) => Some(
                 div()
-                    .pl(px(28.))
+                    .pl(px(22.))
                     .text_ui()
                     .text_color(self.c(self.palette.err))
                     .child(err.clone())
@@ -381,13 +381,13 @@ impl NexqlDesktopApp {
         h_flex()
             .id(id)
             .h(px(22.))
-            .pl(px(8.))
+            .pl(px(22.))
             .pr_2()
-            .gap_1p5()
+            .gap_1()
             .items_center()
             .hover(move |s| s.bg(hover))
             .when(dim, |el| el.opacity(0.6))
-            .child(Icon::new(icon).size(px(13.)).text_color(muted))
+            .child(Icon::new(icon).size(px(14.)).text_color(muted))
             .child(
                 div()
                     .flex_1()
@@ -589,7 +589,6 @@ impl NexqlDesktopApp {
     ) -> AnyElement {
         let weak = cx.entity().downgrade();
         let tree = &self.server_tree;
-        let guide = self.ca(self.palette.fg_muted, 0.25);
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
         let mut out = v_flex();
 
@@ -610,7 +609,7 @@ impl NexqlDesktopApp {
             .context_menu(object_menu::roles_group_menu(weak.clone())),
         );
         if tree.roles_open {
-            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+            let mut list = self.nest();
             if let Some(note) = self.server_note(tree.roles.as_ref()) {
                 list = list.child(note);
             }
@@ -654,7 +653,6 @@ impl NexqlDesktopApp {
     ) -> AnyElement {
         let weak = cx.entity().downgrade();
         let tree = &self.server_tree;
-        let guide = self.ca(self.palette.fg_muted, 0.25);
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
         let mut out = v_flex();
 
@@ -679,7 +677,7 @@ impl NexqlDesktopApp {
             .context_menu(object_menu::extensions_group_menu(weak.clone())),
         );
         if tree.extensions_open {
-            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+            let mut list = self.nest();
             if let Some(note) = self.server_note(tree.extensions.as_ref()) {
                 list = list.child(note);
             }
@@ -717,7 +715,7 @@ impl NexqlDesktopApp {
                     cx,
                 ));
                 if tree.available_open {
-                    let mut more = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+                    let mut more = self.nest();
                     for (ix, ext) in available.into_iter().enumerate() {
                         more = more.child(
                             self.server_item(
@@ -760,14 +758,14 @@ impl NexqlDesktopApp {
             .context_menu(object_menu::types_group_menu(weak.clone())),
         );
         if tree.types_open {
-            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+            let mut list = self.nest();
             if let Some(note) = self.server_note(tree.types.as_ref()) {
                 list = list.child(note);
             }
             if types.is_empty() && matches!(tree.types, Some(Ok(_))) {
                 list = list.child(
                     div()
-                        .pl(px(8.))
+                        .pl(px(22.))
                         .h(px(22.))
                         .child(self.muted("No user types")),
                 );
@@ -841,8 +839,7 @@ impl NexqlDesktopApp {
         if !open {
             return header.into_any_element();
         }
-        let guide = self.ca(self.palette.fg_muted, 0.25);
-        let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+        let mut list = self.nest();
         for kind in kinds {
             if let Some(note) = self.server_note(tree.objects.get(kind)) {
                 list = list.child(note);
@@ -851,7 +848,7 @@ impl NexqlDesktopApp {
         if count == Some(0) {
             list = list.child(
                 div()
-                    .pl(px(8.))
+                    .pl(px(22.))
                     .h(px(22.))
                     .child(self.muted(format!("No {}s", counted[0].label()))),
             );
@@ -896,7 +893,7 @@ impl NexqlDesktopApp {
                     }
                     list = list.child(
                         div()
-                            .pl(px(8.))
+                            .pl(px(4.))
                             .pt_1()
                             .text_small()
                             .text_color(self.c(self.palette.fg_muted))

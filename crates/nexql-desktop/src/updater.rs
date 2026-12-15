@@ -1,0 +1,709 @@
+//! Self-update: finds a newer GitHub release, downloads the build for this
+//! platform, checks it against the release's `SHA256SUMS.txt`, swaps the
+//! running binary and restarts.
+//!
+//! Installs owned by a package manager (apt, pacman, Homebrew, Flatpak, MSI
+//! in a protected folder, AppImage) are never overwritten: the person is told a
+//! release exists and shown its page instead.
+//!
+//! Integrity comes from TLS to GitHub plus the checksum file published with
+//! the release. It is not a signature: whoever can publish the release can
+//! also publish matching checksums.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use bytes::Bytes;
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use nexql_account::{UpdateChannel, detect_package_manager};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
+
+pub const REPO: &str = "NexQL-OSS/desktop";
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const API_TIMEOUT: Duration = Duration::from_secs(15);
+const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECTS: usize = 6;
+const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUMS_BYTES: usize = 256 * 1024;
+const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+/// A binary smaller than this is a truncated or wrong file.
+const MIN_BINARY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateInfo {
+    pub version: String,
+    pub notes: String,
+    pub page_url: String,
+    /// The archive for this platform, when the release has one.
+    pub asset: Option<Asset>,
+    pub sums_url: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+/// Whether this install can be replaced by the app itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallSupport {
+    Yes,
+    /// Someone else owns updates (a package manager, an AppImage, a folder
+    /// the person cannot write). The text says who, for the notification.
+    No(String),
+}
+
+// ---------------------------------------------------------------- versions
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Version {
+    core: [u64; 3],
+    pre: Option<String>,
+}
+
+fn parse_version(text: &str) -> Option<Version> {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    let text = text.split('+').next()?;
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) => (core, Some(pre.to_string())),
+        None => (text, None),
+    };
+    let mut parts = core.split('.');
+    let mut out = [0u64; 3];
+    for slot in &mut out {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Version { core: out, pre })
+}
+
+fn compare_pre(a: &str, b: &str) -> Ordering {
+    let mut left = a.split('.');
+    let mut right = b.split('.');
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => x.cmp(y),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
+/// True when `candidate` is a newer release than `current`. Unparsable
+/// versions are never newer, so a odd tag cannot trigger an install.
+pub fn is_newer(current: &str, candidate: &str) -> bool {
+    let (Some(cur), Some(new)) = (parse_version(current), parse_version(candidate)) else {
+        return false;
+    };
+    match cur.core.cmp(&new.core) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => match (&cur.pre, &new.pre) {
+            (Some(_), None) => true,
+            (Some(a), Some(b)) => compare_pre(a, b) == Ordering::Less,
+            _ => false,
+        },
+    }
+}
+
+// ------------------------------------------------------------ release feed
+
+#[derive(Deserialize)]
+struct GhRelease {
+    tag_name: String,
+    #[serde(default)]
+    body: Option<String>,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GhAsset>,
+}
+
+#[derive(Deserialize)]
+struct GhAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Name of the release archive built for this OS and CPU.
+pub fn platform_asset_name() -> String {
+    asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn asset_name_for(os: &str, arch: &str) -> String {
+    match os {
+        "windows" => {
+            let arch = if arch == "aarch64" { "arm64" } else { "x86_64" };
+            format!("nexql-desktop-windows-{arch}.zip")
+        }
+        "macos" => {
+            let arch = if arch == "aarch64" { "arm64" } else { "x86_64" };
+            format!("nexql-desktop-macos-{arch}.tar.gz")
+        }
+        _ => {
+            let arch = if arch == "aarch64" {
+                "aarch64"
+            } else {
+                "x86_64"
+            };
+            format!("nexql-desktop-linux-{arch}.tar.gz")
+        }
+    }
+}
+
+fn pick_release(releases: Vec<GhRelease>, channel: UpdateChannel) -> Option<GhRelease> {
+    releases
+        .into_iter()
+        .filter(|r| !r.draft)
+        .filter(|r| channel != UpdateChannel::Stable || !r.prerelease)
+        .filter(|r| parse_version(&r.tag_name).is_some())
+        .max_by(|a, b| {
+            let (x, y) = (fmt_tag(&a.tag_name), fmt_tag(&b.tag_name));
+            if is_newer(&x, &y) {
+                Ordering::Less
+            } else if is_newer(&y, &x) {
+                Ordering::Greater
+            } else {
+                Ordering::Equal
+            }
+        })
+}
+
+fn fmt_tag(tag: &str) -> String {
+    parse_version(tag).map_or_else(String::new, |v| {
+        let core = format!("{}.{}.{}", v.core[0], v.core[1], v.core[2]);
+        match v.pre {
+            Some(pre) => format!("{core}-{pre}"),
+            None => core,
+        }
+    })
+}
+
+fn to_info(release: GhRelease, asset_name: &str) -> UpdateInfo {
+    let asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == asset_name)
+        .map(|a| Asset {
+            name: a.name.clone(),
+            url: a.browser_download_url.clone(),
+            size: a.size,
+        });
+    let sums_url = release
+        .assets
+        .iter()
+        .find(|a| a.name == "SHA256SUMS.txt")
+        .map(|a| a.browser_download_url.clone());
+    let mut notes = release.body.unwrap_or_default();
+    if notes.chars().count() > 1500 {
+        notes = notes.chars().take(1500).collect::<String>() + "…";
+    }
+    UpdateInfo {
+        version: release.tag_name.trim_start_matches(['v', 'V']).to_string(),
+        notes,
+        page_url: release.html_url,
+        asset,
+        sums_url,
+    }
+}
+
+/// Asks GitHub for the newest release on `channel`. `Ok(None)` means the
+/// running build is current.
+pub async fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=15");
+    let body = tokio::time::timeout(API_TIMEOUT, fetch_bytes(&url, MAX_API_BYTES))
+        .await
+        .map_err(|_| "GitHub did not answer in time".to_string())??;
+    let releases: Vec<GhRelease> =
+        serde_json::from_slice(&body).map_err(|e| format!("unexpected release list: {e}"))?;
+    let Some(release) = pick_release(releases, channel) else {
+        return Ok(None);
+    };
+    if !is_newer(CURRENT_VERSION, &release.tag_name) {
+        return Ok(None);
+    }
+    Ok(Some(to_info(release, &platform_asset_name())))
+}
+
+// -------------------------------------------------------------------- http
+
+type HttpClient = Client<
+    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
+    Full<Bytes>,
+>;
+
+fn http_client() -> Result<HttpClient, String> {
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|e| format!("load TLS roots: {e}"))?
+        .https_only()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(https))
+}
+
+/// GETs `url`, following redirects (release downloads redirect to a CDN).
+/// Only `https` is accepted, at every hop. Nothing identifying is sent.
+async fn get(url: &str) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let client = http_client()?;
+    let mut url = url.to_string();
+    for _ in 0..=MAX_REDIRECTS {
+        let request = hyper::Request::get(&url)
+            .header("user-agent", "nexql-desktop-updater")
+            .header(
+                "accept",
+                "application/vnd.github+json, application/octet-stream, */*",
+            )
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| format!("bad update URL: {e}"))?;
+        let response = client
+            .request(request)
+            .await
+            .map_err(|e| format!("could not reach {}: {e}", host_of(&url)))?;
+        let status = response.status();
+        if status.is_redirection() {
+            let next = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .ok_or("redirect without a location")?;
+            url = resolve_redirect(&url, next)?;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("{} answered {status}", host_of(&url)));
+        }
+        return Ok(response);
+    }
+    Err("too many redirects".to_string())
+}
+
+fn host_of(url: &str) -> &str {
+    url.split("://")
+        .nth(1)
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or("the update server")
+}
+
+fn resolve_redirect(base: &str, location: &str) -> Result<String, String> {
+    let next = if location.starts_with("https://") {
+        location.to_string()
+    } else if location.starts_with('/') {
+        let scheme_end = base.find("://").map_or(0, |i| i + 3);
+        let host_end = base[scheme_end..]
+            .find('/')
+            .map_or(base.len(), |i| i + scheme_end);
+        format!("{}{location}", &base[..host_end])
+    } else {
+        return Err("redirected to a non-https address".to_string());
+    };
+    Ok(next)
+}
+
+async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut response = get(url).await?;
+    let mut out = Vec::new();
+    while let Some(frame) = response.body_mut().frame().await {
+        let frame = frame.map_err(|e| format!("download interrupted: {e}"))?;
+        if let Some(data) = frame.data_ref() {
+            if out.len() + data.len() > limit {
+                return Err("the response was larger than expected".to_string());
+            }
+            out.extend_from_slice(data);
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------- download
+
+/// Looks up `name` in the text of a `sha256sum` file.
+fn checksum_for(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, file) = line.split_once(char::is_whitespace)?;
+        let file = file.trim().trim_start_matches('*');
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// Downloads the archive into `dir`, reporting `(received, total)`, and
+/// returns its path once the SHA-256 matches the release's checksum file.
+pub async fn download(
+    info: &UpdateInfo,
+    dir: &Path,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    let asset = info
+        .asset
+        .as_ref()
+        .ok_or_else(|| format!("this release has no build for {}", platform_asset_name()))?;
+    let sums_url = info
+        .sums_url
+        .as_ref()
+        .ok_or("this release has no SHA256SUMS.txt, so the download cannot be checked")?;
+    let sums = fetch_bytes(sums_url, MAX_SUMS_BYTES).await?;
+    let sums = String::from_utf8_lossy(&sums);
+    let expected = checksum_for(&sums, &asset.name)
+        .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", asset.name))?;
+
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let target = dir.join(&asset.name);
+    let partial = dir.join(format!("{}.part", asset.name));
+    let result = write_download(&asset.url, &partial, &mut progress).await;
+    let hash = match result {
+        Ok(hash) => hash,
+        Err(e) => {
+            let _ = std::fs::remove_file(&partial);
+            return Err(e);
+        }
+    };
+    if hash != expected {
+        let _ = std::fs::remove_file(&partial);
+        return Err("the download does not match its checksum and was discarded".to_string());
+    }
+    std::fs::rename(&partial, &target).map_err(|e| format!("cannot save the download: {e}"))?;
+    Ok(target)
+}
+
+async fn write_download(
+    url: &str,
+    path: &Path,
+    progress: &mut impl FnMut(u64, Option<u64>),
+) -> Result<String, String> {
+    let mut response = get(url).await?;
+    let total = response
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok());
+    if total.is_some_and(|t| t > MAX_DOWNLOAD_BYTES) {
+        return Err("the download is larger than expected".to_string());
+    }
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut received = 0u64;
+    loop {
+        let frame = tokio::time::timeout(DOWNLOAD_IDLE_TIMEOUT, response.body_mut().frame())
+            .await
+            .map_err(|_| "the download stalled".to_string())?;
+        let Some(frame) = frame else { break };
+        let frame = frame.map_err(|e| format!("download interrupted: {e}"))?;
+        if let Some(data) = frame.data_ref() {
+            received += data.len() as u64;
+            if received > MAX_DOWNLOAD_BYTES {
+                return Err("the download is larger than expected".to_string());
+            }
+            hasher.update(data);
+            file.write_all(data)
+                .await
+                .map_err(|e| format!("cannot write the download: {e}"))?;
+            progress(received, total);
+        }
+    }
+    file.flush().await.map_err(|e| e.to_string())?;
+    if total.is_some_and(|t| t != received) {
+        return Err("the download was cut short".to_string());
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+// ----------------------------------------------------------------- install
+
+/// Decides whether the app may replace `exe` itself.
+pub fn install_support(exe: &Path) -> InstallSupport {
+    if let Some(pm) = detect_package_manager(exe) {
+        return InstallSupport::No(format!("Installed with {}", pm.label()));
+    }
+    if std::env::var_os("APPIMAGE").is_some() {
+        return InstallSupport::No("Running as an AppImage".to_string());
+    }
+    let Some(dir) = exe.parent() else {
+        return InstallSupport::No("The install folder is unknown".to_string());
+    };
+    let probe = dir.join(format!(".nexql-update-probe-{}", std::process::id()));
+    match std::fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            InstallSupport::Yes
+        }
+        Err(_) => InstallSupport::No(format!("{} is not writable", dir.display())),
+    }
+}
+
+fn binary_name() -> &'static str {
+    if cfg!(windows) {
+        "nexql-desktop.exe"
+    } else {
+        "nexql-desktop"
+    }
+}
+
+fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let kind = entry.file_type().ok()?;
+        if kind.is_file() && entry.file_name() == binary_name() {
+            return Some(path);
+        }
+        if kind.is_dir()
+            && depth > 0
+            && let Some(found) = find_binary(&path, depth - 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Unpacks `archive` and swaps the new binary in for `exe`. The old binary is
+/// kept as `<exe>.old` until the next start (Windows cannot delete a running
+/// program, Unix can and does). On failure `exe` is left as it was.
+pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
+    if let InstallSupport::No(why) = install_support(exe) {
+        return Err(why);
+    }
+    let work = archive
+        .parent()
+        .ok_or("bad download path")?
+        .join("unpacked");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+
+    // `tar` ships with Linux, macOS and Windows 10+, and reads .zip on Windows.
+    let output = std::process::Command::new("tar")
+        .arg("-xf")
+        .arg(archive)
+        .arg("-C")
+        .arg(&work)
+        .output()
+        .map_err(|e| format!("cannot run tar to unpack the update: {e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "unpacking failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+    let new_binary = find_binary(&work, 2).ok_or("the update does not contain nexql-desktop")?;
+    let size = std::fs::metadata(&new_binary)
+        .map_err(|e| e.to_string())?
+        .len();
+    if size < MIN_BINARY_BYTES {
+        return Err("the unpacked program is too small to be valid".to_string());
+    }
+
+    let name = exe
+        .file_name()
+        .ok_or("bad executable path")?
+        .to_string_lossy()
+        .into_owned();
+    let staged = exe.with_file_name(format!("{name}.new"));
+    let old = exe.with_file_name(format!("{name}.old"));
+    std::fs::copy(&new_binary, &staged).map_err(|e| format!("cannot stage the update: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("cannot mark the update executable: {e}"))?;
+    }
+    let swapped = swap(&staged, exe, &old);
+    if swapped.is_err() {
+        let _ = std::fs::remove_file(&staged);
+    }
+    let _ = std::fs::remove_dir_all(&work);
+    let _ = std::fs::remove_file(archive);
+    swapped
+}
+
+#[cfg(unix)]
+fn swap(staged: &Path, exe: &Path, old: &Path) -> Result<(), String> {
+    // Keep the previous build beside the new one for manual rollback, then an
+    // atomic rename: the running process keeps its old inode.
+    let _ = std::fs::remove_file(old);
+    let _ = std::fs::hard_link(exe, old);
+    std::fs::rename(staged, exe).map_err(|e| format!("cannot replace {}: {e}", exe.display()))
+}
+
+#[cfg(not(unix))]
+fn swap(staged: &Path, exe: &Path, old: &Path) -> Result<(), String> {
+    let _ = std::fs::remove_file(old);
+    std::fs::rename(exe, old).map_err(|e| format!("cannot move the current program: {e}"))?;
+    if let Err(e) = std::fs::rename(staged, exe) {
+        let _ = std::fs::rename(old, exe);
+        return Err(format!("cannot place the new program: {e}"));
+    }
+    Ok(())
+}
+
+/// Removes the previous build left behind by the last update.
+pub fn cleanup_after_update() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
+        let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.old")));
+        let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.new")));
+    }
+}
+
+/// Starts the freshly installed program. On Unix it waits a moment so the
+/// running window has released the MCP socket first.
+pub fn relaunch(exe: &Path) -> Result<(), String> {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(unix)]
+    let spawned = std::process::Command::new("sh")
+        .arg("-c")
+        .arg("sleep 1; exec \"$0\" \"$@\"")
+        .arg(exe)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .spawn();
+    #[cfg(not(unix))]
+    let spawned = std::process::Command::new(exe).args(&args).spawn();
+    spawned
+        .map(|_| ())
+        .map_err(|e| format!("cannot restart: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_versions() {
+        assert!(is_newer("0.1.0", "v0.1.1"));
+        assert!(is_newer("0.1.9", "0.2.0"));
+        assert!(is_newer("0.9.0", "1.0.0"));
+        assert!(!is_newer("0.2.0", "0.2.0"));
+        assert!(!is_newer("0.2.0", "0.1.9"));
+        assert!(!is_newer("0.10.0", "0.9.0"));
+        assert!(is_newer("0.9.0", "0.10.0"));
+    }
+
+    #[test]
+    fn prereleases_sort_before_their_release() {
+        assert!(is_newer("1.0.0-beta.1", "1.0.0"));
+        assert!(is_newer("1.0.0-beta.1", "1.0.0-beta.2"));
+        assert!(is_newer("1.0.0-beta.2", "1.0.0-beta.10"));
+        assert!(!is_newer("1.0.0", "1.0.0-beta.3"));
+    }
+
+    #[test]
+    fn junk_tags_are_never_newer() {
+        assert!(!is_newer("0.1.0", "nightly"));
+        assert!(!is_newer("0.1.0", "v1.2"));
+        assert!(!is_newer("0.1.0", ""));
+    }
+
+    #[test]
+    fn asset_names_match_the_release_workflow() {
+        assert_eq!(
+            asset_name_for("linux", "x86_64"),
+            "nexql-desktop-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("linux", "aarch64"),
+            "nexql-desktop-linux-aarch64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("macos", "aarch64"),
+            "nexql-desktop-macos-arm64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("macos", "x86_64"),
+            "nexql-desktop-macos-x86_64.tar.gz"
+        );
+        assert_eq!(
+            asset_name_for("windows", "aarch64"),
+            "nexql-desktop-windows-arm64.zip"
+        );
+    }
+
+    #[test]
+    fn checksum_lookup() {
+        let hash = "a".repeat(64);
+        let sums = format!(
+            "{hash}  nexql-desktop-linux-x86_64.tar.gz\n{}  other.zip\n",
+            "b".repeat(64)
+        );
+        assert_eq!(
+            checksum_for(&sums, "nexql-desktop-linux-x86_64.tar.gz"),
+            Some(hash.clone())
+        );
+        assert_eq!(checksum_for(&sums, "missing"), None);
+        let binary = format!("{hash} *file.zip");
+        assert_eq!(checksum_for(&binary, "file.zip"), Some(hash));
+        assert_eq!(checksum_for("short  file.zip", "file.zip"), None);
+    }
+
+    #[test]
+    fn redirects_stay_on_https() {
+        assert_eq!(
+            resolve_redirect("https://github.com/a/b", "https://cdn.example/x").unwrap(),
+            "https://cdn.example/x"
+        );
+        assert_eq!(
+            resolve_redirect("https://github.com/a/b", "/c/d").unwrap(),
+            "https://github.com/c/d"
+        );
+        assert!(resolve_redirect("https://github.com/a", "http://evil/x").is_err());
+    }
+
+    fn release(tag: &str, draft: bool, prerelease: bool) -> GhRelease {
+        GhRelease {
+            tag_name: tag.into(),
+            body: None,
+            html_url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            draft,
+            prerelease,
+            assets: vec![],
+        }
+    }
+
+    #[test]
+    fn channel_picks_the_right_release() {
+        let list = || {
+            vec![
+                release("v0.3.0-beta.1", false, true),
+                release("v0.2.0", false, false),
+                release("v0.9.0", true, false),
+            ]
+        };
+        let stable = pick_release(list(), UpdateChannel::Stable).unwrap();
+        assert_eq!(stable.tag_name, "v0.2.0");
+        let beta = pick_release(list(), UpdateChannel::Beta).unwrap();
+        assert_eq!(beta.tag_name, "v0.3.0-beta.1");
+    }
+}

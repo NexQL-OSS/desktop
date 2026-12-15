@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
@@ -27,8 +27,8 @@ pub(super) struct TableTree {
     pub parts: HashMap<u32, Result<TableInfo, String>>,
     /// Groups the user closed; Columns starts open, the rest closed.
     pub toggled: std::collections::BTreeSet<(u32, ChildKind)>,
-    /// Object groups (schema, group name) the user folded; all start open.
-    pub closed_groups: std::collections::BTreeSet<(String, &'static str)>,
+    /// Object groups (schema, group name) the user opened; all start closed.
+    pub open_groups: std::collections::BTreeSet<(String, &'static str)>,
 }
 
 impl TableTree {
@@ -36,7 +36,7 @@ impl TableTree {
         self.open.clear();
         self.parts.clear();
         self.toggled.clear();
-        self.closed_groups.clear();
+        self.open_groups.clear();
     }
 
     pub fn group_open(&self, oid: u32, kind: ChildKind) -> bool {
@@ -105,20 +105,19 @@ impl NexqlDesktopApp {
     ) -> AnyElement {
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
-        let guide = self.ca(p.fg_muted, 0.25);
         let hover = self.hover_bg();
         let oid = object.oid;
         let info = match self.table_tree.parts.get(&oid) {
             None => {
                 return div()
-                    .pl(px(28.))
+                    .pl(px(22.))
                     .h(px(22.))
                     .child(self.muted("Reading…"))
                     .into_any_element();
             }
             Some(Err(err)) => {
                 return div()
-                    .pl(px(28.))
+                    .pl(px(22.))
                     .text_ui()
                     .text_color(self.c(p.err))
                     .child(err.clone())
@@ -189,7 +188,7 @@ impl NexqlDesktopApp {
             .map(|(n, d)| (n.clone(), d.clone(), LucideIcon::Table2, true))
             .collect();
 
-        let mut out = v_flex().ml(px(26.)).border_l_1().border_color(guide);
+        let mut out = self.nest();
         for (kind, items) in [
             (ChildKind::Column, columns),
             (ChildKind::Index, indexes),
@@ -217,8 +216,8 @@ impl NexqlDesktopApp {
             out = out.child(
                 h_flex()
                     .id(("tbl-group", oid as usize * 8 + kind as usize))
-                    .h(px(22.))
-                    .pl_1()
+                    .h(px(24.))
+                    .pl(px(4.))
                     .gap_1()
                     .items_center()
                     .cursor_pointer()
@@ -235,7 +234,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ChevronRight
                         })
-                        .size(px(12.))
+                        .size(px(14.))
                         .text_color(muted),
                     )
                     .child(div().flex_1().text_ui().text_color(muted).child(label))
@@ -244,7 +243,7 @@ impl NexqlDesktopApp {
             if !open {
                 continue;
             }
-            let mut list = v_flex().ml(px(10.));
+            let mut list = self.nest();
             for (i, (name, detail, icon, enabled)) in items.into_iter().enumerate() {
                 // Columns show their type; the rest show their definition on
                 // hover.
@@ -259,14 +258,14 @@ impl NexqlDesktopApp {
                         gpui_kit::SharedString::from(format!("tbl-part-{oid}-{}", kind as usize)),
                         i,
                     ))
-                    .h(px(22.))
-                    .pl_1()
+                    .h(px(24.))
+                    .pl(px(22.))
                     .pr_2()
-                    .gap_1p5()
+                    .gap_1()
                     .items_center()
                     .hover(move |s| s.bg(hover))
                     .when(!enabled, |el| el.opacity(0.5))
-                    .child(Icon::new(icon).size(px(12.)).text_color(muted))
+                    .child(Icon::new(icon).size(px(14.)).text_color(muted))
                     .child(
                         div()
                             .flex_1()
