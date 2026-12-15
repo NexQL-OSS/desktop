@@ -489,6 +489,25 @@ fn screenshots() {
             matches!(app.server_tree.types, Some(Ok(_)))
         });
         s.shoot("12-types");
+        s.update(|app, _, cx| {
+            use super::server_tree::ServerGroup;
+            app.toggle_server_group(ServerGroup::Types, cx);
+            app.toggle_server_group(ServerGroup::Databases, cx);
+        });
+        s.wait("the databases", |app, _| {
+            matches!(app.server_tree.databases, Some(Ok(_)))
+        });
+        s.shoot("14-databases");
+        s.update(|app, window, cx| {
+            app.open_ddl_dialog(
+                super::ddl_dialog::DialogKind::CreateDatabase,
+                "",
+                "analytics",
+                window,
+                cx,
+            );
+        });
+        s.shoot("14-create-database-dialog");
         s.update(|app, window, cx| {
             app.open_grant_dialog(
                 crate::ddl_access::GrantObject::Table,

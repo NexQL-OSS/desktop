@@ -504,9 +504,224 @@ pub fn create_policy(spec: &CreatePolicy) -> Result<String, String> {
     verified(sql, &kinds)
 }
 
+// --------------------------------------------------------------- databases
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateDatabase {
+    pub name: String,
+    /// Blank: the role that runs it.
+    pub owner: String,
+    /// Blank: `template1`, or `template0` when an encoding or locale is set.
+    pub template: String,
+    /// Such as `UTF8`; blank for the template's.
+    pub encoding: String,
+    /// Such as `en_US.UTF-8` or `C`; sets both collation and character type.
+    pub locale: String,
+    pub tablespace: String,
+    /// Blank or -1 for no limit.
+    pub connection_limit: String,
+    pub is_template: bool,
+    pub comment: String,
+}
+
+fn connection_limit(raw: &str) -> Result<Option<i32>, String> {
+    let Some(limit) = optional(raw) else {
+        return Ok(None);
+    };
+    let n: i32 = limit
+        .parse()
+        .map_err(|_| format!("Connection limit \"{limit}\" is not a whole number."))?;
+    if n < -1 {
+        return Err("Connection limit is -1 (no limit) or more.".into());
+    }
+    Ok(Some(n))
+}
+
+/// An encoding name, such as `UTF8` or `LATIN1`.
+fn encoding(raw: &str) -> Result<Option<String>, String> {
+    let Some(enc) = optional(raw) else {
+        return Ok(None);
+    };
+    if !enc
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(format!("\"{enc}\" is not an encoding name, e.g. UTF8."));
+    }
+    Ok(Some(enc.to_ascii_uppercase()))
+}
+
+/// `CREATE DATABASE` must run on its own, outside a transaction: the editor
+/// runs each statement separately, so the comment follows it.
+pub fn create_database(spec: &CreateDatabase) -> Result<String, String> {
+    let db = name("Database name", &spec.name)?;
+    let encoding = encoding(&spec.encoding)?;
+    let locale = optional(&spec.locale);
+    let mut options = Vec::new();
+    if let Some(owner) = optional(&spec.owner) {
+        options.push(format!("OWNER = {}", role("Owner", owner)?));
+    }
+    let template = match optional(&spec.template) {
+        Some(t) => Some(name("Template", t)?),
+        // Another encoding or locale needs a template that holds no data
+        // in the old one.
+        None if encoding.is_some() || locale.is_some() => Some("template0".to_string()),
+        None => None,
+    };
+    if let Some(t) = template {
+        options.push(format!("TEMPLATE = {t}"));
+    }
+    if let Some(enc) = encoding {
+        options.push(format!("ENCODING = {}", quote_literal(&enc)));
+    }
+    if let Some(locale) = locale {
+        options.push(format!("LC_COLLATE = {}", quote_literal(locale)));
+        options.push(format!("LC_CTYPE = {}", quote_literal(locale)));
+    }
+    if let Some(ts) = optional(&spec.tablespace) {
+        options.push(format!("TABLESPACE = {}", name("Tablespace", ts)?));
+    }
+    if let Some(n) = connection_limit(&spec.connection_limit)? {
+        options.push(format!("CONNECTION LIMIT = {n}"));
+    }
+    if spec.is_template {
+        options.push("IS_TEMPLATE = true".into());
+    }
+    let mut sql = format!("CREATE DATABASE {db}");
+    if !options.is_empty() {
+        sql.push_str(&format!("\n    WITH {}", options.join("\n    ")));
+    }
+    sql.push_str(";\n");
+    let mut kinds = vec!["CREATE DATABASE"];
+    if let Some(comment) = optional(&spec.comment) {
+        sql.push_str(&format!(
+            "COMMENT ON DATABASE {db} IS {};\n",
+            quote_literal(comment)
+        ));
+        kinds.push("COMMENT");
+    }
+    verified(sql, &kinds)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlterDatabase {
+    pub name: String,
+    pub rename_to: String,
+    pub owner: String,
+    pub connection_limit: String,
+    pub comment: String,
+}
+
+pub fn alter_database(spec: &AlterDatabase) -> Result<String, String> {
+    let mut db = name("Database name", &spec.name)?;
+    let mut sql = String::new();
+    let mut kinds = Vec::new();
+    if let Some(new) = optional(&spec.rename_to) {
+        let new = name("New name", new)?;
+        if new != db {
+            sql.push_str(
+                "-- A database cannot be renamed while anyone, you included, is connected to it.\n",
+            );
+            sql.push_str(&format!("ALTER DATABASE {db} RENAME TO {new};\n"));
+            kinds.push("RENAME");
+            db = new;
+        }
+    }
+    if let Some(owner) = optional(&spec.owner) {
+        sql.push_str(&format!(
+            "ALTER DATABASE {db} OWNER TO {};\n",
+            role("Owner", owner)?
+        ));
+        kinds.push("ALTER OWNER");
+    }
+    if let Some(n) = connection_limit(&spec.connection_limit)? {
+        sql.push_str(&format!("ALTER DATABASE {db} WITH CONNECTION LIMIT {n};\n"));
+        kinds.push("ALTER DATABASE");
+    }
+    if let Some(comment) = optional(&spec.comment) {
+        sql.push_str(&format!(
+            "COMMENT ON DATABASE {db} IS {};\n",
+            quote_literal(comment)
+        ));
+        kinds.push("COMMENT");
+    }
+    if kinds.is_empty() {
+        return Err("Nothing to change: set a new name, owner, limit or comment.".into());
+    }
+    verified(sql, &kinds)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn databases_pick_template0_for_another_encoding() {
+        let sql = create_database(&CreateDatabase {
+            name: "Sales EU".into(),
+            owner: "app_owner".into(),
+            encoding: "utf8".into(),
+            locale: "C".into(),
+            connection_limit: "50".into(),
+            comment: "it's EU data".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sql.starts_with("CREATE DATABASE \"Sales EU\"\n    WITH OWNER = app_owner"));
+        assert!(sql.contains("TEMPLATE = template0"));
+        assert!(sql.contains("ENCODING = 'UTF8'"));
+        assert!(sql.contains("LC_COLLATE = 'C'"));
+        assert!(sql.contains("CONNECTION LIMIT = 50"));
+        assert!(sql.contains("IS 'it''s EU data'"));
+
+        let plain = create_database(&CreateDatabase {
+            name: "scratch".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(plain, "CREATE DATABASE scratch;\n");
+
+        for bad in [
+            CreateDatabase {
+                name: String::new(),
+                ..Default::default()
+            },
+            CreateDatabase {
+                name: "x".into(),
+                encoding: "UTF8; DROP".into(),
+                ..Default::default()
+            },
+            CreateDatabase {
+                name: "x".into(),
+                connection_limit: "-5".into(),
+                ..Default::default()
+            },
+        ] {
+            assert!(create_database(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn database_changes_follow_a_rename() {
+        let sql = alter_database(&AlterDatabase {
+            name: "shop".into(),
+            rename_to: "Shop 2".into(),
+            owner: "CURRENT_USER".into(),
+            connection_limit: "-1".into(),
+            comment: "renamed".into(),
+        })
+        .unwrap();
+        assert!(sql.contains("ALTER DATABASE shop RENAME TO \"Shop 2\";"));
+        assert!(sql.contains("ALTER DATABASE \"Shop 2\" OWNER TO CURRENT_USER;"));
+        assert!(sql.contains("ALTER DATABASE \"Shop 2\" WITH CONNECTION LIMIT -1;"));
+        assert!(
+            alter_database(&AlterDatabase {
+                name: "shop".into(),
+                ..Default::default()
+            })
+            .is_err()
+        );
+    }
 
     #[test]
     fn roles_spell_out_every_attribute_and_never_a_password() {

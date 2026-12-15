@@ -202,6 +202,8 @@ pub struct ConnectRequest {
     pub confirmed_fingerprints: Vec<String>,
     /// Passphrase the user typed for this profile's SSH key, held in memory only.
     pub ssh_passphrase: Option<SshPassphrase>,
+    /// Another database on the same server, instead of the profile's own.
+    pub database: Option<String>,
 }
 
 pub async fn open(
@@ -214,12 +216,20 @@ pub async fn open(
         desktop,
         confirmed_fingerprints,
         ssh_passphrase,
+        database,
     } = request;
     // May run `password_command` or talk to the keyring.
     let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
         .await
         .map_err(|e| ConnectError::Failed(e.to_string()))?
         .map_err(|e| ConnectError::Failed(e.to_string()))?;
+    let params = match database {
+        Some(database) => ConnectionParams {
+            dbname: Some(database),
+            ..split_url(params).map_err(ConnectError::Failed)?
+        },
+        None => params,
+    };
     let pooler = pooler_mode(desktop.pooler_mode.as_deref());
 
     let session = open_one(

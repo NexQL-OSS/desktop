@@ -604,6 +604,54 @@ pub async fn list_extensions(session: &PinnedSession) -> Result<Vec<ExtensionInf
         .collect())
 }
 
+/// A database on the server, as the Databases group lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseInfo {
+    pub name: String,
+    pub owner: String,
+    pub encoding: String,
+    pub collate: String,
+    /// `None` when the role may not connect to it.
+    pub size_bytes: Option<i64>,
+    /// -1 for no limit.
+    pub connection_limit: i32,
+    pub is_template: bool,
+    pub allow_connections: bool,
+    pub tablespace: String,
+    pub comment: String,
+}
+
+/// Every database on the server, templates last.
+pub async fn list_database_infos(
+    session: &PinnedSession,
+) -> Result<Vec<DatabaseInfo>, EngineError> {
+    let sql = "SELECT d.datname, pg_catalog.pg_get_userbyid(d.datdba), \
+                      pg_catalog.pg_encoding_to_char(d.encoding), coalesce(d.datcollate, ''), \
+                      CASE WHEN pg_catalog.has_database_privilege(d.oid, 'CONNECT') \
+                           THEN pg_catalog.pg_database_size(d.oid) END, \
+                      d.datconnlimit, d.datistemplate, d.datallowconn, t.spcname, \
+                      coalesce(pg_catalog.shobj_description(d.oid, 'pg_database'), '') \
+               FROM pg_catalog.pg_database d \
+               JOIN pg_catalog.pg_tablespace t ON t.oid = d.dattablespace \
+               ORDER BY d.datistemplate, d.datname";
+    let rows = session.query_rows(sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| DatabaseInfo {
+            name: text(row, 0),
+            owner: text(row, 1),
+            encoding: text(row, 2),
+            collate: text(row, 3),
+            size_bytes: number(row, 4),
+            connection_limit: number(row, 5).unwrap_or(-1),
+            is_template: text(row, 6) == "t",
+            allow_connections: text(row, 7) == "t",
+            tablespace: text(row, 8),
+            comment: text(row, 9),
+        })
+        .collect())
+}
+
 /// The kind of a user-defined type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TypeKind {

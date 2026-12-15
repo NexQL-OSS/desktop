@@ -872,6 +872,89 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     visit_every_screen(&mut cx, &app);
     run_and_wait(&mut cx, &app, "DROP TABLE ui_t; DROP TYPE ui_mood");
 
+    // Databases: the dialogs' SQL creates and alters one, the explorer lists
+    // it and switches to it and back, and its Drop script removes it.
+    use super::server_tree::ServerGroup;
+    use crate::ddl_access::{AlterDatabase, CreateDatabase, alter_database, create_database};
+    use crate::scripts::{ServerDatabaseScript, server_database_script};
+    let home = app.read_with(&cx, |app, _| app.database_name());
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DROP DATABASE IF EXISTS ui_db_tmp; DROP DATABASE IF EXISTS ui_db_tmp2",
+    );
+    let create = create_database(&CreateDatabase {
+        name: "ui_db_tmp".into(),
+        encoding: "UTF8".into(),
+        locale: "C".into(),
+        connection_limit: "3".into(),
+        comment: "made by the ui test".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    run_and_wait(&mut cx, &app, &create);
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.update(&mut cx, |app, cx| {
+        app.toggle_server_group(ServerGroup::Databases, cx)
+    });
+    wait_until(&mut cx, &app, "databases", |app, _| {
+        matches!(app.server_tree.databases, Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(list)) = &app.server_tree.databases else {
+            unreachable!()
+        };
+        let made = list.iter().find(|d| d.name == "ui_db_tmp").expect("listed");
+        assert_eq!(made.connection_limit, 3);
+        assert_eq!(made.encoding, "UTF8");
+        assert_eq!(made.collate, "C");
+        assert_eq!(made.comment, "made by the ui test");
+        assert!(
+            list.iter()
+                .any(|d| d.name == home && d.size_bytes.is_some())
+        );
+        // Templates come last.
+        let first_template = list.iter().position(|d| d.is_template).unwrap();
+        assert!(list[first_template..].iter().all(|d| d.is_template));
+    });
+    let alter = alter_database(&AlterDatabase {
+        name: "ui_db_tmp".into(),
+        rename_to: "ui_db_tmp2".into(),
+        connection_limit: "-1".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    run_and_wait(&mut cx, &app, &alter);
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+
+    app.update(&mut cx, |app, cx| app.switch_database("ui_db_tmp2", cx));
+    wait_until(&mut cx, &app, "the other database", |app, _| {
+        app.live().is_some()
+            && !app.catalog_loading
+            && matches!(app.server_tree.databases, Some(Ok(_)))
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.database_name(), "ui_db_tmp2");
+        assert!(app.connection_label().starts_with("local/ui_db_tmp2"));
+        assert!(app.server_tree.databases_open);
+    });
+    app.update(&mut cx, |app, cx| app.switch_database(&home, cx));
+    wait_until(&mut cx, &app, "back home", |app, _| {
+        app.live().is_some() && !app.catalog_loading
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.database_name(), home);
+        assert_eq!(app.database_override, None);
+    });
+    app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
+    run_and_wait(
+        &mut cx,
+        &app,
+        &server_database_script(ServerDatabaseScript::Drop, "ui_db_tmp2"),
+    );
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
     app.update(&mut cx, |app, cx| app.connect_profile("locked", cx));

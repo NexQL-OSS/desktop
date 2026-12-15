@@ -247,6 +247,8 @@ pub struct NexqlDesktopApp {
     profile_names: Vec<String>,
     profile_groups: std::collections::BTreeMap<String, String>,
     active_profile: Option<String>,
+    /// Another database of the active profile's server, when switched to one.
+    database_override: Option<String>,
     conn: ConnState,
     generation: u64,
     access_mode: AccessMode,
@@ -676,6 +678,7 @@ impl NexqlDesktopApp {
             profile_names,
             profile_groups,
             active_profile,
+            database_override: None,
             conn: ConnState::Offline,
             generation: 0,
             access_mode: AccessMode::Read,

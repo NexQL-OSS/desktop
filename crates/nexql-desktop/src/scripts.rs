@@ -1294,6 +1294,113 @@ pub fn extension_script(script: ExtensionScript, extension: &str) -> String {
     }
 }
 
+/// Scripts for one database of the server, from the Databases group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerDatabaseScript {
+    Sessions,
+    Settings,
+    TerminateSessions,
+    AllowConnections,
+    DisallowConnections,
+    Comment,
+    Drop,
+    DropForce,
+}
+
+impl ServerDatabaseScript {
+    pub const ALL: [ServerDatabaseScript; 8] = [
+        ServerDatabaseScript::Sessions,
+        ServerDatabaseScript::Settings,
+        ServerDatabaseScript::TerminateSessions,
+        ServerDatabaseScript::AllowConnections,
+        ServerDatabaseScript::DisallowConnections,
+        ServerDatabaseScript::Comment,
+        ServerDatabaseScript::Drop,
+        ServerDatabaseScript::DropForce,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sessions => "Sessions",
+            Self::Settings => "Role and database settings",
+            Self::TerminateSessions => "Terminate its sessions",
+            Self::AllowConnections => "Allow connections",
+            Self::DisallowConnections => "Refuse new connections",
+            Self::Comment => "Comment",
+            Self::Drop => "Drop",
+            Self::DropForce => "Drop, ending its sessions",
+        }
+    }
+
+    pub fn is_report(self) -> bool {
+        matches!(self, Self::Sessions | Self::Settings)
+    }
+
+    pub fn destructive(self) -> bool {
+        matches!(self, Self::TerminateSessions | Self::Drop | Self::DropForce)
+    }
+
+    /// Whether it fits a database that does (or does not) take connections.
+    pub fn applies(self, allow_connections: bool) -> bool {
+        match self {
+            Self::AllowConnections => !allow_connections,
+            Self::DisallowConnections => allow_connections,
+            _ => true,
+        }
+    }
+}
+
+pub fn server_database_script(script: ServerDatabaseScript, database: &str) -> String {
+    let d = ident(database);
+    let literal = format!("'{}'", database.replace('\'', "''"));
+    match script {
+        ServerDatabaseScript::Sessions => format!(
+            "SELECT pid, usename, application_name, client_addr, state,\n       \
+             now() - query_start AS running_for, left(query, 200) AS query\n\
+             FROM pg_catalog.pg_stat_activity\n\
+             WHERE datname = {literal}\n\
+             ORDER BY query_start NULLS LAST;\n"
+        ),
+        ServerDatabaseScript::Settings => format!(
+            "SELECT coalesce(r.rolname, 'every role') AS role, unnest(s.setconfig) AS setting\n\
+             FROM pg_catalog.pg_db_role_setting s\n\
+             JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase\n\
+             LEFT JOIN pg_catalog.pg_roles r ON r.oid = s.setrole\n\
+             WHERE d.datname = {literal}\n\
+             ORDER BY 1, 2;\n"
+        ),
+        ServerDatabaseScript::TerminateSessions => format!(
+            "{}SELECT pid, pg_catalog.pg_terminate_backend(pid) AS terminated\n\
+             FROM pg_catalog.pg_stat_activity\n\
+             WHERE datname = {literal}\n  \
+             AND pid <> pg_catalog.pg_backend_pid();\n",
+            warning(&format!("Ends every other session connected to {d}."))
+        ),
+        ServerDatabaseScript::AllowConnections => {
+            format!("ALTER DATABASE {d} WITH ALLOW_CONNECTIONS true;\n")
+        }
+        ServerDatabaseScript::DisallowConnections => format!(
+            "-- Sessions already connected stay connected.\n\
+             ALTER DATABASE {d} WITH ALLOW_CONNECTIONS false;\n"
+        ),
+        ServerDatabaseScript::Comment => {
+            format!("COMMENT ON DATABASE {d} IS 'Describe this database';\n")
+        }
+        ServerDatabaseScript::Drop => format!(
+            "{}-- Run it from another database: nobody may be connected to {d}.\n\
+             DROP DATABASE IF EXISTS {d};\n",
+            warning(&format!("Drops database {d} and everything in it."))
+        ),
+        ServerDatabaseScript::DropForce => format!(
+            "{}-- PostgreSQL 13 or later. Run it from another database.\n\
+             DROP DATABASE IF EXISTS {d} WITH (FORCE);\n",
+            warning(&format!(
+                "Ends every session on {d}, then drops it and everything in it."
+            ))
+        ),
+    }
+}
+
 /// Scripts for a user-defined type: an enum, a domain, a composite or a range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TypeScript {
@@ -1506,6 +1613,23 @@ mod tests {
         assert!(
             role_script(RoleScript::Drop, "Report Reader")
                 .contains("DROP ROLE IF EXISTS \"Report Reader\"")
+        );
+    }
+
+    #[test]
+    fn server_database_scripts_parse() {
+        for name in ["shop", "Sales EU", "o'brien"] {
+            for s in ServerDatabaseScript::ALL {
+                let sql = server_database_script(s, name);
+                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
+                assert_eq!(s.destructive(), sql.contains("cannot be undone"), "{s:?}");
+            }
+        }
+        assert!(ServerDatabaseScript::AllowConnections.applies(false));
+        assert!(!ServerDatabaseScript::AllowConnections.applies(true));
+        assert!(
+            server_database_script(ServerDatabaseScript::Sessions, "o'brien")
+                .contains("datname = 'o''brien'")
         );
     }
 

@@ -42,6 +42,8 @@ pub(super) enum DialogKind {
     CreateTrigger,
     Grant,
     CreatePolicy,
+    CreateDatabase,
+    AlterDatabase,
 }
 
 impl DialogKind {
@@ -60,6 +62,8 @@ impl DialogKind {
             Self::CreateTrigger => "Create trigger",
             Self::Grant => "Grant or revoke privileges",
             Self::CreatePolicy => "Create row security policy",
+            Self::CreateDatabase => "Create database",
+            Self::AlterDatabase => "Alter database",
         }
     }
 
@@ -78,6 +82,8 @@ impl DialogKind {
             Self::CreateTrigger => "create_trigger.sql",
             Self::Grant => "grant.sql",
             Self::CreatePolicy => "create_policy.sql",
+            Self::CreateDatabase => "create_database.sql",
+            Self::AlterDatabase => "alter_database.sql",
         }
     }
 }
@@ -252,6 +258,15 @@ struct AccessFields {
     enable_rls: bool,
 }
 
+/// Fields of the create database dialog.
+struct DatabaseFields {
+    template: Entity<InputState>,
+    encoding: Entity<InputState>,
+    locale: Entity<InputState>,
+    tablespace: Entity<InputState>,
+    is_template: bool,
+}
+
 const SQL_BODY: &str = "SELECT arg + 1;";
 const PLPGSQL_BODY: &str = "BEGIN\n    RETURN arg + 1;\nEND;";
 
@@ -279,6 +294,7 @@ pub(super) struct DdlDialog {
     sequence: SequenceFields,
     function: FunctionFields,
     access: AccessFields,
+    database: DatabaseFields,
 }
 
 fn text_input(
@@ -439,14 +455,34 @@ impl DdlDialog {
             ),
             target: text_input(
                 match kind {
-                    DialogKind::AlterSchema => "new name (optional)",
+                    DialogKind::AlterSchema | DialogKind::AlterDatabase => "new name (optional)",
                     _ => "table",
                 },
                 target,
                 window,
                 cx,
             ),
-            owner: text_input("owner (optional)", "", window, cx),
+            owner: text_input(
+                match kind {
+                    DialogKind::AlterDatabase => "new owner (optional)",
+                    _ => "owner (optional)",
+                },
+                "",
+                window,
+                cx,
+            ),
+            database: DatabaseFields {
+                template: text_input("template (default: template1)", "", window, cx),
+                encoding: text_input(
+                    "encoding, e.g. UTF8 (default: the template's)",
+                    "",
+                    window,
+                    cx,
+                ),
+                locale: text_input("locale, e.g. en_US.UTF-8 or C (optional)", "", window, cx),
+                tablespace: text_input("tablespace (default)", "", window, cx),
+                is_template: false,
+            },
             index_columns: text_input("columns, e.g. customer_id, created_at DESC", "", window, cx),
             predicate: text_input("WHERE condition (optional)", "", window, cx),
             query,
@@ -827,6 +863,27 @@ impl DdlDialog {
                     revoke: a.revoke,
                 })
             }
+            DialogKind::CreateDatabase => {
+                let d = &self.database;
+                ddl_access::create_database(&ddl_access::CreateDatabase {
+                    name,
+                    owner: value(&self.owner, cx),
+                    template: value(&d.template, cx),
+                    encoding: value(&d.encoding, cx),
+                    locale: value(&d.locale, cx),
+                    tablespace: value(&d.tablespace, cx),
+                    connection_limit: value(&self.access.connection_limit, cx),
+                    is_template: d.is_template,
+                    comment: value(&self.access.comment, cx),
+                })
+            }
+            DialogKind::AlterDatabase => ddl_access::alter_database(&ddl_access::AlterDatabase {
+                name,
+                rename_to: value(&self.target, cx),
+                owner: value(&self.owner, cx),
+                connection_limit: value(&self.access.connection_limit, cx),
+                comment: value(&self.access.comment, cx),
+            }),
             DialogKind::CreatePolicy => {
                 let a = &self.access;
                 ddl_access::create_policy(&ddl_access::CreatePolicy {
@@ -871,7 +928,11 @@ impl NexqlDesktopApp {
         self.ddl_dialog = Some(DdlDialog::new(kind, schema, object, window, cx));
         if matches!(
             kind,
-            DialogKind::CreateRole | DialogKind::CreatePolicy | DialogKind::Grant
+            DialogKind::CreateRole
+                | DialogKind::CreatePolicy
+                | DialogKind::Grant
+                | DialogKind::CreateDatabase
+                | DialogKind::AlterDatabase
         ) {
             self.ensure_roles_loaded();
         }
@@ -1686,6 +1747,88 @@ impl NexqlDesktopApp {
             })
     }
 
+    /// Role names as chips that set a single-role field: one click picks a
+    /// role, a second clears it.
+    fn owner_chips(
+        &self,
+        id: &'static str,
+        input: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let names: Vec<String> = match &self.server_tree.roles {
+            Some(Ok(roles)) => roles.iter().map(|r| r.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        let current = value(input, cx);
+        let mut chips = h_flex().gap_1().flex_wrap();
+        for (idx, name) in names.into_iter().enumerate() {
+            let on = current.trim().eq_ignore_ascii_case(&name);
+            let input = input.clone();
+            chips = chips.child(self.toggle_chip((id, idx), name.clone(), on).on_click(
+                cx.listener(move |_, _, window, cx| {
+                    let next = if on { String::new() } else { name.clone() };
+                    input.update(cx, |input, cx| input.set_value(next, window, cx));
+                    cx.notify();
+                }),
+            ));
+        }
+        chips
+    }
+
+    fn render_database_fields(
+        &self,
+        dialog: &DdlDialog,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let d = &dialog.database;
+        let mut encodings = h_flex().gap_1();
+        for (idx, enc) in ["UTF8", "LATIN1", "SQL_ASCII"].into_iter().enumerate() {
+            let input = d.encoding.clone();
+            let on = value(&input, cx).eq_ignore_ascii_case(enc);
+            encodings = encodings.child(self.toggle_chip(("db-enc", idx), enc, on).on_click(
+                cx.listener(move |_, _, window, cx| {
+                    let next = if on { "" } else { enc };
+                    input.update(cx, |input, cx| input.set_value(next, window, cx));
+                    cx.notify();
+                }),
+            ));
+        }
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("DATABASE", &dialog.name))
+                    .child(self.field("TEMPLATE", &d.template))
+                    .child(self.field("CONNECTION LIMIT", &dialog.access.connection_limit)),
+            )
+            .child(self.field("OWNER", &dialog.owner))
+            .child(self.owner_chips("db-owner", &dialog.owner, cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("ENCODING", &d.encoding))
+                    .child(self.field("LOCALE", &d.locale))
+                    .child(self.field("TABLESPACE", &d.tablespace)),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(encodings)
+                    .child(self.flag_chip(
+                        "db-is-template",
+                        "IS_TEMPLATE",
+                        d.is_template,
+                        |d| d.database.is_template ^= true,
+                        cx,
+                    )),
+            )
+            .child(self.field("COMMENT", &dialog.access.comment))
+            .child(self.muted(
+                "A new encoding or locale copies template0. CREATE DATABASE runs on its own, outside any transaction.",
+            ))
+    }
+
     fn render_trigger_fields(
         &self,
         dialog: &DdlDialog,
@@ -2042,6 +2185,18 @@ impl NexqlDesktopApp {
                 )
                 .child(self.render_trigger_fields(dialog, cx)),
             DialogKind::Grant => body.child(self.render_grant_fields(dialog, cx)),
+            DialogKind::CreateDatabase => body.child(self.render_database_fields(dialog, cx)),
+            DialogKind::AlterDatabase => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("DATABASE", &dialog.name))
+                        .child(self.field("NEW NAME", &dialog.target))
+                        .child(self.field("CONNECTION LIMIT", &dialog.access.connection_limit)),
+                )
+                .child(self.field("NEW OWNER", &dialog.owner))
+                .child(self.owner_chips("db-owner", &dialog.owner, cx))
+                .child(self.field("COMMENT", &dialog.access.comment)),
             DialogKind::CreatePolicy => body
                 .child(
                     h_flex()

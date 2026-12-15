@@ -235,6 +235,8 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::GrantStmt(_) => "GRANT",
         NodeEnum::CreatePolicyStmt(_) => "CREATE POLICY",
         NodeEnum::CommentStmt(_) => "COMMENT",
+        NodeEnum::CreatedbStmt(_) => "CREATE DATABASE",
+        NodeEnum::AlterDatabaseStmt(_) => "ALTER DATABASE",
         _ => "other",
     }
 }

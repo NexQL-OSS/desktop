@@ -17,8 +17,9 @@ use super::{NexqlDesktopApp, RailSection, UiEvent};
 use crate::ddl_access::GrantObject;
 use crate::scripts::{
     ChildKind, ChildScript, DatabaseScript, ExtensionScript, RoleScript, SchemaScript, Script,
-    ScriptColumn, ScriptTarget, TypeScript, child_script, database_script, extension_script,
-    new_type_script, role_script, schema_script, script, type_script,
+    ScriptColumn, ScriptTarget, ServerDatabaseScript, TypeScript, child_script, database_script,
+    extension_script, new_type_script, role_script, schema_script, script, server_database_script,
+    type_script,
 };
 
 /// What a menu entry does.
@@ -57,6 +58,10 @@ pub(super) enum MenuCommand {
     Type(catalog::TypeInfo, TypeScript),
     /// A template that creates a new type.
     NewType(catalog::TypeKind),
+    /// A script for one database of the server.
+    ServerDatabase(String, ServerDatabaseScript),
+    /// Reconnects the active profile to another database.
+    SwitchDatabase(String),
     /// Reads the roles or extensions again.
     RefreshServer(ServerGroup),
     /// Something done to the editor tab at this index.
@@ -757,6 +762,16 @@ impl NexqlDesktopApp {
                     cx,
                 );
             }
+            MenuCommand::ServerDatabase(database, s) => {
+                let verb = s.label().to_ascii_lowercase().replace([' ', ','], "_");
+                self.open_script_tab(
+                    format!("{database}_{verb}.sql"),
+                    server_database_script(s, &database),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::SwitchDatabase(database) => self.switch_database(&database, cx),
             MenuCommand::RefreshServer(group) => self.load_server_group(group),
             MenuCommand::Tab(index, command) => self.run_tab_command(index, command, window, cx),
             MenuCommand::History(sql, command) => match command {
@@ -1322,6 +1337,90 @@ pub(super) fn type_menu(
             }
             let e = entry(&weak, s.label(), None, MenuCommand::Type(info.clone(), s));
             menu = menu.item(if s.destructive() { e.danger() } else { e });
+        }
+        menu
+    }
+}
+
+/// The menu on the Databases group.
+pub(super) fn databases_group_menu(
+    weak: Weak,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        menu.min_w(gpui_kit::px(200.))
+            .item(entry(
+                &weak,
+                "Create database…",
+                Some(LucideIcon::Plus),
+                MenuCommand::Dialog(DialogKind::CreateDatabase, String::new(), String::new()),
+            ))
+            .item(entry(
+                &weak,
+                "Refresh",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::RefreshServer(ServerGroup::Databases),
+            ))
+    }
+}
+
+/// The menu for one database of the server.
+pub(super) fn server_database_menu(
+    weak: Weak,
+    info: catalog::DatabaseInfo,
+    current: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let name = info.name.clone();
+        let item = |s: ServerDatabaseScript| {
+            let e = entry(
+                &weak,
+                s.label(),
+                None,
+                MenuCommand::ServerDatabase(name.clone(), s),
+            );
+            if s.destructive() { e.danger() } else { e }
+        };
+        let mut menu = menu.min_w(gpui_kit::px(230.));
+        if !current && info.allow_connections {
+            menu = menu.item(entry(
+                &weak,
+                "Connect to it",
+                Some(LucideIcon::Plug),
+                MenuCommand::SwitchDatabase(name.clone()),
+            ));
+        }
+        menu = menu.item(entry(
+            &weak,
+            "Alter…",
+            Some(LucideIcon::Pencil),
+            MenuCommand::Dialog(DialogKind::AlterDatabase, String::new(), name.clone()),
+        ));
+        menu = menu.separator();
+        for s in ServerDatabaseScript::ALL
+            .into_iter()
+            .filter(|s| s.is_report())
+        {
+            menu = menu.item(item(s));
+        }
+        menu = menu.separator();
+        for s in ServerDatabaseScript::ALL
+            .into_iter()
+            .filter(|s| !s.is_report() && !s.destructive() && s.applies(info.allow_connections))
+        {
+            menu = menu.item(item(s));
+        }
+        menu = menu.separator().item(entry(
+            &weak,
+            "Copy name",
+            Some(LucideIcon::Copy),
+            MenuCommand::Copy(name.clone()),
+        ));
+        menu = menu.separator();
+        for s in ServerDatabaseScript::ALL
+            .into_iter()
+            .filter(|s| s.destructive())
+        {
+            menu = menu.item(item(s));
         }
         menu
     }

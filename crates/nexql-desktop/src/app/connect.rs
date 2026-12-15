@@ -89,7 +89,11 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn connection_label(&self) -> String {
-        let name = self.active_profile.as_deref().unwrap_or("no profile");
+        let name = match (&self.active_profile, &self.database_override) {
+            (Some(name), Some(db)) => format!("{name}/{db}"),
+            (Some(name), None) => name.clone(),
+            (None, _) => "no profile".into(),
+        };
         match &self.conn {
             ConnState::Offline if self.profile_names.is_empty() => "No connections yet".into(),
             ConnState::Offline => format!("{name} · not connected"),
@@ -148,8 +152,55 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn connect_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.connect_profile_to(name, None, cx);
+    }
+
+    /// Opens another database on the server of the active profile.
+    pub(super) fn switch_database(&mut self, database: &str, cx: &mut Context<Self>) {
+        let Some(name) = self.active_profile.clone() else {
+            return;
+        };
+        let database = (database != self.profile_database(&name)).then(|| database.to_string());
+        // The same groups stay open; they read again once connected.
+        let t = &self.server_tree;
+        let open = (
+            t.databases_open,
+            t.roles_open,
+            t.extensions_open,
+            t.types_open,
+        );
+        self.connect_profile_to(&name, database, cx);
+        let t = &mut self.server_tree;
+        (
+            t.databases_open,
+            t.roles_open,
+            t.extensions_open,
+            t.types_open,
+        ) = open;
+    }
+
+    /// The database a profile names, before any switch.
+    fn profile_database(&self, name: &str) -> String {
+        let Some(profile) = self.config.profiles.get(name) else {
+            return String::new();
+        };
+        profile
+            .dbname
+            .clone()
+            .or_else(|| {
+                profile
+                    .url
+                    .as_deref()
+                    .and_then(|url| nexql_conn::params_from_url(url).ok())
+                    .and_then(|p| p.dbname)
+            })
+            .unwrap_or_else(|| "postgres".into())
+    }
+
+    fn connect_profile_to(&mut self, name: &str, database: Option<String>, cx: &mut Context<Self>) {
         self.disconnect(cx);
         self.active_profile = Some(name.to_string());
+        self.database_override = database.clone();
         self.workspace_dirty = true;
         let Some(profile) = self.config.profiles.get(name).cloned() else {
             self.conn = ConnState::Failed(format!("Profile \"{name}\" was not found"));
@@ -175,6 +226,7 @@ impl NexqlDesktopApp {
             desktop,
             confirmed_fingerprints: self.confirmed_fingerprints.clone(),
             ssh_passphrase: self.ssh_passphrases.get(name).cloned(),
+            database,
         };
         let generation = self.generation;
         let registry = self.registry.clone();

@@ -1,5 +1,5 @@
 //! The server-wide groups above the schemas, as pgAdmin shows them: login
-//! and group roles, extensions, and the types users created. Each opens on demand and every row has a
+//! databases, login and group roles, extensions, and the types users created. Each opens on demand and every row has a
 //! right-click menu of scripts.
 
 use std::sync::Arc;
@@ -11,7 +11,9 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use nexql_desktop_engine::catalog::{self, ExtensionInfo, RoleInfo, TypeInfo, TypeKind};
+use nexql_desktop_engine::catalog::{
+    self, DatabaseInfo, ExtensionInfo, RoleInfo, TypeInfo, TypeKind,
+};
 
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
@@ -25,6 +27,8 @@ pub(super) enum ServerGroup {
     Available,
     /// Enums, domains, composite and range types.
     Types,
+    /// Every database on the server.
+    Databases,
 }
 
 /// What a background read of a server group returned.
@@ -33,6 +37,7 @@ pub(super) enum ServerList {
     Roles(Result<Vec<RoleInfo>, String>),
     Extensions(Result<Vec<ExtensionInfo>, String>),
     Types(Result<Vec<TypeInfo>, String>),
+    Databases(Result<Vec<DatabaseInfo>, String>),
 }
 
 #[derive(Default)]
@@ -41,9 +46,11 @@ pub(super) struct ServerTree {
     pub extensions_open: bool,
     pub available_open: bool,
     pub types_open: bool,
+    pub databases_open: bool,
     pub roles: Option<Result<Vec<RoleInfo>, String>>,
     pub extensions: Option<Result<Vec<ExtensionInfo>, String>>,
     pub types: Option<Result<Vec<TypeInfo>, String>>,
+    pub databases: Option<Result<Vec<DatabaseInfo>, String>>,
 }
 
 impl ServerTree {
@@ -74,6 +81,12 @@ impl NexqlDesktopApp {
                     self.load_server_group(ServerGroup::Types);
                 }
             }
+            ServerGroup::Databases => {
+                tree.databases_open ^= true;
+                if tree.databases_open && !matches!(tree.databases, Some(Ok(_))) {
+                    self.load_server_group(ServerGroup::Databases);
+                }
+            }
             ServerGroup::Available => tree.available_open ^= true,
         }
         cx.notify();
@@ -87,6 +100,7 @@ impl NexqlDesktopApp {
         match group {
             ServerGroup::Roles => self.server_tree.roles = None,
             ServerGroup::Types => self.server_tree.types = None,
+            ServerGroup::Databases => self.server_tree.databases = None,
             ServerGroup::Extensions | ServerGroup::Available => self.server_tree.extensions = None,
         }
         let (events, generation) = (self.events.clone(), self.generation);
@@ -95,6 +109,11 @@ impl NexqlDesktopApp {
                 ServerGroup::Roles => {
                     ServerList::Roles(catalog::list_roles(&meta).await.map_err(|e| e.to_string()))
                 }
+                ServerGroup::Databases => ServerList::Databases(
+                    catalog::list_database_infos(&meta)
+                        .await
+                        .map_err(|e| e.to_string()),
+                ),
                 ServerGroup::Types => {
                     ServerList::Types(catalog::list_types(&meta).await.map_err(|e| e.to_string()))
                 }
@@ -126,6 +145,9 @@ impl NexqlDesktopApp {
         if self.server_tree.types_open {
             self.load_server_group(ServerGroup::Types);
         }
+        if self.server_tree.databases_open {
+            self.load_server_group(ServerGroup::Databases);
+        }
     }
 
     pub(super) fn on_server_list(&mut self, list: ServerList) {
@@ -133,6 +155,7 @@ impl NexqlDesktopApp {
             ServerList::Roles(r) => self.server_tree.roles = Some(r),
             ServerList::Extensions(e) => self.server_tree.extensions = Some(e),
             ServerList::Types(t) => self.server_tree.types = Some(t),
+            ServerList::Databases(d) => self.server_tree.databases = Some(d),
         }
     }
 
@@ -239,6 +262,69 @@ impl NexqlDesktopApp {
             .pb_1()
             .border_b_1()
             .border_color(self.ca(self.palette.border, 0.6));
+
+        let databases: Vec<&DatabaseInfo> = match &tree.databases {
+            Some(Ok(list)) => list.iter().filter(|d| matches(&d.name)).collect(),
+            _ => Vec::new(),
+        };
+        let db_count = matches!(tree.databases, Some(Ok(_))).then_some(databases.len());
+        out = out.child(
+            self.server_group_row(
+                ServerGroup::Databases,
+                LucideIcon::Database,
+                "Databases",
+                db_count,
+                tree.databases_open,
+                cx,
+            )
+            .context_menu(object_menu::databases_group_menu(weak.clone())),
+        );
+        if tree.databases_open {
+            let current = self.database_name();
+            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+            if let Some(note) = self.server_note(tree.databases.as_ref()) {
+                list = list.child(note);
+            }
+            for (ix, info) in databases.into_iter().enumerate() {
+                let is_current = info.name == current;
+                let mut tags = Vec::new();
+                if is_current {
+                    tags.push("connected".to_string());
+                }
+                if info.is_template {
+                    tags.push("template".into());
+                }
+                if let Some(bytes) = info.size_bytes {
+                    tags.push(crate::dashboard::fmt_bytes(bytes as f64));
+                }
+                let target = info.name.clone();
+                list = list.child(
+                    self.server_item(
+                        ("server-db", ix),
+                        LucideIcon::Database,
+                        &info.name,
+                        tags.join(" · "),
+                        !info.allow_connections,
+                    )
+                    .when(is_current, |el| el.text_color(self.c(self.palette.accent)))
+                    .when(!is_current && info.allow_connections, |el| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |this, event: &gpui_kit::ClickEvent, _, cx| {
+                                if event.click_count() >= 2 {
+                                    this.switch_database(&target, cx);
+                                }
+                            },
+                        ))
+                    })
+                    .context_menu(object_menu::server_database_menu(
+                        weak.clone(),
+                        info.clone(),
+                        is_current,
+                    )),
+                );
+            }
+            out = out.child(list);
+        }
 
         let roles: Vec<&RoleInfo> = match &tree.roles {
             Some(Ok(list)) => list.iter().filter(|r| matches(&r.name)).collect(),
