@@ -38,6 +38,16 @@ vt100 = "=0.18.1"
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", optional = true }
 tempfile = { workspace = true, optional = true }
 
+# The workspace keyring only enables the Linux Secret Service backend, so on
+# Windows and macOS it falls back to a store that never holds anything
+# ("no password was found"). Features are additive: this also covers
+# nexql-conn's own keyring use.
+[target.'cfg(windows)'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+
 [features]
 # An offscreen window harness (`nexql_desktop::testing`) for screenshot tests
 # in crates that extend the app. Never enabled in release builds.
