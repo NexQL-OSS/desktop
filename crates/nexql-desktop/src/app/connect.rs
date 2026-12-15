@@ -168,6 +168,7 @@ impl NexqlDesktopApp {
             t.roles_open,
             t.extensions_open,
             t.types_open,
+            t.open.clone(),
         );
         self.connect_profile_to(&name, database, cx);
         let t = &mut self.server_tree;
@@ -176,6 +177,7 @@ impl NexqlDesktopApp {
             t.roles_open,
             t.extensions_open,
             t.types_open,
+            t.open,
         ) = open;
     }
 

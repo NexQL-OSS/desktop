@@ -484,3 +484,97 @@ async fn user_types_are_listed_and_their_definitions_rebuild_them() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn server_objects_are_listed_without_secrets() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    let n = |what: &str| format!("{schema}_{what}");
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.t(id int primary key); \
+             CREATE PUBLICATION {pub} FOR TABLE {schema}.t WITH (publish = 'insert, update'); \
+             CREATE FOREIGN DATA WRAPPER {fdw}; \
+             CREATE SERVER {srv} TYPE 'pg' VERSION '16' FOREIGN DATA WRAPPER {fdw} OPTIONS (host 'db.local'); \
+             CREATE USER MAPPING FOR CURRENT_USER SERVER {srv} OPTIONS (user 'u', password 'hunter2'); \
+             CREATE FUNCTION {schema}.on_ddl() RETURNS event_trigger LANGUAGE plpgsql AS $$BEGIN END$$; \
+             CREATE EVENT TRIGGER {evt} ON ddl_command_end WHEN TAG IN ('CREATE TABLE') \
+               EXECUTE FUNCTION {schema}.on_ddl(); \
+             ALTER EVENT TRIGGER {evt} DISABLE; \
+             CREATE SUBSCRIPTION {sub} CONNECTION 'dbname=nowhere password=hunter2' PUBLICATION {pub} \
+               WITH (connect = false)",
+            pub = n("pub"),
+            fdw = n("fdw"),
+            srv = n("srv"),
+            evt = n("evt"),
+            sub = n("sub"),
+        ),
+        AccessMode::Admin,
+    )
+    .await;
+
+    let find = |list: Vec<catalog::ServerObject>, name: &str| {
+        list.into_iter()
+            .find(|o| o.name == name)
+            .unwrap_or_else(|| panic!("{name} is not listed"))
+    };
+    let list = |kind| catalog::list_server_objects(&s, kind);
+    use catalog::ServerObjectKind as K;
+
+    let tablespaces = list(K::Tablespace).await.unwrap();
+    assert!(
+        tablespaces
+            .iter()
+            .any(|t| t.name == "pg_default" && t.built_in)
+    );
+
+    let p = find(list(K::Publication).await.unwrap(), &n("pub"));
+    assert_eq!(p.detail, "insert, update");
+    assert_eq!(p.items, [format!("{schema}.t")]);
+    assert!(p.parent.is_empty());
+
+    let f = find(list(K::ForeignDataWrapper).await.unwrap(), &n("fdw"));
+    assert!(f.detail.is_empty());
+    let srv = find(list(K::ForeignServer).await.unwrap(), &n("srv"));
+    assert_eq!(srv.parent, n("fdw"));
+    assert_eq!(srv.detail, "TYPE 'pg' VERSION '16'");
+    assert_eq!(srv.items, ["host=db.local"]);
+
+    let mappings = list(K::UserMapping).await.unwrap();
+    let m = mappings.iter().find(|m| m.parent == n("srv")).unwrap();
+    assert_eq!(m.name, "nexql");
+    assert!(m.items.is_empty());
+
+    let e = find(list(K::EventTrigger).await.unwrap(), &n("evt"));
+    assert!(!e.enabled);
+    assert_eq!(e.parent, "ddl_command_end");
+    assert_eq!(e.detail, format!("{schema}.on_ddl"));
+    assert_eq!(e.items, ["CREATE TABLE"]);
+
+    let sub = find(list(K::Subscription).await.unwrap(), &n("sub"));
+    assert!(!sub.enabled);
+    assert_eq!(sub.items, [n("pub")]);
+    // No listed field carries the connection string's or mapping's password.
+    for kind in K::ALL {
+        for o in list(kind).await.unwrap() {
+            assert!(!format!("{o:?}").contains("hunter2"), "{kind:?} leaks it");
+        }
+    }
+
+    ok(
+        &s,
+        &format!(
+            "ALTER SUBSCRIPTION {sub} SET (slot_name = NONE); \
+             DROP SUBSCRIPTION {sub}; DROP EVENT TRIGGER {evt}; \
+             DROP FOREIGN DATA WRAPPER {fdw} CASCADE; DROP PUBLICATION {pub}; \
+             DROP SCHEMA {schema} CASCADE",
+            pub = n("pub"),
+            fdw = n("fdw"),
+            evt = n("evt"),
+            sub = n("sub"),
+        ),
+        AccessMode::Admin,
+    )
+    .await;
+}

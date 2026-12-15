@@ -16,10 +16,14 @@ use nexql_state::{PrivacyMode, StateStore};
 use super::connect::ConnState;
 use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
+use super::object_menu::MenuCommand;
+use super::server_tree::ServerGroup;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
 use crate::notebook::CellRunStatus;
 use crate::server_config::{ConfigScript, SettingsFilter, config_script};
+use crate::server_objects::ServerObjectScript;
 use crate::settings::Settings;
+use nexql_desktop_engine::catalog::ServerObjectKind;
 
 type App = Entity<NexqlDesktopApp>;
 
@@ -961,7 +965,6 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
 
     // Databases: the dialogs' SQL creates and alters one, the explorer lists
     // it and switches to it and back, and its Drop script removes it.
-    use super::server_tree::ServerGroup;
     use crate::ddl_access::{AlterDatabase, CreateDatabase, alter_database, create_database};
     use crate::scripts::{ServerDatabaseScript, server_database_script};
     let home = app.read_with(&cx, |app, _| app.database_name());
@@ -1141,6 +1144,55 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         );
     });
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
+
+    // Publications list in the explorer, and their CREATE script rebuilds
+    // one after a drop.
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DROP PUBLICATION IF EXISTS ui_pub; CREATE TABLE IF NOT EXISTS ui_pub_t (id int PRIMARY KEY); \
+         CREATE PUBLICATION ui_pub FOR TABLE public.ui_pub_t WITH (publish = 'insert')",
+    );
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.update(&mut cx, |app, cx| {
+        app.toggle_server_group(ServerGroup::Publications, cx)
+    });
+    let find_pub =
+        |app: &NexqlDesktopApp| match app.server_tree.objects.get(&ServerObjectKind::Publication) {
+            Some(Ok(list)) => list.iter().find(|p| p.name == "ui_pub").cloned(),
+            _ => None,
+        };
+    wait_until(&mut cx, &app, "the publication", |app, _| {
+        find_pub(app).is_some()
+    });
+    let publication = app.read_with(&cx, |app, _| find_pub(app).unwrap());
+    assert_eq!(publication.items, ["public.ui_pub_t"]);
+    for s in [ServerObjectScript::Drop, ServerObjectScript::Create] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.run_menu_command(
+                MenuCommand::ServerObject(publication.clone(), s),
+                window,
+                cx,
+            )
+        });
+        let sql = app.read_with(&cx, |app, cx| app.editor.read(cx).value().to_string());
+        run_and_wait(&mut cx, &app, &sql);
+        app.read_with(&cx, |app, _| assert_eq!(app.last_error, None, "{sql}"));
+    }
+    app.update(&mut cx, |app, _| {
+        app.load_server_group(ServerGroup::Publications)
+    });
+    wait_until(&mut cx, &app, "the rebuilt publication", |app, _| {
+        find_pub(app).is_some_and(|p| p == publication)
+    });
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DROP PUBLICATION ui_pub; DROP TABLE ui_pub_t",
+    );
+    app.update(&mut cx, |app, cx| {
+        app.toggle_server_group(ServerGroup::Publications, cx)
+    });
 
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.

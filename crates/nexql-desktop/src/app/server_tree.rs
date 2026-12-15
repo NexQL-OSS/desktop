@@ -1,7 +1,10 @@
 //! The server-wide groups above the schemas, as pgAdmin shows them: login
-//! databases, login and group roles, extensions, and the types users created. Each opens on demand and every row has a
-//! right-click menu of scripts.
+//! databases, login and group roles, tablespaces, extensions, the types
+//! users created, publications, subscriptions, foreign data and event
+//! triggers. Each opens on demand and every row has a right-click menu of
+//! scripts.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -12,14 +15,14 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use nexql_desktop_engine::catalog::{
-    self, DatabaseInfo, ExtensionInfo, RoleInfo, TypeInfo, TypeKind,
+    self, DatabaseInfo, ExtensionInfo, RoleInfo, ServerObject, ServerObjectKind, TypeInfo, TypeKind,
 };
 
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
 
 /// A server-wide group in the explorer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum ServerGroup {
     Roles,
     Extensions,
@@ -29,6 +32,30 @@ pub(super) enum ServerGroup {
     Types,
     /// Every database on the server.
     Databases,
+    Tablespaces,
+    Publications,
+    Subscriptions,
+    /// Wrappers, their servers and the servers' user mappings.
+    ForeignData,
+    EventTriggers,
+}
+
+impl ServerGroup {
+    /// The object kinds a group of server objects shows, if it is one.
+    pub(super) fn object_kinds(self) -> &'static [ServerObjectKind] {
+        match self {
+            Self::Tablespaces => &[ServerObjectKind::Tablespace],
+            Self::Publications => &[ServerObjectKind::Publication],
+            Self::Subscriptions => &[ServerObjectKind::Subscription],
+            Self::ForeignData => &[
+                ServerObjectKind::ForeignDataWrapper,
+                ServerObjectKind::ForeignServer,
+                ServerObjectKind::UserMapping,
+            ],
+            Self::EventTriggers => &[ServerObjectKind::EventTrigger],
+            _ => &[],
+        }
+    }
 }
 
 /// What a background read of a server group returned.
@@ -38,6 +65,7 @@ pub(super) enum ServerList {
     Extensions(Result<Vec<ExtensionInfo>, String>),
     Types(Result<Vec<TypeInfo>, String>),
     Databases(Result<Vec<DatabaseInfo>, String>),
+    Objects(ServerObjectKind, Result<Vec<ServerObject>, String>),
 }
 
 #[derive(Default)]
@@ -51,6 +79,9 @@ pub(super) struct ServerTree {
     pub extensions: Option<Result<Vec<ExtensionInfo>, String>>,
     pub types: Option<Result<Vec<TypeInfo>, String>>,
     pub databases: Option<Result<Vec<DatabaseInfo>, String>>,
+    /// Groups of server objects that are open.
+    pub open: HashSet<ServerGroup>,
+    pub objects: HashMap<ServerObjectKind, Result<Vec<ServerObject>, String>>,
 }
 
 impl ServerTree {
@@ -88,6 +119,18 @@ impl NexqlDesktopApp {
                 }
             }
             ServerGroup::Available => tree.available_open ^= true,
+            group => {
+                if !tree.open.remove(&group) {
+                    tree.open.insert(group);
+                    if group
+                        .object_kinds()
+                        .iter()
+                        .any(|k| !matches!(tree.objects.get(k), Some(Ok(_))))
+                    {
+                        self.load_server_group(group);
+                    }
+                }
+            }
         }
         cx.notify();
     }
@@ -97,11 +140,29 @@ impl NexqlDesktopApp {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
+        let kinds = group.object_kinds();
+        if !kinds.is_empty() {
+            for kind in kinds {
+                self.server_tree.objects.remove(kind);
+            }
+            let (events, generation) = (self.events.clone(), self.generation);
+            self.env.runtime.spawn(async move {
+                for kind in kinds {
+                    let result = catalog::list_server_objects(&meta, *kind)
+                        .await
+                        .map_err(|e| e.to_string());
+                    let list = ServerList::Objects(*kind, result);
+                    let _ = events.send(UiEvent::ServerList { generation, list });
+                }
+            });
+            return;
+        }
         match group {
             ServerGroup::Roles => self.server_tree.roles = None,
             ServerGroup::Types => self.server_tree.types = None,
             ServerGroup::Databases => self.server_tree.databases = None,
             ServerGroup::Extensions | ServerGroup::Available => self.server_tree.extensions = None,
+            _ => {}
         }
         let (events, generation) = (self.events.clone(), self.generation);
         self.env.runtime.spawn(async move {
@@ -122,6 +183,7 @@ impl NexqlDesktopApp {
                         .await
                         .map_err(|e| e.to_string()),
                 ),
+                _ => return,
             };
             let _ = events.send(UiEvent::ServerList { generation, list });
         });
@@ -148,6 +210,10 @@ impl NexqlDesktopApp {
         if self.server_tree.databases_open {
             self.load_server_group(ServerGroup::Databases);
         }
+        let open: Vec<ServerGroup> = self.server_tree.open.iter().copied().collect();
+        for group in open {
+            self.load_server_group(group);
+        }
     }
 
     pub(super) fn on_server_list(&mut self, list: ServerList) {
@@ -156,6 +222,9 @@ impl NexqlDesktopApp {
             ServerList::Extensions(e) => self.server_tree.extensions = Some(e),
             ServerList::Types(t) => self.server_tree.types = Some(t),
             ServerList::Databases(d) => self.server_tree.databases = Some(d),
+            ServerList::Objects(kind, list) => {
+                self.server_tree.objects.insert(kind, list);
+            }
         }
     }
 
@@ -373,6 +442,8 @@ impl NexqlDesktopApp {
             out = out.child(list);
         }
 
+        out = out.child(self.object_group(ServerGroup::Tablespaces, filter, cx));
+
         let (installed, available): (Vec<&ExtensionInfo>, Vec<&ExtensionInfo>) =
             match &tree.extensions {
                 Some(Ok(list)) => list
@@ -510,6 +581,151 @@ impl NexqlDesktopApp {
             }
             out = out.child(list);
         }
+        for group in [
+            ServerGroup::Publications,
+            ServerGroup::Subscriptions,
+            ServerGroup::ForeignData,
+            ServerGroup::EventTriggers,
+        ] {
+            out = out.child(self.object_group(group, filter, cx));
+        }
         out.into_any_element()
     }
+
+    /// A group of server objects: its header and, when open, its rows.
+    fn object_group(&self, group: ServerGroup, filter: &str, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let tree = &self.server_tree;
+        let open = tree.open.contains(&group);
+        let kinds = group.object_kinds();
+        let (icon, label) = group_look(group);
+        let matches =
+            |o: &&ServerObject| filter.is_empty() || o.name.to_ascii_lowercase().contains(filter);
+        let first = kinds[0];
+        let shown: Vec<&ServerObject> = match tree.objects.get(&first) {
+            Some(Ok(list)) => list.iter().filter(matches).collect(),
+            _ => Vec::new(),
+        };
+        let count = matches!(tree.objects.get(&first), Some(Ok(_))).then_some(shown.len());
+        let header = self
+            .server_group_row(group, icon, label, count, open, cx)
+            .context_menu(object_menu::server_objects_group_menu(weak.clone(), group));
+        if !open {
+            return header.into_any_element();
+        }
+        let guide = self.ca(self.palette.fg_muted, 0.25);
+        let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+        for kind in kinds {
+            if let Some(note) = self.server_note(tree.objects.get(kind)) {
+                list = list.child(note);
+            }
+        }
+        if shown.is_empty() && count.is_some() {
+            list = list.child(
+                div()
+                    .pl(px(8.))
+                    .h(px(22.))
+                    .child(self.muted(format!("No {}s", first.label()))),
+            );
+        }
+        let all = |kind: ServerObjectKind| -> Vec<ServerObject> {
+            match tree.objects.get(&kind) {
+                Some(Ok(list)) => list.clone(),
+                _ => Vec::new(),
+            }
+        };
+        let (servers, mappings) = if group == ServerGroup::ForeignData {
+            (
+                all(ServerObjectKind::ForeignServer),
+                all(ServerObjectKind::UserMapping),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut ix = 0usize;
+        let mut row = |this: &Self, o: &ServerObject, depth: f32| {
+            ix += 1;
+            div().pl(px(depth * 14.)).child(
+                this.server_item(
+                    ("server-object", ix),
+                    kind_icon(o.kind),
+                    &o.name,
+                    object_detail(o),
+                    o.built_in || !o.enabled,
+                )
+                .context_menu(object_menu::server_object_menu(weak.clone(), o.clone())),
+            )
+        };
+        for o in shown {
+            list = list.child(row(self, o, 0.));
+            for server in servers.iter().filter(|s| s.parent == o.name) {
+                list = list.child(row(self, server, 1.));
+                for mapping in mappings.iter().filter(|m| m.parent == server.name) {
+                    list = list.child(row(self, mapping, 2.));
+                }
+            }
+        }
+        v_flex().child(header).child(list).into_any_element()
+    }
+}
+
+fn group_look(group: ServerGroup) -> (LucideIcon, &'static str) {
+    match group {
+        ServerGroup::Tablespaces => (LucideIcon::HardDrive, "Tablespaces"),
+        ServerGroup::Publications => (LucideIcon::RadioTower, "Publications"),
+        ServerGroup::Subscriptions => (LucideIcon::Inbox, "Subscriptions"),
+        ServerGroup::ForeignData => (LucideIcon::Globe, "Foreign data"),
+        ServerGroup::EventTriggers => (LucideIcon::Zap, "Event triggers"),
+        _ => (LucideIcon::Database, ""),
+    }
+}
+
+fn kind_icon(kind: ServerObjectKind) -> LucideIcon {
+    match kind {
+        ServerObjectKind::Tablespace => LucideIcon::HardDrive,
+        ServerObjectKind::Publication => LucideIcon::RadioTower,
+        ServerObjectKind::Subscription => LucideIcon::Inbox,
+        ServerObjectKind::ForeignDataWrapper => LucideIcon::Globe,
+        ServerObjectKind::ForeignServer => LucideIcon::Server,
+        ServerObjectKind::UserMapping => LucideIcon::KeyRound,
+        ServerObjectKind::EventTrigger => LucideIcon::Zap,
+    }
+}
+
+/// The short text at the right of an object's row.
+pub(super) fn object_detail(o: &ServerObject) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    match o.kind {
+        ServerObjectKind::Tablespace => {
+            parts.push(if o.built_in {
+                "built in".into()
+            } else {
+                o.parent.clone()
+            });
+        }
+        ServerObjectKind::Publication => {
+            parts.push(if o.parent.is_empty() {
+                format!("{} tables", o.items.len())
+            } else {
+                o.parent.clone()
+            });
+        }
+        ServerObjectKind::Subscription => {
+            if !o.enabled {
+                parts.push("disabled".into());
+            }
+            parts.push(o.items.join(", "));
+        }
+        ServerObjectKind::ForeignDataWrapper => parts.push("wrapper".into()),
+        ServerObjectKind::ForeignServer => parts.push("server".into()),
+        ServerObjectKind::UserMapping => parts.push("user mapping".into()),
+        // The row is dimmed too; the event shows in the CREATE script.
+        ServerObjectKind::EventTrigger => parts.push(if o.enabled {
+            o.parent.clone()
+        } else {
+            "disabled".into()
+        }),
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(" · ")
 }

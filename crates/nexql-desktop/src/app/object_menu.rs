@@ -64,6 +64,13 @@ pub(super) enum MenuCommand {
     SwitchDatabase(String),
     /// The alter column dialog, for a column of a table.
     AlterColumn(DbObject, String),
+    /// A script for a tablespace, publication, foreign server or the like.
+    ServerObject(
+        catalog::ServerObject,
+        crate::server_objects::ServerObjectScript,
+    ),
+    /// A template that creates one.
+    NewServerObject(catalog::ServerObjectKind),
     /// A script for a server setting, by name.
     Config(String, crate::server_config::ConfigScript),
     /// Runs `pg_reload_conf()`.
@@ -800,6 +807,26 @@ impl NexqlDesktopApp {
                     None => self.warn("Read the table's columns again, then retry.", cx),
                 }
             }
+            MenuCommand::ServerObject(object, s) => {
+                match crate::server_objects::server_object_script(s, &object) {
+                    Ok(sql) => {
+                        let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                        self.open_script_tab(
+                            format!("{}_{verb}.sql", object.name),
+                            sql,
+                            window,
+                            cx,
+                        );
+                    }
+                    Err(e) => self.warn(e, cx),
+                }
+            }
+            MenuCommand::NewServerObject(kind) => self.open_script_tab(
+                format!("new_{}.sql", kind.label().replace(' ', "_")),
+                crate::server_objects::new_server_object_script(kind),
+                window,
+                cx,
+            ),
             MenuCommand::Config(name, which) => self.open_config_script(&name, which, window, cx),
             MenuCommand::ReloadConfig => self.reload_config(cx),
             MenuCommand::RefreshServer(group) => self.load_server_group(group),
@@ -1505,5 +1532,83 @@ pub(super) fn setting_menu(
                 Some(LucideIcon::RefreshCw),
                 MenuCommand::ReloadConfig,
             ))
+    }
+}
+
+/// The menu on a group of server objects: a template for each kind, and
+/// Refresh.
+pub(super) fn server_objects_group_menu(
+    weak: Weak,
+    group: ServerGroup,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        for kind in group.object_kinds() {
+            menu = menu.item(entry(
+                &weak,
+                &format!("New {}…", kind.label()),
+                Some(LucideIcon::Plus),
+                MenuCommand::NewServerObject(*kind),
+            ));
+        }
+        menu.separator().item(entry(
+            &weak,
+            "Refresh",
+            Some(LucideIcon::RefreshCw),
+            MenuCommand::RefreshServer(group),
+        ))
+    }
+}
+
+/// The menu for one tablespace, publication, subscription, wrapper,
+/// foreign server, user mapping or event trigger.
+pub(super) fn server_object_menu(
+    weak: Weak,
+    object: catalog::ServerObject,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    use crate::server_objects::ServerObjectScript;
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut separated = false;
+        for s in ServerObjectScript::ALL
+            .into_iter()
+            .filter(|s| s.applies(&object))
+        {
+            if s.destructive() && !separated {
+                menu = menu
+                    .separator()
+                    .item(entry(
+                        &weak,
+                        "Copy name",
+                        Some(LucideIcon::Copy),
+                        MenuCommand::Copy(crate::ddl::ident(&object.name)),
+                    ))
+                    .separator();
+                separated = true;
+            }
+            let icon = match s {
+                ServerObjectScript::Create => Some(LucideIcon::FileCode),
+                ServerObjectScript::Rename | ServerObjectScript::AlterOptions => {
+                    Some(LucideIcon::Pencil)
+                }
+                _ => None,
+            };
+            let e = entry(
+                &weak,
+                s.label(),
+                icon,
+                MenuCommand::ServerObject(object.clone(), s),
+            );
+            menu = menu.item(if s.destructive() { e.danger() } else { e });
+        }
+        if !separated {
+            menu = menu.separator().item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(crate::ddl::ident(&object.name)),
+            ));
+        }
+        menu
     }
 }

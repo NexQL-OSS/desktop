@@ -505,6 +505,36 @@ fn screenshots() {
             matches!(app.server_tree.databases, Some(Ok(_)))
         });
         s.shoot("14-databases");
+        {
+            use super::server_tree::ServerGroup;
+            const GROUPS: [ServerGroup; 5] = [
+                ServerGroup::Tablespaces,
+                ServerGroup::Publications,
+                ServerGroup::Subscriptions,
+                ServerGroup::ForeignData,
+                ServerGroup::EventTriggers,
+            ];
+            s.update(|app, _, cx| {
+                app.toggle_server_group(ServerGroup::Databases, cx);
+                for group in GROUPS {
+                    app.toggle_server_group(group, cx);
+                }
+            });
+            s.wait("the server objects", |app, _| {
+                GROUPS.iter().all(|g| {
+                    g.object_kinds()
+                        .iter()
+                        .all(|k| app.server_tree.objects.contains_key(k))
+                })
+            });
+            s.shoot("14-server-objects");
+            s.update(|app, _, cx| {
+                for group in GROUPS {
+                    app.toggle_server_group(group, cx);
+                }
+                app.toggle_server_group(ServerGroup::Databases, cx);
+            });
+        }
         s.update(|app, window, cx| {
             app.open_ddl_dialog(
                 super::ddl_dialog::DialogKind::CreateDatabase,

@@ -777,6 +777,164 @@ pub async fn list_types(session: &PinnedSession) -> Result<Vec<TypeInfo>, Engine
         .collect())
 }
 
+/// A server-level object pgAdmin lists beside the databases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ServerObjectKind {
+    Tablespace,
+    Publication,
+    Subscription,
+    ForeignDataWrapper,
+    ForeignServer,
+    UserMapping,
+    EventTrigger,
+}
+
+impl ServerObjectKind {
+    pub const ALL: [ServerObjectKind; 7] = [
+        Self::Tablespace,
+        Self::Publication,
+        Self::Subscription,
+        Self::ForeignDataWrapper,
+        Self::ForeignServer,
+        Self::UserMapping,
+        Self::EventTrigger,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tablespace => "tablespace",
+            Self::Publication => "publication",
+            Self::Subscription => "subscription",
+            Self::ForeignDataWrapper => "foreign data wrapper",
+            Self::ForeignServer => "foreign server",
+            Self::UserMapping => "user mapping",
+            Self::EventTrigger => "event trigger",
+        }
+    }
+
+    /// One row per object: name, owner, parent, detail, items (one per
+    /// line), enabled, built in, comment.
+    fn sql(self) -> &'static str {
+        match self {
+            // parent: location; detail: options.
+            Self::Tablespace => {
+                "SELECT t.spcname, pg_catalog.pg_get_userbyid(t.spcowner), \
+                        pg_catalog.pg_tablespace_location(t.oid), \
+                        coalesce(array_to_string(t.spcoptions, ', '), ''), NULL, true, \
+                        t.spcname IN ('pg_default', 'pg_global'), \
+                        pg_catalog.shobj_description(t.oid, 'pg_tablespace') \
+                 FROM pg_catalog.pg_tablespace t ORDER BY 1"
+            }
+            // detail: published actions; items: tables, unless all tables.
+            Self::Publication => {
+                "SELECT p.pubname, pg_catalog.pg_get_userbyid(p.pubowner), \
+                        CASE WHEN p.puballtables THEN 'all tables' ELSE '' END, \
+                        concat_ws(', ', CASE WHEN p.pubinsert THEN 'insert' END, \
+                                  CASE WHEN p.pubupdate THEN 'update' END, \
+                                  CASE WHEN p.pubdelete THEN 'delete' END, \
+                                  CASE WHEN p.pubtruncate THEN 'truncate' END), \
+                        CASE WHEN NOT p.puballtables THEN \
+                          (SELECT string_agg(format('%I.%I', t.schemaname, t.tablename), E'\n' \
+                                             ORDER BY 1) \
+                           FROM pg_catalog.pg_publication_tables t WHERE t.pubname = p.pubname) END, \
+                        true, false, pg_catalog.obj_description(p.oid, 'pg_publication') \
+                 FROM pg_catalog.pg_publication p ORDER BY 1"
+            }
+            // items: publications. The connection string is never read.
+            Self::Subscription => {
+                "SELECT s.subname, pg_catalog.pg_get_userbyid(s.subowner), '', \
+                        coalesce(s.subslotname::text, ''), \
+                        array_to_string(s.subpublications, E'\n'), s.subenabled, false, \
+                        pg_catalog.shobj_description(s.oid, 'pg_subscription') \
+                 FROM pg_catalog.pg_subscription s \
+                 WHERE s.subdbid = (SELECT oid FROM pg_catalog.pg_database \
+                                    WHERE datname = current_database()) \
+                 ORDER BY 1"
+            }
+            // detail: handler; items: options.
+            Self::ForeignDataWrapper => {
+                "SELECT w.fdwname, pg_catalog.pg_get_userbyid(w.fdwowner), \
+                        CASE WHEN w.fdwvalidator <> 0 THEN w.fdwvalidator::regproc::text ELSE '' END, \
+                        CASE WHEN w.fdwhandler <> 0 THEN w.fdwhandler::regproc::text ELSE '' END, \
+                        array_to_string(w.fdwoptions, E'\n'), true, false, \
+                        pg_catalog.obj_description(w.oid, 'pg_foreign_data_wrapper') \
+                 FROM pg_catalog.pg_foreign_data_wrapper w ORDER BY 1"
+            }
+            // parent: wrapper; detail: `TYPE '…' VERSION '…'`; items: options.
+            Self::ForeignServer => {
+                "SELECT s.srvname, pg_catalog.pg_get_userbyid(s.srvowner), w.fdwname, \
+                        concat_ws(' ', 'TYPE ' || quote_literal(s.srvtype), \
+                                  'VERSION ' || quote_literal(s.srvversion)), \
+                        array_to_string(s.srvoptions, E'\n'), true, false, \
+                        pg_catalog.obj_description(s.oid, 'pg_foreign_server') \
+                 FROM pg_catalog.pg_foreign_server s \
+                 JOIN pg_catalog.pg_foreign_data_wrapper w ON w.oid = s.srvfdw ORDER BY 1"
+            }
+            // name: the user; parent: the server. Options can hold a
+            // password and are never read.
+            Self::UserMapping => {
+                "SELECT m.usename, '', m.srvname, '', NULL, true, false, NULL \
+                 FROM pg_catalog.pg_user_mappings m ORDER BY 3, 1"
+            }
+            // parent: event; detail: function; items: tags.
+            Self::EventTrigger => {
+                "SELECT e.evtname, pg_catalog.pg_get_userbyid(e.evtowner), e.evtevent, \
+                        e.evtfoid::regproc::text, array_to_string(e.evttags, E'\n'), \
+                        e.evtenabled <> 'D', false, \
+                        pg_catalog.obj_description(e.oid, 'pg_event_trigger') \
+                 FROM pg_catalog.pg_event_trigger e ORDER BY 1"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerObject {
+    pub kind: ServerObjectKind,
+    pub name: String,
+    pub owner: String,
+    /// Tablespace location, publication scope, wrapper validator, the
+    /// server's wrapper, the mapping's server, or the trigger's event.
+    pub parent: String,
+    /// Tablespace options, published actions, subscription slot, wrapper
+    /// handler, server type and version, or trigger function.
+    pub detail: String,
+    /// Publication tables, subscription publications, options, or tags.
+    pub items: Vec<String>,
+    pub enabled: bool,
+    /// `pg_default` and `pg_global`.
+    pub built_in: bool,
+    pub comment: String,
+}
+
+/// Reads one kind of server object.
+pub async fn list_server_objects(
+    session: &PinnedSession,
+    kind: ServerObjectKind,
+) -> Result<Vec<ServerObject>, EngineError> {
+    let rows = session.query_rows(kind.sql()).await?;
+    Ok(rows
+        .iter()
+        .map(|row| ServerObject {
+            kind,
+            name: text(row, 0),
+            owner: text(row, 1),
+            parent: text(row, 2),
+            detail: text(row, 3),
+            items: row
+                .get(4)
+                .cloned()
+                .flatten()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split('\n').map(str::to_string).collect())
+                .unwrap_or_default(),
+            enabled: text(row, 5) == "t",
+            built_in: text(row, 6) == "t",
+            comment: text(row, 7),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
