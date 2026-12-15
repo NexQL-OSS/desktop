@@ -154,6 +154,12 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "open_server_config",
+            PaletteAction::OpenServerConfig,
+            "server configuration (pg_settings) page",
+            true,
+        ),
+        a(
             "explain_plan",
             PaletteAction::ExplainQuery,
             "Show the plan of the SQL in the editor without running it",

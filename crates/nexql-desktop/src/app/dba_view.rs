@@ -33,6 +33,7 @@ pub(super) enum DbaTab {
     Locks,
     Maintenance,
     Backup,
+    Config,
 }
 
 const TABS: &[(DbaTab, &str)] = &[
@@ -41,6 +42,7 @@ const TABS: &[(DbaTab, &str)] = &[
     (DbaTab::Locks, "Locks"),
     (DbaTab::Maintenance, "Maintenance"),
     (DbaTab::Backup, "Backup / Restore"),
+    (DbaTab::Config, "Configuration"),
 ];
 
 pub(super) enum DbaReply {
@@ -54,6 +56,7 @@ pub(super) enum DbaReply {
     Activity(Result<Rows, String>),
     Locks(Result<Rows, String>),
     Progress(Result<Rows, String>),
+    Settings(Result<Rows, String>),
     Signal {
         sql: String,
         result: Result<(), String>,
@@ -78,6 +81,7 @@ pub(super) struct DbaState {
     pub progress: Option<Vec<crate::dba::VacuumProgress>>,
     pub progress_in_flight: bool,
     pub progress_last: Option<std::time::Instant>,
+    pub config: super::config_view::ConfigState,
 }
 
 impl DbaState {
@@ -108,6 +112,7 @@ impl DbaState {
             progress: None,
             progress_in_flight: false,
             progress_last: None,
+            config: super::config_view::ConfigState::new(window, cx),
         }
     }
 
@@ -124,6 +129,7 @@ impl DbaState {
         self.sessions.forget_server();
         self.progress = None;
         self.restore_armed = false;
+        self.config.forget_server();
     }
 }
 
@@ -194,6 +200,7 @@ impl NexqlDesktopApp {
             }
             DbaTab::Maintenance => self.refresh_vacuum_progress(),
             DbaTab::Backup => {}
+            DbaTab::Config => self.refresh_settings(),
         }
     }
 
@@ -214,6 +221,7 @@ impl NexqlDesktopApp {
                     Err(e) => self.dba.log(e),
                 }
             }
+            DbaReply::Settings(result) => self.on_settings(result),
             DbaReply::Signal { sql, result } => {
                 match result {
                     Ok(()) => self.dba.log(format!("Done: {sql}")),
@@ -443,6 +451,7 @@ impl NexqlDesktopApp {
             DbaTab::Locks => self.render_locks(cx).into_any_element(),
             DbaTab::Maintenance => self.render_maintenance(cx).into_any_element(),
             DbaTab::Backup => self.render_backup(cx).into_any_element(),
+            DbaTab::Config => self.render_config(cx).into_any_element(),
         };
 
         let mut log = v_flex()

@@ -23,6 +23,7 @@ mod psql;
 mod result_analysis;
 mod row_text;
 mod scripts;
+mod server_config;
 mod settings;
 mod sql_pretty;
 mod staging;

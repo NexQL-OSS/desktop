@@ -238,6 +238,12 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::CommentStmt(_) => "COMMENT",
         NodeEnum::CreatedbStmt(_) => "CREATE DATABASE",
         NodeEnum::AlterDatabaseStmt(_) => "ALTER DATABASE",
+        NodeEnum::AlterSystemStmt(_) => "ALTER SYSTEM",
+        NodeEnum::AlterDatabaseSetStmt(_) => "ALTER DATABASE SET",
+        NodeEnum::AlterRoleSetStmt(_) => "ALTER ROLE SET",
+        NodeEnum::VariableSetStmt(_) => "SET",
+        NodeEnum::VariableShowStmt(_) => "SHOW",
+        NodeEnum::SelectStmt(_) => "SELECT",
         _ => "other",
     }
 }

@@ -129,6 +129,7 @@ impl NexqlDesktopApp {
             PaletteAction::OpenLocks => self.show_dba(DbaTab::Locks, cx),
             PaletteAction::OpenMaintenance => self.show_dba(DbaTab::Maintenance, cx),
             PaletteAction::OpenBackupRestore => self.show_dba(DbaTab::Backup, cx),
+            PaletteAction::OpenServerConfig => self.show_dba(DbaTab::Config, cx),
             PaletteAction::OpenPsqlPane => {
                 if self.active_rail == RailSection::Settings {
                     self.active_rail = RailSection::Sql;

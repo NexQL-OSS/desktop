@@ -64,6 +64,10 @@ pub(super) enum MenuCommand {
     SwitchDatabase(String),
     /// The alter column dialog, for a column of a table.
     AlterColumn(DbObject, String),
+    /// A script for a server setting, by name.
+    Config(String, crate::server_config::ConfigScript),
+    /// Runs `pg_reload_conf()`.
+    ReloadConfig,
     /// Reads the roles or extensions again.
     RefreshServer(ServerGroup),
     /// Something done to the editor tab at this index.
@@ -796,6 +800,8 @@ impl NexqlDesktopApp {
                     None => self.warn("Read the table's columns again, then retry.", cx),
                 }
             }
+            MenuCommand::Config(name, which) => self.open_config_script(&name, which, window, cx),
+            MenuCommand::ReloadConfig => self.reload_config(cx),
             MenuCommand::RefreshServer(group) => self.load_server_group(group),
             MenuCommand::Tab(index, command) => self.run_tab_command(index, command, window, cx),
             MenuCommand::History(sql, command) => match command {
@@ -1447,5 +1453,57 @@ pub(super) fn server_database_menu(
             menu = menu.item(item(s));
         }
         menu
+    }
+}
+
+/// The menu for one server setting.
+pub(super) fn setting_menu(
+    weak: Weak,
+    setting: crate::server_config::Setting,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    use crate::server_config::ConfigScript;
+    move |menu, _window, _cx| {
+        let name = setting.name.clone();
+        let mut menu = menu.min_w(gpui_kit::px(230.));
+        for which in ConfigScript::ALL {
+            if !which.applies_to(&setting) {
+                continue;
+            }
+            let icon = match which {
+                ConfigScript::AlterSystem => Some(LucideIcon::Pencil),
+                ConfigScript::SetDatabase => Some(LucideIcon::Database),
+                ConfigScript::SetRole => Some(LucideIcon::UserRound),
+                _ => None,
+            };
+            menu = menu.item(entry(
+                &weak,
+                which.label(),
+                icon,
+                MenuCommand::Config(name.clone(), which),
+            ));
+            if which == ConfigScript::ResetSystem {
+                menu = menu.separator();
+            }
+        }
+        menu.separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(name.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Copy value",
+                None,
+                MenuCommand::Copy(setting.value.clone()),
+            ))
+            .separator()
+            .item(entry(
+                &weak,
+                "Reload configuration",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::ReloadConfig,
+            ))
     }
 }

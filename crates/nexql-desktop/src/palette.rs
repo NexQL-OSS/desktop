@@ -33,6 +33,7 @@ pub enum PaletteAction {
     OpenActivityMonitor,
     OpenMaintenance,
     OpenBackupRestore,
+    OpenServerConfig,
     OpenPsqlPane,
     ExportCsv,
     ExportJson,
@@ -189,6 +190,11 @@ const ACTIONS: &[(PaletteAction, &str, &str)] = &[
         PaletteAction::OpenBackupRestore,
         "Open backup and restore",
         "pg_dump and pg_restore",
+    ),
+    (
+        PaletteAction::OpenServerConfig,
+        "Open server configuration",
+        "pg_settings, ALTER SYSTEM and reload",
     ),
     (
         PaletteAction::OpenPsqlPane,

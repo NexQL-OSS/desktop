@@ -307,6 +307,7 @@ fn screenshots() {
         (DbaTab::Locks, "04-dba-locks"),
         (DbaTab::Maintenance, "04-dba-maintenance"),
         (DbaTab::Backup, "04-dba-backup"),
+        (DbaTab::Config, "04-dba-config"),
     ] {
         s.update(move |app, _, cx| app.open_dba_tab(tab, cx));
         if live {
@@ -324,6 +325,12 @@ fn screenshots() {
                             break;
                         }
                     }
+                }
+                DbaTab::Config => {
+                    s.wait("settings", |app, _| app.dba.config.data.loaded);
+                    s.update(|app, _, _| {
+                        app.dba.config.expanded = Some("work_mem".into());
+                    });
                 }
                 _ => {}
             }

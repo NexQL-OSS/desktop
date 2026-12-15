@@ -18,6 +18,7 @@ use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
 use crate::notebook::CellRunStatus;
+use crate::server_config::{ConfigScript, SettingsFilter, config_script};
 use crate::settings::Settings;
 
 type App = Entity<NexqlDesktopApp>;
@@ -1040,6 +1041,106 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         &server_database_script(ServerDatabaseScript::Drop, "ui_db_tmp2"),
     );
     app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+
+    // The Configuration tab lists pg_settings and writes ALTER SYSTEM
+    // scripts that change and reset a setting.
+    app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Config, cx));
+    wait_until(&mut cx, &app, "settings", |app, _| {
+        app.dba.config.data.loaded
+    });
+    app.read_with(&cx, |app, _| {
+        let c = &app.dba.config;
+        assert_eq!(c.data.error, None);
+        let work_mem = c
+            .data
+            .settings
+            .iter()
+            .find(|s| s.name == "work_mem")
+            .unwrap();
+        assert_eq!(work_mem.unit, "kB");
+        assert!(work_mem.per_session());
+        assert!(c.data.settings.iter().any(|s| s.read_only()));
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.dba
+            .config
+            .search
+            .update(cx, |input, cx| input.set_value("work_mem", window, cx));
+        // set_value does not emit a change; typing does.
+        app.dba.config.needle = "work_mem".into();
+    });
+    app.read_with(&cx, |app, _| {
+        let shown = app.dba.config.shown();
+        assert!(!shown.is_empty() && shown.iter().all(|s| s.matches("work_mem")));
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_config_script("work_mem", ConfigScript::SetSession, window, cx)
+    });
+    app.read_with(&cx, |app, cx| {
+        let sql = app.editor.read(cx).value().to_string();
+        assert!(sql.contains("SET work_mem = '4096';"), "{sql}");
+    });
+    let mut changed = app.read_with(&cx, |app, _| {
+        app.dba
+            .config
+            .data
+            .settings
+            .iter()
+            .find(|s| s.name == "work_mem")
+            .cloned()
+            .unwrap()
+    });
+    changed.value = "8MB".into();
+    let set = config_script(ConfigScript::AlterSystem, &changed, "x").unwrap();
+    run_and_wait(&mut cx, &app, &set);
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.update(&mut cx, |app, _| app.refresh_settings());
+    wait_until(&mut cx, &app, "the changed setting", |app, _| {
+        app.dba
+            .config
+            .data
+            .settings
+            .iter()
+            .any(|s| s.name == "work_mem" && s.value == "8192")
+    });
+    app.update(&mut cx, |app, cx| {
+        app.dba.config.filter = SettingsFilter::Changed;
+        cx.notify();
+    });
+    app.read_with(&cx, |app, _| {
+        let s = app.dba.config.shown();
+        assert!(s.iter().all(|s| s.changed()));
+        assert_eq!(s[0].source, "configuration file");
+    });
+    let reset = config_script(ConfigScript::ResetSystem, &changed, "x").unwrap();
+    run_and_wait(&mut cx, &app, &reset);
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.update(&mut cx, |app, cx| {
+        app.dba.config.filter = SettingsFilter::All;
+        app.reload_config(cx);
+    });
+    wait_until(&mut cx, &app, "the reload", |app, _| {
+        app.dba.log.iter().any(|l| l.contains("pg_reload_conf"))
+    });
+    wait_until(&mut cx, &app, "the reset setting", |app, _| {
+        !app.dba.config.in_flight
+            && app
+                .dba
+                .config
+                .data
+                .settings
+                .iter()
+                .any(|s| s.name == "work_mem" && s.value == "4096")
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(
+            app.dba
+                .log
+                .iter()
+                .any(|l| l.starts_with("Done: SELECT pg_reload_conf"))
+        );
+    });
+    app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
 
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.

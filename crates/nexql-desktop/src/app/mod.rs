@@ -6,6 +6,7 @@ mod agent_ui;
 mod ai_chat;
 mod ai_setup;
 mod ai_view;
+mod config_view;
 mod connect;
 mod connection_editor;
 mod connection_form;
