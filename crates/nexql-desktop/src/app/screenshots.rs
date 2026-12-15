@@ -262,6 +262,16 @@ fn screenshots() {
             s.update(move |app, window, cx| app.select_object(orders, window, cx));
             s.wait("object detail", |app, _| app.object_detail.is_some());
             s.shoot("03-object");
+            // Maximized, the panel shows the dependency lists too.
+            s.update(|app, _, cx| {
+                app.panel_maximized = true;
+                cx.notify();
+            });
+            s.shoot("03-object-dependencies");
+            s.update(|app, _, cx| {
+                app.panel_maximized = false;
+                cx.notify();
+            });
         }
         // An analysed plan.
         s.update(|app, window, cx| {

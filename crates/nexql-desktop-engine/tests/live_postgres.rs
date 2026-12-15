@@ -656,3 +656,76 @@ async fn schema_objects_definitions_rebuild_them() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn dependencies_go_both_ways_and_through_views() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.orders(id serial PRIMARY KEY, total numeric); \
+             CREATE VIEW {schema}.big AS SELECT id FROM {schema}.orders WHERE total > 100; \
+             CREATE VIEW {schema}.top AS SELECT id FROM {schema}.big ORDER BY id LIMIT 3"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let find = |name: &str| {
+        objects
+            .iter()
+            .find(|o| o.schema == schema && o.name == name)
+            .unwrap()
+            .clone()
+    };
+    let orders = catalog::object_dependencies(&s, &find("orders"))
+        .await
+        .unwrap();
+    let used_by: Vec<(&str, &str, bool)> = orders
+        .iter()
+        .filter(|d| !d.depends_on)
+        .map(|d| (d.kind.as_str(), d.identity.as_str(), d.automatic))
+        .collect();
+    assert!(
+        used_by.contains(&("view", &format!("{schema}.big"), false)),
+        "{used_by:?}"
+    );
+    // The key's index belongs to its constraint, which is listed.
+    let key = format!("orders_pkey on {schema}.orders");
+    assert!(
+        used_by.contains(&("table constraint", &key, true)),
+        "{used_by:?}"
+    );
+    let seq = format!("{schema}.orders_id_seq");
+    assert!(used_by.contains(&("sequence", &seq, true)), "{used_by:?}");
+    assert!(
+        orders
+            .iter()
+            .any(|d| d.depends_on && d.kind == "schema" && d.identity == schema)
+    );
+
+    let big = find("big");
+    let view = catalog::object_dependencies(&s, &big).await.unwrap();
+    let on = view
+        .iter()
+        .find(|d| d.depends_on && d.kind == "table")
+        .expect("the view depends on its table");
+    assert_eq!(on.identity, format!("{schema}.orders"));
+    assert_eq!(on.relation, Some(find("orders").oid));
+    // Another view reads this one.
+    let top = view
+        .iter()
+        .find(|d| !d.depends_on && d.kind == "view")
+        .unwrap();
+    assert_eq!(top.identity, format!("{schema}.top"));
+    assert_eq!(top.relation, Some(find("top").oid));
+    // A view is not listed as depending on itself.
+    assert!(view.iter().all(|d| d.identity != format!("{schema}.big")));
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}

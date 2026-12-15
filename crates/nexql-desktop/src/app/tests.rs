@@ -1194,6 +1194,57 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.toggle_server_group(ServerGroup::Publications, cx)
     });
 
+    // The Object panel lists dependencies both ways and opens a view from
+    // its table's list.
+    run_and_wait(
+        &mut cx,
+        &app,
+        "CREATE TABLE ui_dep_t (id int PRIMARY KEY); CREATE VIEW ui_dep_v AS SELECT id FROM ui_dep_t",
+    );
+    app.update(&mut cx, |app, _| app.load_catalog());
+    let find_obj = |app: &NexqlDesktopApp, name: &str| {
+        app.schema_index
+            .borrow()
+            .objects
+            .iter()
+            .find(|o| o.name == name)
+            .cloned()
+    };
+    wait_until(&mut cx, &app, "the new view", |app, _| {
+        find_obj(app, "ui_dep_v").is_some()
+    });
+    let table = app.read_with(&cx, |app, _| find_obj(app, "ui_dep_t").unwrap());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_object(table, window, cx)
+    });
+    wait_until(&mut cx, &app, "the dependencies", |app, _| {
+        app.object_detail
+            .as_ref()
+            .is_some_and(|d| !d.dependencies.is_empty())
+    });
+    let view_oid = app.read_with(&cx, |app, _| find_obj(app, "ui_dep_v").unwrap().oid);
+    app.read_with(&cx, |app, _| {
+        let deps = &app.object_detail.as_ref().unwrap().dependencies;
+        let view = deps
+            .iter()
+            .find(|d| !d.depends_on && d.kind == "view")
+            .expect("the view is listed");
+        assert_eq!(view.identity, "public.ui_dep_v");
+        assert_eq!(view.relation, Some(view_oid));
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.perform_action(
+            crate::palette::PaletteAction::OpenObject(view_oid),
+            window,
+            cx,
+        )
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.selected_object.as_ref().map(|o| o.oid), Some(view_oid))
+    });
+    run_and_wait(&mut cx, &app, "DROP TABLE ui_dep_t CASCADE");
+
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
     app.update(&mut cx, |app, cx| app.connect_profile("locked", cx));

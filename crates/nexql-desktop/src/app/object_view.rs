@@ -288,6 +288,17 @@ impl NexqlDesktopApp {
                 panel = panel.child(self.card(title, list.into_any_element()));
             }
         }
+        if let Some(detail) = &self.object_detail
+            && !detail.dependencies.is_empty()
+        {
+            panel = panel.child(
+                self.card(
+                    "Dependencies",
+                    self.dependencies_view(&detail.dependencies, cx)
+                        .into_any_element(),
+                ),
+            );
+        }
         if let Some(definition) = definition {
             panel = panel.child(
                 self.card(
@@ -321,6 +332,103 @@ impl NexqlDesktopApp {
                 }))
                 .child(panel),
         )
+    }
+
+    /// Two lists side by side: what the object depends on, and what
+    /// depends on it. Tables and views open on click.
+    fn dependencies_view(
+        &self,
+        deps: &[nexql_desktop_engine::catalog::Dependency],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let hover = self.hover_bg();
+        let column = |title: &'static str, tip: &'static str, on: bool, cx: &mut Context<Self>| {
+            let mut list = v_flex().flex_1().min_w_0().gap_0p5().child(
+                h_flex()
+                    .gap_1()
+                    .items_center()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(
+                        Icon::new(if on {
+                            LucideIcon::ArrowUpRight
+                        } else {
+                            LucideIcon::ArrowDownLeft
+                        })
+                        .size(px(12.)),
+                    )
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .child(self.muted(format!("· {tip}"))),
+            );
+            let mine: Vec<_> = deps.iter().filter(|d| d.depends_on == on).collect();
+            if mine.is_empty() {
+                list = list.child(self.muted("Nothing"));
+            }
+            for (ix, d) in mine.into_iter().enumerate() {
+                let relation = d.relation;
+                let mut row = h_flex()
+                    .id(SharedString::from(format!("dep-{on}-{ix}")))
+                    .px_1()
+                    .py_0p5()
+                    .gap_2()
+                    .items_center()
+                    .rounded(px(4.))
+                    .text_ui()
+                    .child(
+                        div()
+                            .w(px(110.))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_color(muted)
+                            .child(d.kind.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(d.identity.clone()),
+                    )
+                    .when(d.automatic, |el| {
+                        el.child(self.hint_icon(
+                            SharedString::from(format!("dep-auto-{on}-{ix}")),
+                            LucideIcon::Link,
+                            "Automatic: dropped along with it",
+                            muted,
+                        ))
+                    });
+                if let Some(oid) = relation {
+                    row = row
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.perform_action(
+                                crate::palette::PaletteAction::OpenObject(oid),
+                                window,
+                                cx,
+                            );
+                        }));
+                }
+                list = list.child(row);
+            }
+            list
+        };
+        h_flex()
+            .gap_4()
+            .items_start()
+            .child(column(
+                "Depends on",
+                "dropping these needs CASCADE",
+                true,
+                cx,
+            ))
+            .child(column("Used by", "these break if it is dropped", false, cx))
     }
 
     /// A titled card, as on the dashboard.

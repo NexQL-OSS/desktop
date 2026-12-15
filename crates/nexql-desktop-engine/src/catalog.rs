@@ -1083,6 +1083,80 @@ pub async fn list_server_objects(
         .collect())
 }
 
+/// One object on either side of a dependency.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Dependency {
+    /// `true`: the selected object depends on this one. `false`: this one
+    /// depends on the selected object.
+    pub depends_on: bool,
+    /// `pg_identify_object`'s type, e.g. `table`, `view`, `index`.
+    pub kind: String,
+    /// Its qualified name, e.g. `public.orders` or `public.f(integer)`.
+    pub identity: String,
+    /// Dropped along with the other object (`DROP` needs no CASCADE).
+    pub automatic: bool,
+    /// The relation's oid, when it is a table, view or sequence, so the
+    /// explorer can open it.
+    pub relation: Option<u32>,
+}
+
+/// What `object` depends on and what depends on it, from `pg_depend`. A
+/// view's dependencies go through its rewrite rule, so rules are shown as
+/// their views.
+pub async fn object_dependencies(
+    session: &PinnedSession,
+    object: &DbObject,
+) -> Result<Vec<Dependency>, EngineError> {
+    let class = match object.kind {
+        ObjectKind::Function | ObjectKind::Procedure => "pg_catalog.pg_proc",
+        _ => "pg_catalog.pg_class",
+    };
+    let oid = object.oid;
+    let sql = format!(
+        "WITH me AS (SELECT '{class}'::regclass AS classid, {oid}::oid AS objid), \
+         src AS (SELECT classid, objid FROM me \
+                 UNION ALL SELECT 'pg_catalog.pg_rewrite'::regclass, r.oid \
+                 FROM pg_catalog.pg_rewrite r, me \
+                 WHERE me.classid = 'pg_catalog.pg_class'::regclass AND r.ev_class = me.objid), \
+         deps AS ( \
+             SELECT true AS on_it, d.deptype, d.refclassid AS c, d.refobjid AS o \
+             FROM pg_catalog.pg_depend d \
+             JOIN src ON d.classid = src.classid AND d.objid = src.objid \
+             WHERE d.deptype IN ('n', 'a') \
+             UNION \
+             SELECT false, d.deptype, \
+                    CASE WHEN d.classid = 'pg_catalog.pg_rewrite'::regclass \
+                         THEN 'pg_catalog.pg_class'::regclass ELSE d.classid END, \
+                    CASE WHEN d.classid = 'pg_catalog.pg_rewrite'::regclass \
+                         THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
+                         ELSE d.objid END \
+             FROM pg_catalog.pg_depend d, me \
+             WHERE d.refclassid = me.classid AND d.refobjid = me.objid \
+               AND d.deptype IN ('n', 'a')) \
+         SELECT DISTINCT x.on_it, i.type, i.identity, x.deptype = 'a', \
+                CASE WHEN x.c = 'pg_catalog.pg_class'::regclass \
+                     AND (SELECT relkind FROM pg_catalog.pg_class WHERE oid = x.o) \
+                         IN ('r', 'p', 'f', 'v', 'm', 'S') \
+                     THEN x.o END \
+         FROM deps x \
+         CROSS JOIN LATERAL pg_catalog.pg_identify_object(x.c, x.o, 0) i, me \
+         WHERE NOT (x.c = me.classid AND x.o = me.objid) AND i.identity IS NOT NULL \
+         ORDER BY 1 DESC, 2, 3 \
+         LIMIT 500"
+    );
+    let rows = session.query_rows(&sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| Dependency {
+            depends_on: text(row, 0) == "t",
+            kind: text(row, 1),
+            identity: text(row, 2),
+            automatic: text(row, 3) == "t",
+            relation: number(row, 4),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

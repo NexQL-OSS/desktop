@@ -46,6 +46,8 @@ pub(super) struct ObjectDetail {
     pub info: Option<TableInfo>,
     pub definition: Option<String>,
     pub error: Option<String>,
+    /// What it depends on and what depends on it.
+    pub dependencies: Vec<catalog::Dependency>,
 }
 
 /// `12345` → `12k`, for row estimates in the tree.
@@ -90,6 +92,10 @@ impl NexqlDesktopApp {
             }
             match catalog::object_definition(&meta, &object).await {
                 Ok(definition) => detail.definition = definition,
+                Err(err) => detail.error = Some(err.to_string()),
+            }
+            match catalog::object_dependencies(&meta, &object).await {
+                Ok(dependencies) => detail.dependencies = dependencies,
                 Err(err) => detail.error = Some(err.to_string()),
             }
             let _ = events.send(UiEvent::ObjectDetail {
