@@ -158,6 +158,7 @@ jobs:
             -d Version=$version `
             -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
             -d IconPath=packaging/icons/nexql-desktop.ico `
+            -pdbtype none `
             -o "${{ github.workspace }}/installers/nexql-desktop-windows-$label.msi"
 
       - uses: actions/upload-artifact@v4
@@ -196,6 +197,10 @@ jobs:
         with:
           path: artifacts
           merge-multiple: true
+      # The Windows shaders and WiX debug files are build by-products, not downloads.
+      - name: Drop build by-products
+        working-directory: artifacts
+        run: rm -f *.cso *.wixpdb
       - name: Generate checksums
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
