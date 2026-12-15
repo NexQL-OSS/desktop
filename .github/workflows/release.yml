@@ -60,7 +60,7 @@ jobs:
 
       - name: Build release binary
         working-directory: desktop
-        run: cargo build --release --locked -p nexql-desktop --target ${{ matrix.target }}
+        run: cargo build --release -p nexql-desktop --target ${{ matrix.target }}
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
