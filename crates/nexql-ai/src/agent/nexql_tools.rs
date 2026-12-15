@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::backend::ToolBackend;
 use super::types::{ToolDef, ToolResult};
 
-/// Returns true for tools whose output may include table rows (blocked under HipaaStrict).
+/// Returns true for tools whose output may include table rows (masked under HipaaStrict).
 pub fn tool_returns_rows(name: ToolName) -> bool {
     matches!(
         name,
@@ -29,11 +29,7 @@ pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
         description: spec.description.to_string(),
         input_schema: spec.input_schema.clone(),
         server: "nexql".to_string(),
-        // Building the schema index reads the catalog and writes only the local
-        // index cache, never the database, so it needs no approval and works in
-        // Ask and Plan too. Without it search_schema finds nothing.
-        read_only: hints.read_only
-            || matches!(spec.name, ToolName::RebuildIndex | ToolName::RefreshIndex),
+        read_only: hints.read_only,
         returns_rows: tool_returns_rows(spec.name),
     }
 }

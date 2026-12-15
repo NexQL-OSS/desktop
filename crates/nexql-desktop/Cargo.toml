@@ -12,10 +12,8 @@ anyhow = "=1.0.105"
 async-trait = { workspace = true }
 chrono = { workspace = true }
 gpui-kit = { workspace = true }
-keyring = { workspace = true }
 lsp-types = "=0.97.0"
 nexql-ai = { workspace = true }
-nexql-viz = { workspace = true }
 nexql-conn = { workspace = true }
 nexql-desktop-engine = { workspace = true }
 nexql-hub = { workspace = true }

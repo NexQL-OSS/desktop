@@ -50,8 +50,7 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
                 .collect()
         })
         .unwrap_or_default();
-    // A saved workspace with no tabs stays empty: the welcome page shows.
-    if tabs.is_empty() && saved.is_none() {
+    if tabs.is_empty() {
         vec![QueryTab {
             id: Uuid::new_v4(),
             title: "query_1.sql".into(),

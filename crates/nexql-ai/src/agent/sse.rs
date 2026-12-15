@@ -3,7 +3,9 @@
 use serde_json::{Map, Value};
 
 use super::types::{AssistantTurn, ToolCall, Usage};
-use crate::provider::{AiProviderKind, Wire};
+use super::wire::{gemini_call, openai_args, provider_error};
+use crate::error::AiError;
+use crate::provider::AiProviderKind;
 
 /// Splits an arbitrary byte stream into SSE `(event_type, data)` frames.
 #[derive(Default)]
@@ -66,14 +68,16 @@ impl SseParser {
     }
 }
 
-/// An error object in a stream event (`{"error": …}`, or Anthropic's `error` event).
-fn stream_error(v: &Value) -> Option<String> {
-    let err = v.get("error").filter(|e| !e.is_null())?;
-    let msg = err["message"]
-        .as_str()
-        .or_else(|| err.as_str())
-        .unwrap_or("the provider reported an error");
-    Some(msg.chars().take(300).collect())
+/// A tool call being assembled from stream chunks.
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    /// JSON text of the arguments, as it arrives.
+    args: String,
+    /// Arguments that arrived whole (Gemini), used instead of `args`.
+    args_value: Option<Value>,
+    signature: Option<String>,
 }
 
 /// Accumulates streamed chunks for OpenAI-compatible, Anthropic, or Gemini SSE.
@@ -82,8 +86,8 @@ pub struct StreamAccumulator {
     text: String,
     model: String,
     usage: Usage,
-    // Pending tool calls keyed by stream index: (id, name, json_args_buf)
-    pending_calls: Vec<(String, String, String)>,
+    /// Pending tool calls keyed by stream index.
+    pending_calls: Vec<PendingCall>,
     /// An error the provider reported inside the stream.
     error: Option<String>,
 }
@@ -100,9 +104,19 @@ impl StreamAccumulator {
         }
     }
 
-    /// The error the provider reported mid-stream, if any.
-    pub fn take_error(&mut self) -> Option<String> {
-        self.error.take()
+    fn slot(&mut self, idx: usize) -> &mut PendingCall {
+        if self.pending_calls.len() <= idx {
+            self.pending_calls
+                .resize_with(idx + 1, PendingCall::default);
+        }
+        &mut self.pending_calls[idx]
+    }
+
+    fn take_text(&mut self, s: &str) -> Option<String> {
+        (!s.is_empty()).then(|| {
+            self.text.push_str(s);
+            s.to_string()
+        })
     }
 
     /// Feeds one SSE event; returns any newly arrived visible text delta.
@@ -113,13 +127,13 @@ impl StreamAccumulator {
         let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
             return None;
         };
-        if let Some(msg) = stream_error(&v) {
-            self.error.get_or_insert(msg);
+        if let Some(err) = provider_error(&v) {
+            self.error.get_or_insert(err);
             return None;
         }
-        match self.kind.wire() {
-            Wire::None => None,
-            Wire::OpenAiChat => {
+        match self.kind {
+            AiProviderKind::Offline => None,
+            AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
                 if let Some(m) = v["model"].as_str() {
                     self.model = m.to_string();
                 }
@@ -130,106 +144,84 @@ impl StreamAccumulator {
                     if let Some(o) = u["completion_tokens"].as_u64() {
                         self.usage.output_tokens = o as usize;
                     }
-                    if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
-                        self.usage.cache_read_tokens = c as usize;
-                    }
                 }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(tcs) = delta["tool_calls"].as_array() {
                     for tc in tcs {
                         let idx = tc["index"].as_u64().unwrap_or(0) as usize;
-                        while self.pending_calls.len() <= idx {
-                            self.pending_calls
-                                .push((String::new(), String::new(), String::new()));
-                        }
+                        let slot = self.slot(idx);
                         if let Some(id) = tc["id"].as_str() {
-                            self.pending_calls[idx].0 = id.to_string();
+                            slot.id = id.to_string();
                         }
                         if let Some(name) = tc["function"]["name"].as_str() {
-                            self.pending_calls[idx].1.push_str(name);
+                            slot.name.push_str(name);
                         }
-                        if let Some(args) = tc["function"]["arguments"].as_str() {
-                            self.pending_calls[idx].2.push_str(args);
+                        match &tc["function"]["arguments"] {
+                            Value::String(args) => slot.args.push_str(args),
+                            obj @ Value::Object(_) => slot.args_value = Some(obj.clone()),
+                            _ => {}
                         }
                     }
                 }
-                delta["content"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        self.text.push_str(s);
-                        s.to_string()
-                    })
+                let text = delta["content"].as_str().unwrap_or_default().to_string();
+                self.take_text(&text)
             }
-            Wire::Anthropic => {
-                let kind = v["type"].as_str().unwrap_or_default();
-                match kind {
-                    "message_start" => {
-                        if let Some(m) = v["message"]["model"].as_str() {
-                            self.model = m.to_string();
-                        }
-                        if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
-                            self.usage.input_tokens = i as usize;
-                        }
-                        if let Some(c) = v["message"]["usage"]["cache_read_input_tokens"].as_u64() {
-                            self.usage.cache_read_tokens = c as usize;
-                        }
-                        None
+            AiProviderKind::Anthropic => match v["type"].as_str().unwrap_or_default() {
+                "message_start" => {
+                    if let Some(m) = v["message"]["model"].as_str() {
+                        self.model = m.to_string();
                     }
-                    "content_block_start" => {
-                        let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                        let block = &v["content_block"];
-                        if block["type"].as_str() == Some("tool_use") {
-                            while self.pending_calls.len() <= idx {
-                                self.pending_calls.push((
-                                    String::new(),
-                                    String::new(),
-                                    String::new(),
-                                ));
-                            }
-                            self.pending_calls[idx].0 =
-                                block["id"].as_str().unwrap_or_default().into();
-                            self.pending_calls[idx].1 =
-                                block["name"].as_str().unwrap_or_default().into();
-                        }
-                        None
+                    if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
+                        self.usage.input_tokens = i as usize;
                     }
-                    "content_block_delta" => {
-                        let idx = v["index"].as_u64().unwrap_or(0) as usize;
-                        let delta = &v["delta"];
-                        match delta["type"].as_str() {
-                            Some("text_delta") => {
-                                delta["text"].as_str().filter(|s| !s.is_empty()).map(|s| {
-                                    self.text.push_str(s);
-                                    s.to_string()
-                                })
-                            }
-                            Some("input_json_delta") => {
-                                if let Some(part) = delta["partial_json"].as_str()
-                                    && let Some(slot) = self.pending_calls.get_mut(idx)
-                                {
-                                    slot.2.push_str(part);
-                                }
-                                None
-                            }
-                            _ => None,
-                        }
-                    }
-                    "message_delta" => {
-                        if let Some(o) = v["usage"]["output_tokens"].as_u64() {
-                            self.usage.output_tokens = o as usize;
-                        }
-                        None
-                    }
-                    _ => None,
+                    None
                 }
-            }
-            Wire::Gemini => {
+                "content_block_start" => {
+                    let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                    let block = &v["content_block"];
+                    if block["type"].as_str() == Some("tool_use") {
+                        let slot = self.slot(idx);
+                        slot.id = block["id"].as_str().unwrap_or_default().into();
+                        slot.name = block["name"].as_str().unwrap_or_default().into();
+                    }
+                    None
+                }
+                "content_block_delta" => {
+                    let idx = v["index"].as_u64().unwrap_or(0) as usize;
+                    let delta = &v["delta"];
+                    match delta["type"].as_str() {
+                        Some("text_delta") => {
+                            let text = delta["text"].as_str().unwrap_or_default().to_string();
+                            self.take_text(&text)
+                        }
+                        Some("input_json_delta") => {
+                            if let Some(part) = delta["partial_json"].as_str()
+                                && let Some(slot) = self.pending_calls.get_mut(idx)
+                            {
+                                slot.args.push_str(part);
+                            }
+                            None
+                        }
+                        _ => None,
+                    }
+                }
+                "message_delta" => {
+                    if let Some(o) = v["usage"]["output_tokens"].as_u64() {
+                        self.usage.output_tokens = o as usize;
+                    }
+                    None
+                }
+                _ => None,
+            },
+            AiProviderKind::Gemini => {
                 if let Some(i) = v["usageMetadata"]["promptTokenCount"].as_u64() {
                     self.usage.input_tokens = i as usize;
                 }
                 if let Some(o) = v["usageMetadata"]["candidatesTokenCount"].as_u64() {
                     self.usage.output_tokens = o as usize;
+                }
+                if let Some(m) = v["modelVersion"].as_str() {
+                    self.model = m.to_string();
                 }
                 let mut delta_text = String::new();
                 for p in v["candidates"][0]["content"]["parts"]
@@ -238,52 +230,54 @@ impl StreamAccumulator {
                     .unwrap_or_default()
                 {
                     if let Some(t) = p["text"].as_str() {
-                        self.text.push_str(t);
                         delta_text.push_str(t);
-                    } else if let Some(name) = p["functionCall"]["name"].as_str() {
-                        let id = format!("call_{}", self.pending_calls.len());
-                        self.pending_calls.push((
-                            id,
-                            name.to_string(),
-                            p["functionCall"]["args"].to_string(),
-                        ));
+                    }
+                    if let Some(call) = gemini_call(p, self.pending_calls.len()) {
+                        self.pending_calls.push(PendingCall {
+                            id: call.id,
+                            name: call.name,
+                            args: String::new(),
+                            args_value: Some(call.input),
+                            signature: call.signature,
+                        });
                     }
                 }
-                (!delta_text.is_empty()).then_some(delta_text)
+                self.take_text(&delta_text)
             }
         }
     }
 
-    pub fn into_turn(self) -> AssistantTurn {
+    /// The finished turn, or the error the provider sent in the stream.
+    pub fn into_turn(self) -> Result<AssistantTurn, AiError> {
+        if let Some(err) = self.error {
+            return Err(AiError::Http(err));
+        }
         let tool_calls = self
             .pending_calls
             .into_iter()
             .enumerate()
-            .filter(|(_, (_, name, _))| !name.is_empty())
-            .map(|(i, (id, name, raw_args))| {
-                let parsed = serde_json::from_str::<Value>(&raw_args).unwrap_or(Value::Null);
-                let input = if parsed.is_object() {
-                    parsed
+            .filter(|(_, c)| !c.name.is_empty())
+            .map(|(i, c)| ToolCall {
+                id: if c.id.is_empty() {
+                    format!("call_{i}")
                 } else {
-                    Value::Object(Map::new())
-                };
-                ToolCall {
-                    id: if id.is_empty() {
-                        format!("call_{i}")
-                    } else {
-                        id
-                    },
-                    name,
-                    input,
-                }
+                    c.id
+                },
+                name: c.name,
+                input: match c.args_value {
+                    Some(v) if v.is_object() => v,
+                    Some(_) => Value::Object(Map::new()),
+                    None => openai_args(Some(&Value::String(c.args))),
+                },
+                signature: c.signature,
             })
             .collect();
-        AssistantTurn {
+        Ok(AssistantTurn {
             text: self.text,
             tool_calls,
             usage: self.usage,
             model: self.model,
-        }
+        })
     }
 }
 
@@ -318,7 +312,7 @@ mod tests {
             event: None,
             data: r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"select 1\"}"}}]}}],"usage":{"prompt_tokens":9,"completion_tokens":4}}"#.into(),
         });
-        let turn = acc.into_turn();
+        let turn = acc.into_turn().unwrap();
         assert_eq!(turn.text, "Hi ");
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].input["sql"], "select 1");
@@ -349,10 +343,41 @@ mod tests {
             event: Some("message_delta".into()),
             data: r#"{"type":"message_delta","usage":{"output_tokens":3}}"#.into(),
         });
-        let turn = acc.into_turn();
+        let turn = acc.into_turn().unwrap();
         assert_eq!(turn.text, "Ok");
         assert_eq!(turn.tool_calls[0].name, "explain_query");
         assert_eq!(turn.usage.input_tokens, 5);
         assert_eq!(turn.usage.output_tokens, 3);
+    }
+
+    #[test]
+    fn gemini_stream_keeps_call_ids_and_signatures() {
+        let mut acc = StreamAccumulator::new(AiProviderKind::Gemini);
+        let d = acc.on_event(&SseEvent {
+            event: None,
+            data: r#"{"candidates":[{"content":{"parts":[{"text":"Let me look."}]}}]}"#.into(),
+        });
+        assert_eq!(d.as_deref(), Some("Let me look."));
+        acc.on_event(&SseEvent {
+            event: None,
+            data: r#"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"fc1","name":"get_ddl","args":{"object":"t"}},"thoughtSignature":"s1"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":2}}"#.into(),
+        });
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.tool_calls[0].id, "fc1");
+        assert_eq!(turn.tool_calls[0].input["object"], "t");
+        assert_eq!(turn.tool_calls[0].signature.as_deref(), Some("s1"));
+        assert_eq!(turn.usage.input_tokens, 7);
+    }
+
+    #[test]
+    fn errors_inside_the_stream_fail_the_turn() {
+        let mut acc = StreamAccumulator::new(AiProviderKind::Anthropic);
+        acc.on_event(&SseEvent {
+            event: Some("error".into()),
+            data: r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#
+                .into(),
+        });
+        let err = acc.into_turn().unwrap_err();
+        assert!(err.to_string().contains("Overloaded"));
     }
 }

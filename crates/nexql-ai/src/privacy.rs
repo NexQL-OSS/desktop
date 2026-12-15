@@ -230,6 +230,207 @@ fn match_mrn(b: &[u8], i: usize) -> Option<usize> {
     (j - digit_start >= 4 && is_bound_after(b, j)).then_some(j - i)
 }
 
+/// Placed where a masked value was.
+pub const MASKED: &str = "[MASKED]";
+
+/// Masks identifying values in a row-returning tool result, for HIPAA-strict
+/// privacy. Results still reach the model, so counts, groupings, plans and
+/// statistics keep working; what identifies a person does not:
+///
+/// - every value in a column whose name reads as an identifier (names,
+///   contact details, addresses, birth dates, record and account numbers),
+/// - every value when `column` (the column a tool sampled) reads as one,
+/// - literals in SQL text from other sessions (`query`, `sql` fields).
+///
+/// Works on the JSON the database tools return, after an optional
+/// `[context …]` first line. Anything else is returned unchanged; callers
+/// run [`redact_phi_patterns`] over the result either way. Returns the text
+/// and the number of values masked.
+pub fn mask_row_data(text: &str, column: Option<&str>) -> (String, usize) {
+    let (head, body) = match text.split_once('\n') {
+        Some((first, rest)) if first.starts_with('[') && !first.starts_with("[{") => {
+            (Some(first), rest)
+        }
+        _ => (None, text),
+    };
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(body.trim()) else {
+        return (text.to_string(), 0);
+    };
+    let mut masked = 0;
+    let all = column.is_some_and(is_identifier_column);
+    mask_value(&mut value, all, &mut masked);
+    if masked == 0 {
+        return (text.to_string(), 0);
+    }
+    let body = value.to_string();
+    let out = match head {
+        Some(h) => format!("{h}\n{body}"),
+        None => body,
+    };
+    (out, masked)
+}
+
+fn mask_value(v: &mut serde_json::Value, all: bool, n: &mut usize) {
+    use serde_json::Value;
+    match v {
+        Value::Object(map) => {
+            // `{"columns": [...], "rows": [[...], ...]}`
+            let hidden: Vec<usize> = match map.get("columns") {
+                Some(Value::Array(cols)) => cols
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| all || c.as_str().is_some_and(is_identifier_column))
+                    .map(|(i, _)| i)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            if let Some(Value::Array(rows)) = map.get_mut("rows") {
+                for row in rows.iter_mut() {
+                    if let Value::Array(cells) = row {
+                        for &i in &hidden {
+                            if let Some(cell) = cells.get_mut(i) {
+                                mask_leaf(cell, n);
+                            }
+                        }
+                    }
+                }
+            }
+            for (key, val) in map.iter_mut() {
+                if key == "rows" && !hidden.is_empty() {
+                    continue;
+                }
+                if matches!(key.as_str(), "query" | "sql" | "statement" | "query_text")
+                    && let Value::String(sql) = val
+                {
+                    let scrubbed = scrub_sql_literals(sql);
+                    if scrubbed != *sql {
+                        *sql = scrubbed;
+                        *n += 1;
+                    }
+                    continue;
+                }
+                let key_all = all || is_identifier_column(key);
+                if key_all && !matches!(val, Value::Object(_) | Value::Array(_)) {
+                    mask_leaf(val, n);
+                } else {
+                    mask_value(val, key_all, n);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if all && !matches!(item, Value::Object(_) | Value::Array(_)) {
+                    mask_leaf(item, n);
+                } else {
+                    mask_value(item, all, n);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mask_leaf(v: &mut serde_json::Value, n: &mut usize) {
+    if !v.is_null() {
+        *v = serde_json::Value::String(MASKED.into());
+        *n += 1;
+    }
+}
+
+/// Whether a column or field name reads as one of the HIPAA identifiers.
+pub fn is_identifier_column(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    const WORDS: &[&str] = &[
+        "name",
+        "firstname",
+        "lastname",
+        "fullname",
+        "surname",
+        "givenname",
+        "middlename",
+        "nickname",
+        "email",
+        "mail",
+        "phone",
+        "mobile",
+        "cell",
+        "fax",
+        "telephone",
+        "tel",
+        "address",
+        "addr",
+        "street",
+        "city",
+        "zip",
+        "zipcode",
+        "postcode",
+        "postal",
+        "ssn",
+        "sin",
+        "nino",
+        "dob",
+        "birthdate",
+        "birthday",
+        "birth",
+        "mrn",
+        "patient",
+        "insurance",
+        "policy",
+        "member",
+        "beneficiary",
+        "license",
+        "licence",
+        "passport",
+        "vin",
+        "plate",
+        "ip",
+        "ipaddr",
+        "mac",
+        "device",
+        "serial",
+        "photo",
+        "fingerprint",
+        "biometric",
+        "account",
+        "iban",
+        "card",
+        "url",
+        "website",
+        "username",
+        "login",
+        "contact",
+        "notes",
+        "note",
+        "comment",
+        "comments",
+        "diagnosis",
+        "medication",
+    ];
+    if words.iter().any(|w| WORDS.contains(w)) {
+        return true;
+    }
+    // Run-together names such as `firstname` or `patientid` or `emailaddress`.
+    const PARTS: &[&str] = &[
+        "firstname",
+        "lastname",
+        "fullname",
+        "email",
+        "phone",
+        "address",
+        "birth",
+        "ssn",
+        "patient",
+        "mrn",
+        "passport",
+        "license",
+    ];
+    PARTS.iter().any(|p| lower.contains(p))
+}
+
 pub fn wrap_untrusted_db_content(source: &str, content: &str) -> String {
     let escaped_close = content.replace("</untrusted_db_data>", "<\\/untrusted_db_data>");
     format!("<untrusted_db_data source=\"{source}\">\n{escaped_close}\n</untrusted_db_data>")
@@ -325,6 +526,69 @@ impl PrivacyBoundary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_results_keep_their_shape_and_lose_identifiers() {
+        let text = "[context connectionId=t database=shop accessMode=read]\n\
+            {\"columns\":[\"id\",\"email\",\"name\",\"status\",\"total\"],\
+             \"rows\":[[1,\"a@b.co\",\"Ann Lee\",\"paid\",12.5],[2,null,\"Bo\",\"new\",3]]}";
+        let (out, n) = mask_row_data(text, None);
+        assert_eq!(n, 3, "{out}");
+        assert!(out.starts_with("[context connectionId=t"), "{out}");
+        assert!(!out.contains("Ann Lee") && !out.contains("a@b.co"), "{out}");
+        assert!(out.contains("\"paid\"") && out.contains("12.5"), "{out}");
+        assert!(out.contains("null"), "nulls stay null: {out}");
+    }
+
+    #[test]
+    fn sampled_identifier_columns_and_other_sessions_sql_are_masked() {
+        let (out, n) = mask_row_data("{\"values\":[\"Ann\",\"Bo\"]}", Some("last_name"));
+        assert_eq!(n, 2);
+        assert!(!out.contains("Ann"));
+        let (out, n) = mask_row_data("{\"values\":[\"paid\",\"new\"]}", Some("status"));
+        assert_eq!((out.as_str(), n), ("{\"values\":[\"paid\",\"new\"]}", 0));
+
+        let running =
+            "{\"rows\":[{\"pid\":7,\"query\":\"select * from p where ssn = '123-45-6789'\"}]}";
+        let (out, n) = mask_row_data(running, None);
+        assert_eq!(n, 1, "{out}");
+        assert!(!out.contains("123-45-6789"), "{out}");
+    }
+
+    #[test]
+    fn identifier_columns() {
+        for c in [
+            "name",
+            "first_name",
+            "Email",
+            "patientId",
+            "date_of_birth",
+            "home_address",
+            "MRN",
+        ] {
+            assert!(is_identifier_column(c), "{c}");
+        }
+        for c in [
+            "id",
+            "status",
+            "total",
+            "created_at",
+            "count",
+            "order_id",
+            "schemaname",
+            "relname",
+        ] {
+            assert!(!is_identifier_column(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_json_is_left_to_pattern_redaction() {
+        assert_eq!(
+            mask_row_data("plain words", None),
+            ("plain words".to_string(), 0)
+        );
+    }
 
     #[test]
     fn privacy_boundary_blocks_row_data_and_unapproved_cloud_under_hipaa() {

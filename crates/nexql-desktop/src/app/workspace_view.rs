@@ -2,6 +2,7 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Editor, EditorState, Input, RopeExt as _},
@@ -18,8 +19,13 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use uuid::Uuid;
 
+use super::object_menu::{self, TabCommand};
+use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
+
+/// Element ids of the results panel's own result view.
+const PANEL_VIEW_SLOT: usize = 1_000_000;
 use crate::completion::SyntaxProblem;
 
 /// Underlines the syntax error, if any, in the editor.
@@ -84,14 +90,8 @@ impl NexqlDesktopApp {
             return;
         }
         self.tabs.remove(index);
-        self.workspace_dirty = true;
         if self.tabs.is_empty() {
-            // No editor has to stay open: the welcome page takes over.
-            self.active_tab = 0;
-            self.syntax = None;
-            self.editor
-                .update(cx, |editor, cx| editor.set_value("", window, cx));
-            cx.notify();
+            self.open_tab(None, String::new(), window, cx);
             return;
         }
         let next = if self.active_tab > index {
@@ -102,16 +102,74 @@ impl NexqlDesktopApp {
         self.select_tab(next, window, cx);
     }
 
-    pub(super) fn render_center(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let bg0 = self.c(self.palette.bg0);
-
-        if self.active_rail == RailSection::Sql && self.tabs.is_empty() {
-            return div()
-                .size_full()
-                .bg(bg0)
-                .child(self.render_welcome(cx))
-                .into_any_element();
+    /// Runs an entry of an editor tab's right-click menu.
+    pub(super) fn run_tab_command(
+        &mut self,
+        index: usize,
+        command: TabCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        match command {
+            TabCommand::Run | TabCommand::Explain => {
+                if index != self.active_tab {
+                    self.select_tab(index, window, cx);
+                }
+                if command == TabCommand::Run {
+                    self.run_active_sql(cx);
+                } else {
+                    self.explain_active_sql(false, cx);
+                }
+            }
+            TabCommand::Duplicate => {
+                let stem = tab.title.trim_end_matches(".sql");
+                let title = (1..)
+                    .map(|n| {
+                        if n == 1 {
+                            format!("{stem}_copy.sql")
+                        } else {
+                            format!("{stem}_copy_{n}.sql")
+                        }
+                    })
+                    .find(|name| self.tabs.iter().all(|t| &t.title != name))
+                    .expect("an unused tab name exists");
+                self.tabs.insert(
+                    index + 1,
+                    QueryTab {
+                        id: Uuid::new_v4(),
+                        title,
+                        sql: tab.sql,
+                    },
+                );
+                self.select_tab(index + 1, window, cx);
+            }
+            TabCommand::CopySql => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(tab.sql));
+                self.log(format!("Copied the SQL of {}", tab.title));
+            }
+            TabCommand::Close => self.close_tab(index, window, cx),
+            TabCommand::CloseOthers => {
+                self.tabs = vec![tab];
+                self.select_tab(0, window, cx);
+            }
+            TabCommand::CloseRight => {
+                self.tabs.truncate(index + 1);
+                let next = self.active_tab.min(index);
+                self.select_tab(next, window, cx);
+            }
+            TabCommand::CloseAll => {
+                self.tabs.clear();
+                self.open_tab(None, String::new(), window, cx);
+            }
         }
+        self.workspace_dirty = true;
+    }
+
+    pub(super) fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg0 = self.c(self.palette.bg0);
 
         let top_pane = match self.active_rail {
             RailSection::Notebooks => self.render_notebook_panel(cx).into_any_element(),
@@ -155,7 +213,7 @@ impl NexqlDesktopApp {
                 )
                 .into_any_element()
         };
-        div().size_full().bg(bg0).child(body).into_any_element()
+        div().size_full().bg(bg0).child(body)
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -171,6 +229,8 @@ impl NexqlDesktopApp {
             .flex_1()
             .min_w_0()
             .overflow_x_scroll();
+        let weak = cx.entity().downgrade();
+        let count = self.tabs.len();
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
             let group: SharedString = format!("tab-{idx}").into();
@@ -231,7 +291,8 @@ impl NexqlDesktopApp {
                                 this.close_tab(idx, window, cx);
                             }))
                             .child(Icon::new(LucideIcon::X).size(px(13.))),
-                    ),
+                    )
+                    .context_menu(object_menu::tab_menu(weak.clone(), idx, count)),
             );
         }
         tabs = tabs.child(div().flex_1().h_full().border_b_1().border_color(border));
@@ -269,7 +330,7 @@ impl NexqlDesktopApp {
                             false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_current(window, cx);
+                            this.close_tab(this.active_tab, window, cx);
                         })),
                     ),
             )
@@ -402,28 +463,33 @@ impl NexqlDesktopApp {
         h_flex()
             .id(("res-tab-btn", tab as usize))
             .relative()
-            .h(px(26.))
-            .px_3()
+            .h_full()
+            .px_2()
             .gap_1p5()
             .items_center()
-            .rounded(px(13.))
             .cursor_pointer()
-            .text_small()
-            .font_weight(FontWeight::MEDIUM)
+            .text_label()
+            .font_weight(FontWeight::SEMIBOLD)
             .when(!active, |el| {
-                let hover = self.hover_bg();
                 el.text_color(self.c(self.palette.fg_muted))
-                    .hover(move |s| s.bg(hover).text_color(fg0))
+                    .hover(move |s| s.text_color(fg0))
             })
             .when(active, |el| {
-                el.text_color(self.c(self.palette.accent))
-                    .bg(self.selected_bg())
+                el.text_color(fg0).child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_2()
+                        .right_2()
+                        .h(px(2.))
+                        .bg(self.c(self.palette.accent)),
+                )
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_result_tab = tab;
                 cx.notify();
             }))
-            .child(crate::kit::sentence_case(label.into()))
+            .child(label)
             .when_some(badge, |el, (count, color)| {
                 el.child(self.count_badge(count, color))
             })
@@ -459,12 +525,16 @@ impl NexqlDesktopApp {
                         messages_badge,
                         cx,
                     ))
-                    .child(self.result_tab_button("psql", ResultTab::Psql, None, cx)),
+                    .child(self.result_tab_button("PSQL", ResultTab::Psql, None, cx)),
             )
             .child(
                 h_flex()
                     .gap_0p5()
                     .items_center()
+                    .when(
+                        self.active_result_tab == ResultTab::Results && has_results,
+                        |el| el.child(self.render_result_modes(cx)),
+                    )
                     .child(
                         self.icon_label_button(
                             "edit-mode-toggle-btn",
@@ -484,6 +554,9 @@ impl NexqlDesktopApp {
                         .mr_1()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.edit_mode = !this.edit_mode;
+                            if this.edit_mode {
+                                this.result_views.entry(None).or_default().mode = ResultMode::Table;
+                            }
                             cx.notify();
                         })),
                     )
@@ -556,6 +629,35 @@ impl NexqlDesktopApp {
                     )
                     .into_any_element()
                 }
+            }
+            ResultTab::Results
+                if self.result_view_state(None).mode != ResultMode::Table
+                    && !self.edit_mode
+                    && self.staging.is_empty() =>
+            {
+                let picker = if self.table.read(cx).delegate().results().len() > 1 {
+                    Some(self.render_result_picker(cx).into_any_element())
+                } else {
+                    None
+                };
+                let body = match self.active_snapshot(cx) {
+                    Some(out) => {
+                        self.result_view(None, PANEL_VIEW_SLOT, &out, None, Vec::new(), cx)
+                    }
+                    None => self
+                        .empty_state(
+                            LucideIcon::Table2,
+                            "This statement returned no rows",
+                            "Chart, transpose, statistics and pivot work on results with columns.",
+                        )
+                        .into_any_element(),
+                };
+                v_flex()
+                    .size_full()
+                    .bg(self.c(self.palette.bg0))
+                    .children(picker)
+                    .child(div().flex_1().min_h_0().child(body))
+                    .into_any_element()
             }
             ResultTab::Results => v_flex()
                 .size_full()
@@ -691,6 +793,64 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// Table, transpose, chart, statistics and pivot for the panel's rows.
+    fn render_result_modes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.result_view_state(None).mode;
+        let mut row = h_flex()
+            .gap_0p5()
+            .mr_1()
+            .pr_1()
+            .border_r_1()
+            .border_color(self.c(self.palette.border));
+        for (mode, id, icon, tip) in [
+            (
+                ResultMode::Table,
+                "panel-mode-table",
+                LucideIcon::Table2,
+                "Table (editable)",
+            ),
+            (
+                ResultMode::Transpose,
+                "panel-mode-transpose",
+                LucideIcon::ArrowLeftRight,
+                "Transpose: columns as rows",
+            ),
+            (
+                ResultMode::Chart,
+                "panel-mode-chart",
+                LucideIcon::ChartColumn,
+                "Chart",
+            ),
+            (
+                ResultMode::Stats,
+                "panel-mode-stats",
+                LucideIcon::Sigma,
+                "Column statistics",
+            ),
+            (
+                ResultMode::Pivot,
+                "panel-mode-pivot",
+                LucideIcon::Grid3x3,
+                "Pivot table",
+            ),
+        ] {
+            row = row.child(self.icon_button(id, icon, tip, current == mode).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    if mode != ResultMode::Table && (this.edit_mode || !this.staging.is_empty()) {
+                        if !this.staging.is_empty() {
+                            this.warn("Commit or discard staged edits first.", cx);
+                            return;
+                        }
+                        this.edit_mode = false;
+                    }
+                    this.result_views.entry(None).or_default().mode = mode;
+                    cx.notify();
+                }),
+            ));
+        }
+        row
+    }
+
     fn render_result_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.table.read(cx).delegate();
         let active = delegate.active_index();
@@ -726,14 +886,44 @@ impl NexqlDesktopApp {
     }
 
     fn render_staging_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let warn = self.c(self.palette.warn);
-        let target = match &self.edit_target {
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let mono = cx.theme().mono_font_family.clone();
+        let mut target = h_flex().px_3().pt_1p5().gap_2().items_center().flex_wrap();
+        match &self.edit_target {
             Some(t) => {
                 let keys: Vec<&str> = t.key_columns.iter().map(|(_, n)| n.as_str()).collect();
-                format!("{} · key: {}", t.display, keys.join(", "))
+                target = target
+                    .child(self.icon_chip(
+                        "edit-target",
+                        LucideIcon::Pencil,
+                        t.display.clone(),
+                        "The table these edits change",
+                        self.c(p.warn),
+                    ))
+                    .child(self.icon_chip(
+                        "edit-keys",
+                        LucideIcon::KeyRound,
+                        keys.join(", "),
+                        "Rows are matched on these key columns",
+                        muted,
+                    ));
             }
-            None => self.edit_blocked.clone(),
-        };
+            None => {
+                target = target
+                    .child(
+                        Icon::new(LucideIcon::PencilOff)
+                            .size(px(13.))
+                            .text_color(self.c(p.warn)),
+                    )
+                    .child(
+                        div()
+                            .text_small()
+                            .text_color(self.c(p.warn))
+                            .child(self.edit_blocked.clone()),
+                    );
+            }
+        }
         let cell = match self.selected_cell {
             Some((row, col)) => {
                 let name = self
@@ -750,151 +940,109 @@ impl NexqlDesktopApp {
         };
 
         let mut bar = v_flex()
-            .bg(self.c(self.palette.bg1))
+            .bg(self.c(p.bg1))
             .border_b_1()
-            .border_color(self.c(self.palette.border_strong))
-            .child(
-                div()
-                    .px_3()
-                    .pt_1p5()
-                    .text_small()
-                    .text_color(warn)
-                    .child(target),
-            );
+            .border_color(self.c(p.border_strong))
+            .child(target);
         if self.edit_target.is_some() {
+            let changes = self.staging.change_count();
             bar = bar.child(
                 h_flex()
                     .px_3()
                     .py_1()
-                    .gap_2()
+                    .gap_1()
                     .items_center()
-                    .child(self.muted(cell))
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .child(Input::new(&self.cell_edit_input).xsmall()),
-                    )
-                    .child(self.button("stage-val-btn", "Stage", Btn::Normal).on_click(
-                        cx.listener(|this, _, _, cx| this.stage_selected_cell(false, cx)),
+                    .child(self.icon_chip(
+                        "edit-cell",
+                        LucideIcon::Crosshair,
+                        cell,
+                        "The selected cell",
+                        muted,
                     ))
                     .child(
-                        self.button("stage-null-btn", "Set NULL", Btn::Normal)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.stage_selected_cell(true, cx)),
-                            ),
+                        div()
+                            .ml_1()
+                            .w(px(240.))
+                            .child(Input::new(&self.cell_edit_input).xsmall()),
                     )
                     .child(
-                        self.button("stage-del-btn", "Delete row", Btn::Danger)
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.toggle_delete_selected_row(cx)),
-                            ),
+                        self.icon_button(
+                            "stage-val-btn",
+                            LucideIcon::Check,
+                            "Stage this value (Enter)",
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.stage_selected_cell(false, cx)),
+                        ),
+                    )
+                    .child(
+                        self.icon_button(
+                            "stage-null-btn",
+                            LucideIcon::CircleSlash,
+                            "Set the cell to NULL",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.stage_selected_cell(true, cx))),
+                    )
+                    .child(
+                        self.icon_button(
+                            "stage-del-btn",
+                            LucideIcon::Trash,
+                            "Delete this row (or undo)",
+                            false,
+                        )
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.toggle_delete_selected_row(cx)),
+                        ),
                     )
                     .child(div().flex_1())
                     .child(
-                        self.button(
+                        self.icon_button(
+                            "stage-discard-btn",
+                            LucideIcon::Undo2,
+                            "Discard every staged change",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.discard_staging(cx))),
+                    )
+                    .child(
+                        self.icon_label_button(
                             "stage-commit-btn",
                             if self.committing {
-                                "Committing...".to_string()
+                                LucideIcon::LoaderCircle
                             } else {
-                                format!("Commit ({})", self.staging.change_count())
+                                LucideIcon::GitCommitHorizontal
                             },
-                            if self.access_mode == AccessMode::Read {
-                                Btn::Normal
+                            if self.committing {
+                                "Committing".to_string()
+                            } else {
+                                format!("Commit {changes}")
+                            },
+                            if self.access_mode == AccessMode::Read || changes == 0 {
+                                Btn::Disabled
                             } else {
                                 Btn::Primary
                             },
                         )
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Write the staged changes in one transaction")
+                                .build(window, cx)
+                        })
                         .on_click(cx.listener(|this, _, _, cx| this.commit_staging(cx))),
-                    )
-                    .child(
-                        self.button("stage-discard-btn", "Discard", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| this.discard_staging(cx))),
                     ),
             );
         }
         bar.when_some(self.staging_preview.as_ref(), |el, preview| {
-            let mut block = v_flex()
-                .px_3()
-                .py_1()
-                .bg(self.c(self.palette.bg0))
-                .text_small()
-                .font_family(cx.theme().mono_font_family.clone());
+            let mut block = v_flex().px_3().py_1().gap_0p5().bg(self.c(p.bg0));
             for line in preview.lines().take(8) {
-                block = block.child(div().child(line.to_string()));
+                block = block.child(self.sql_line(line, mono.clone()));
             }
             let hidden = preview.lines().count().saturating_sub(8);
             el.child(block.when(hidden > 0, |b| {
-                b.child(self.muted(format!("... {hidden} more lines")))
+                b.child(self.muted(format!("… {hidden} more lines")))
             }))
         })
-    }
-
-    fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.history_rows.is_empty() {
-            return v_flex().size_full().child(self.empty_state(
-                LucideIcon::Clock,
-                "No history yet",
-                "Queries you run appear here.",
-            ));
-        }
-        let hover = self.hover_bg();
-        let border = self.ca(self.palette.border, 0.6);
-        let mono = cx.theme().mono_font_family.clone();
-        let mut list = v_flex().py_1();
-        for (idx, entry) in self.history_rows.iter().enumerate() {
-            let sql = entry.sql_text.clone();
-            let status = if entry.succeeded {
-                format!("{} ms", entry.duration_ms)
-            } else {
-                format!(
-                    "failed ({})",
-                    entry.error_code.as_deref().unwrap_or("error")
-                )
-            };
-            let first_line: String = entry
-                .sql_text
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .chars()
-                .take(200)
-                .collect();
-            let (icon, color) = if entry.succeeded {
-                (LucideIcon::CircleCheck, self.palette.ok)
-            } else {
-                (LucideIcon::CircleX, self.palette.err)
-            };
-            list = list.child(
-                h_flex()
-                    .id(("history-row", idx))
-                    .px_3()
-                    .h(px(30.))
-                    .gap_2()
-                    .items_center()
-                    .cursor_pointer()
-                    .border_b_1()
-                    .border_color(border)
-                    .hover(move |s| s.bg(hover))
-                    .tooltip(|window, cx| Tooltip::new("Open in a new tab").build(window, cx))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_tab(None, sql.clone(), window, cx);
-                        this.active_rail = RailSection::Sql;
-                    }))
-                    .child(Icon::new(icon).size(px(13.)).text_color(self.c(color)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_small()
-                            .font_family(mono.clone())
-                            .child(first_line),
-                    )
-                    .child(self.muted(format!("{} · {status}", entry.profile_id))),
-            );
-        }
-        list
     }
 
     fn render_result_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {

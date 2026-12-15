@@ -21,6 +21,7 @@ use nexql_hub::ClientAllowlist;
 use nexql_state::{PrivacyMode, StateStore};
 
 use super::dba_view::DbaTab;
+use super::result_view::ResultMode;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
 use crate::settings::Settings;
 
@@ -90,6 +91,57 @@ impl Shooter {
             })
             .unwrap();
         self.settle();
+    }
+
+    /// Presses and releases `button` at `(x, y)` in window pixels.
+    fn click_at(&mut self, x: f32, y: f32, button: gpui_kit::MouseButton) {
+        let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                        button,
+                        position,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                        button,
+                        position,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    fn hover_at(&mut self, x: f32, y: f32) {
+        let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    fn read<T>(&mut self, f: impl Fn(&NexqlDesktopApp) -> T) -> T {
+        let app = self.app.clone();
+        self.cx.update(|cx| f(app.read(cx)))
     }
 
     fn wait(&mut self, what: &str, ready: impl Fn(&NexqlDesktopApp, &gpui_kit::App) -> bool) {
@@ -187,12 +239,300 @@ fn screenshots() {
 
     s.update(|app, _, _| app.show_result_tab(ResultTab::History));
     s.shoot("03-history");
+    s.update(|app, _, _| {
+        if let Some(id) = app.history_rows.first().map(|e| e.id.clone()) {
+            app.history_ui.selected = Some(id.clone());
+            app.history_ui.expanded = Some(id);
+        }
+    });
+    s.shoot("03-history-details");
+    s.update(|app, _, _| app.history_ui.expanded = None);
+
+    if app_is_live(&mut s) {
+        // The Object panel for a table with keys and indexes.
+        let orders = s.read(|app| {
+            app.schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.name == "orders")
+                .cloned()
+        });
+        if let Some(orders) = orders {
+            s.update(move |app, window, cx| app.select_object(orders, window, cx));
+            s.wait("object detail", |app, _| app.object_detail.is_some());
+            s.shoot("03-object");
+        }
+        // An analysed plan.
+        s.update(|app, window, cx| {
+            let sql = "SELECT c.name, sum(o.total) AS spent\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.status = 'paid'\nGROUP BY c.name\nORDER BY spent DESC\nLIMIT 20;\n";
+            app.editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.explain_active_sql(true, cx);
+        });
+        s.wait("the plan", |app, _| {
+            app.running.is_none() && app.explain_plan.is_some()
+        });
+        s.update(|app, _, _| app.show_result_tab(ResultTab::Explain));
+        s.shoot("03-explain");
+        s.update(|app, _, _| app.show_result_tab(ResultTab::Results));
+    }
 
     s.update(|app, _, cx| {
         app.active_rail = RailSection::Dashboard;
         app.open_dba_tab(DbaTab::Dashboard, cx);
     });
+    if app_is_live(&mut s) {
+        // A few samples so the graphs have lines.
+        for n in 1..=6 {
+            std::thread::sleep(Duration::from_millis(400));
+            s.update(|app, _, _| app.refresh_dashboard());
+            s.wait("a dashboard sample", move |app, _| {
+                app.dba.dash.history.len() >= n
+            });
+        }
+        s.wait("dashboard panels", |app, _| {
+            app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+        });
+    }
     s.shoot("04-dba");
+    s.update(|app, _, _| app.panel_open = false);
+    s.shoot("04-dba-full");
+    // The other DBA tabs, with the results pane closed so they get the room.
+    let live = app_is_live(&mut s);
+    // ADMIN shows the per-row Cancel and Terminate buttons.
+    let mode = s.read(|app| app.access_mode);
+    s.update(|app, _, _| app.access_mode = nexql_policy::AccessMode::Admin);
+    for (tab, name) in [
+        (DbaTab::Activity, "04-dba-activity"),
+        (DbaTab::Locks, "04-dba-locks"),
+        (DbaTab::Maintenance, "04-dba-maintenance"),
+        (DbaTab::Backup, "04-dba-backup"),
+    ] {
+        s.update(move |app, _, cx| app.open_dba_tab(tab, cx));
+        if live {
+            match tab {
+                DbaTab::Activity => s.wait("activity rows", |app, _| {
+                    !app.dba.sessions.activity.is_empty()
+                }),
+                // Locks only has rows when something is blocked.
+                DbaTab::Locks => {
+                    for _ in 0..30 {
+                        s.update(|app, _, _| app.refresh_sessions());
+                        std::thread::sleep(Duration::from_millis(100));
+                        s.settle();
+                        if s.read(|app| !app.dba.sessions.locks.is_empty()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        s.shoot(name);
+        if live && tab == DbaTab::Activity {
+            // One row opened, showing its whole query and details.
+            s.update(|app, _, _| {
+                let sessions = &app.dba.sessions.activity;
+                // The longest running query shows the layout best.
+                app.dba.sessions.expanded = sessions
+                    .iter()
+                    .filter(|r| !r.is_idle())
+                    .max_by_key(|r| r.query.len())
+                    .map(|r| r.pid);
+                app.dba.sessions.selected = app.dba.sessions.expanded;
+            });
+            s.shoot("04-dba-activity-details");
+            s.update(|app, _, _| {
+                app.dba.sessions.expanded = None;
+                app.dba.sessions.selected = None;
+            });
+        }
+    }
+    s.update(move |app, _, cx| {
+        app.access_mode = mode;
+        app.open_dba_tab(DbaTab::Dashboard, cx);
+        app.panel_open = true;
+    });
+
+    if live {
+        // A notebook run to the end, with one failing cell.
+        s.update(|app, window, cx| {
+            app.active_rail = RailSection::Notebooks;
+            app.notebook.add_cell(nexql_hub::PgsqlCell::sql(
+                "SELECT count(*) FROM no_such_table;\n",
+            ));
+            app.select_notebook_cell(1, window, cx);
+            app.run_all_notebook_cells(cx);
+        });
+        s.wait("the notebook run", |app, _| {
+            app.running.is_none() && app.notebook_queue.is_empty()
+        });
+        // Outputs show under each cell, so the results panel can go.
+        s.update(|app, window, cx| {
+            app.panel_open = false;
+            app.select_notebook_cell(2, window, cx);
+            app.leave_notebook_cell(window, cx);
+        });
+        s.shoot("09-notebook");
+        s.update(|app, window, cx| {
+            app.select_notebook_cell(1, window, cx);
+            app.edit_notebook_cell(window, cx);
+        });
+        s.shoot("09-notebook-editing");
+        s.update(|app, window, cx| app.toggle_notebook_view(window, cx));
+        s.shoot("09-notebook-plain-sql");
+        s.update(|app, window, cx| app.toggle_notebook_view(window, cx));
+        // A grouped result, charted, summed, pivoted and transposed.
+        s.update(|app, window, cx| {
+            app.notebook.add_cell(nexql_hub::PgsqlCell::sql(
+                "SELECT c.country, o.status, count(*) AS orders,\n       \
+                 sum(o.total) AS revenue, avg(o.total) AS avg_order\n\
+                 FROM orders o JOIN customers c ON c.id = o.customer_id\n\
+                 GROUP BY 1, 2\nORDER BY 1, 2;\n",
+            ));
+            let last = app.notebook.cells.len() - 1;
+            app.select_notebook_cell(last, window, cx);
+            app.run_notebook_cell(last, cx);
+        });
+        s.wait("the grouped cell", |app, _| app.running.is_none());
+        for (mode, name) in [
+            (ResultMode::Chart, "09-notebook-chart"),
+            (ResultMode::Stats, "09-notebook-stats"),
+            (ResultMode::Pivot, "09-notebook-pivot"),
+            (ResultMode::Transpose, "09-notebook-transpose"),
+        ] {
+            s.update(move |app, window, cx| {
+                let last = app.notebook.cells.len() - 1;
+                let id = app.notebook.cells[last].id;
+                app.result_views.entry(Some(id)).or_default().mode = mode;
+                app.select_notebook_cell(last, window, cx);
+                app.leave_notebook_cell(window, cx);
+            });
+            s.shoot(name);
+        }
+        // The same views in the results panel.
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Sql;
+            app.panel_open = true;
+            app.panel_maximized = true;
+            app.show_result_tab(ResultTab::Results);
+            app.result_views.entry(None).or_default().mode = ResultMode::Chart;
+        });
+        s.shoot("02-results-chart");
+        s.update(|app, _, _| {
+            app.result_views.entry(None).or_default().mode = ResultMode::Stats;
+        });
+        s.shoot("02-results-stats");
+        s.update(|app, _, _| {
+            app.result_views.entry(None).or_default().mode = ResultMode::Table;
+            app.panel_maximized = false;
+            app.active_rail = RailSection::Notebooks;
+        });
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Erd;
+            app.erd_selected = Some("public.orders".into());
+        });
+        s.shoot("10-erd");
+        // Right-click menus in the explorer, pgAdmin style.
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Sql;
+            app.panel_open = false;
+        });
+        s.click_at(113., 369., gpui_kit::MouseButton::Right);
+        s.shoot("11-object-menu");
+        s.hover_at(150., 470.);
+        s.shoot("11-object-menu-scripts");
+        s.click_at(1200., 700., gpui_kit::MouseButton::Left);
+        // A table opened in the tree, with its parts.
+        s.update(|app, _, cx| {
+            let orders = app
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.schema == "public" && o.name == "orders")
+                .cloned();
+            if let Some(orders) = orders {
+                app.toggle_table(&orders, cx);
+                for kind in [
+                    crate::scripts::ChildKind::Index,
+                    crate::scripts::ChildKind::Constraint,
+                ] {
+                    app.table_tree.toggled.insert((orders.oid, kind));
+                }
+            }
+        });
+        s.wait("the table parts", |app, _| {
+            !app.table_tree.parts.is_empty() && app.table_tree.parts.values().all(|p| p.is_ok())
+        });
+        s.shoot("11-table-parts");
+        // Roles and extensions, and the dialogs they lead to.
+        s.update(|app, _, cx| {
+            app.table_tree.clear();
+            app.expanded_schemas.clear();
+            use super::server_tree::ServerGroup;
+            app.toggle_server_group(ServerGroup::Roles, cx);
+            app.toggle_server_group(ServerGroup::Extensions, cx);
+        });
+        s.wait("roles and extensions", |app, _| {
+            matches!(app.server_tree.roles, Some(Ok(_)))
+                && matches!(app.server_tree.extensions, Some(Ok(_)))
+        });
+        s.shoot("12-roles-extensions");
+        s.update(|app, _, cx| {
+            use super::server_tree::ServerGroup;
+            app.toggle_server_group(ServerGroup::Roles, cx);
+            app.toggle_server_group(ServerGroup::Extensions, cx);
+            app.toggle_server_group(ServerGroup::Types, cx);
+        });
+        s.wait("the types", |app, _| {
+            matches!(app.server_tree.types, Some(Ok(_)))
+        });
+        s.shoot("12-types");
+        s.update(|app, window, cx| {
+            app.open_grant_dialog(
+                crate::ddl_access::GrantObject::Table,
+                "public",
+                "orders",
+                "",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-grant-dialog");
+        s.update(|app, window, cx| {
+            app.open_ddl_dialog(
+                super::ddl_dialog::DialogKind::CreateTrigger,
+                "public",
+                "orders",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-trigger-dialog");
+        s.update(|app, window, cx| {
+            app.open_ddl_dialog(
+                super::ddl_dialog::DialogKind::CreateRole,
+                "",
+                "",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-role-dialog");
+        s.update(|app, _, cx| {
+            app.close_ddl_dialog(cx);
+            app.server_tree.clear();
+            app.panel_open = true;
+        });
+        // The editor tab menu and the result cell menu.
+        s.click_at(393., 57., gpui_kit::MouseButton::Right);
+        s.shoot("13-tab-menu");
+        s.click_at(1200., 700., gpui_kit::MouseButton::Left);
+        s.click_at(535., 768., gpui_kit::MouseButton::Right);
+        s.shoot("13-cell-menu");
+        s.click_at(1200., 300., gpui_kit::MouseButton::Left);
+    }
 
     s.update(|app, _, _| app.active_rail = RailSection::Settings);
     s.shoot("05-settings");
@@ -224,206 +564,34 @@ fn screenshots() {
     s.shoot("07-ai-panel");
 
     s.update(|app, _, _| {
-        use super::ai_chat::{ChatItem, ToolStatus};
-        app.ai.items = vec![
-            ChatItem::User {
-                text: "Why is the orders report slow? Use @orders".into(),
-                refs: vec!["public.orders".into()],
+        use super::ai_view::AiChatEntry;
+        app.ai.messages = vec![
+            AiChatEntry {
+                role: "user",
+                body: "Why is the orders report slow?".into(),
+                candidate_index: None,
+                meta: Some("~420 tok · 0 redacted".into()),
             },
-            ChatItem::Tool {
-                call_id: "1".into(),
-                name: "explain_query".into(),
-                summary: "SELECT * FROM orders WHERE customer_id = 42".into(),
-                input: "{\"sql\": \"SELECT * FROM orders WHERE customer_id = 42\"}".into(),
-                sql: Some("SELECT * FROM orders WHERE customer_id = 42".into()),
-                status: ToolStatus::Done,
-                output: "Seq Scan on orders (cost=0.00..2400.00 rows=10)".into(),
-            },
-            ChatItem::Assistant {
-                text: "The plan scans `orders` sequentially and filters **98%** of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\n- Test it with hypopg before creating it.\n- Then re-run `EXPLAIN` to confirm.".into(),
-                streaming: false,
-                meta: Some("claude-sonnet · 1.2k in / 310 out tok · $0.0081".into()),
+            AiChatEntry {
+                role: "assistant",
+                body: "The plan scans `orders` sequentially and filters 98% of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\nTest it with hypopg before creating it.".into(),
                 candidate_index: Some("CREATE INDEX orders_customer_id_idx ON orders (customer_id)".into()),
-            },
-            ChatItem::Tool {
-                call_id: "2".into(),
-                name: "execute_sql".into(),
-                summary: "CREATE INDEX CONCURRENTLY orders_customer_id_idx ...".into(),
-                input: "{}".into(),
-                sql: Some("CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into()),
-                status: ToolStatus::Waiting,
-                output: String::new(),
+                meta: Some("Offline rule engine".into()),
             },
         ];
-        app.ai.mode = nexql_ai::agent::AgentMode::Agent;
+        app.ai.pending_approval = Some(nexql_planner::ApprovalCard {
+            id: uuid::Uuid::nil(),
+            title: "Add an index on orders.customer_id".into(),
+            rationale: "hypopg: cost 1834.2 → 12.6 (-99.3%), reads 1204 → 4".into(),
+            sql: "CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into(),
+            plan_diff: None,
+            requires_mode: nexql_policy::AccessMode::Write,
+        });
     });
     s.shoot("08-ai-thread");
+}
 
-    s.update(|app, window, cx| {
-        app.ai.prompt_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.insert("/", window, cx);
-        });
-    });
-    s.shoot("09-ai-slash-menu");
-
-    s.update(|app, window, cx| {
-        app.ai.prompt_input.update(cx, |input, cx| {
-            input.set_value("", window, cx);
-            input.insert("Check @", window, cx);
-        });
-    });
-    s.shoot("10-ai-at-menu");
-
-    s.update(|app, window, cx| {
-        app.ai
-            .prompt_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        app.ai.menu = Some(super::ai_chat::Menu::Model);
-    });
-    s.shoot("11-ai-model-picker");
-
-    s.update(|app, _, _| {
-        app.ai.menu = None;
-        app.ai.items.clear();
-        app.ai.pending_approval = None;
-    });
-    s.shoot("12-ai-welcome-needs-key");
-
-    // The connection editor, empty and then filled in with SSL and SSH open.
-    s.update(|app, window, cx| app.open_new_connection_form(window, cx));
-    s.shoot("13-connection-new");
-    s.update(|app, window, cx| {
-        use super::connection_form::PlatformPreset;
-        app.apply_platform_preset(PlatformPreset::Neon, window, cx);
-        let form = &app.conn_form;
-        for (input, text) in [
-            (&form.name_input, "analytics"),
-            (&form.host_input, "ep-quiet-sun-123.us-east-2.aws.neon.tech"),
-            (&form.database_input, "analytics"),
-            (&form.username_input, "reader"),
-            (&form.ssh_host_input, "bastion.example.com"),
-        ] {
-            input.update(cx, |input, cx| input.set_value(text, window, cx));
-        }
-        app.conn_form.ssh_enabled = true;
-        app.conn_form.ssh_section_open = true;
-        app.conn_form.environment = "production".into();
-        app.conn_form.access_mode = "read".into();
-        app.conn_form.status_message = Some((false, "Connected in 84 ms — PostgreSQL 16.4".into()));
-        cx.notify();
-    });
-    s.shoot("14-connection-filled");
-    s.update(|app, _, cx| app.close_connection_form(cx));
-
-    // Saved connections with their latest Test results.
-    s.update(|app, _, cx| {
-        use super::connection_form::{ParsedConnectionForm, ProfileTest, save_profile_to_disk};
-        for (name, host, mode) in [
-            ("analytics", "db.internal", "read"),
-            ("staging", "staging.internal", "write"),
-        ] {
-            let mut form = ParsedConnectionForm {
-                name: name.into(),
-                password: None,
-                profile: Default::default(),
-                desktop: Default::default(),
-            };
-            form.profile.host = Some(host.into());
-            form.profile.port = Some(5432);
-            form.profile.dbname = Some(name.into());
-            form.profile.access_mode = Some(mode.into());
-            save_profile_to_disk(&app.env.config_path, form).unwrap();
-        }
-        app.reload_profiles();
-        app.profile_tests.insert(
-            "analytics".into(),
-            ProfileTest::Passed("Connected in 61 ms — PostgreSQL 16.4".into()),
-        );
-        app.profile_tests.insert(
-            "staging".into(),
-            ProfileTest::Failed("connection refused (os error 111)".into()),
-        );
-        app.active_rail = RailSection::Settings;
-        app.settings_page = super::settings_view::SettingsPage::Connections;
-        cx.notify();
-    });
-    s.shoot("15-connections-list");
-    s.update(|app, _, cx| {
-        app.active_rail = RailSection::Sql;
-        cx.notify();
-    });
-    s.shoot("16-sidebar-connections");
-    s.update(|app, window, cx| {
-        while !app.tabs.is_empty() {
-            app.close_tab(0, window, cx);
-        }
-        cx.notify();
-    });
-    s.shoot("17-welcome");
-    s.update(|app, window, cx| {
-        app.open_tab(None, "SELECT now();".into(), window, cx);
-        app.agent_note = Some((
-            "opened Settings › Connections".into(),
-            std::time::Instant::now(),
-        ));
-        cx.notify();
-    });
-    s.shoot("18-assistant-note");
-    s.update(|app, _, _| app.agent_note = None);
-
-    // Charts in answers, from the shared examples.
-    let example = |name: &str| {
-        nexql_viz::examples::EXAMPLES
-            .iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, spec)| (*spec).to_string())
-            .unwrap()
-    };
-    let answer = |text: &str, spec: String| super::ai_chat::ChatItem::Assistant {
-        text: format!("{text}\n\n```viz\n{spec}\n```"),
-        streaming: false,
-        meta: None,
-        candidate_index: None,
-    };
-    s.update(|app, _, _| {
-        app.ai_drawer_open = true;
-        app.sidebar_open = false;
-        app.ai.items = vec![answer(
-            "Traffic was normal, about 4,100 sessions an hour. Orders were not: from 14:00 to 17:00 they fell to a sixth of the usual rate.",
-            example("traffic-dip"),
-        )];
-    });
-    s.shoot("19-viz-traffic");
-    s.update(|app, _, _| {
-        app.ai.items = vec![answer(
-            "Nearly all of it is one error, on the payment step, on every device:",
-            example("payment-errors"),
-        )];
-    });
-    s.shoot("20-viz-errors");
-    s.update(|app, _, _| {
-        app.ai.items = vec![
-            answer(
-                "One statement stands out, the query behind the orders page:",
-                example("slow-statements"),
-            ),
-            answer(
-                "It got slow right after the migration:",
-                example("p95-after-migration"),
-            ),
-        ];
-    });
-    s.shoot("21-viz-slow");
-    s.update(|app, _, _| {
-        app.ai.items = vec![answer(
-            "A donut and an area chart with a limit line:",
-            example("mix"),
-        )];
-    });
-    s.shoot("22-viz-mix");
-    s.update(|app, _, _| {
-        app.ai.items.clear();
-        app.sidebar_open = true;
-    });
+fn app_is_live(s: &mut Shooter) -> bool {
+    let app = s.app.clone();
+    s.cx.update(|cx| app.read(cx).live().is_some())
 }

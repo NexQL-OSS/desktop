@@ -90,6 +90,15 @@ pub struct TableInfo {
     pub indexes: Vec<(String, String)>,
     /// `(name, definition)`.
     pub constraints: Vec<(String, String)>,
+    /// `(name, definition, enabled)`; user triggers only.
+    pub triggers: Vec<(String, String, bool)>,
+    /// Row level security policies, `(name, clauses)`: the clauses follow
+    /// `CREATE POLICY name ON table`.
+    pub policies: Vec<(String, String)>,
+    /// Whether row level security is on.
+    pub rls_enabled: bool,
+    /// Partitions of a partitioned table, `(qualified name, bound)`.
+    pub partitions: Vec<(String, String)>,
 }
 
 /// One column of a user relation, used for autocomplete.
@@ -306,6 +315,53 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
             .await?,
     );
 
+    let triggers = session
+        .query_rows(&format!(
+            "SELECT tgname, pg_catalog.pg_get_triggerdef(oid), tgenabled <> 'D' \
+             FROM pg_catalog.pg_trigger WHERE tgrelid = {oid} AND NOT tgisinternal ORDER BY 1"
+        ))
+        .await?
+        .iter()
+        .map(|row| (text(row, 0), text(row, 1), text(row, 2) == "t"))
+        .collect();
+
+    let policies = pairs(
+        session
+            .query_rows(&format!(
+                "SELECT p.polname, \
+                        concat_ws(' ', \
+                          'AS', CASE WHEN p.polpermissive THEN 'PERMISSIVE' ELSE 'RESTRICTIVE' END, \
+                          'FOR', CASE p.polcmd WHEN 'r' THEN 'SELECT' WHEN 'a' THEN 'INSERT' \
+                                 WHEN 'w' THEN 'UPDATE' WHEN 'd' THEN 'DELETE' ELSE 'ALL' END, \
+                          'TO', CASE WHEN p.polroles = '{{0}}' THEN 'PUBLIC' ELSE \
+                                 (SELECT string_agg(quote_ident(r.rolname), ', ' ORDER BY r.rolname) \
+                                  FROM pg_catalog.pg_roles r WHERE r.oid = ANY (p.polroles)) END, \
+                          'USING (' || pg_catalog.pg_get_expr(p.polqual, p.polrelid) || ')', \
+                          'WITH CHECK (' || pg_catalog.pg_get_expr(p.polwithcheck, p.polrelid) || ')') \
+                 FROM pg_catalog.pg_policy p WHERE p.polrelid = {oid} ORDER BY 1"
+            ))
+            .await?,
+    );
+    let partitions = pairs(
+        session
+            .query_rows(&format!(
+                "SELECT format('%I.%I', n.nspname, c.relname), \
+                        coalesce(pg_catalog.pg_get_expr(c.relpartbound, c.oid), '') \
+                 FROM pg_catalog.pg_inherits i \
+                 JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE i.inhparent = {oid} AND c.relispartition ORDER BY 1"
+            ))
+            .await?,
+    );
+    let rls_enabled = session
+        .query_rows(&format!(
+            "SELECT relrowsecurity FROM pg_catalog.pg_class WHERE oid = {oid}"
+        ))
+        .await?
+        .first()
+        .is_some_and(|row| text(row, 0) == "t");
+
     Ok(TableInfo {
         oid,
         schema: text(head, 0),
@@ -318,6 +374,10 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
             .collect(),
         indexes,
         constraints,
+        triggers,
+        policies,
+        rls_enabled,
+        partitions,
     })
 }
 
@@ -341,12 +401,101 @@ pub async fn resolve_relation_oid(
     Ok(rows.first().and_then(|row| number(row, 0)))
 }
 
-/// Source of a view, materialized view or routine.
+/// `CREATE TABLE` for `info`, with its constraints, then the indexes that
+/// no constraint creates, the way `pg_dump` lays them out.
+pub fn table_ddl(info: &TableInfo) -> String {
+    let qualified = format!("{}.{}", quote_ident(&info.schema), quote_ident(&info.name));
+    let mut lines: Vec<String> = info
+        .columns
+        .iter()
+        .map(|c| {
+            let mut line = format!("    {} {}", quote_ident(&c.name), c.type_name);
+            if let Some(default) = &c.default {
+                line.push_str(&format!(" DEFAULT {default}"));
+            }
+            if c.not_null {
+                line.push_str(" NOT NULL");
+            }
+            line
+        })
+        .collect();
+    for (name, definition) in &info.constraints {
+        // NOT NULL constraints (PostgreSQL 18) are already on the columns.
+        if definition.starts_with("NOT NULL") {
+            continue;
+        }
+        lines.push(format!("    CONSTRAINT {} {definition}", quote_ident(name)));
+    }
+    let mut out = format!("CREATE TABLE {qualified} (\n{}\n);\n", lines.join(",\n"));
+    for (name, definition) in &info.indexes {
+        if info.constraints.iter().any(|(c, _)| c == name) {
+            continue;
+        }
+        out.push_str(&format!("\n{definition};\n"));
+    }
+    for (name, definition, enabled) in &info.triggers {
+        out.push_str(&format!("\n{definition};\n"));
+        if !enabled {
+            out.push_str(&format!(
+                "ALTER TABLE {qualified} DISABLE TRIGGER {};\n",
+                quote_ident(name)
+            ));
+        }
+    }
+    if info.rls_enabled {
+        out.push_str(&format!(
+            "\nALTER TABLE {qualified} ENABLE ROW LEVEL SECURITY;\n"
+        ));
+    }
+    for (name, clauses) in &info.policies {
+        out.push_str(&format!(
+            "CREATE POLICY {} ON {qualified} {clauses};\n",
+            quote_ident(name)
+        ));
+    }
+    out
+}
+
+/// Source of a table, sequence, view, materialized view or routine. Views
+/// give their query only.
 pub async fn object_definition(
     session: &PinnedSession,
     object: &DbObject,
 ) -> Result<Option<String>, EngineError> {
     let oid = object.oid;
+    match object.kind {
+        ObjectKind::Table | ObjectKind::PartitionedTable => {
+            return Ok(Some(table_ddl(&table_info(session, oid).await?)));
+        }
+        ObjectKind::Sequence => {
+            let rows = session
+                .query_rows(&format!(
+                    "SELECT pg_catalog.format_type(s.seqtypid, NULL), s.seqstart, \
+                            s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle \
+                     FROM pg_catalog.pg_sequence s WHERE s.seqrelid = {oid}"
+                ))
+                .await?;
+            return Ok(rows.first().map(|row| {
+                format!(
+                    "CREATE SEQUENCE {}\n    AS {}\n    START WITH {}\n    INCREMENT BY {}\n    \
+                     MINVALUE {}\n    MAXVALUE {}\n    CACHE {}{};\n",
+                    object.qualified_name(),
+                    text(row, 0),
+                    text(row, 1),
+                    text(row, 2),
+                    text(row, 3),
+                    text(row, 4),
+                    text(row, 5),
+                    if text(row, 6) == "t" {
+                        "\n    CYCLE"
+                    } else {
+                        ""
+                    },
+                )
+            }));
+        }
+        _ => {}
+    }
     let sql = match object.kind {
         ObjectKind::View | ObjectKind::MaterializedView => {
             format!("SELECT pg_catalog.pg_get_viewdef({oid}::oid, true)")
@@ -363,9 +512,258 @@ pub async fn object_definition(
         .and_then(|row| row.first().cloned().flatten()))
 }
 
+/// A login or group role on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleInfo {
+    pub name: String,
+    pub login: bool,
+    pub superuser: bool,
+    pub create_db: bool,
+    pub create_role: bool,
+    pub replication: bool,
+    pub bypass_rls: bool,
+    /// -1 for no limit.
+    pub connection_limit: i32,
+    pub valid_until: Option<String>,
+    /// Roles it is a member of.
+    pub member_of: Vec<String>,
+}
+
+/// Every role except the built-in `pg_*` ones.
+pub async fn list_roles(session: &PinnedSession) -> Result<Vec<RoleInfo>, EngineError> {
+    let sql = "SELECT r.rolname, r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, \
+                      r.rolreplication, r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil::text, \
+                      (SELECT string_agg(g.rolname, ',' ORDER BY g.rolname) \
+                       FROM pg_catalog.pg_auth_members m \
+                       JOIN pg_catalog.pg_roles g ON g.oid = m.roleid \
+                       WHERE m.member = r.oid) \
+               FROM pg_catalog.pg_roles r \
+               WHERE r.rolname !~ '^pg_' \
+               ORDER BY 1";
+    let rows = session.query_rows(sql).await?;
+    let flag = |row: &[Option<String>], i: usize| text(row, i) == "t";
+    Ok(rows
+        .iter()
+        .map(|row| RoleInfo {
+            name: text(row, 0),
+            login: flag(row, 1),
+            superuser: flag(row, 2),
+            create_db: flag(row, 3),
+            create_role: flag(row, 4),
+            replication: flag(row, 5),
+            bypass_rls: flag(row, 6),
+            connection_limit: number(row, 7).unwrap_or(-1),
+            valid_until: row.get(8).cloned().flatten(),
+            member_of: row
+                .get(9)
+                .cloned()
+                .flatten()
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// An extension that is installed, or could be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionInfo {
+    pub name: String,
+    /// The installed version, if installed.
+    pub installed: Option<String>,
+    /// The version `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` gives.
+    pub default_version: Option<String>,
+    /// The schema its objects live in, if installed.
+    pub schema: Option<String>,
+    pub comment: String,
+}
+
+impl ExtensionInfo {
+    /// Installed, and a newer default version is available.
+    pub fn update_available(&self) -> bool {
+        matches!((&self.installed, &self.default_version), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// Installed extensions first, then the ones the server could install.
+pub async fn list_extensions(session: &PinnedSession) -> Result<Vec<ExtensionInfo>, EngineError> {
+    let sql = "SELECT a.name, e.extversion, a.default_version, n.nspname, coalesce(a.comment, '') \
+               FROM pg_catalog.pg_available_extensions a \
+               LEFT JOIN pg_catalog.pg_extension e ON e.extname = a.name \
+               LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+               ORDER BY e.extname IS NULL, a.name";
+    let rows = session.query_rows(sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| ExtensionInfo {
+            name: text(row, 0),
+            installed: row.get(1).cloned().flatten(),
+            default_version: row.get(2).cloned().flatten(),
+            schema: row.get(3).cloned().flatten(),
+            comment: text(row, 4),
+        })
+        .collect())
+}
+
+/// The kind of a user-defined type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TypeKind {
+    Enum,
+    Domain,
+    Composite,
+    Range,
+}
+
+impl TypeKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Enum => "enum",
+            Self::Domain => "domain",
+            Self::Composite => "composite",
+            Self::Range => "range",
+        }
+    }
+}
+
+/// A type a user created: an enum, a domain, a composite or a range type.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeInfo {
+    pub schema: String,
+    pub name: String,
+    pub kind: TypeKind,
+    /// The statement that creates it again.
+    pub definition: String,
+    /// An enum's labels, in order.
+    pub labels: Vec<String>,
+}
+
+/// User-defined enums, domains, composite and range types, without those an
+/// extension owns or a table's row type.
+pub async fn list_types(session: &PinnedSession) -> Result<Vec<TypeInfo>, EngineError> {
+    let sql = format!(
+        "SELECT n.nspname, t.typname, t.typtype::text, \
+                CASE t.typtype \
+                WHEN 'e' THEN format('CREATE TYPE %I.%I AS ENUM (%s);', n.nspname, t.typname, \
+                     (SELECT string_agg(quote_literal(e.enumlabel), ', ' ORDER BY e.enumsortorder) \
+                      FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid)) \
+                WHEN 'd' THEN format('CREATE DOMAIN %I.%I AS %s%s%s%s%s;', n.nspname, t.typname, \
+                     pg_catalog.format_type(t.typbasetype, t.typtypmod), \
+                     CASE WHEN t.typcollation <> 0 AND t.typcollation <> b.typcollation \
+                          THEN ' COLLATE ' || (SELECT format('%I.%I', cn.nspname, co.collname) \
+                               FROM pg_catalog.pg_collation co \
+                               JOIN pg_catalog.pg_namespace cn ON cn.oid = co.collnamespace \
+                               WHERE co.oid = t.typcollation) ELSE '' END, \
+                     CASE WHEN t.typdefault IS NOT NULL THEN ' DEFAULT ' || t.typdefault ELSE '' END, \
+                     CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END, \
+                     coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(c.conname) || ' ' \
+                                   || pg_catalog.pg_get_constraintdef(c.oid), '' ORDER BY c.conname) \
+                               FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid), '')) \
+                WHEN 'c' THEN format('CREATE TYPE %I.%I AS (%s);', n.nspname, t.typname, \
+                     (SELECT string_agg(quote_ident(a.attname) || ' ' \
+                                 || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) \
+                      FROM pg_catalog.pg_attribute a \
+                      WHERE a.attrelid = t.typrelid AND a.attnum > 0 AND NOT a.attisdropped)) \
+                WHEN 'r' THEN format('CREATE TYPE %I.%I AS RANGE (SUBTYPE = %s);', n.nspname, t.typname, \
+                     (SELECT pg_catalog.format_type(r.rngsubtype, NULL) \
+                      FROM pg_catalog.pg_range r WHERE r.rngtypid = t.oid)) \
+                END, \
+                CASE WHEN t.typtype = 'e' THEN \
+                     (SELECT string_agg(e.enumlabel, E'\\n' ORDER BY e.enumsortorder) \
+                      FROM pg_catalog.pg_enum e WHERE e.enumtypid = t.oid) END \
+         FROM pg_catalog.pg_type t \
+         JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+         LEFT JOIN pg_catalog.pg_type b ON b.oid = t.typbasetype \
+         LEFT JOIN pg_catalog.pg_class rc ON rc.oid = t.typrelid \
+         WHERE t.typtype IN ('e','d','c','r') \
+           AND (t.typtype <> 'c' OR rc.relkind = 'c') \
+           AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                           WHERE d.classid = 'pg_catalog.pg_type'::regclass \
+                             AND d.objid = t.oid AND d.deptype = 'e') \
+           AND {USER_SCHEMA_FILTER} \
+         ORDER BY 1, 2 \
+         LIMIT 5000"
+    );
+    let rows = session.query_rows(&sql).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            let kind = match text(row, 2).as_str() {
+                "e" => TypeKind::Enum,
+                "d" => TypeKind::Domain,
+                "c" => TypeKind::Composite,
+                "r" => TypeKind::Range,
+                _ => return None,
+            };
+            let labels = row
+                .get(4)
+                .cloned()
+                .flatten()
+                .map(|l| l.split('\n').map(str::to_string).collect())
+                .unwrap_or_default();
+            Some(TypeInfo {
+                schema: text(row, 0),
+                name: text(row, 1),
+                kind,
+                definition: text(row, 3),
+                labels,
+            })
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_ddl_lists_columns_constraints_and_other_indexes() {
+        let info = TableInfo {
+            oid: 1,
+            schema: "public".into(),
+            name: "orders".into(),
+            relkind: 'r',
+            columns: vec![
+                ColumnInfo {
+                    attnum: 1,
+                    name: "id".into(),
+                    type_name: "bigint".into(),
+                    not_null: true,
+                    default: Some("nextval('orders_id_seq'::regclass)".into()),
+                },
+                ColumnInfo {
+                    attnum: 2,
+                    name: "total".into(),
+                    type_name: "numeric(10,2)".into(),
+                    not_null: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec![1],
+            indexes: vec![
+                (
+                    "orders_pkey".into(),
+                    "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)".into(),
+                ),
+                (
+                    "orders_total_idx".into(),
+                    "CREATE INDEX orders_total_idx ON public.orders USING btree (total)".into(),
+                ),
+            ],
+            constraints: vec![
+                ("orders_pkey".into(), "PRIMARY KEY (id)".into()),
+                ("orders_id_not_null".into(), "NOT NULL id".into()),
+            ],
+            triggers: Vec::new(),
+            policies: Vec::new(),
+            rls_enabled: false,
+            partitions: Vec::new(),
+        };
+        assert_eq!(
+            table_ddl(&info),
+            "CREATE TABLE \"public\".\"orders\" (\n    \"id\" bigint DEFAULT nextval('orders_id_seq'::regclass) NOT NULL,\n    \
+             \"total\" numeric(10,2),\n    CONSTRAINT \"orders_pkey\" PRIMARY KEY (id)\n);\n\n\
+             CREATE INDEX orders_total_idx ON public.orders USING btree (total);\n"
+        );
+    }
 
     #[test]
     fn quoting_handles_quotes_dots_and_backslashes() {

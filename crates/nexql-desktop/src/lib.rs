@@ -1,22 +1,28 @@
 //! NexQL Desktop as a library: [`run`] starts the app. The `nexql-desktop`
 //! binary calls it with no extensions; other builds pass theirs (see [`ext`]).
 
-mod ai_keys;
 mod app;
 mod completion;
+mod dashboard;
 mod dba;
 mod ddl;
+mod ddl_access;
 mod diagnostics;
 pub mod ext;
 mod grid;
 pub mod kit;
 mod local_state;
 mod notebook;
+mod notebook_text;
 mod palette;
 mod pg_tools;
 mod profiles;
 mod psql;
+mod result_analysis;
+mod row_text;
+mod scripts;
 mod settings;
+mod sql_pretty;
 mod staging;
 mod vim;
 

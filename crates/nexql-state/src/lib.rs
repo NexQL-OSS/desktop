@@ -11,7 +11,7 @@ pub mod store;
 
 pub use migrations::CURRENT_SCHEMA_VERSION;
 pub use models::{
-    AiSessionRecord, AiSessionSummary, AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry,
-    NewHistoryEntry, PrivacyMode, QueryBaseline, SavedQuery, WorkspaceLayout,
+    AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry, NewHistoryEntry, PrivacyMode,
+    QueryBaseline, SavedQuery, WorkspaceLayout,
 };
 pub use store::{StateError, StateStore, sanitize_sql_for_storage};

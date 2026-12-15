@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::{
     App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -103,7 +104,12 @@ impl ResultSet {
 
 /// Virtualized 2D `TableDelegate` over the result sets of the last run. One
 /// result set is shown at a time.
+/// Builds the right-click menu of the cell at `(row, column)`.
+pub type CellMenu =
+    std::rc::Rc<dyn Fn(usize, usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
 pub struct ResultGridDelegate {
+    cell_menu: Option<CellMenu>,
     results: Vec<ResultSet>,
     active: usize,
     spill: SpillConfig,
@@ -124,6 +130,7 @@ impl ResultGridDelegate {
 
     pub fn empty(palette: &ThemePalette, spill: SpillConfig) -> Self {
         Self {
+            cell_menu: None,
             results: Vec::new(),
             active: 0,
             spill,
@@ -136,11 +143,20 @@ impl ResultGridDelegate {
         }
     }
 
+    /// Gives every cell a right-click menu.
+    pub fn set_cell_menu(&mut self, menu: CellMenu) {
+        self.cell_menu = Some(menu);
+    }
+
     pub fn update_theme(&mut self, palette: &ThemePalette) {
         self.ok_color = rgba_to_hsla(palette.ok);
         self.warn_color = rgba_to_hsla(palette.warn);
         self.accent_color = rgba_to_hsla(palette.accent);
         self.muted_color = rgba_to_hsla(palette.fg_muted);
+    }
+
+    pub fn set_spill_budget_bytes(&mut self, budget_bytes: usize) {
+        self.spill.budget_bytes = budget_bytes;
     }
 
     pub fn clear(&mut self) {
@@ -301,6 +317,23 @@ impl TableDelegate for ResultGridDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let cell = self.cell(row_ix, col_ix);
+        match self.cell_menu.clone() {
+            // The table claims right-clicks on selectable cells, so the menu
+            // sits on the cell's content, which sees the click first.
+            Some(menu) => div()
+                .id(SharedString::from(format!("cell-{row_ix}-{col_ix}")))
+                .size_full()
+                .child(cell)
+                .context_menu(move |m, window, cx| menu(row_ix, col_ix, m, window, cx))
+                .into_any_element(),
+            None => cell,
+        }
+    }
+}
+
+impl ResultGridDelegate {
+    fn cell(&self, row_ix: usize, col_ix: usize) -> gpui_kit::AnyElement {
         let is_deleted = self.deleted_rows.contains(&row_ix);
         if let Some(override_val) = self.staged_overrides.get(&(row_ix, col_ix)) {
             let label = match override_val {

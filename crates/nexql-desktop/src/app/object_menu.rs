@@ -1,0 +1,1328 @@
+//! Right-click menus for the explorer, the way pgAdmin offers them: every
+//! object, schema and connection gets its View Data, Scripts, Maintenance,
+//! Edit and Drop entries. Scripts open in an editor tab to read and run;
+//! nothing here changes the database on its own.
+
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
+use gpui_kit::{App, ClickEvent, Context, WeakEntity, Window};
+use nexql_desktop_engine::{DbObject, ObjectKind, catalog};
+
+use super::dba_view::DbaTab;
+use super::ddl_dialog::DialogKind;
+use super::server_tree::ServerGroup;
+use super::{NexqlDesktopApp, RailSection, UiEvent};
+use crate::ddl_access::GrantObject;
+use crate::scripts::{
+    ChildKind, ChildScript, DatabaseScript, ExtensionScript, RoleScript, SchemaScript, Script,
+    ScriptColumn, ScriptTarget, TypeScript, child_script, database_script, extension_script,
+    new_type_script, role_script, schema_script, script, type_script,
+};
+
+/// What a menu entry does.
+#[derive(Debug, Clone)]
+pub(super) enum MenuCommand {
+    Preview(DbObject),
+    Properties(DbObject),
+    Script(DbObject, Script),
+    /// A script for a column, index, constraint or trigger of a table:
+    /// its name and definition (a column's type).
+    Child(DbObject, ChildKind, String, String, ChildScript),
+    /// Reads a table's parts again.
+    RefreshParts(u32),
+    /// The object's CREATE statement, from the server.
+    Definition(DbObject),
+    Dialog(DialogKind, String, String),
+    Export(DbObject),
+    Import(DbObject),
+    Copy(String),
+    Schema(String, SchemaScript),
+    Database(DatabaseScript),
+    Erd(String),
+    NewQuery,
+    Refresh,
+    Dashboard,
+    Connect(String),
+    Disconnect,
+    /// The grant dialog for an object: kind, schema, name and a function's
+    /// arguments.
+    Grant(GrantObject, String, String, String),
+    /// A script for a role.
+    Role(String, RoleScript),
+    /// A script for an extension.
+    Extension(String, ExtensionScript),
+    /// A script for a user-defined type.
+    Type(catalog::TypeInfo, TypeScript),
+    /// A template that creates a new type.
+    NewType(catalog::TypeKind),
+    /// Reads the roles or extensions again.
+    RefreshServer(ServerGroup),
+    /// Something done to the editor tab at this index.
+    Tab(usize, TabCommand),
+    /// Something done with the result cell at `(row, column)`.
+    Cell(usize, usize, CellCommand),
+    /// Something done with a past query.
+    History(String, HistoryCommand),
+    /// Something done with the server session of this process id.
+    Session(i32, SessionCommand),
+}
+
+/// What the right-click menu of a history entry does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryCommand {
+    Open,
+    Run,
+    Explain,
+    Copy,
+}
+
+/// What the right-click menu of a server session does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionCommand {
+    OpenQuery,
+    CopyQuery,
+    CopyPid,
+    GoToBlocker,
+    Cancel,
+    Terminate,
+}
+
+/// What the right-click menu of a result cell does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CellCommand {
+    CopyValue,
+    CopyRow,
+    CopyJson,
+    CopyInsert,
+    CopyColumn,
+    FilterEqual,
+    FilterOther,
+    Edit,
+    SetNull,
+    DeleteRow,
+}
+
+/// What the right-click menu of an editor tab does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TabCommand {
+    Run,
+    Explain,
+    Duplicate,
+    CopySql,
+    Close,
+    CloseOthers,
+    CloseRight,
+    CloseAll,
+}
+
+type Weak = WeakEntity<NexqlDesktopApp>;
+
+/// A menu entry that runs `command` on the app.
+fn entry(
+    weak: &Weak,
+    label: &str,
+    icon: Option<LucideIcon>,
+    command: MenuCommand,
+) -> PopupMenuItem {
+    let weak = weak.clone();
+    let mut item = PopupMenuItem::new(label.to_string());
+    if let Some(icon) = icon {
+        item = item.icon(icon);
+    }
+    item.on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+        let command = command.clone();
+        let _ = weak.update(cx, |app, cx| app.run_menu_command(command, window, cx));
+    })
+}
+
+fn script_entry(weak: &Weak, object: &DbObject, s: Script) -> PopupMenuItem {
+    let item = entry(
+        weak,
+        s.label(),
+        None,
+        MenuCommand::Script(object.clone(), s),
+    );
+    if s.destructive() { item.danger() } else { item }
+}
+
+/// The menu for one object in the tree.
+pub(super) fn object_menu(
+    weak: Weak,
+    object: DbObject,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, window, cx| {
+        let kind = object.kind;
+        let o = &object;
+        let table = matches!(kind, ObjectKind::Table | ObjectKind::PartitionedTable);
+        let readable = kind.is_relation() && kind != ObjectKind::Sequence;
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        if readable {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "View first 100 rows",
+                    Some(LucideIcon::Play),
+                    MenuCommand::Preview(o.clone()),
+                ))
+                .item(script_entry(&weak, o, Script::Count));
+        }
+        if kind == ObjectKind::Sequence {
+            menu = menu.item(script_entry(&weak, o, Script::SelectAll));
+        }
+        if matches!(kind, ObjectKind::Function | ObjectKind::Procedure) {
+            menu = menu.item(entry(
+                &weak,
+                if kind == ObjectKind::Procedure {
+                    "Call procedure"
+                } else {
+                    "Run function"
+                },
+                Some(LucideIcon::Play),
+                MenuCommand::Script(o.clone(), Script::Call),
+            ));
+        }
+        menu = menu
+            .item(entry(
+                &weak,
+                "Properties",
+                Some(LucideIcon::Info),
+                MenuCommand::Properties(o.clone()),
+            ))
+            .separator();
+
+        // Scripts: templates to edit and run.
+        let (w, obj) = (weak.clone(), o.clone());
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::FileCode.into()),
+            "Scripts",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu.item(entry(
+                    &w,
+                    "CREATE",
+                    None,
+                    MenuCommand::Definition(obj.clone()),
+                ));
+                for s in [
+                    Script::SelectAll,
+                    Script::SelectColumns,
+                    Script::Insert,
+                    Script::Update,
+                    Script::Delete,
+                    Script::Call,
+                    Script::SequenceNext,
+                ] {
+                    if s.applies(obj.kind)
+                        && !(s == Script::SelectAll && obj.kind == ObjectKind::Sequence)
+                    {
+                        menu = menu.item(script_entry(&w, &obj, s));
+                    }
+                }
+                menu
+            },
+        );
+
+        // Edit: dialogs and ALTER templates.
+        let (w, obj) = (weak.clone(), o.clone());
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::Pencil.into()),
+            "Edit",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu;
+                let dialog = |kind: DialogKind| {
+                    MenuCommand::Dialog(kind, obj.schema.clone(), obj.name.clone())
+                };
+                if matches!(obj.kind, ObjectKind::Table | ObjectKind::PartitionedTable) {
+                    menu = menu
+                        .item(entry(
+                            &w,
+                            "Alter table…",
+                            None,
+                            dialog(DialogKind::AlterTable),
+                        ))
+                        .item(entry(
+                            &w,
+                            "Create index…",
+                            None,
+                            dialog(DialogKind::CreateIndex),
+                        ))
+                        .item(script_entry(&w, &obj, Script::AddColumn))
+                        .item(entry(
+                            &w,
+                            "Create trigger…",
+                            None,
+                            dialog(DialogKind::CreateTrigger),
+                        ))
+                        .item(entry(
+                            &w,
+                            "Create policy…",
+                            None,
+                            dialog(DialogKind::CreatePolicy),
+                        ));
+                }
+                if obj.kind == ObjectKind::View {
+                    menu = menu.item(entry(
+                        &w,
+                        "Create trigger…",
+                        None,
+                        dialog(DialogKind::CreateTrigger),
+                    ));
+                }
+                if obj.kind == ObjectKind::MaterializedView {
+                    menu = menu.item(entry(
+                        &w,
+                        "Create index…",
+                        None,
+                        dialog(DialogKind::CreateIndex),
+                    ));
+                }
+                if obj.kind == ObjectKind::Sequence {
+                    menu = menu.item(entry(
+                        &w,
+                        "Alter sequence…",
+                        None,
+                        dialog(DialogKind::AlterSequence),
+                    ));
+                }
+                let grant_on = match obj.kind {
+                    ObjectKind::Sequence => GrantObject::Sequence,
+                    ObjectKind::Function | ObjectKind::Procedure => GrantObject::Function,
+                    ObjectKind::Table
+                    | ObjectKind::PartitionedTable
+                    | ObjectKind::View
+                    | ObjectKind::MaterializedView
+                    | ObjectKind::ForeignTable => GrantObject::Table,
+                };
+                {
+                    let on = grant_on;
+                    menu = menu.item(entry(
+                        &w,
+                        "Grant or revoke…",
+                        Some(LucideIcon::ShieldCheck),
+                        MenuCommand::Grant(
+                            on,
+                            obj.schema.clone(),
+                            obj.name.clone(),
+                            obj.arguments.clone().unwrap_or_default(),
+                        ),
+                    ));
+                }
+                for s in [
+                    Script::Rename,
+                    Script::SetSchema,
+                    Script::Owner,
+                    Script::Comment,
+                    Script::GrantSelect,
+                    Script::GrantAll,
+                    Script::Lock,
+                    Script::EnableRls,
+                    Script::DisableRls,
+                    Script::CreatePartition,
+                    Script::AttachPartition,
+                ] {
+                    if s.applies(obj.kind) {
+                        menu = menu.item(script_entry(&w, &obj, s));
+                    }
+                }
+                menu
+            },
+        );
+
+        let maintenance = [
+            Script::Vacuum,
+            Script::VacuumAnalyze,
+            Script::Analyze,
+            Script::Reindex,
+            Script::Cluster,
+            Script::Refresh,
+            Script::RefreshConcurrently,
+            Script::VacuumFull,
+            Script::SequenceReset,
+        ];
+        if maintenance.iter().any(|s| s.applies(kind)) {
+            let (w, obj) = (weak.clone(), o.clone());
+            menu = menu.submenu_with_icon(
+                Some(LucideIcon::Wrench.into()),
+                "Maintenance",
+                window,
+                cx,
+                move |menu, _, _| {
+                    let mut menu = menu;
+                    for s in maintenance {
+                        if s.applies(obj.kind) {
+                            menu = menu.item(script_entry(&w, &obj, s));
+                        }
+                    }
+                    menu
+                },
+            );
+        }
+
+        let (w, obj) = (weak.clone(), o.clone());
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::ChartColumn.into()),
+            "Statistics",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu;
+                for s in [Script::Stats, Script::Size, Script::Dependents] {
+                    if s.applies(obj.kind) {
+                        menu = menu.item(script_entry(&w, &obj, s));
+                    }
+                }
+                menu
+            },
+        );
+
+        if table {
+            menu = menu
+                .separator()
+                .item(entry(
+                    &weak,
+                    "Export to CSV…",
+                    Some(LucideIcon::Download),
+                    MenuCommand::Export(o.clone()),
+                ))
+                .item(entry(
+                    &weak,
+                    "Import from CSV…",
+                    Some(LucideIcon::Upload),
+                    MenuCommand::Import(o.clone()),
+                ));
+        }
+        if table || kind == ObjectKind::View || kind == ObjectKind::MaterializedView {
+            menu = menu.item(entry(
+                &weak,
+                "Show in ERD",
+                Some(LucideIcon::Workflow),
+                MenuCommand::Erd(o.schema.clone()),
+            ));
+        }
+
+        menu = menu
+            .separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(o.name.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Copy qualified name",
+                None,
+                MenuCommand::Copy(ScriptTarget::new(&o.schema, &o.name, kind).qualified()),
+            ))
+            .separator();
+        if Script::Truncate.applies(kind) {
+            menu = menu
+                .item(script_entry(&weak, o, Script::Truncate))
+                .item(script_entry(&weak, o, Script::TruncateCascade));
+        }
+        menu.item(script_entry(&weak, o, Script::Drop))
+            .item(script_entry(&weak, o, Script::DropCascade))
+    }
+}
+
+/// The menu for a column, index, constraint or trigger of `table`.
+pub(super) fn child_menu(
+    weak: Weak,
+    table: DbObject,
+    kind: ChildKind,
+    name: String,
+    definition: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let mut menu = menu.min_w(gpui_kit::px(200.));
+        for (i, s) in ChildScript::for_kind(kind).iter().enumerate() {
+            if s.destructive() && i > 0 && !ChildScript::for_kind(kind)[i - 1].destructive() {
+                menu = menu.separator();
+            }
+            let item = entry(
+                &weak,
+                s.label(),
+                None,
+                MenuCommand::Child(table.clone(), kind, name.clone(), definition.clone(), *s),
+            );
+            menu = menu.item(if s.destructive() { item.danger() } else { item });
+        }
+        menu.separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(name.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Refresh",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::RefreshParts(table.oid),
+            ))
+    }
+}
+
+/// The menu for a schema header.
+pub(super) fn schema_menu(
+    weak: Weak,
+    schema: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, window, cx| {
+        let s = &schema;
+        let dialog = |kind: DialogKind| MenuCommand::Dialog(kind, s.clone(), String::new());
+        let mut menu = menu
+            .min_w(gpui_kit::px(220.))
+            .item(entry(
+                &weak,
+                "Create table…",
+                Some(LucideIcon::Table),
+                dialog(DialogKind::CreateTable),
+            ))
+            .item(entry(
+                &weak,
+                "Create view…",
+                Some(LucideIcon::Eye),
+                dialog(DialogKind::CreateView),
+            ))
+            .item(entry(
+                &weak,
+                "Create sequence…",
+                Some(LucideIcon::Hash),
+                dialog(DialogKind::CreateSequence),
+            ))
+            .item(entry(
+                &weak,
+                "Create function…",
+                Some(LucideIcon::SquareFunction),
+                dialog(DialogKind::CreateFunction),
+            ))
+            .separator()
+            .item(entry(
+                &weak,
+                "Alter schema…",
+                Some(LucideIcon::Pencil),
+                dialog(DialogKind::AlterSchema),
+            ))
+            .item(entry(
+                &weak,
+                "Grant on schema…",
+                Some(LucideIcon::ShieldCheck),
+                MenuCommand::Grant(GrantObject::Schema, s.clone(), String::new(), String::new()),
+            ))
+            .item(entry(
+                &weak,
+                "Grant on all tables…",
+                None,
+                MenuCommand::Grant(
+                    GrantObject::AllTables,
+                    s.clone(),
+                    String::new(),
+                    String::new(),
+                ),
+            ))
+            .item(entry(
+                &weak,
+                "Show in ERD",
+                Some(LucideIcon::Workflow),
+                MenuCommand::Erd(s.clone()),
+            ));
+        let (w, name) = (weak.clone(), s.clone());
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::FileCode.into()),
+            "Scripts",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu;
+                for script in SchemaScript::ALL.into_iter().filter(|s| !s.destructive()) {
+                    menu = menu.item(entry(
+                        &w,
+                        script.label(),
+                        None,
+                        MenuCommand::Schema(name.clone(), script),
+                    ));
+                }
+                menu
+            },
+        );
+        menu.separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(s.clone()),
+            ))
+            .separator()
+            .item(
+                entry(
+                    &weak,
+                    "Drop schema",
+                    None,
+                    MenuCommand::Schema(s.clone(), SchemaScript::Drop),
+                )
+                .danger(),
+            )
+            .item(
+                entry(
+                    &weak,
+                    "Drop schema cascade",
+                    None,
+                    MenuCommand::Schema(s.clone(), SchemaScript::DropCascade),
+                )
+                .danger(),
+            )
+    }
+}
+
+/// The menu for a saved connection.
+pub(super) fn connection_menu(
+    weak: Weak,
+    profile: String,
+    active: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, window, cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        if !active {
+            return menu.item(entry(
+                &weak,
+                "Connect",
+                Some(LucideIcon::Plug),
+                MenuCommand::Connect(profile.clone()),
+            ));
+        }
+        menu = menu
+            .item(entry(
+                &weak,
+                "New query",
+                Some(LucideIcon::SquarePen),
+                MenuCommand::NewQuery,
+            ))
+            .item(entry(
+                &weak,
+                "Refresh",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::Refresh,
+            ))
+            .item(entry(
+                &weak,
+                "Dashboard",
+                Some(LucideIcon::Gauge),
+                MenuCommand::Dashboard,
+            ))
+            .item(entry(
+                &weak,
+                "Create schema…",
+                Some(LucideIcon::FolderPlus),
+                MenuCommand::Dialog(DialogKind::CreateSchema, String::new(), String::new()),
+            ))
+            .item(entry(
+                &weak,
+                "Create role…",
+                Some(LucideIcon::UserPlus),
+                MenuCommand::Dialog(DialogKind::CreateRole, String::new(), String::new()),
+            ));
+        let w = weak.clone();
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::FileCode.into()),
+            "Scripts",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu;
+                for script in DatabaseScript::ALL {
+                    menu = menu.item(entry(
+                        &w,
+                        script.label(),
+                        None,
+                        MenuCommand::Database(script),
+                    ));
+                }
+                menu
+            },
+        );
+        menu.separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(profile.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Disconnect",
+                Some(LucideIcon::Unplug),
+                MenuCommand::Disconnect,
+            ))
+    }
+}
+
+impl NexqlDesktopApp {
+    pub(super) fn run_menu_command(
+        &mut self,
+        command: MenuCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            MenuCommand::Preview(object) => self.preview_rows(&object, window, cx),
+            MenuCommand::Properties(object) => {
+                self.panel_open = true;
+                self.select_object(object, window, cx);
+            }
+            MenuCommand::Script(object, s) => self.open_object_script(object, s, window, cx),
+            MenuCommand::Definition(object) => self.open_definition(object, window, cx),
+            MenuCommand::Child(table, kind, name, definition, s) => {
+                let target = ScriptTarget::new(&table.schema, &table.name, table.kind);
+                match child_script(s, kind, &target, &name, &definition) {
+                    Ok(sql) => {
+                        let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                        self.open_script_tab(format!("{name}_{verb}.sql"), sql, window, cx);
+                    }
+                    Err(e) => self.warn(e, cx),
+                }
+            }
+            MenuCommand::RefreshParts(oid) => self.load_table_parts(oid),
+            MenuCommand::Dialog(kind, schema, object) => {
+                self.open_ddl_dialog(kind, &schema, &object, window, cx)
+            }
+            MenuCommand::Export(object) => self.choose_export_file(object, window, cx),
+            MenuCommand::Import(object) => self.choose_import_file(object, window, cx),
+            MenuCommand::Copy(text) => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
+                self.log(format!("Copied {text}"));
+            }
+            MenuCommand::Schema(schema, s) => {
+                let title = format!(
+                    "{schema}_{}.sql",
+                    s.label().to_ascii_lowercase().replace(' ', "_")
+                );
+                self.open_script_tab(title, schema_script(s, &schema), window, cx);
+            }
+            MenuCommand::Database(s) => {
+                self.open_script_tab(s.tab_title(), database_script(s), window, cx)
+            }
+            MenuCommand::Erd(schema) => {
+                self.erd_schema = Some(schema);
+                self.active_rail = RailSection::Erd;
+            }
+            MenuCommand::NewQuery => {
+                self.open_tab(None, String::new(), window, cx);
+                self.active_rail = RailSection::Sql;
+            }
+            MenuCommand::Refresh => self.load_catalog(),
+            MenuCommand::Dashboard => self.open_dba_tab(DbaTab::Dashboard, cx),
+            MenuCommand::Connect(profile) => self.connect_profile(&profile, cx),
+            MenuCommand::Disconnect => self.disconnect(cx),
+            MenuCommand::Grant(object, schema, name, arguments) => {
+                self.open_grant_dialog(object, &schema, &name, &arguments, window, cx)
+            }
+            MenuCommand::Role(role, s) => {
+                let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                self.open_script_tab(
+                    format!("{role}_{verb}.sql"),
+                    role_script(s, &role),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::Extension(ext, s) => {
+                let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                self.open_script_tab(
+                    format!("{ext}_{verb}.sql"),
+                    extension_script(s, &ext),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::Type(info, s) => {
+                let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                self.open_script_tab(
+                    format!("{}_{verb}.sql", info.name),
+                    type_script(s, &info),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::NewType(kind) => {
+                self.open_script_tab(
+                    format!("new_{}.sql", kind.label()),
+                    new_type_script(kind),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::RefreshServer(group) => self.load_server_group(group),
+            MenuCommand::Tab(index, command) => self.run_tab_command(index, command, window, cx),
+            MenuCommand::History(sql, command) => match command {
+                HistoryCommand::Open => self.reopen_query(sql, false, window, cx),
+                HistoryCommand::Run => self.reopen_query(sql, true, window, cx),
+                HistoryCommand::Explain => {
+                    self.reopen_query(sql, false, window, cx);
+                    self.explain_active_sql(false, cx);
+                }
+                HistoryCommand::Copy => {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sql));
+                    self.log("Copied the query");
+                }
+            },
+            MenuCommand::Session(pid, command) => {
+                self.run_session_command(pid, command, window, cx)
+            }
+            MenuCommand::Cell(row, col, command) => {
+                self.run_cell_command(row, col, command, window, cx)
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens `sql` in a new editor tab.
+    pub(super) fn open_script_tab(
+        &mut self,
+        title: String,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_tab(Some(title), sql, window, cx);
+        self.active_rail = RailSection::Sql;
+        cx.notify();
+    }
+
+    /// The columns the explorer already knows for `object`.
+    fn known_target(&self, object: &DbObject) -> ScriptTarget {
+        let mut target = ScriptTarget::new(&object.schema, &object.name, object.kind);
+        target.arguments = object.arguments.clone();
+        let index = self.schema_index.borrow();
+        target.columns = index
+            .columns
+            .iter()
+            .filter(|c| c.schema == object.schema && c.table == object.name)
+            .map(|c| ScriptColumn::new(&c.name, &c.type_name))
+            .collect();
+        target
+    }
+
+    /// Writes script `s` for `object` into a new tab. Row scripts first read
+    /// the primary key and defaults from the server.
+    pub(super) fn open_object_script(
+        &mut self,
+        object: DbObject,
+        s: Script,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.known_target(&object);
+        let needs_keys = matches!(s, Script::Insert | Script::Update | Script::Delete)
+            && object.kind.is_relation();
+        let live = self.live().map(|l| Arc::clone(&l.meta));
+        match (needs_keys, live) {
+            (true, Some(meta)) => {
+                let (events, generation) = (self.events.clone(), self.generation);
+                self.env.runtime.spawn(async move {
+                    let mut target = target;
+                    if let Ok(info) = catalog::table_info(&meta, object.oid).await {
+                        target.columns = info
+                            .columns
+                            .iter()
+                            .map(|c| ScriptColumn {
+                                name: c.name.clone(),
+                                type_name: c.type_name.clone(),
+                                not_null: c.not_null,
+                                default: c.default.clone(),
+                            })
+                            .collect();
+                        target.primary_key = info
+                            .primary_key
+                            .iter()
+                            .filter_map(|n| info.columns.iter().find(|c| c.attnum == *n))
+                            .map(|c| c.name.clone())
+                            .collect();
+                    }
+                    let sql = script(s, &target).unwrap_or_else(|e| format!("-- {e}\n"));
+                    let _ = events.send(UiEvent::OpenScript {
+                        generation,
+                        title: s.tab_title(&target),
+                        sql,
+                    });
+                });
+            }
+            _ => match script(s, &target) {
+                Ok(sql) => self.open_script_tab(s.tab_title(&target), sql, window, cx),
+                Err(e) => self.warn(e, cx),
+            },
+        }
+    }
+
+    /// Opens the server's CREATE statement for `object` in a new tab.
+    fn open_definition(&mut self, object: DbObject, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
+            self.warn("Connect to read the definition.", cx);
+            return;
+        };
+        let (events, generation) = (self.events.clone(), self.generation);
+        self.env.runtime.spawn(async move {
+            let sql = match catalog::object_definition(&meta, &object).await {
+                Ok(Some(sql)) => match object.kind {
+                    // Views give their query only.
+                    ObjectKind::View => {
+                        format!(
+                            "CREATE OR REPLACE VIEW {} AS\n{sql}\n",
+                            object.qualified_name()
+                        )
+                    }
+                    ObjectKind::MaterializedView => {
+                        format!(
+                            "CREATE MATERIALIZED VIEW {} AS\n{sql}\n",
+                            object.qualified_name()
+                        )
+                    }
+                    _ => sql,
+                },
+                Ok(None) => format!(
+                    "-- The server gave no definition for {} {}.\n",
+                    object.kind.label(),
+                    object.qualified_name()
+                ),
+                Err(err) => format!("-- Could not read the definition: {err}\n"),
+            };
+            let _ = events.send(UiEvent::OpenScript {
+                generation,
+                title: format!("{}_create.sql", object.name),
+                sql,
+            });
+        });
+    }
+}
+
+/// The menu for one editor tab.
+pub(super) fn tab_menu(
+    weak: Weak,
+    index: usize,
+    count: usize,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let tab = |label: &str, icon: Option<LucideIcon>, command: TabCommand| {
+            entry(&weak, label, icon, MenuCommand::Tab(index, command))
+        };
+        let mut menu = menu
+            .min_w(gpui_kit::px(200.))
+            .item(tab("Run", Some(LucideIcon::Play), TabCommand::Run))
+            .item(tab(
+                "Explain",
+                Some(LucideIcon::ListTree),
+                TabCommand::Explain,
+            ))
+            .separator()
+            .item(tab(
+                "Duplicate",
+                Some(LucideIcon::Copy),
+                TabCommand::Duplicate,
+            ))
+            .item(tab(
+                "Copy SQL",
+                Some(LucideIcon::Clipboard),
+                TabCommand::CopySql,
+            ))
+            .separator()
+            .item(tab("Close", Some(LucideIcon::X), TabCommand::Close));
+        if count > 1 {
+            menu = menu.item(tab("Close others", None, TabCommand::CloseOthers));
+        }
+        if index + 1 < count {
+            menu = menu.item(tab("Close to the right", None, TabCommand::CloseRight));
+        }
+        menu.item(tab("Close all", None, TabCommand::CloseAll))
+    }
+}
+
+/// The menu for one cell of the results grid.
+pub(super) fn cell_menu(
+    weak: &Weak,
+    row: usize,
+    col: usize,
+    menu: PopupMenu,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let editable = weak
+        .upgrade()
+        .is_some_and(|app| app.read(cx).edit_target.is_some());
+    let cell = |label: &str, icon: Option<LucideIcon>, command: CellCommand| {
+        entry(weak, label, icon, MenuCommand::Cell(row, col, command))
+    };
+    let mut menu = menu
+        .min_w(gpui_kit::px(220.))
+        .item(cell(
+            "Copy value",
+            Some(LucideIcon::Copy),
+            CellCommand::CopyValue,
+        ))
+        .item(cell(
+            "Copy row",
+            Some(LucideIcon::Rows3),
+            CellCommand::CopyRow,
+        ))
+        .item(cell(
+            "Copy row as JSON",
+            Some(LucideIcon::Braces),
+            CellCommand::CopyJson,
+        ));
+    if editable {
+        menu = menu.item(cell(
+            "Copy row as INSERT",
+            Some(LucideIcon::FileCode),
+            CellCommand::CopyInsert,
+        ));
+    }
+    menu = menu
+        .item(cell("Copy column name", None, CellCommand::CopyColumn))
+        .separator()
+        .item(cell(
+            "Filter: rows with this value",
+            Some(LucideIcon::Funnel),
+            CellCommand::FilterEqual,
+        ))
+        .item(cell(
+            "Filter: rows without this value",
+            Some(LucideIcon::FunnelX),
+            CellCommand::FilterOther,
+        ));
+    if editable {
+        menu = menu
+            .separator()
+            .item(cell(
+                "Edit value",
+                Some(LucideIcon::Pencil),
+                CellCommand::Edit,
+            ))
+            .item(cell("Set NULL", None, CellCommand::SetNull))
+            .item(
+                cell(
+                    "Delete row",
+                    Some(LucideIcon::Trash),
+                    CellCommand::DeleteRow,
+                )
+                .danger(),
+            );
+    }
+    menu
+}
+
+impl NexqlDesktopApp {
+    /// Runs an entry of a result cell's right-click menu.
+    pub(super) fn run_cell_command(
+        &mut self,
+        row: usize,
+        col: usize,
+        command: CellCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::row_text;
+        let (sql, columns, values) = {
+            let delegate = self.table.read(cx).delegate();
+            let Some(set) = delegate.active() else {
+                return;
+            };
+            let columns: Vec<(String, String)> = set
+                .schema
+                .iter()
+                .map(|c| (c.name.clone(), c.pg_type.clone()))
+                .collect();
+            let values: Vec<Option<String>> = (0..columns.len())
+                .map(|c| delegate.value(row, c).flatten())
+                .collect();
+            (set.sql.clone(), columns, values)
+        };
+        let Some((name, pg_type)) = columns.get(col).cloned() else {
+            return;
+        };
+        let value = values.get(col).cloned().flatten();
+        let copy = |this: &mut Self, text: String, what: &str, cx: &mut Context<Self>| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+            this.log(format!("Copied {what}"));
+        };
+        match command {
+            CellCommand::CopyValue => copy(self, value.unwrap_or_default(), "the value", cx),
+            CellCommand::CopyRow => copy(self, row_text::row_tsv(&values), "the row", cx),
+            CellCommand::CopyJson => copy(
+                self,
+                row_text::row_json(&columns, &values),
+                "the row as JSON",
+                cx,
+            ),
+            CellCommand::CopyInsert => {
+                let Some(target) = &self.edit_target else {
+                    return;
+                };
+                let (cols, vals): (Vec<_>, Vec<_>) = target
+                    .columns
+                    .iter()
+                    .filter_map(|(&i, table_col)| {
+                        let ty = columns.get(i)?.1.clone();
+                        Some(((table_col.clone(), ty), values.get(i).cloned().flatten()))
+                    })
+                    .unzip();
+                let text = row_text::row_insert(&target.table_ref, &cols, &vals);
+                copy(self, text, "the row as INSERT", cx);
+            }
+            CellCommand::CopyColumn => copy(self, name, "the column name", cx),
+            CellCommand::FilterEqual | CellCommand::FilterOther => {
+                let keep = command == CellCommand::FilterEqual;
+                let text = row_text::filter_sql(&sql, &name, &pg_type, value.as_deref(), keep);
+                self.open_script_tab(format!("{name}_filter.sql"), text, window, cx);
+            }
+            CellCommand::Edit | CellCommand::SetNull | CellCommand::DeleteRow => {
+                self.table
+                    .update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                self.select_cell(row, col, command == CellCommand::Edit, window, cx);
+                match command {
+                    CellCommand::SetNull => self.stage_selected_cell(true, cx),
+                    CellCommand::DeleteRow => self.toggle_delete_selected_row(cx),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+/// The menu for one history entry.
+pub(super) fn history_menu(
+    weak: Weak,
+    sql: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let item = |label: &str, icon: LucideIcon, command: HistoryCommand| {
+            entry(
+                &weak,
+                label,
+                Some(icon),
+                MenuCommand::History(sql.clone(), command),
+            )
+        };
+        menu.min_w(gpui_kit::px(200.))
+            .item(item(
+                "Open in a new tab",
+                LucideIcon::SquarePen,
+                HistoryCommand::Open,
+            ))
+            .item(item("Run again", LucideIcon::Play, HistoryCommand::Run))
+            .item(item(
+                "Explain",
+                LucideIcon::ListTree,
+                HistoryCommand::Explain,
+            ))
+            .separator()
+            .item(item("Copy SQL", LucideIcon::Copy, HistoryCommand::Copy))
+    }
+}
+
+/// The menu for one server session in Activity or Locks.
+pub(super) fn session_menu(
+    weak: Weak,
+    pid: i32,
+    blocked: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let item = |label: &str, icon: Option<LucideIcon>, command: SessionCommand| {
+            entry(&weak, label, icon, MenuCommand::Session(pid, command))
+        };
+        let mut menu = menu
+            .min_w(gpui_kit::px(210.))
+            .item(item(
+                "Open query in a tab",
+                Some(LucideIcon::SquarePen),
+                SessionCommand::OpenQuery,
+            ))
+            .item(item(
+                "Copy query",
+                Some(LucideIcon::Copy),
+                SessionCommand::CopyQuery,
+            ))
+            .item(item("Copy process id", None, SessionCommand::CopyPid));
+        if blocked {
+            menu = menu.item(item(
+                "Go to the blocking session",
+                Some(LucideIcon::Link),
+                SessionCommand::GoToBlocker,
+            ));
+        }
+        menu.separator()
+            .item(item(
+                "Cancel query",
+                Some(LucideIcon::CircleStop),
+                SessionCommand::Cancel,
+            ))
+            .item(
+                item(
+                    "Terminate session",
+                    Some(LucideIcon::Power),
+                    SessionCommand::Terminate,
+                )
+                .danger(),
+            )
+    }
+}
+
+/// The menu on the Roles group.
+pub(super) fn roles_group_menu(
+    weak: Weak,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        menu.min_w(gpui_kit::px(200.))
+            .item(entry(
+                &weak,
+                "Create role…",
+                Some(LucideIcon::UserPlus),
+                MenuCommand::Dialog(DialogKind::CreateRole, String::new(), String::new()),
+            ))
+            .item(entry(
+                &weak,
+                "Refresh",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::RefreshServer(ServerGroup::Roles),
+            ))
+    }
+}
+
+/// The menu for one role.
+pub(super) fn role_menu(
+    weak: Weak,
+    role: String,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let item = |s: RoleScript| {
+            let e = entry(&weak, s.label(), None, MenuCommand::Role(role.clone(), s));
+            if s.destructive() { e.danger() } else { e }
+        };
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        for s in RoleScript::ALL.into_iter().filter(|s| s.is_report()) {
+            menu = menu.item(item(s));
+        }
+        menu = menu.separator();
+        for s in RoleScript::ALL
+            .into_iter()
+            .filter(|s| !s.is_report() && !s.destructive())
+        {
+            menu = menu.item(item(s));
+        }
+        menu.separator()
+            .item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(role.clone()),
+            ))
+            .separator()
+            .item(item(RoleScript::Drop))
+    }
+}
+
+/// The menu on the Extensions group.
+pub(super) fn extensions_group_menu(
+    weak: Weak,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        menu.min_w(gpui_kit::px(200.)).item(entry(
+            &weak,
+            "Refresh",
+            Some(LucideIcon::RefreshCw),
+            MenuCommand::RefreshServer(ServerGroup::Extensions),
+        ))
+    }
+}
+
+/// The menu for one extension, installed or available.
+pub(super) fn extension_menu(
+    weak: Weak,
+    extension: String,
+    installed: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut separated = false;
+        for s in ExtensionScript::ALL
+            .into_iter()
+            .filter(|s| s.applies(installed))
+        {
+            if s.destructive() && !separated {
+                menu = menu.separator();
+                separated = true;
+            }
+            let e = entry(
+                &weak,
+                s.label(),
+                None,
+                MenuCommand::Extension(extension.clone(), s),
+            );
+            menu = menu.item(if s.destructive() { e.danger() } else { e });
+        }
+        menu
+    }
+}
+
+/// The menu on the Types group.
+pub(super) fn types_group_menu(
+    weak: Weak,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    use catalog::TypeKind;
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(200.));
+        for (label, kind) in [
+            ("New enum type", TypeKind::Enum),
+            ("New domain", TypeKind::Domain),
+            ("New composite type", TypeKind::Composite),
+            ("New range type", TypeKind::Range),
+        ] {
+            menu = menu.item(entry(
+                &weak,
+                label,
+                Some(LucideIcon::Plus),
+                MenuCommand::NewType(kind),
+            ));
+        }
+        menu.separator().item(entry(
+            &weak,
+            "Refresh",
+            Some(LucideIcon::RefreshCw),
+            MenuCommand::RefreshServer(ServerGroup::Types),
+        ))
+    }
+}
+
+/// The menu for one user-defined type.
+pub(super) fn type_menu(
+    weak: Weak,
+    info: catalog::TypeInfo,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut separated = false;
+        for s in TypeScript::ALL.into_iter().filter(|s| s.applies(info.kind)) {
+            if s.destructive() && !separated {
+                menu = menu
+                    .separator()
+                    .item(entry(
+                        &weak,
+                        "Copy name",
+                        Some(LucideIcon::Copy),
+                        MenuCommand::Copy(format!(
+                            "{}.{}",
+                            crate::ddl::ident(&info.schema),
+                            crate::ddl::ident(&info.name)
+                        )),
+                    ))
+                    .separator();
+                separated = true;
+            }
+            let e = entry(&weak, s.label(), None, MenuCommand::Type(info.clone(), s));
+            menu = menu.item(if s.destructive() { e.danger() } else { e });
+        }
+        menu
+    }
+}

@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::migrations::apply_migrations;
 use crate::models::{
-    AiSessionRecord, AiSessionSummary, AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry,
-    NewHistoryEntry, PrivacyMode, QueryBaseline, SavedQuery, WorkspaceLayout,
+    AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry, NewHistoryEntry, PrivacyMode,
+    QueryBaseline, SavedQuery, WorkspaceLayout,
 };
 
 #[derive(Debug, Error)]
@@ -211,7 +211,7 @@ impl StateStore {
             "SELECT id, profile_id, database_name, sql_text, statement_count,
                     duration_ms, row_count, succeeded, error_code, created_at
              FROM history
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -236,87 +236,9 @@ impl StateStore {
     pub fn purge_expired(&self, now_epoch_secs: i64) -> Result<usize, StateError> {
         let cutoff = now_epoch_secs - self.privacy.retention_secs();
         let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        let mut deleted =
+        let deleted =
             guard.execute("DELETE FROM history WHERE created_at < ?1", params![cutoff])?;
-        deleted += guard.execute(
-            "DELETE FROM ai_sessions WHERE updated_at < ?1",
-            params![cutoff],
-        )?;
         Ok(deleted)
-    }
-
-    /// Saves a chat, keeping only the [`MAX_AI_SESSIONS`] most recent.
-    pub fn save_ai_session(&self, rec: &AiSessionRecord) -> Result<(), StateError> {
-        let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        guard.execute(
-            "INSERT INTO ai_sessions (id, title, profile_id, model, transcript_json, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                profile_id = excluded.profile_id,
-                model = excluded.model,
-                transcript_json = excluded.transcript_json,
-                updated_at = excluded.updated_at",
-            params![
-                rec.id,
-                rec.title,
-                rec.profile_id,
-                rec.model,
-                rec.transcript_json,
-                rec.created_at,
-                rec.updated_at,
-            ],
-        )?;
-        guard.execute(
-            "DELETE FROM ai_sessions WHERE id NOT IN
-               (SELECT id FROM ai_sessions ORDER BY updated_at DESC LIMIT ?1)",
-            params![MAX_AI_SESSIONS],
-        )?;
-        Ok(())
-    }
-
-    pub fn list_ai_sessions(&self, limit: usize) -> Result<Vec<AiSessionSummary>, StateError> {
-        let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, title, profile_id, model, updated_at
-             FROM ai_sessions ORDER BY updated_at DESC LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok(AiSessionSummary {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                profile_id: row.get(2)?,
-                model: row.get(3)?,
-                updated_at: row.get(4)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    pub fn load_ai_session(&self, id: &str) -> Result<Option<AiSessionRecord>, StateError> {
-        let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        let mut stmt = guard.prepare(
-            "SELECT id, title, profile_id, model, transcript_json, created_at, updated_at
-             FROM ai_sessions WHERE id = ?1",
-        )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            Ok(AiSessionRecord {
-                id: row.get(0)?,
-                title: row.get(1)?,
-                profile_id: row.get(2)?,
-                model: row.get(3)?,
-                transcript_json: row.get(4)?,
-                created_at: row.get(5)?,
-                updated_at: row.get(6)?,
-            })
-        })?;
-        rows.next().transpose().map_err(Into::into)
-    }
-
-    pub fn delete_ai_session(&self, id: &str) -> Result<(), StateError> {
-        let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        guard.execute("DELETE FROM ai_sessions WHERE id = ?1", params![id])?;
-        Ok(())
     }
 
     pub fn upsert_saved_query(&self, query: &SavedQuery) -> Result<(), StateError> {
@@ -564,7 +486,7 @@ impl StateStore {
             "SELECT id, actor, profile_id, database_name, access_mode,
                     action, sql_text, approved_by, created_at
              FROM audit_log
-             ORDER BY created_at DESC
+             ORDER BY created_at DESC, rowid DESC
              LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
@@ -584,40 +506,9 @@ impl StateStore {
     }
 }
 
-/// Chats kept; older ones are dropped on save.
-pub const MAX_AI_SESSIONS: i64 = 500;
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ai_sessions_round_trip_and_are_listed_newest_first() {
-        let store = StateStore::open_in_memory(PrivacyMode::Standard).expect("open store");
-        for (id, at) in [("a", 10), ("b", 30), ("c", 20)] {
-            store
-                .save_ai_session(&AiSessionRecord {
-                    id: id.into(),
-                    title: format!("chat {id}"),
-                    profile_id: Some("prod".into()),
-                    model: "m".into(),
-                    transcript_json: "[]".into(),
-                    created_at: at,
-                    updated_at: at,
-                })
-                .unwrap();
-        }
-        let ids: Vec<String> = store
-            .list_ai_sessions(10)
-            .unwrap()
-            .into_iter()
-            .map(|s| s.id)
-            .collect();
-        assert_eq!(ids, ["b", "c", "a"]);
-        assert_eq!(store.load_ai_session("c").unwrap().unwrap().title, "chat c");
-        store.delete_ai_session("c").unwrap();
-        assert!(store.load_ai_session("c").unwrap().is_none());
-    }
 
     #[test]
     fn hipaa_strict_strips_sql_literals_from_history() {

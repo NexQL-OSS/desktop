@@ -24,7 +24,8 @@ use crate::staging::preview_sql;
 pub(super) enum Origin {
     Editor,
     Explain,
-    Notebook(usize),
+    /// A notebook cell, by id so moving cells during a run is safe.
+    Notebook(Uuid),
     /// Maintenance commands started from the DBA panel.
     Maintenance,
 }
@@ -153,6 +154,7 @@ impl NexqlDesktopApp {
         self.edit_blocked = "Run a query on one table to edit its rows.".into();
         self.selected_cell = None;
         self.committing = false;
+        self.results_gen += 1;
         self.table.update(cx, |table, cx| {
             table.delegate_mut().clear();
             table.refresh(cx);
@@ -336,6 +338,9 @@ impl NexqlDesktopApp {
         };
         let elapsed = running.started.elapsed().as_millis();
         self.last_exec_ms = Some(elapsed);
+        if running.origin != Origin::Explain {
+            self.last_sql = running.sql.clone();
+        }
         self.history_rows = self.env.state_store.list_history(50).unwrap_or_default();
 
         match result {
@@ -345,14 +350,19 @@ impl NexqlDesktopApp {
                     self.refresh_parsed_explain();
                 }
                 Origin::Editor => self.resolve_edit_target(cx),
-                Origin::Notebook(cell) => {
-                    if let Some(cell) = self.notebook.cells.get_mut(cell) {
+                Origin::Notebook(id) => {
+                    let output = self.cell_output(&running.sql, cx);
+                    if let Some(cell) = self.notebook.cells.iter_mut().find(|c| c.id == id) {
                         cell.status = CellRunStatus::Ok {
                             rows: running.rows,
                             duration_ms: elapsed,
                         };
+                        cell.output = output;
                     }
                     self.resolve_edit_target(cx);
+                    if self.notebook_ui.edit_after.take() == Some(id) {
+                        self.open_rows_for_edit(cx);
+                    }
                     self.run_next_notebook_cell(cx);
                 }
                 Origin::Maintenance => {
@@ -365,10 +375,12 @@ impl NexqlDesktopApp {
                 self.last_error = Some(failure.message.clone());
                 match running.origin {
                     Origin::Explain => self.explain_text = failure.message.clone(),
-                    Origin::Notebook(cell) => {
-                        if let Some(cell) = self.notebook.cells.get_mut(cell) {
+                    Origin::Notebook(id) => {
+                        if let Some(cell) = self.notebook.cells.iter_mut().find(|c| c.id == id) {
                             cell.status = CellRunStatus::Error(failure.message.clone());
+                            cell.output = None;
                         }
+                        self.notebook_ui.edit_after = None;
                         self.notebook_queue.clear();
                     }
                     Origin::Maintenance => self.dba.log(failure.message.clone()),
@@ -380,6 +392,56 @@ impl NexqlDesktopApp {
                 }
             }
         }
+    }
+
+    /// The first rows of the last result with columns, for a notebook
+    /// cell's output.
+    fn cell_output(&self, sql: &str, cx: &Context<Self>) -> Option<crate::notebook::CellOutput> {
+        let table = self.table.read(cx);
+        let results = table.delegate().results();
+        let set = results.iter().rev().find(|r| !r.schema.is_empty())?;
+        // The statement of that result, when the cell held several.
+        let sql = split_statements(sql)
+            .ok()
+            .and_then(|s| s.get(set.statement_index).map(|s| s.sql.clone()))
+            .unwrap_or_else(|| sql.to_string());
+        Some(result_snapshot(set, sql))
+    }
+
+    /// The active result set, for the results panel's chart, transpose,
+    /// stats and pivot views. Cached until the results change.
+    pub(super) fn active_snapshot(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<std::rc::Rc<crate::notebook::CellOutput>> {
+        let delegate = self.table.read(cx).delegate();
+        let set = delegate.active()?;
+        if set.schema.is_empty() {
+            return None;
+        }
+        let key = (
+            self.results_gen,
+            delegate.active_index(),
+            delegate.results().len(),
+            set.total_rows(),
+        );
+        if let Some((k, out)) = self.result_snapshot.borrow().as_ref()
+            && *k == key
+        {
+            return Some(std::rc::Rc::clone(out));
+        }
+        let sql = self
+            .running
+            .as_ref()
+            .map(|r| r.sql.clone())
+            .unwrap_or_else(|| self.last_sql.clone());
+        let sql = split_statements(&sql)
+            .ok()
+            .and_then(|s| s.get(set.statement_index).map(|s| s.sql.clone()))
+            .unwrap_or(sql);
+        let out = std::rc::Rc::new(result_snapshot(set, sql));
+        *self.result_snapshot.borrow_mut() = Some((key, std::rc::Rc::clone(&out)));
+        Some(out)
     }
 
     /// The text of statement `index` in what was last sent.
@@ -724,6 +786,22 @@ impl NexqlDesktopApp {
             Err(err) => self.warn(format!("Export failed: {err}"), cx),
         }
     }
+}
+
+/// The first `OUTPUT_ROWS` rows of `set`, with its column names and types.
+fn result_snapshot(set: &crate::grid::ResultSet, sql: String) -> crate::notebook::CellOutput {
+    let total = set.total_rows();
+    let shown = total.min(crate::notebook::OUTPUT_ROWS);
+    let columns: Vec<String> = set.schema.iter().map(|c| c.name.clone()).collect();
+    let types: Vec<String> = set.schema.iter().map(|c| c.pg_type.clone()).collect();
+    let rows = (0..shown)
+        .map(|r| {
+            (0..columns.len())
+                .map(|c| set.value(r, c).flatten())
+                .collect()
+        })
+        .collect();
+    crate::notebook::CellOutput::new(columns, types, rows, total, sql)
 }
 
 #[cfg(test)]

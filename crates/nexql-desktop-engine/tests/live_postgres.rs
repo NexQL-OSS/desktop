@@ -331,3 +331,138 @@ async fn a_running_query_can_be_cancelled() {
     assert!(started.elapsed() < Duration::from_secs(10));
     ok(&s, "SELECT 1", AccessMode::Read).await;
 }
+
+#[tokio::test]
+async fn partitions_policies_roles_and_extensions_are_read_and_rebuilt() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.events(id bigint, at date NOT NULL, owner text) \
+               PARTITION BY RANGE (at); \
+             CREATE TABLE {schema}.events_2026 PARTITION OF {schema}.events \
+               FOR VALUES FROM ('2026-01-01') TO ('2027-01-01'); \
+             CREATE TABLE {schema}.events_rest PARTITION OF {schema}.events DEFAULT; \
+             ALTER TABLE {schema}.events ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY own ON {schema}.events FOR SELECT TO PUBLIC \
+               USING (owner = current_user); \
+             CREATE POLICY writes ON {schema}.events AS RESTRICTIVE FOR INSERT \
+               WITH CHECK (at >= '2026-01-01')"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let parent = objects
+        .iter()
+        .find(|o| o.schema == schema && o.name == "events")
+        .unwrap();
+    let info = catalog::table_info(&s, parent.oid).await.unwrap();
+    assert!(info.rls_enabled);
+    assert_eq!(info.partitions.len(), 2, "{:?}", info.partitions);
+    assert!(
+        info.partitions
+            .iter()
+            .any(|(n, b)| n == &format!("{schema}.events_2026") && b.starts_with("FOR VALUES FROM"))
+    );
+    assert!(info.partitions.iter().any(|(_, b)| b == "DEFAULT"));
+    let names: Vec<&str> = info.policies.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["own", "writes"]);
+    assert!(
+        info.policies[1]
+            .1
+            .starts_with("AS RESTRICTIVE FOR INSERT TO PUBLIC WITH CHECK")
+    );
+
+    // The rebuilt DDL recreates the table, row security and its policies.
+    let copy = fresh_schema(&s).await;
+    let ddl = catalog::table_ddl(&info).replace(&schema, &copy);
+    ok(&s, &ddl, AccessMode::Write).await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let rebuilt = objects
+        .iter()
+        .find(|o| o.schema == copy && o.name == "events")
+        .unwrap();
+    let again = catalog::table_info(&s, rebuilt.oid).await.unwrap();
+    assert!(again.rls_enabled);
+    assert_eq!(again.policies, info.policies);
+
+    let roles = catalog::list_roles(&s).await.unwrap();
+    assert!(!roles.is_empty() && roles.iter().all(|r| !r.name.starts_with("pg_")));
+    let extensions = catalog::list_extensions(&s).await.unwrap();
+    let plpgsql = extensions.iter().find(|e| e.name == "plpgsql").unwrap();
+    assert!(plpgsql.installed.is_some());
+    // Installed extensions come first.
+    let first_available = extensions.iter().position(|e| e.installed.is_none());
+    if let Some(at) = first_available {
+        assert!(extensions[at..].iter().all(|e| e.installed.is_none()));
+    }
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE; DROP SCHEMA {copy} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn user_types_are_listed_and_their_definitions_rebuild_them() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TYPE {schema}.mood AS ENUM ('sad', 'it''s ok', 'happy'); \
+             CREATE DOMAIN {schema}.price AS numeric(10,2) DEFAULT 0 NOT NULL \
+               CONSTRAINT positive CHECK (VALUE >= 0); \
+             CREATE TYPE {schema}.address AS (street text, zip varchar(10)); \
+             CREATE TYPE {schema}.span AS RANGE (SUBTYPE = int4); \
+             CREATE TABLE {schema}.not_a_type(id int)"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+
+    let mine = |types: Vec<catalog::TypeInfo>, schema: &str| -> Vec<catalog::TypeInfo> {
+        types.into_iter().filter(|t| t.schema == schema).collect()
+    };
+    let types = mine(catalog::list_types(&s).await.unwrap(), &schema);
+    let names: Vec<(&str, catalog::TypeKind)> =
+        types.iter().map(|t| (t.name.as_str(), t.kind)).collect();
+    assert_eq!(
+        names,
+        [
+            ("address", catalog::TypeKind::Composite),
+            ("mood", catalog::TypeKind::Enum),
+            ("price", catalog::TypeKind::Domain),
+            ("span", catalog::TypeKind::Range),
+        ]
+    );
+    assert_eq!(types[1].labels, ["sad", "it's ok", "happy"]);
+    assert!(types[2].definition.contains("NOT NULL"));
+    assert!(types[2].definition.contains("CONSTRAINT positive CHECK"));
+
+    // Each definition creates the same type in another schema.
+    let copy = fresh_schema(&s).await;
+    let ddl: Vec<String> = types
+        .iter()
+        .map(|t| t.definition.replace(&schema, &copy))
+        .collect();
+    ok(&s, &ddl.join("\n"), AccessMode::Write).await;
+    let again = mine(catalog::list_types(&s).await.unwrap(), &copy);
+    let strip = |list: &[catalog::TypeInfo], from: &str| -> Vec<String> {
+        list.iter()
+            .map(|t| t.definition.replace(from, "S"))
+            .collect()
+    };
+    assert_eq!(strip(&again, &copy), strip(&types, &schema));
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE; DROP SCHEMA {copy} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}

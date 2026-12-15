@@ -18,13 +18,7 @@ pub struct Settings {
     pub theme: String,
     /// Result rows kept in memory before they spill to an encrypted file.
     pub results_memory_mb: u32,
-    /// `standard` unless the person turned HIPAA strict on in Settings
-    /// (`privacy_chosen` records that they did).
     pub privacy: PrivacyMode,
-    /// True once the person picked a privacy mode themselves. Older versions
-    /// wrote `hipaa_strict` as an unchosen default, so a saved value without
-    /// this flag is not trusted (see `load`).
-    pub privacy_chosen: bool,
     pub autocomplete: bool,
     pub onboarding_done: bool,
     pub telemetry_opt_in: bool,
@@ -45,8 +39,7 @@ impl Default for Settings {
         Self {
             theme: DEFAULT_THEME.into(),
             results_memory_mb: 256,
-            privacy: PrivacyMode::Standard,
-            privacy_chosen: false,
+            privacy: PrivacyMode::HipaaStrict,
             autocomplete: true,
             onboarding_done: false,
             telemetry_opt_in: false,
@@ -73,16 +66,8 @@ impl Settings {
                 );
             }
         };
-        match serde_json::from_str::<Settings>(&strip_jsonc(&raw)) {
-            Ok(mut settings) => {
-                // HipaaStrict used to be the default and was written to the
-                // file without the person asking for it. Only a mode they
-                // picked (privacy_chosen) is kept.
-                if !settings.privacy_chosen {
-                    settings.privacy = PrivacyMode::Standard;
-                }
-                (settings, None)
-            }
+        match serde_json::from_str(&strip_jsonc(&raw)) {
+            Ok(settings) => (settings, None),
             Err(e) => (
                 Self::default(),
                 Some(format!(
@@ -265,7 +250,7 @@ mod tests {
         let (mut settings, warning) = Settings::load(&path);
         assert_eq!(warning, None);
         assert_eq!(settings.theme, "dracula");
-        assert_eq!(settings.privacy, PrivacyMode::Standard);
+        assert_eq!(settings.privacy, PrivacyMode::HipaaStrict);
         settings.onboarding_done = true;
         settings.save(&path).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
@@ -381,20 +366,38 @@ mod tests {
         assert_eq!(keys["explain"], "ctrl-shift-enter");
         assert_eq!(problems.len(), 2);
     }
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    use super::*;
 
     #[test]
-    fn hipaa_strict_is_kept_only_when_the_person_chose_it() {
+    fn switching_to_standard_survives_a_reload() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // Written by an older version as an unchosen default.
-        std::fs::write(&path, "{\"privacy\": \"hipaa_strict\"}").unwrap();
-        assert_eq!(Settings::load(&path).0.privacy, PrivacyMode::Standard);
-        std::fs::write(
-            &path,
-            "{\"privacy\": \"hipaa_strict\", \"privacy_chosen\": true}",
-        )
-        .unwrap();
-        assert_eq!(Settings::load(&path).0.privacy, PrivacyMode::HipaaStrict);
-        assert_eq!(Settings::default().privacy, PrivacyMode::Standard);
+        for start in [
+            None,
+            Some("{}\n"),
+            Some("{\n  // mine\n  \"theme\": \"x\"\n}\n"),
+            Some("{\n  \"privacy\": \"hipaa_strict\"\n}\n"),
+        ] {
+            let _ = std::fs::remove_file(&path);
+            if let Some(raw) = start {
+                std::fs::write(&path, raw).unwrap();
+            }
+            let (mut s, warn) = Settings::load(&path);
+            assert!(warn.is_none(), "{warn:?}");
+            s.privacy = PrivacyMode::Standard;
+            s.save(&path).unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let (back, warn) = Settings::load(&path);
+            assert!(warn.is_none(), "{warn:?}");
+            assert_eq!(
+                back.privacy,
+                PrivacyMode::Standard,
+                "start={start:?}\nfile:\n{raw}"
+            );
+        }
     }
 }

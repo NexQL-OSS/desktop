@@ -4,12 +4,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
-    /// Stores full SQL in history with 90-day retention. The default; HIPAA
-    /// strict is something the person (or a profile flagged `hipaa`) turns on.
-    #[default]
+    /// Stores full SQL in history with 90-day retention.
     Standard,
     /// Strips SQL literals via `pg_query::normalize`, 30-day retention, and
     /// suppresses automatic result snapshot persistence.
+    #[default]
     HipaaStrict,
 }
 
@@ -121,26 +120,4 @@ pub struct AuditEntry {
     pub sql_text: String,
     pub approved_by: Option<String>,
     pub created_at: i64,
-}
-
-/// One saved AI chat. The transcript is opaque to the store.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AiSessionRecord {
-    pub id: String,
-    pub title: String,
-    pub profile_id: Option<String>,
-    pub model: String,
-    pub transcript_json: String,
-    pub created_at: i64,
-    pub updated_at: i64,
-}
-
-/// A chat as listed, without its transcript.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AiSessionSummary {
-    pub id: String,
-    pub title: String,
-    pub profile_id: Option<String>,
-    pub model: String,
-    pub updated_at: i64,
 }

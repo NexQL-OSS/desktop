@@ -15,7 +15,7 @@ pub struct ToolDef {
     pub server: String,
     /// True only when the tool cannot change data. Unknown tools are writes.
     pub read_only: bool,
-    /// True when results may contain table rows (blocked under HipaaStrict).
+    /// True when results may contain table rows (masked under HipaaStrict).
     pub returns_rows: bool,
 }
 
@@ -24,6 +24,10 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
+    /// Gemini's opaque `thoughtSignature` for this call. Gemini 3 rejects a
+    /// conversation whose function calls come back without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -45,15 +49,12 @@ pub enum AgentMessage {
 pub struct Usage {
     pub input_tokens: usize,
     pub output_tokens: usize,
-    /// Input tokens the provider served from its prompt cache.
-    pub cache_read_tokens: usize,
 }
 
 impl Usage {
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
-        self.cache_read_tokens += other.cache_read_tokens;
     }
 }
 
@@ -71,6 +72,10 @@ pub struct AssistantTurn {
 pub struct ToolResult {
     pub content: String,
     pub is_error: bool,
+    /// Text the app wrote itself (not read from a database or another
+    /// server), passed to the model as is. Only a backend that writes the
+    /// whole text itself may set it, through [`ToolResult::local`].
+    pub local: bool,
 }
 
 impl ToolResult {
@@ -78,12 +83,23 @@ impl ToolResult {
         Self {
             content: content.into(),
             is_error: false,
+            local: false,
         }
     }
     pub fn err(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
             is_error: true,
+            local: false,
+        }
+    }
+    /// A result written by the app itself, such as "shown to the user as an
+    /// approval card". It skips redaction and untrusted-data wrapping.
+    pub fn local(content: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            content: content.into(),
+            is_error,
+            local: true,
         }
     }
 }

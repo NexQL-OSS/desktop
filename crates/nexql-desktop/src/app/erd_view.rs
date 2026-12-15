@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
 use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind};
@@ -44,9 +44,10 @@ impl NexqlDesktopApp {
 
         let schemas: BTreeSet<String> = tables.iter().map(|t| t.schema.clone()).collect();
         let mut schema_bar = h_flex().gap_1p5().items_center().child(
-            self.button(
+            self.icon_label_button(
                 "erd-schema-all",
-                "All schemas",
+                LucideIcon::Layers,
+                "All",
                 if self.erd_schema.is_none() {
                     Btn::Active
                 } else {
@@ -95,13 +96,31 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(self.muted(format!("{} relations · {} FKs", tables.len(), fks.len())))
+                    .child(self.icon_chip(
+                        "erd-rel-chip",
+                        LucideIcon::Table2,
+                        tables.len().to_string(),
+                        "Tables and views",
+                        accent,
+                    ))
+                    .child(self.icon_chip(
+                        "erd-fk-chip",
+                        LucideIcon::Link,
+                        fks.len().to_string(),
+                        "Foreign keys",
+                        warn,
+                    ))
                     .child(
-                        self.button("erd-refresh-btn", "Refresh", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.load_catalog();
-                                cx.notify();
-                            })),
+                        self.icon_button(
+                            "erd-refresh-btn",
+                            LucideIcon::RefreshCw,
+                            "Reload the catalog",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.load_catalog();
+                            cx.notify();
+                        })),
                     ),
             );
 
@@ -236,16 +255,20 @@ impl NexqlDesktopApp {
                             h_flex()
                                 .gap_1()
                                 .items_center()
-                                .when(fk_target.is_some(), |el| {
-                                    el.child(
-                                        div()
-                                            .px_1()
-                                            .rounded(px(2.))
-                                            .bg(self.ca(self.palette.warn, 0.18))
-                                            .text_color(warn)
-                                            .text_label()
-                                            .child("FK"),
-                                    )
+                                .when_some(fk_target, |el, fk| {
+                                    el.child(self.hint_icon(
+                                        SharedString::from(format!(
+                                            "erd-fk-{}-{}",
+                                            obj.qualified_name(),
+                                            col.name
+                                        )),
+                                        LucideIcon::Link,
+                                        format!(
+                                            "References {}.{}({})",
+                                            fk.to_schema, fk.to_table, fk.to_column
+                                        ),
+                                        warn,
+                                    ))
                                 })
                                 .child(
                                     div()
@@ -265,8 +288,14 @@ impl NexqlDesktopApp {
                 let target_obj = (*obj).clone();
                 col_rows = col_rows.child(
                     div().pt_1p5().child(
-                        self.button(("erd-query", idx), "SELECT * LIMIT 100", Btn::Primary)
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        self.icon_label_button(
+                            ("erd-query", idx),
+                            LucideIcon::Play,
+                            "Preview 100 rows",
+                            Btn::Primary,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 let sql = format!(
                                     "SELECT *\nFROM {}\nLIMIT 100;\n",
@@ -275,7 +304,8 @@ impl NexqlDesktopApp {
                                 this.open_tab(Some(target_obj.name.clone()), sql, window, cx);
                                 this.active_rail = RailSection::Sql;
                                 this.run_active_sql(cx);
-                            })),
+                            },
+                        )),
                     ),
                 );
             }

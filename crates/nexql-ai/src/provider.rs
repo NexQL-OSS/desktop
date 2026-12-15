@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -11,153 +10,40 @@ use serde_json::{Value, json};
 
 use crate::error::AiError;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProviderKind {
     #[default]
     Offline,
-    #[serde(alias = "ollama")]
     LocalOllama,
-    #[serde(rename = "lmstudio")]
-    LmStudio,
     OpenAi,
     Anthropic,
     Gemini,
-    #[serde(rename = "deepseek")]
-    DeepSeek,
-    Moonshot,
-    Mistral,
     OpenRouter,
-    /// Any OpenAI-compatible endpoint.
-    Custom,
-}
-
-/// How a provider's HTTP API is spoken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Wire {
-    /// No network (the offline rule engine).
-    None,
-    /// `POST …/chat/completions` (OpenAI, Ollama, DeepSeek, Mistral, …).
-    OpenAiChat,
-    Anthropic,
-    Gemini,
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 11] = [
-        Self::Anthropic,
-        Self::OpenAi,
-        Self::Gemini,
-        Self::DeepSeek,
-        Self::Moonshot,
-        Self::Mistral,
-        Self::OpenRouter,
-        Self::LocalOllama,
-        Self::LmStudio,
-        Self::Custom,
+    pub const ALL: [Self; 6] = [
         Self::Offline,
+        Self::LocalOllama,
+        Self::OpenAi,
+        Self::Anthropic,
+        Self::Gemini,
+        Self::OpenRouter,
     ];
 
-    /// Stable identifier, the one the VS Code extension uses too.
-    pub fn id(self) -> &'static str {
-        match self {
-            Self::Offline => "offline",
-            Self::LocalOllama => "ollama",
-            Self::LmStudio => "lmstudio",
-            Self::OpenAi => "openai",
-            Self::Anthropic => "anthropic",
-            Self::Gemini => "gemini",
-            Self::DeepSeek => "deepseek",
-            Self::Moonshot => "moonshot",
-            Self::Mistral => "mistral",
-            Self::OpenRouter => "openrouter",
-            Self::Custom => "custom",
-        }
-    }
-
-    pub fn from_id(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|k| k.id() == id)
-    }
-
-    pub fn wire(self) -> Wire {
-        match self {
-            Self::Offline => Wire::None,
-            Self::Anthropic => Wire::Anthropic,
-            Self::Gemini => Wire::Gemini,
-            _ => Wire::OpenAiChat,
-        }
-    }
-
-    /// No data leaves this machine (or, for `Custom`, the user's own server on loopback).
     pub fn is_local(self) -> bool {
-        matches!(self, Self::Offline | Self::LocalOllama | Self::LmStudio)
-    }
-
-    /// An API key is required to call the provider.
-    pub fn needs_key(self) -> bool {
-        !matches!(
-            self,
-            Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom
-        )
-    }
-
-    /// The base URL is the user's to choose.
-    pub fn url_editable(self) -> bool {
-        matches!(self, Self::Custom | Self::LocalOllama | Self::LmStudio)
+        matches!(self, Self::Offline | Self::LocalOllama)
     }
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Offline => "Offline (Local Rules)",
             Self::LocalOllama => "Ollama (Local)",
-            Self::LmStudio => "LM Studio (Local)",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::Gemini => "Google Gemini",
-            Self::DeepSeek => "DeepSeek",
-            Self::Moonshot => "Moonshot (Kimi)",
-            Self::Mistral => "Mistral",
             Self::OpenRouter => "OpenRouter",
-            Self::Custom => "Custom (OpenAI-compatible)",
-        }
-    }
-
-    /// The label without the qualifier, for narrow chips.
-    pub fn short_label(self) -> &'static str {
-        let label = self.label();
-        label.split(" (").next().unwrap_or(label)
-    }
-
-    /// One line shown under the provider in the picker.
-    pub fn blurb(self) -> &'static str {
-        match self {
-            Self::Offline => "Rule-based advice. No network, no key.",
-            Self::LocalOllama => "Models running on this machine through Ollama.",
-            Self::LmStudio => "Models served by LM Studio on this machine.",
-            Self::OpenAi => "GPT models. Needs an API key from platform.openai.com.",
-            Self::Anthropic => "Claude models. Needs an API key from console.anthropic.com.",
-            Self::Gemini => "Gemini models. Needs an API key from Google AI Studio.",
-            Self::DeepSeek => "DeepSeek models. Needs a key from platform.deepseek.com.",
-            Self::Moonshot => "Kimi models. Needs a key from platform.moonshot.ai.",
-            Self::Mistral => "Mistral models. Needs a key from console.mistral.ai.",
-            Self::OpenRouter => "Hundreds of models behind one key from openrouter.ai.",
-            Self::Custom => "Any server that speaks the OpenAI chat API.",
-        }
-    }
-
-    /// Where to create a key.
-    pub fn key_url(self) -> &'static str {
-        match self {
-            Self::OpenAi => "https://platform.openai.com/api-keys",
-            Self::Anthropic => "https://console.anthropic.com/settings/keys",
-            Self::Gemini => "https://aistudio.google.com/apikey",
-            Self::DeepSeek => "https://platform.deepseek.com/api_keys",
-            Self::Moonshot => "https://platform.moonshot.ai/console/api-keys",
-            Self::Mistral => "https://console.mistral.ai/api-keys",
-            Self::OpenRouter => "https://openrouter.ai/keys",
-            _ => "",
         }
     }
 
@@ -165,72 +51,33 @@ impl AiProviderKind {
         match self {
             Self::Offline => "nexql-offline-advisor",
             Self::LocalOllama => "qwen2.5-coder:14b",
-            Self::LmStudio => "local-model",
             Self::OpenAi => "gpt-4o-mini",
             Self::Anthropic => "claude-sonnet-4-20250514",
             Self::Gemini => "gemini-2.5-flash",
-            Self::DeepSeek => "deepseek-chat",
-            Self::Moonshot => "kimi-k2-0905-preview",
-            Self::Mistral => "mistral-large-latest",
             Self::OpenRouter => "anthropic/claude-sonnet-4",
-            Self::Custom => "gpt-3.5-turbo",
-        }
-    }
-
-    /// Models offered before the provider's own list has been fetched.
-    pub fn suggested_models(self) -> &'static [&'static str] {
-        match self {
-            Self::Offline | Self::Custom | Self::LmStudio => &[],
-            Self::LocalOllama => &["qwen2.5-coder:14b", "llama3.1:8b", "mistral:7b"],
-            Self::OpenAi => &["gpt-4o-mini", "gpt-4o", "gpt-4.1"],
-            Self::Anthropic => &[
-                "claude-sonnet-4-20250514",
-                "claude-opus-4-1-20250805",
-                "claude-3-5-haiku-latest",
-            ],
-            Self::Gemini => &["gemini-2.5-flash", "gemini-2.5-pro"],
-            Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
-            Self::Moonshot => &["kimi-k2-0905-preview", "moonshot-v1-32k"],
-            Self::Mistral => &[
-                "mistral-large-latest",
-                "codestral-latest",
-                "mistral-small-latest",
-            ],
-            Self::OpenRouter => &["anthropic/claude-sonnet-4", "openai/gpt-4o-mini"],
         }
     }
 
     pub fn default_base_url(self) -> &'static str {
         match self {
-            Self::Offline | Self::Custom => "",
+            Self::Offline => "",
             Self::LocalOllama => "http://127.0.0.1:11434/v1/chat/completions",
-            Self::LmStudio => "http://127.0.0.1:1234/v1/chat/completions",
             Self::OpenAi => "https://api.openai.com/v1/chat/completions",
             Self::Anthropic => "https://api.anthropic.com/v1/messages",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/models",
-            Self::DeepSeek => "https://api.deepseek.com/chat/completions",
-            Self::Moonshot => "https://api.moonshot.ai/v1/chat/completions",
-            Self::Mistral => "https://api.mistral.ai/v1/chat/completions",
             Self::OpenRouter => "https://openrouter.ai/api/v1/chat/completions",
         }
     }
 
     pub fn default_api_key_env(self) -> &'static str {
         match self {
-            Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom => "",
+            Self::Offline | Self::LocalOllama => "",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
-            Self::DeepSeek => "DEEPSEEK_API_KEY",
-            Self::Moonshot => "MOONSHOT_API_KEY",
-            Self::Mistral => "MISTRAL_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
         }
     }
-}
-
-fn default_max_steps() -> usize {
-    20
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -239,17 +86,9 @@ pub struct AiProviderConfig {
     pub kind: AiProviderKind,
     pub model: String,
     pub base_url: String,
-    /// Name of an environment variable that holds the key. Optional: a key
-    /// saved in the OS keyring takes precedence.
     pub api_key_env: String,
     pub monthly_budget_usd: f64,
     pub allow_cloud_under_hipaa: bool,
-    /// The model last used with each provider, by provider id.
-    pub last_models: BTreeMap<String, String>,
-    /// Model round-trips one question may take.
-    pub agentic_max_steps: usize,
-    /// Which NexQL tools the model sees: `query`, `dba` or `full`.
-    pub tool_profile: String,
 }
 
 impl Default for AiProviderConfig {
@@ -261,75 +100,6 @@ impl Default for AiProviderConfig {
             api_key_env: String::new(),
             monthly_budget_usd: 25.0,
             allow_cloud_under_hipaa: false,
-            last_models: BTreeMap::new(),
-            agentic_max_steps: default_max_steps(),
-            tool_profile: "full".into(),
-        }
-    }
-}
-
-impl AiProviderConfig {
-    /// A config for `kind` with its default model and URL, remembering the
-    /// model last used with it.
-    pub fn switched_to(&self, kind: AiProviderKind) -> Self {
-        let mut next = self.clone();
-        if self.kind != kind {
-            next.last_models
-                .insert(self.kind.id().into(), self.model.clone());
-            next.kind = kind;
-            next.model = self
-                .last_models
-                .get(kind.id())
-                .cloned()
-                .filter(|m| !m.is_empty())
-                .unwrap_or_else(|| kind.default_model().into());
-            next.base_url = kind.default_base_url().into();
-            next.api_key_env = kind.default_api_key_env().into();
-        }
-        next
-    }
-
-    /// The model to send: the configured one, or the provider's default.
-    pub fn effective_model(&self) -> String {
-        if self.model.trim().is_empty() {
-            self.kind.default_model().to_string()
-        } else {
-            self.model.trim().to_string()
-        }
-    }
-
-    /// The chat endpoint. Accepts a full `…/chat/completions` URL or just the
-    /// server's base (`http://host:8000/v1`).
-    pub fn endpoint(&self) -> String {
-        let base = if self.base_url.trim().is_empty() {
-            self.kind.default_base_url().to_string()
-        } else {
-            self.base_url.trim().trim_end_matches('/').to_string()
-        };
-        if self.kind.wire() == Wire::OpenAiChat
-            && !base.is_empty()
-            && !base.ends_with("/chat/completions")
-        {
-            return format!("{base}/chat/completions");
-        }
-        base
-    }
-
-    /// The URL that lists models, derived from the chat endpoint.
-    pub fn models_url(&self, api_key: Option<&str>) -> Option<String> {
-        let endpoint = self.endpoint();
-        match self.kind.wire() {
-            Wire::None => None,
-            Wire::OpenAiChat => endpoint
-                .strip_suffix("/chat/completions")
-                .map(|base| format!("{base}/models")),
-            Wire::Anthropic => endpoint
-                .strip_suffix("/messages")
-                .map(|base| format!("{base}/models?limit=100")),
-            Wire::Gemini => Some(format!(
-                "{endpoint}?pageSize=200&key={}",
-                api_key.unwrap_or_default()
-            )),
         }
     }
 }
@@ -355,42 +125,6 @@ pub struct BuiltAiRequest {
     pub body: Value,
 }
 
-fn missing_key(cfg: &AiProviderConfig) -> AiError {
-    AiError::ProviderNotConfigured(
-        cfg.kind.label().into(),
-        "add an API key in Settings → AI assistant".into(),
-    )
-}
-
-/// Request headers for `cfg`. A missing key is an error only for providers that need one.
-pub fn auth_headers(
-    cfg: &AiProviderConfig,
-    api_key: Option<&str>,
-) -> Result<Vec<(String, String)>, AiError> {
-    let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
-    let key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    match cfg.kind.wire() {
-        Wire::None => {}
-        Wire::OpenAiChat => match key {
-            Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
-            None if cfg.kind.needs_key() => return Err(missing_key(cfg)),
-            None => {}
-        },
-        Wire::Anthropic => {
-            let key = key.ok_or_else(|| missing_key(cfg))?;
-            headers.push(("x-api-key".into(), key.to_string()));
-            headers.push(("anthropic-version".into(), "2023-06-01".into()));
-        }
-        // Gemini takes the key in the URL.
-        Wire::Gemini => {
-            if key.is_none() {
-                return Err(missing_key(cfg));
-            }
-        }
-    }
-    Ok(headers)
-}
-
 /// Builds URL, headers, and JSON body for the configured provider.
 pub fn build_request_json(
     cfg: &AiProviderConfig,
@@ -398,19 +132,36 @@ pub fn build_request_json(
     messages: &[AiMessage],
     api_key: Option<&str>,
 ) -> Result<BuiltAiRequest, AiError> {
-    let model = cfg.effective_model();
-    let headers = auth_headers(cfg, api_key)?;
-    let base = cfg.endpoint();
+    let model = if cfg.model.trim().is_empty() {
+        cfg.kind.default_model().to_string()
+    } else {
+        cfg.model.clone()
+    };
+    let base = if cfg.base_url.trim().is_empty() {
+        cfg.kind.default_base_url().to_string()
+    } else {
+        cfg.base_url.trim_end_matches('/').to_string()
+    };
 
-    match cfg.kind.wire() {
-        Wire::None => Err(AiError::ProviderNotConfigured(
+    match cfg.kind {
+        AiProviderKind::Offline => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "Offline mode does not make HTTP requests".into(),
         )),
-        Wire::OpenAiChat => {
+        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
             let mut msg_list = vec![json!({ "role": "system", "content": system_prompt })];
             for m in messages {
                 msg_list.push(json!({ "role": m.role, "content": m.content }));
+            }
+            let mut headers = vec![("content-type".into(), "application/json".into())];
+            if cfg.kind != AiProviderKind::LocalOllama {
+                let key = api_key.ok_or_else(|| {
+                    AiError::ProviderNotConfigured(
+                        cfg.kind.label().into(),
+                        format!("set {} in environment", cfg.api_key_env),
+                    )
+                })?;
+                headers.push(("authorization".into(), format!("Bearer {key}")));
             }
             Ok(BuiltAiRequest {
                 url: base,
@@ -422,11 +173,22 @@ pub fn build_request_json(
                 }),
             })
         }
-        Wire::Anthropic => {
+        AiProviderKind::Anthropic => {
+            let key = api_key.ok_or_else(|| {
+                AiError::ProviderNotConfigured(
+                    cfg.kind.label().into(),
+                    format!("set {} in environment", cfg.api_key_env),
+                )
+            })?;
             let msg_list: Vec<Value> = messages
                 .iter()
                 .map(|m| json!({ "role": m.role, "content": m.content }))
                 .collect();
+            let headers = vec![
+                ("content-type".into(), "application/json".into()),
+                ("x-api-key".into(), key.to_string()),
+                ("anthropic-version".into(), "2023-06-01".into()),
+            ];
             Ok(BuiltAiRequest {
                 url: base,
                 headers,
@@ -438,8 +200,13 @@ pub fn build_request_json(
                 }),
             })
         }
-        Wire::Gemini => {
-            let key = api_key.unwrap_or_default().trim();
+        AiProviderKind::Gemini => {
+            let key = api_key.ok_or_else(|| {
+                AiError::ProviderNotConfigured(
+                    cfg.kind.label().into(),
+                    format!("set {} in environment", cfg.api_key_env),
+                )
+            })?;
             let url = format!("{base}/{model}:generateContent?key={key}");
             let contents: Vec<Value> = messages
                 .iter()
@@ -455,6 +222,7 @@ pub fn build_request_json(
                     })
                 })
                 .collect();
+            let headers = vec![("content-type".into(), "application/json".into())];
             Ok(BuiltAiRequest {
                 url,
                 headers,
@@ -469,9 +237,9 @@ pub fn build_request_json(
 
 pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
-    match kind.wire() {
-        Wire::None => Err(AiError::UnsupportedProvider("offline".into())),
-        Wire::OpenAiChat => {
+    match kind {
+        AiProviderKind::Offline => Err(AiError::UnsupportedProvider("offline".into())),
+        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
             let content = v["choices"][0]["message"]["content"]
                 .as_str()
                 .ok_or_else(|| AiError::Json("missing choices[0].message.content".into()))?
@@ -489,7 +257,7 @@ pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse
                 model,
             })
         }
-        Wire::Anthropic => {
+        AiProviderKind::Anthropic => {
             let content = v["content"][0]["text"]
                 .as_str()
                 .ok_or_else(|| AiError::Json("missing content[0].text".into()))?
@@ -507,7 +275,7 @@ pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse
                 model,
             })
         }
-        Wire::Gemini => {
+        AiProviderKind::Gemini => {
             let content = v["candidates"][0]["content"]["parts"][0]["text"]
                 .as_str()
                 .ok_or_else(|| AiError::Json("missing candidates[0].content.parts[0].text".into()))?
@@ -527,39 +295,6 @@ pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse
     }
 }
 
-/// How long [`AiClient::complete`] waits for a reply.
-pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
-/// A streamed reply that goes quiet for this long is abandoned.
-pub const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-/// Listing models and testing a key are quick calls.
-pub const QUICK_TIMEOUT: Duration = Duration::from_secs(12);
-
-type HttpClient = Client<
-    hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector>,
-    Full<Bytes>,
->;
-
-fn http_client() -> Result<HttpClient, AiError> {
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_native_roots()
-        .map_err(|e| AiError::Http(format!("load TLS roots: {e}")))?
-        .https_or_http()
-        .enable_http1()
-        .build();
-    Ok(Client::builder(TokioExecutor::new()).build(https))
-}
-
-/// Trims an error body to something that can be shown, without echoing a key.
-fn error_snippet(text: &str) -> String {
-    let (redacted, _) = crate::privacy::redact_phi_patterns(text);
-    let one_line: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out: String = one_line.chars().take(400).collect();
-    if one_line.chars().count() > 400 {
-        out.push('…');
-    }
-    out
-}
-
 /// Async HTTP(S) client backed by `hyper` + `hyper-rustls` (zero extra deps).
 #[derive(Clone, Default)]
 pub struct AiClient;
@@ -571,23 +306,15 @@ impl AiClient {
         system_prompt: &str,
         messages: &[AiMessage],
     ) -> Result<AiResponse, AiError> {
-        self.complete_with_key(cfg, system_prompt, messages, None)
-            .await
-    }
-
-    /// Like [`Self::complete`], with a key the caller already has (for
-    /// example one read from the keyring). It wins over the environment.
-    pub async fn complete_with_key(
-        &self,
-        cfg: &AiProviderConfig,
-        system_prompt: &str,
-        messages: &[AiMessage],
-        key: Option<&str>,
-    ) -> Result<AiResponse, AiError> {
-        let api_key = resolve_effective_api_key(cfg, key);
+        let api_key = resolve_api_key(cfg);
         let built = build_request_json(cfg, system_prompt, messages, api_key.as_deref())?;
         let text = self
-            .post_json(&built.url, &built.headers, &built.body, DEFAULT_TIMEOUT)
+            .post_json(
+                &built.url,
+                &built.headers,
+                &built.body,
+                request_timeout(cfg.kind),
+            )
             .await?;
         parse_response_json(cfg.kind, &text)
     }
@@ -602,251 +329,142 @@ impl AiClient {
         body: &Value,
         timeout: Duration,
     ) -> Result<String, AiError> {
-        let payload = serde_json::to_vec(body).map_err(|e| AiError::Json(e.to_string()))?;
-        let client = http_client()?;
-        let mut req_builder = Request::post(url);
-        for (k, v) in headers {
-            req_builder = req_builder.header(k, v);
-        }
-        let req = req_builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| AiError::Http(e.to_string()))?;
-        Self::finish(client, req, timeout).await
-    }
-
-    /// GETs `url` and returns the response text.
-    pub async fn get_text(
-        &self,
-        url: &str,
-        headers: &[(String, String)],
-        timeout: Duration,
-    ) -> Result<String, AiError> {
-        let client = http_client()?;
-        let mut req_builder = Request::get(url);
-        for (k, v) in headers {
-            req_builder = req_builder.header(k, v);
-        }
-        let req = req_builder
-            .body(Full::new(Bytes::new()))
-            .map_err(|e| AiError::Http(e.to_string()))?;
-        Self::finish(client, req, timeout).await
-    }
-
-    async fn finish(
-        client: HttpClient,
-        req: Request<Full<Bytes>>,
-        timeout: Duration,
-    ) -> Result<String, AiError> {
-        let res = tokio::time::timeout(timeout, client.request(req))
+        let started = std::time::Instant::now();
+        let res = send(url, headers, body, timeout).await?;
+        let status = res.status();
+        // The limit covers the whole request, body included: a server that
+        // sends headers and then stalls must not hang the caller.
+        let left = timeout.saturating_sub(started.elapsed());
+        let raw_bytes = tokio::time::timeout(left, res.into_body().collect())
             .await
             .map_err(|_| {
                 AiError::Http(format!(
-                    "AI provider request timed out after {}s",
+                    "AI provider response stalled; gave up after {}s",
                     timeout.as_secs()
                 ))
             })?
-            .map_err(|e| AiError::Http(connect_hint(&e.to_string())))?;
-
-        let status = res.status();
-        let raw_bytes = res
-            .into_body()
-            .collect()
-            .await
             .map_err(|e| AiError::Http(e.to_string()))?
             .to_bytes();
         let text = String::from_utf8_lossy(&raw_bytes).to_string();
 
         if status != StatusCode::OK {
-            return Err(AiError::Http(status_message(status, &text)));
+            return Err(AiError::Http(format!("HTTP {status}: {text}")));
         }
         Ok(text)
     }
 
-    /// POSTs `request` and hands every body chunk to `on_chunk` as it arrives
-    /// (server-sent events). A non-200 status is an error carrying the body.
+    /// POSTs `req` and hands each body chunk of a `text/event-stream`
+    /// response to `on_chunk` as it arrives. `idle_timeout` bounds the wait
+    /// for the response head and then for each chunk, so a long answer that
+    /// keeps streaming never times out but a stalled one does.
+    ///
+    /// A server that ignores the stream flag and answers with a plain body
+    /// is not an error: `on_chunk` is not called and the body comes back in
+    /// [`StreamedBody::text`] for the caller to parse whole. A status other
+    /// than 200 is an error that carries the body, as in [`Self::post_json`].
     pub async fn post_stream(
         &self,
-        request: BuiltAiRequest,
+        req: &BuiltAiRequest,
+        idle_timeout: Duration,
         mut on_chunk: impl FnMut(&[u8]),
-    ) -> Result<(), AiError> {
-        let payload =
-            serde_json::to_vec(&request.body).map_err(|e| AiError::Json(e.to_string()))?;
-        let client = http_client()?;
-        let mut req_builder = Request::post(&request.url).header("accept", "text/event-stream");
-        for (k, v) in &request.headers {
-            req_builder = req_builder.header(k, v);
-        }
-        let req = req_builder
-            .body(Full::new(Bytes::from(payload)))
-            .map_err(|e| AiError::Http(e.to_string()))?;
-
-        let res = tokio::time::timeout(DEFAULT_TIMEOUT, client.request(req))
-            .await
-            .map_err(|_| {
-                AiError::Http(format!(
-                    "AI provider did not answer within {}s",
-                    DEFAULT_TIMEOUT.as_secs()
-                ))
-            })?
-            .map_err(|e| AiError::Http(connect_hint(&e.to_string())))?;
+    ) -> Result<StreamedBody, AiError> {
+        let res = send(&req.url, &req.headers, &req.body, idle_timeout).await?;
         let status = res.status();
+        let event_stream = status == StatusCode::OK
+            && res
+                .headers()
+                .get(http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().starts_with("text/event-stream"));
         let mut body = res.into_body();
-        if status != StatusCode::OK {
-            let bytes = body
-                .collect()
-                .await
-                .map_err(|e| AiError::Http(e.to_string()))?
-                .to_bytes();
-            return Err(AiError::Http(status_message(
-                status,
-                &String::from_utf8_lossy(&bytes),
-            )));
-        }
+        let mut collected = Vec::new();
         loop {
-            let frame = tokio::time::timeout(STREAM_IDLE_TIMEOUT, body.frame())
+            let frame = tokio::time::timeout(idle_timeout, body.frame())
                 .await
                 .map_err(|_| {
                     AiError::Http(format!(
-                        "the reply stopped for {}s",
-                        STREAM_IDLE_TIMEOUT.as_secs()
+                        "AI provider stream stalled for {}s",
+                        idle_timeout.as_secs()
                     ))
                 })?;
-            match frame {
-                None => return Ok(()),
-                Some(Err(e)) => return Err(AiError::Http(e.to_string())),
-                Some(Ok(frame)) => {
-                    if let Some(data) = frame.data_ref() {
-                        on_chunk(data);
-                    }
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(|e| AiError::Http(e.to_string()))?;
+            if let Ok(data) = frame.into_data() {
+                if event_stream {
+                    on_chunk(&data);
+                } else {
+                    collected.extend_from_slice(&data);
                 }
             }
         }
-    }
-
-    /// The model ids the provider offers, sorted. Needs the key where the
-    /// provider requires one.
-    pub async fn list_models(
-        &self,
-        cfg: &AiProviderConfig,
-        api_key: Option<&str>,
-    ) -> Result<Vec<String>, AiError> {
-        let url = cfg.models_url(api_key).ok_or_else(|| {
-            AiError::ProviderNotConfigured(
-                cfg.kind.label().into(),
-                "this provider has no model list".into(),
-            )
-        })?;
-        let headers = auth_headers(cfg, api_key)?;
-        let text = self.get_text(&url, &headers, QUICK_TIMEOUT).await?;
-        parse_model_list(cfg.kind, &text)
-    }
-
-    /// Sends a one-word prompt to check the key, model and URL together.
-    pub async fn test_connection(
-        &self,
-        cfg: &AiProviderConfig,
-        api_key: Option<&str>,
-    ) -> Result<String, AiError> {
-        let built = build_request_json(
-            cfg,
-            "Reply with the single word: ok",
-            &[AiMessage {
-                role: "user".into(),
-                content: "ping".into(),
-            }],
-            api_key,
-        )?;
-        let text = self
-            .post_json(&built.url, &built.headers, &built.body, DEFAULT_TIMEOUT)
-            .await?;
-        let resp = parse_response_json(cfg.kind, &text)?;
-        Ok(resp.model)
+        let text = String::from_utf8_lossy(&collected).to_string();
+        if status != StatusCode::OK {
+            return Err(AiError::Http(format!("HTTP {status}: {text}")));
+        }
+        Ok(StreamedBody { event_stream, text })
     }
 }
 
-fn connect_hint(raw: &str) -> String {
-    if raw.contains("Connection refused") || raw.contains("error trying to connect") {
-        format!("could not connect ({raw}). Is the server running and the URL right?")
+/// What [`AiClient::post_stream`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedBody {
+    /// True when the server streamed SSE (the chunks went to `on_chunk`).
+    pub event_stream: bool,
+    /// The whole body when the server did not stream; empty otherwise.
+    pub text: String,
+}
+
+/// Sends one JSON POST and waits up to `timeout` for the response head.
+async fn send(
+    url: &str,
+    headers: &[(String, String)],
+    body: &Value,
+    timeout: Duration,
+) -> Result<http::Response<hyper::body::Incoming>, AiError> {
+    let payload = serde_json::to_vec(body).map_err(|e| AiError::Json(e.to_string()))?;
+
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_native_roots()
+        .map_err(|e| AiError::Http(format!("load TLS roots: {e}")))?
+        .https_or_http()
+        .enable_http1()
+        .build();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
+
+    let mut req_builder = Request::post(url);
+    for (k, v) in headers {
+        req_builder = req_builder.header(k, v);
+    }
+    let req = req_builder
+        .body(Full::new(Bytes::from(payload)))
+        .map_err(|e| AiError::Http(e.to_string()))?;
+
+    tokio::time::timeout(timeout, client.request(req))
+        .await
+        .map_err(|_| {
+            AiError::Http(format!(
+                "AI provider request timed out after {}s",
+                timeout.as_secs()
+            ))
+        })?
+        .map_err(|e| AiError::Http(e.to_string()))
+}
+
+/// How long a cloud provider gets for a whole (not streamed) reply.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// How long [`AiClient::complete`] waits for the whole reply. A local model
+/// may first have to load into memory, which can take minutes.
+pub fn request_timeout(kind: AiProviderKind) -> Duration {
+    if kind.is_local() {
+        Duration::from_secs(300)
     } else {
-        raw.to_string()
+        DEFAULT_TIMEOUT
     }
-}
-
-/// A short, key-free message for a failed status.
-pub fn status_message(status: StatusCode, body: &str) -> String {
-    let hint = match status.as_u16() {
-        401 | 403 => " — the key was rejected. Check it in Settings → AI assistant.",
-        404 => " — not found. Check the model name and the URL.",
-        429 => " — rate limited or out of quota.",
-        _ => "",
-    };
-    let snippet = error_snippet(body);
-    if snippet.is_empty() {
-        format!("HTTP {status}{hint}")
-    } else {
-        format!("HTTP {status}{hint}: {snippet}")
-    }
-}
-
-/// Model ids out of a provider's list response.
-pub fn parse_model_list(kind: AiProviderKind, raw: &str) -> Result<Vec<String>, AiError> {
-    let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
-    let mut ids: Vec<String> = match kind.wire() {
-        Wire::None => Vec::new(),
-        Wire::Gemini => v["models"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter(|m| {
-                        m["supportedGenerationMethods"]
-                            .as_array()
-                            .is_none_or(|methods| methods.iter().any(|x| x == "generateContent"))
-                    })
-                    .filter_map(|m| m["name"].as_str())
-                    .map(|n| n.trim_start_matches("models/").to_string())
-                    .collect()
-            })
-            .unwrap_or_default(),
-        Wire::Anthropic | Wire::OpenAiChat => v["data"]
-            .as_array()
-            // Ollama's native shape is `{"models": [{"name": …}]}`.
-            .or_else(|| v["models"].as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()))
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default(),
-    };
-    if kind == AiProviderKind::OpenAi {
-        // The list also holds embeddings, audio, image and moderation models.
-        ids.retain(|id| {
-            ![
-                "embedding",
-                "whisper",
-                "tts",
-                "dall-e",
-                "moderation",
-                "davinci",
-                "babbage",
-                "image",
-                "audio",
-                "realtime",
-                "transcribe",
-                "search",
-            ]
-            .iter()
-            .any(|bad| id.contains(bad))
-        });
-    }
-    ids.sort();
-    ids.dedup();
-    Ok(ids)
 }
 
 /// The API key for `cfg`, read from the environment variable it names (or the
-/// provider's default variable).
+/// provider's default variable). Keys are never stored in settings.
 pub fn resolve_api_key(cfg: &AiProviderConfig) -> Option<String> {
     let env_name = if cfg.api_key_env.trim().is_empty() {
         cfg.kind.default_api_key_env()
@@ -859,7 +477,8 @@ pub fn resolve_api_key(cfg: &AiProviderConfig) -> Option<String> {
     std::env::var(env_name).ok().filter(|s| !s.is_empty())
 }
 
-/// The key to use: one the user saved (`explicit`) wins over the environment.
+/// `explicit` when it is set (a key the caller already holds, from a keyring
+/// for instance), otherwise [`resolve_api_key`].
 pub fn resolve_effective_api_key(cfg: &AiProviderConfig, explicit: Option<&str>) -> Option<String> {
     explicit
         .map(str::trim)
@@ -886,7 +505,6 @@ mod tests {
             api_key_env: "OPENAI_API_KEY".into(),
             monthly_budget_usd: 10.0,
             allow_cloud_under_hipaa: true,
-            ..Default::default()
         };
         let built = build_request_json(&oa, "SYS", &msgs, Some("sk-test")).unwrap();
         assert!(built.url.contains("api.openai.com"));
@@ -933,76 +551,52 @@ mod tests {
         assert_eq!(parsed_gem.content, "Use btree index");
     }
 
-    #[test]
-    fn provider_ids_round_trip_and_stay_compatible() {
-        for kind in AiProviderKind::ALL {
-            assert_eq!(AiProviderKind::from_id(kind.id()), Some(kind));
-        }
-        // Settings written by earlier builds still load.
-        let cfg: AiProviderConfig =
-            serde_json::from_str(r#"{"kind":"local_ollama","model":"x"}"#).unwrap();
-        assert_eq!(cfg.kind, AiProviderKind::LocalOllama);
-        assert_eq!(cfg.agentic_max_steps, 20);
-        let cfg: AiProviderConfig = serde_json::from_str(r#"{"kind":"deepseek"}"#).unwrap();
-        assert_eq!(cfg.kind, AiProviderKind::DeepSeek);
+    /// A server that answers with headers, part of a body, then nothing.
+    async fn stalling_server(content_type: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n\
+                         content-length: 1000\r\n\r\ndata: {{\"x\":1}}\n\n"
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                });
+            }
+        });
+        url
     }
 
-    #[test]
-    fn switching_provider_remembers_the_model_per_provider() {
-        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
-        cfg.model = "gpt-4.1".into();
-        let cfg = cfg.switched_to(AiProviderKind::Anthropic);
-        assert_eq!(cfg.model, AiProviderKind::Anthropic.default_model());
-        let cfg = cfg.switched_to(AiProviderKind::OpenAi);
-        assert_eq!(cfg.model, "gpt-4.1");
-        assert_eq!(cfg.base_url, AiProviderKind::OpenAi.default_base_url());
-    }
+    #[tokio::test]
+    async fn a_stalled_body_times_out_instead_of_hanging() {
+        let limit = Duration::from_millis(300);
+        let url = stalling_server("application/json").await;
+        let started = std::time::Instant::now();
+        let err = AiClient
+            .post_json(&url, &[], &json!({}), limit)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
 
-    #[test]
-    fn custom_endpoint_accepts_a_base_or_a_full_url() {
-        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::Custom);
-        cfg.base_url = "http://localhost:8000/v1/".into();
-        assert_eq!(cfg.endpoint(), "http://localhost:8000/v1/chat/completions");
-        assert_eq!(
-            cfg.models_url(None).as_deref(),
-            Some("http://localhost:8000/v1/models")
-        );
-        cfg.base_url = "http://localhost:8000/v1/chat/completions".into();
-        assert_eq!(cfg.endpoint(), "http://localhost:8000/v1/chat/completions");
-    }
-
-    #[test]
-    fn key_requirements_follow_the_provider() {
-        let local = AiProviderConfig::default().switched_to(AiProviderKind::LocalOllama);
-        assert!(auth_headers(&local, None).is_ok());
-        let cloud = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
-        assert!(auth_headers(&cloud, None).is_err());
-        assert!(auth_headers(&cloud, Some("k")).is_ok());
-        assert_eq!(
-            resolve_effective_api_key(&cloud, Some("  saved ")).as_deref(),
-            Some("saved")
-        );
-    }
-
-    #[test]
-    fn parses_model_lists() {
-        let oa = parse_model_list(
-            AiProviderKind::OpenAi,
-            r#"{"data":[{"id":"gpt-4o"},{"id":"text-embedding-3-small"},{"id":"gpt-4o-mini"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(oa, vec!["gpt-4o", "gpt-4o-mini"]);
-        let gem = parse_model_list(
-            AiProviderKind::Gemini,
-            r#"{"models":[{"name":"models/gemini-x","supportedGenerationMethods":["generateContent"]},{"name":"models/embed","supportedGenerationMethods":["embedContent"]}]}"#,
-        )
-        .unwrap();
-        assert_eq!(gem, vec!["gemini-x"]);
-    }
-
-    #[test]
-    fn error_messages_never_echo_a_bearer_token_shape() {
-        let msg = status_message(StatusCode::UNAUTHORIZED, r#"{"error":"bad key sk-abc123"}"#);
-        assert!(msg.contains("rejected"));
+        let url = stalling_server("text/event-stream").await;
+        let req = BuiltAiRequest {
+            url,
+            headers: vec![],
+            body: json!({}),
+        };
+        let mut chunks = 0;
+        let err = AiClient
+            .post_stream(&req, limit, |_| chunks += 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("stalled"), "{err}");
+        assert_eq!(chunks, 1, "the chunk before the stall was delivered");
     }
 }

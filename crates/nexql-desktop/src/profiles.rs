@@ -243,40 +243,6 @@ pub async fn open(
     Ok(Opened { session, meta })
 }
 
-/// Connects once with `request` and reports the server version, for the
-/// connection editor's Test button. Nothing is kept open.
-pub async fn test_connection(request: ConnectRequest) -> Result<String, ConnectError> {
-    let ConnectRequest {
-        name,
-        profile,
-        desktop,
-        confirmed_fingerprints,
-        ssh_passphrase,
-    } = request;
-    let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
-        .await
-        .map_err(|e| ConnectError::Failed(e.to_string()))?
-        .map_err(|e| ConnectError::Failed(e.to_string()))?;
-    let session = open_one(
-        &params,
-        pooler_mode(desktop.pooler_mode.as_deref()),
-        desktop.ssh.as_ref(),
-        &confirmed_fingerprints,
-        ssh_passphrase.as_ref(),
-        ActiveQueryRegistry::default(),
-    )
-    .await?;
-    let rows = session
-        .query_rows("SELECT version()")
-        .await
-        .map_err(|e| ConnectError::Failed(e.to_string()))?;
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|row| row.into_iter().next().flatten())
-        .unwrap_or_else(|| "PostgreSQL".to_string()))
-}
-
 async fn open_one(
     params: &ConnectionParams,
     pooler: PoolerMode,

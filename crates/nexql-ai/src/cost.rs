@@ -49,16 +49,11 @@ impl BudgetTracker {
         provider: AiProviderKind,
     ) -> f64 {
         let (in_per_m, out_per_m) = match provider {
-            AiProviderKind::Offline | AiProviderKind::LocalOllama | AiProviderKind::LmStudio => {
-                (0.0, 0.0)
-            }
+            AiProviderKind::Offline | AiProviderKind::LocalOllama => (0.0, 0.0),
             AiProviderKind::OpenAi => (2.50, 10.00),
             AiProviderKind::Anthropic => (3.00, 15.00),
             AiProviderKind::Gemini => (1.25, 5.00),
-            AiProviderKind::OpenRouter | AiProviderKind::Custom => (2.50, 10.00),
-            AiProviderKind::DeepSeek => (0.30, 1.20),
-            AiProviderKind::Moonshot => (0.60, 2.50),
-            AiProviderKind::Mistral => (2.00, 6.00),
+            AiProviderKind::OpenRouter => (2.50, 10.00),
         };
         let cost = (input_tokens as f64 / 1_000_000.0) * in_per_m
             + (output_tokens as f64 / 1_000_000.0) * out_per_m;

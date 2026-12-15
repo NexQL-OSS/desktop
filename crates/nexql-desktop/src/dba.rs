@@ -8,20 +8,45 @@ use nexql_conn::ConnectionParams;
 use nexql_desktop_engine::quote_ident;
 use uuid::Uuid;
 
-pub const ACTIVITY_QUERY_SQL: &str = "\
-SELECT pid,
-       usename,
-       datname,
-       state,
-       wait_event_type,
-       wait_event,
-       age(clock_timestamp(), query_start)::text AS duration,
-       pg_blocking_pids(pid)::text AS blocking_pids,
-       left(query, 200) AS query
-FROM pg_stat_activity
-WHERE datname = current_database()
-  AND pid <> pg_backend_pid()
-ORDER BY query_start DESC NULLS LAST;";
+/// The columns of a session row, read by [`parse_sessions`]. `$WHERE` is
+/// replaced by each query's filter.
+macro_rules! session_sql {
+    ($with:literal, $from:literal, $where:literal, $order:literal) => {
+        concat!(
+            $with,
+            "SELECT a.pid,\n",
+            "       coalesce(a.usename, ''),\n",
+            "       coalesce(a.application_name, ''),\n",
+            "       coalesce(host(a.client_addr), 'local'),\n",
+            "       coalesce(a.state, ''),\n",
+            "       coalesce(a.wait_event_type, ''),\n",
+            "       coalesce(a.wait_event, ''),\n",
+            "       extract(epoch FROM clock_timestamp() - a.query_start)::float8,\n",
+            "       extract(epoch FROM clock_timestamp() - a.xact_start)::float8,\n",
+            "       array_to_string(pg_blocking_pids(a.pid), ' '),\n",
+            "       CASE WHEN a.wait_event_type = 'Lock' THEN\n",
+            "         (SELECT l.mode || ' on ' || coalesce(l.relation::regclass::text, l.locktype)\n",
+            "            FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted LIMIT 1)\n",
+            "       END,\n",
+            "       left(coalesce(a.query, ''), 4000)\n",
+            "FROM ",
+            $from,
+            "\nWHERE ",
+            $where,
+            "\nORDER BY ",
+            $order
+        )
+    };
+}
+
+/// Client sessions on this database: blocked ones first, then the longest
+/// running, then idle ones.
+pub const ACTIVITY_QUERY_SQL: &str = session_sql!(
+    "",
+    "pg_stat_activity a",
+    "a.datname = current_database() AND a.pid <> pg_backend_pid()\n  AND a.backend_type = 'client backend'",
+    "cardinality(pg_blocking_pids(a.pid)) > 0 DESC,\n  a.state = 'active' DESC,\n  a.state LIKE 'idle in transaction%' DESC,\n  a.query_start NULLS LAST"
+);
 
 /// Works on every supported server: the dead-tuple column was renamed in 17.
 pub const PROGRESS_VACUUM_SQL: &str = "\
@@ -37,81 +62,198 @@ SELECT p.pid,
                 to_jsonb(p) ->> 'num_dead_tuples') AS dead_items
 FROM pg_stat_progress_vacuum p";
 
-/// One `(label, value)` row per headline number.
-pub const DASHBOARD_SQL: &str = "\
-WITH a AS (
-  SELECT * FROM pg_stat_activity
-  WHERE datname = current_database() AND pid <> pg_backend_pid()
-), d AS (
-  SELECT * FROM pg_stat_database WHERE datname = current_database()
-)
-SELECT label, value FROM (VALUES
-  (1, 'Server version', current_setting('server_version')),
-  (2, 'Database size', pg_size_pretty(pg_database_size(current_database()))),
-  (3, 'Connections (all databases)',
-      (SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'client backend')::text
-      || ' of ' || current_setting('max_connections')),
-  (4, 'Active here', (SELECT count(*) FROM a WHERE state = 'active')::text),
-  (5, 'Idle in transaction', (SELECT count(*) FROM a WHERE state LIKE 'idle in transaction%')::text),
-  (6, 'Waiting on locks', (SELECT count(*) FROM a WHERE wait_event_type = 'Lock')::text),
-  (7, 'Longest running query',
-      coalesce((SELECT max(clock_timestamp() - query_start) FROM a WHERE state = 'active')::text, 'none')),
-  (8, 'Cache hit ratio',
-      coalesce((SELECT round(100.0 * blks_hit / nullif(blks_hit + blks_read, 0), 2) FROM d)::text || ' %', 'n/a')),
-  (9, 'Commits / rollbacks', (SELECT xact_commit || ' / ' || xact_rollback FROM d)),
-  (10, 'Deadlocks', (SELECT deadlocks FROM d)::text),
-  (11, 'Temp files written', (SELECT pg_size_pretty(temp_bytes) FROM d))
-) AS t(position, label, value)
-ORDER BY position";
+/// Every session that blocks or is blocked, on any database.
+pub const LOCKS_SQL: &str = session_sql!(
+    "WITH b AS (SELECT pid, pg_blocking_pids(pid) AS blockers FROM pg_stat_activity)\n",
+    "pg_stat_activity a JOIN b USING (pid)",
+    "cardinality(b.blockers) > 0 OR a.pid IN (SELECT unnest(blockers) FROM b)",
+    "a.pid"
+);
 
-/// Every session that blocks or is blocked.
-pub const LOCKS_SQL: &str = "\
-WITH s AS (
-  SELECT pid, usename, state, wait_event_type, pg_blocking_pids(pid) AS blockers,
-         age(clock_timestamp(), query_start)::text AS duration,
-         left(regexp_replace(query, '\\s+', ' ', 'g'), 160) AS query
-  FROM pg_stat_activity
-)
-SELECT pid, usename, state, array_to_string(blockers, ' '), duration, query
-FROM s
-WHERE cardinality(blockers) > 0
-   OR pid IN (SELECT unnest(blockers) FROM s)
-ORDER BY pid";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LockSession {
+/// One server session, as the Activity and Locks tabs show it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionRow {
     pub pid: i32,
     pub user: String,
+    pub application: String,
+    pub client: String,
     pub state: String,
+    pub wait_type: String,
+    pub wait_event: String,
+    /// Seconds since the current (or last) statement started.
+    pub query_secs: Option<f64>,
+    /// Seconds since the transaction started, if one is open.
+    pub xact_secs: Option<f64>,
     pub blocked_by: Vec<i32>,
-    pub duration: String,
+    /// The lock it waits for, e.g. `RowExclusiveLock on orders`.
+    pub waiting_for: Option<String>,
     pub query: String,
 }
 
-/// Parses the rows of [`LOCKS_SQL`].
-pub fn parse_lock_rows(rows: &[Vec<Option<String>>]) -> Vec<LockSession> {
+/// How a session row is highlighted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLevel {
+    Normal,
+    /// Running long, or idle in a transaction for a while.
+    Attention,
+    /// Blocked by another session, or idle in an aborted transaction.
+    Problem,
+}
+
+/// A statement or transaction older than this gets attention.
+pub const SLOW_SECS: f64 = 60.0;
+
+impl SessionRow {
+    pub fn is_idle(&self) -> bool {
+        self.state == "idle"
+    }
+
+    pub fn is_idle_in_transaction(&self) -> bool {
+        self.state.starts_with("idle in transaction")
+    }
+
+    pub fn level(&self) -> SessionLevel {
+        if !self.blocked_by.is_empty() || self.state == "idle in transaction (aborted)" {
+            SessionLevel::Problem
+        } else if (self.state == "active" && self.query_secs.unwrap_or(0.0) >= SLOW_SECS)
+            || (self.is_idle_in_transaction() && self.xact_secs.unwrap_or(0.0) >= SLOW_SECS)
+        {
+            SessionLevel::Attention
+        } else {
+            SessionLevel::Normal
+        }
+    }
+
+    /// The time worth showing: the statement's for active sessions, the
+    /// transaction's for idle-in-transaction ones, since-last-statement for
+    /// idle ones.
+    pub fn shown_secs(&self) -> Option<f64> {
+        if self.is_idle_in_transaction() {
+            self.xact_secs.or(self.query_secs)
+        } else {
+            self.query_secs
+        }
+    }
+
+    /// `wait_event_type: wait_event`, or empty when not waiting.
+    pub fn wait(&self) -> String {
+        match (self.wait_type.as_str(), self.wait_event.as_str()) {
+            ("", _) => String::new(),
+            (t, "") => t.to_string(),
+            (t, e) => format!("{t}: {e}"),
+        }
+    }
+}
+
+/// Parses the rows of [`ACTIVITY_QUERY_SQL`] or [`LOCKS_SQL`].
+pub fn parse_sessions(rows: &[Vec<Option<String>>]) -> Vec<SessionRow> {
     let text = |row: &[Option<String>], i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+    let num = |row: &[Option<String>], i: usize| {
+        row.get(i)
+            .and_then(|v| v.as_deref())
+            .and_then(|v| v.parse::<f64>().ok())
+    };
     rows.iter()
         .filter_map(|row| {
-            Some(LockSession {
+            Some(SessionRow {
                 pid: text(row, 0).parse().ok()?,
                 user: text(row, 1),
-                state: text(row, 2),
-                blocked_by: text(row, 3)
+                application: text(row, 2),
+                client: text(row, 3),
+                state: text(row, 4),
+                wait_type: text(row, 5),
+                wait_event: text(row, 6),
+                query_secs: num(row, 7),
+                xact_secs: num(row, 8),
+                blocked_by: text(row, 9)
                     .split_whitespace()
                     .filter_map(|p| p.parse().ok())
                     .collect(),
-                duration: text(row, 4),
-                query: text(row, 5),
+                waiting_for: row.get(10).cloned().flatten().filter(|s| !s.is_empty()),
+                query: text(row, 11),
             })
         })
         .collect()
 }
 
+/// One running VACUUM, from [`PROGRESS_VACUUM_SQL`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VacuumProgress {
+    pub pid: i32,
+    pub database: String,
+    pub table: String,
+    pub phase: String,
+    pub heap_total: i64,
+    pub heap_scanned: i64,
+    pub heap_vacuumed: i64,
+    pub index_passes: i64,
+    pub dead_items: i64,
+}
+
+impl VacuumProgress {
+    /// How far through the table it is, 0 to 1.
+    pub fn fraction(&self) -> f64 {
+        if self.heap_total <= 0 {
+            return 0.0;
+        }
+        (self.heap_scanned.max(self.heap_vacuumed) as f64 / self.heap_total as f64).clamp(0.0, 1.0)
+    }
+}
+
+pub fn parse_vacuum_progress(rows: &[Vec<Option<String>>]) -> Vec<VacuumProgress> {
+    let text = |row: &[Option<String>], i: usize| row.get(i).cloned().flatten().unwrap_or_default();
+    let int = |row: &[Option<String>], i: usize| text(row, i).parse::<i64>().unwrap_or(0);
+    rows.iter()
+        .filter_map(|row| {
+            Some(VacuumProgress {
+                pid: text(row, 0).parse().ok()?,
+                database: text(row, 1),
+                table: text(row, 2),
+                phase: text(row, 3),
+                heap_total: int(row, 4),
+                heap_scanned: int(row, 5),
+                heap_vacuumed: int(row, 6),
+                index_passes: int(row, 7),
+                dead_items: int(row, 8),
+            })
+        })
+        .collect()
+}
+
+/// What the Activity tab counts above its table.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionCounts {
+    pub total: usize,
+    pub active: usize,
+    pub idle: usize,
+    pub idle_in_transaction: usize,
+    pub blocked: usize,
+}
+
+pub fn count_sessions(sessions: &[SessionRow]) -> SessionCounts {
+    let mut c = SessionCounts {
+        total: sessions.len(),
+        ..Default::default()
+    };
+    for s in sessions {
+        if s.state == "active" {
+            c.active += 1;
+        } else if s.is_idle() {
+            c.idle += 1;
+        } else if s.is_idle_in_transaction() {
+            c.idle_in_transaction += 1;
+        }
+        if !s.blocked_by.is_empty() {
+            c.blocked += 1;
+        }
+    }
+    c
+}
+
 /// Orders sessions so that each blocker is followed by what it blocks, with the
 /// depth to indent by. Deadlocked sessions appear once.
-pub fn lock_tree(sessions: &[LockSession]) -> Vec<(usize, LockSession)> {
-    let by_pid: BTreeMap<i32, &LockSession> = sessions.iter().map(|s| (s.pid, s)).collect();
+pub fn lock_tree(sessions: &[SessionRow]) -> Vec<(usize, SessionRow)> {
+    let by_pid: BTreeMap<i32, &SessionRow> = sessions.iter().map(|s| (s.pid, s)).collect();
     let mut children: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
     for session in sessions {
         for blocker in &session.blocked_by {
@@ -506,15 +648,92 @@ mod tests {
         assert!(!path_copy.exists());
     }
 
+    fn session_row(values: [&str; 12]) -> Vec<Option<String>> {
+        values
+            .iter()
+            .map(|v| (!v.is_empty()).then(|| v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn sessions_parse_and_are_classified() {
+        let rows = vec![
+            session_row([
+                "41",
+                "app",
+                "checkout-api",
+                "10.0.0.5",
+                "active",
+                "Lock",
+                "relation",
+                "16.5",
+                "16.6",
+                "40 39",
+                "RowExclusiveLock on orders",
+                "update orders set x = 1",
+            ]),
+            session_row([
+                "42",
+                "app",
+                "",
+                "local",
+                "idle in transaction",
+                "Client",
+                "ClientRead",
+                "2",
+                "120",
+                "",
+                "",
+                "select 1",
+            ]),
+            session_row([
+                "43", "etl", "loader", "local", "active", "", "", "75", "75", "", "", "copy t",
+            ]),
+            session_row([
+                "44", "app", "", "local", "idle", "", "", "900", "", "", "", "select 2",
+            ]),
+            session_row(["not a pid", "", "", "", "", "", "", "", "", "", "", ""]),
+        ];
+        let s = parse_sessions(&rows);
+        assert_eq!(s.len(), 4, "rows without a pid are skipped");
+        assert_eq!(s[0].blocked_by, vec![40, 39]);
+        assert_eq!(
+            s[0].waiting_for.as_deref(),
+            Some("RowExclusiveLock on orders")
+        );
+        assert_eq!(s[0].wait(), "Lock: relation");
+        assert_eq!(s[0].level(), SessionLevel::Problem);
+        assert_eq!(
+            s[1].level(),
+            SessionLevel::Attention,
+            "idle in tx for 2 min"
+        );
+        assert_eq!(
+            s[1].shown_secs(),
+            Some(120.0),
+            "transaction age, not statement age"
+        );
+        assert_eq!(s[2].level(), SessionLevel::Attention, "active for 75 s");
+        assert_eq!(s[3].level(), SessionLevel::Normal);
+        assert_eq!(s[3].wait(), "");
+        assert_eq!(
+            count_sessions(&s),
+            SessionCounts {
+                total: 4,
+                active: 2,
+                idle: 1,
+                idle_in_transaction: 1,
+                blocked: 1
+            }
+        );
+    }
+
     #[test]
     fn lock_tree_nests_waiters_under_their_blocker() {
-        let session = |pid, blocked_by: &[i32]| LockSession {
+        let session = |pid, blocked_by: &[i32]| SessionRow {
             pid,
-            user: String::new(),
-            state: String::new(),
             blocked_by: blocked_by.to_vec(),
-            duration: String::new(),
-            query: String::new(),
+            ..Default::default()
         };
         let sessions = [
             session(30, &[20]),
@@ -533,5 +752,29 @@ mod tests {
             tree,
             vec![(0, 10), (1, 20), (2, 30), (1, 40), (0, 50), (1, 60)]
         );
+    }
+
+    #[test]
+    fn vacuum_progress_parses_and_measures() {
+        let row = |v: &[&str]| v.iter().map(|s| Some(s.to_string())).collect::<Vec<_>>();
+        let rows = vec![
+            row(&[
+                "42",
+                "shop",
+                "public.orders",
+                "scanning heap",
+                "200",
+                "50",
+                "10",
+                "0",
+                "7",
+            ]),
+            row(&["x", "shop", "t", "", "", "", "", "", ""]),
+        ];
+        let p = parse_vacuum_progress(&rows);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].table, "public.orders");
+        assert!((p[0].fraction() - 0.25).abs() < 1e-9);
+        assert_eq!(VacuumProgress::default().fraction(), 0.0);
     }
 }

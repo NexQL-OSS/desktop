@@ -320,7 +320,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     run_and_wait(
         &mut cx,
         &app,
-        "DROP TABLE IF EXISTS ui_t; CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
+        "DROP TABLE IF EXISTS ui_t; DROP TYPE IF EXISTS ui_mood; CREATE TYPE ui_mood AS ENUM ('low', 'high'); CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
     );
     app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
 
@@ -340,6 +340,22 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.edit_target.is_some()
     });
     draw(&mut cx);
+
+    // The cell menu copies the row, writes filtered queries and stages edits.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::CellCommand;
+        app.run_cell_command(0, 1, CellCommand::CopyInsert, window, cx);
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(copied.starts_with("INSERT INTO"), "{copied}");
+        app.run_cell_command(0, 1, CellCommand::FilterEqual, window, cx);
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, "name_filter.sql");
+        assert!(tab.sql.contains("WHERE q.name = "), "{}", tab.sql);
+        app.close_tab(app.tabs.len() - 1, window, cx);
+        app.run_cell_command(0, 1, CellCommand::SetNull, window, cx);
+        assert!(app.staging_preview.as_deref().unwrap().contains("NULL"));
+        app.discard_staging(cx);
+    });
 
     // Edit a cell and commit it.
     app.update_in(&mut cx, |app, window, cx| {
@@ -400,6 +416,52 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(app.last_error.as_deref().unwrap().contains("ui_missing"));
     });
 
+    // History: rows are picked, opened and filtered with keys, and a past
+    // query reopens in a new tab.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::history_view::HistoryKey;
+        app.show_result_tab(ResultTab::History);
+        let newest = app.history_rows[0].clone();
+        assert!(newest.sql_text.contains("ui_missing") && !newest.succeeded);
+        assert!(app.history_key(HistoryKey::Down, window, cx));
+        assert_eq!(app.history_ui.selected.as_ref(), Some(&newest.id));
+        assert!(app.history_key(HistoryKey::Toggle, window, cx));
+        assert_eq!(app.history_ui.expanded.as_ref(), Some(&newest.id));
+        assert!(app.history_key(HistoryKey::FailedOnly, window, cx));
+        assert!(app.shown_history().iter().all(|e| !e.succeeded));
+        assert!(app.history_key(HistoryKey::FailedOnly, window, cx));
+        assert!(app.history_key(HistoryKey::Close, window, cx));
+        assert_eq!(app.history_ui.expanded, None);
+        {
+            use super::object_menu::{HistoryCommand, MenuCommand};
+            let tabs = app.tabs.len();
+            let sql = newest.sql_text.clone();
+            app.run_menu_command(
+                MenuCommand::History(sql.clone(), HistoryCommand::Copy),
+                window,
+                cx,
+            );
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some(sql.clone())
+            );
+            app.run_menu_command(
+                MenuCommand::History(sql.clone(), HistoryCommand::Open),
+                window,
+                cx,
+            );
+            assert_eq!(app.tabs.len(), tabs + 1);
+            assert_eq!(app.tabs.last().unwrap().sql, sql);
+            app.close_tab(app.tabs.len() - 1, window, cx);
+            app.show_result_tab(ResultTab::History);
+        }
+        let tabs = app.tabs.len();
+        assert!(app.history_key(HistoryKey::Open, window, cx));
+        assert_eq!(app.tabs.len(), tabs + 1);
+        assert_eq!(app.tabs.last().unwrap().sql, newest.sql_text);
+    });
+    draw(&mut cx);
+
     // Explorer, object properties, export.
     app.update(&mut cx, |app, _| app.load_catalog());
     wait_until(&mut cx, &app, "catalog", |app, _| !app.catalog_loading);
@@ -422,6 +484,86 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         let info = app.object_detail.as_ref().unwrap().info.as_ref().unwrap();
         assert_eq!(info.columns.len(), 2);
+    });
+    draw(&mut cx);
+    // The right-click scripts read the key from the server and open a tab;
+    // the CREATE script comes from the server too.
+    for (script, title) in [
+        (crate::scripts::Script::Update, "ui_t_update.sql"),
+        (crate::scripts::Script::Delete, "ui_t_delete.sql"),
+    ] {
+        let object = table.clone();
+        app.update_in(&mut cx, |app, window, cx| {
+            app.run_menu_command(
+                super::object_menu::MenuCommand::Script(object, script),
+                window,
+                cx,
+            );
+        });
+        wait_until(&mut cx, &app, title, |app, _| {
+            app.tabs.iter().any(|t| t.title == title)
+        });
+        app.read_with(&cx, |app, _| {
+            let tab = app.tabs.iter().find(|t| t.title == title).unwrap();
+            assert!(tab.sql.contains("WHERE id = 0"), "{}", tab.sql);
+            assert_eq!(app.active_rail, RailSection::Sql);
+        });
+    }
+    // Opening the table in the tree lists its columns, key and indexes.
+    let opened = table.clone();
+    app.update(&mut cx, |app, cx| app.toggle_table(&opened, cx));
+    wait_until(&mut cx, &app, "table parts", |app, _| {
+        matches!(app.table_tree.parts.get(&table.oid), Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(info)) = app.table_tree.parts.get(&table.oid) else {
+            unreachable!()
+        };
+        assert_eq!(info.columns.len(), 2);
+        assert!(info.indexes.iter().any(|(n, _)| n == "ui_t_pkey"));
+    });
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            super::object_menu::MenuCommand::Child(
+                object,
+                crate::scripts::ChildKind::Column,
+                "name".into(),
+                "text".into(),
+                crate::scripts::ChildScript::DistinctValues,
+            ),
+            window,
+            cx,
+        );
+    });
+    app.read_with(&cx, |app, _| {
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, "name_distinct_values.sql");
+        assert!(tab.sql.contains("GROUP BY name"));
+    });
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            super::object_menu::MenuCommand::Definition(object),
+            window,
+            cx,
+        );
+    });
+    wait_until(&mut cx, &app, "the CREATE script", |app, _| {
+        app.tabs.iter().any(|t| t.title == "ui_t_create.sql")
+    });
+    app.read_with(&cx, |app, _| {
+        let tab = app
+            .tabs
+            .iter()
+            .find(|t| t.title == "ui_t_create.sql")
+            .unwrap();
+        assert!(
+            tab.sql.to_ascii_uppercase().contains("CREATE TABLE"),
+            "{}",
+            tab.sql
+        );
     });
     draw(&mut cx);
     run_and_wait(&mut cx, &app, "SELECT * FROM ui_t");
@@ -464,14 +606,205 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     run_and_wait(&mut cx, &app, "SELECT name FROM ui_t WHERE id = 3");
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("gamma"));
 
+    // Roles and extensions open under the schemas, with scripts on each.
+    app.update(&mut cx, |app, cx| {
+        use super::server_tree::ServerGroup;
+        app.toggle_server_group(ServerGroup::Roles, cx);
+        app.toggle_server_group(ServerGroup::Extensions, cx);
+        app.toggle_server_group(ServerGroup::Types, cx);
+    });
+    wait_until(&mut cx, &app, "roles, extensions and types", |app, _| {
+        matches!(app.server_tree.roles, Some(Ok(_)))
+            && matches!(app.server_tree.extensions, Some(Ok(_)))
+            && matches!(app.server_tree.types, Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::MenuCommand;
+        use crate::scripts::{ExtensionScript, RoleScript};
+        let Some(Ok(roles)) = &app.server_tree.roles else {
+            unreachable!()
+        };
+        assert!(roles.iter().all(|r| !r.name.starts_with("pg_")));
+        let me = roles
+            .first()
+            .expect("at least the connecting role")
+            .name
+            .clone();
+        let Some(Ok(exts)) = &app.server_tree.extensions else {
+            unreachable!()
+        };
+        let plpgsql = exts.iter().find(|e| e.name == "plpgsql").expect("plpgsql");
+        assert!(plpgsql.installed.is_some());
+        app.run_menu_command(
+            MenuCommand::Role(me.clone(), RoleScript::Privileges),
+            window,
+            cx,
+        );
+        assert!(
+            app.tabs
+                .last()
+                .unwrap()
+                .title
+                .ends_with("_table_privileges.sql")
+        );
+        app.run_menu_command(
+            MenuCommand::Extension("plpgsql".into(), ExtensionScript::Objects),
+            window,
+            cx,
+        );
+        assert!(app.tabs.last().unwrap().sql.contains("'plpgsql'"));
+        let Some(Ok(types)) = &app.server_tree.types else {
+            unreachable!()
+        };
+        let mood = types
+            .iter()
+            .find(|t| t.name == "ui_mood")
+            .expect("the enum")
+            .clone();
+        assert_eq!(mood.labels, ["low", "high"]);
+        app.run_menu_command(
+            MenuCommand::Type(mood, crate::scripts::TypeScript::AddValue),
+            window,
+            cx,
+        );
+        assert!(app.tabs.last().unwrap().sql.contains(
+            "ALTER TYPE public.ui_mood ADD VALUE IF NOT EXISTS 'new_value' AFTER 'high'"
+        ));
+        for _ in 0..3 {
+            app.close_tab(app.tabs.len() - 1, window, cx);
+        }
+    });
+
     // Dashboard and activity come from the second connection.
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
     wait_until(&mut cx, &app, "dashboard", |app, _| {
-        !app.dba.dashboard.is_empty()
+        app.dba.dash.has_data() && app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+    });
+    // A second sample makes the first point on the graphs.
+    app.update(&mut cx, |app, _| app.refresh_dashboard());
+    wait_until(&mut cx, &app, "dashboard graphs", |app, _| {
+        app.dba.dash.history.len() >= 1
+    });
+    app.read_with(&cx, |app, _| {
+        let dash = &app.dba.dash;
+        assert!(dash.error.is_none(), "{:?}", dash.error);
+        let p = dash.history.latest().unwrap();
+        assert!(p.commits >= 0.0 && p.hits >= 0.0, "{p:?}");
+        for (key, data) in &dash.panels {
+            assert!(
+                !matches!(data, super::dashboard_view::PanelData::Error(_)),
+                "panel {key}: {data:?}"
+            );
+        }
     });
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Activity, cx));
     wait_until(&mut cx, &app, "activity", |app, _| {
-        !app.dba.activity.is_empty()
+        !app.dba.sessions.activity.is_empty()
+    });
+
+    // A running statement shows on the Activity tab and is cancelled from
+    // its own row.
+    set_sql(&mut cx, &app, "SELECT pg_sleep(30) AS from_activity_tab");
+    app.update(&mut cx, |app, cx| {
+        app.active_rail = RailSection::Dashboard;
+        app.access_mode = AccessMode::Write;
+        app.run_active_sql(cx);
+    });
+    let mut sleeper = None;
+    for _ in 0..100 {
+        app.update(&mut cx, |app, _| {
+            app.dba.sessions.last_read = None;
+            app.refresh_sessions();
+        });
+        wait_until(&mut cx, &app, "activity reply", |app, _| {
+            !app.dba.sessions.in_flight
+        });
+        sleeper = app.read_with(&cx, |app, _| {
+            app.dba
+                .sessions
+                .activity
+                .iter()
+                .find(|s| s.state == "active" && s.query.contains("from_activity_tab"))
+                .map(|s| s.pid)
+        });
+        if sleeper.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let pid = sleeper.expect("the running statement is listed");
+    draw(&mut cx);
+    // Its right-click menu copies the process id and opens the query.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::SessionCommand;
+        app.run_session_command(pid, SessionCommand::CopyPid, window, cx);
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied, Some(pid.to_string()));
+        let tabs = app.tabs.len();
+        app.run_session_command(pid, SessionCommand::OpenQuery, window, cx);
+        assert_eq!(app.tabs.len(), tabs + 1);
+        assert!(app.tabs.last().unwrap().sql.contains("from_activity_tab"));
+        app.close_tab(app.tabs.len() - 1, window, cx);
+        app.active_rail = RailSection::Dashboard;
+    });
+    let row = cx
+        .debug_bounds(Box::leak(format!("activity-row-{pid}").into_boxed_str()))
+        .expect("the session has a row");
+    cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        Some(pid),
+        "clicking a row opens its details"
+    );
+    // WRITE can cancel but not terminate.
+    assert!(
+        cx.debug_bounds(Box::leak(
+            format!("activity-terminate-{pid}").into_boxed_str()
+        ))
+        .is_none()
+    );
+    let cancel = cx
+        .debug_bounds(Box::leak(format!("activity-cancel-{pid}").into_boxed_str()))
+        .expect("an active session can be cancelled");
+    cx.simulate_click(cancel.center(), gpui_kit::Modifiers::none());
+    wait_until(&mut cx, &app, "cancel from the row", |app, _| {
+        app.running.is_none()
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(
+            app.dba.sessions.expanded,
+            Some(pid),
+            "the button is not a row click"
+        );
+        assert!(
+            app.dba
+                .log
+                .iter()
+                .any(|l| l.contains(&format!("pg_cancel_backend({pid})"))),
+            "{:?}",
+            app.dba.log
+        );
+    });
+    // The row click focused the table, so its keys work: Esc hides the
+    // query, Enter shows it again, E opens it in the editor, laid out.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(app.read_with(&cx, |a, _| a.dba.sessions.expanded), None);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        Some(pid)
+    );
+    let tabs = app.read_with(&cx, |a, _| a.tabs.len());
+    cx.simulate_keystrokes("e");
+    app.update(&mut cx, |app, _| {
+        assert_eq!(app.tabs.len(), tabs + 1);
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, format!("pid_{pid}.sql"));
+        assert_eq!(tab.sql, "SELECT pg_sleep(30) AS from_activity_tab");
+        assert_eq!(app.active_rail, RailSection::Sql);
+        app.active_rail = RailSection::Dashboard;
     });
 
     // A running query can be cancelled.
@@ -487,16 +820,57 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.running.is_none() && app.notebook_queue.is_empty()
     });
     app.read_with(&cx, |app, _| {
-        for cell in app.notebook.cells.iter().filter(|c| c.is_sql()) {
+        let sql: Vec<_> = app.notebook.cells.iter().filter(|c| c.is_sql()).collect();
+        for (n, cell) in sql.iter().enumerate() {
             assert!(
                 matches!(cell.status, CellRunStatus::Ok { .. }),
                 "{:?}",
                 cell.status
             );
+            // Each cell keeps its own rows and run number, like VS Code.
+            let out = cell.output.as_ref().expect("an output");
+            assert!(!out.columns.is_empty() && out.rows.len() <= crate::notebook::OUTPUT_ROWS);
+            assert_eq!(cell.exec.map(|e| e as usize), Some(n + 1));
         }
+        assert_eq!(sql[0].output.as_ref().unwrap().columns[0], "db");
+        // Outputs never reach the saved file.
+        let saved = app.notebook.to_pgsql_string_sanitized().unwrap();
+        assert!(!saved.contains("started_at\":") && !saved.contains("\"output"));
+    });
+    // The results panel charts, transposes, sums and pivots its rows too.
+    for mode in super::result_view::ResultMode::ALL {
+        app.update(&mut cx, |app, _| {
+            app.result_views.entry(None).or_default().mode = mode;
+            app.active_result_tab = ResultTab::Results;
+            app.panel_open = true;
+        });
+        draw(&mut cx);
+    }
+    app.update(&mut cx, |app, cx| {
+        let out = app
+            .active_snapshot(cx)
+            .expect("a snapshot of the panel's rows");
+        assert!(!out.columns.is_empty());
+        // The snapshot is cached until the results change.
+        assert!(std::rc::Rc::ptr_eq(&out, &app.active_snapshot(cx).unwrap()));
+        app.result_views.entry(None).or_default().mode = super::result_view::ResultMode::Table;
+    });
+    // A failing cell shows its error and stops the rest.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.notebook.cells[1].cell.value = "SELECT * FROM ui_missing_nb".into();
+        app.select_notebook_cell(1, window, cx);
+        app.run_all_notebook_cells(cx);
+    });
+    wait_until(&mut cx, &app, "failing notebook", |app, _| {
+        app.running.is_none() && app.notebook_queue.is_empty()
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(matches!(&app.notebook.cells[1].status, CellRunStatus::Error(m) if m.contains("ui_missing_nb")));
+        assert!(app.notebook.cells[1].output.is_none());
+        assert_eq!(app.notebook.cells[2].status, CellRunStatus::Idle);
     });
     visit_every_screen(&mut cx, &app);
-    run_and_wait(&mut cx, &app, "DROP TABLE ui_t");
+    run_and_wait(&mut cx, &app, "DROP TABLE ui_t; DROP TYPE ui_mood");
 
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
@@ -595,6 +969,10 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
         DialogKind::CreateSequence,
         DialogKind::AlterSequence,
         DialogKind::CreateFunction,
+        DialogKind::CreateRole,
+        DialogKind::CreateTrigger,
+        DialogKind::Grant,
+        DialogKind::CreatePolicy,
     ] {
         app.update_in(&mut cx, |app, window, cx| {
             app.open_ddl_dialog(kind, "public", "orders", window, cx);
@@ -604,6 +982,45 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
             assert_eq!(app.ddl_dialog.as_ref().map(|d| d.kind()), Some(kind));
         });
     }
+
+    // The role, trigger, grant and policy dialogs start from what the menu
+    // knew and build their statements.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::MenuCommand;
+        use crate::ddl_access::GrantObject;
+        app.run_menu_command(
+            MenuCommand::Dialog(DialogKind::CreateTrigger, "public".into(), "orders".into()),
+            window,
+            cx,
+        );
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        let err = dialog.sql(cx).unwrap_err();
+        assert!(err.contains("Trigger function"), "{err}");
+        app.run_menu_command(
+            MenuCommand::Grant(
+                GrantObject::Function,
+                "public".into(),
+                "total".into(),
+                "amount numeric".into(),
+            ),
+            window,
+            cx,
+        );
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        assert!(dialog.sql(cx).unwrap_err().contains("PUBLIC"));
+        app.open_ddl_dialog(DialogKind::CreateRole, "", "", window, cx);
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        dialog.set_name("reporter", window, cx);
+        let sql = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap();
+        assert!(
+            sql.contains("CREATE ROLE reporter WITH\n    LOGIN"),
+            "{sql}"
+        );
+        app.open_ddl_dialog(DialogKind::CreatePolicy, "public", "orders", window, cx);
+        let err = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap_err();
+        assert!(err.contains("Policy name"), "{err}");
+        app.close_ddl_dialog(cx);
+    });
 
     // Create table starts with an identity key and a text column.
     app.update_in(&mut cx, |app, window, cx| {
@@ -787,164 +1204,513 @@ fn vim_preset_edits_the_query_editor_modally(cx: &mut TestAppContext) {
     draw(&mut cx);
 }
 
-fn ask_app(
-    app: &mut NexqlDesktopApp,
-    window: &mut gpui_kit::Window,
-    cx: &mut gpui_kit::Context<NexqlDesktopApp>,
-    name: &str,
-    args: serde_json::Value,
-) -> nexql_ai::agent::ToolResult {
-    let (reply, mut answer) = tokio::sync::oneshot::channel();
-    app.run_app_command(
-        nexql_ai::agent::AppRequest {
-            name: name.into(),
-            args,
-            reply,
-        },
-        window,
-        cx,
+/// A one-request-per-connection OpenAI-compatible server that answers each
+/// request after `delay` with `content`. Returns its URL.
+fn slow_openai_server(delay: Duration, content: &'static str) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
     );
-    answer.try_recv().expect("the window answered at once")
-}
-
-#[gpui_kit::test]
-fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
-    use serde_json::json;
-    let dir = tempfile::tempdir().unwrap();
-    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
-
-    app.update_in(&mut cx, |app, window, cx| {
-        // Pages open for the person, and the state reports where they are.
-        let r = ask_app(app, window, cx, "open_settings_page", json!({"page": "ai"}));
-        assert!(!r.is_error, "{}", r.content);
-        assert_eq!(app.active_rail, RailSection::Settings);
-        let state = ask_app(app, window, cx, "app_state", json!({}));
-        assert!(
-            state.content.contains("\"page\":\"settings\""),
-            "{}",
-            state.content
-        );
-        assert!(state.content.contains("\"settings_page\":\"ai\""));
-
-        // The free navigation tool cannot reach an action that asks first.
-        let r = ask_app(app, window, cx, "app_navigate", json!({"id": "run_query"}));
-        assert!(r.is_error);
-        let r = ask_app(
-            app,
-            window,
-            cx,
-            "app_navigate",
-            json!({"id": "close_everything"}),
-        );
-        assert!(r.is_error);
-
-        // A connection form opens filled in, with the password left empty.
-        let r = ask_app(
-            app,
-            window,
-            cx,
-            "open_connection_form",
-            json!({"name": "reports", "host": "db.internal", "port": 5433,
-                   "database": "reports", "user": "reader", "access_mode": "read"}),
-        );
-        assert!(!r.is_error, "{}", r.content);
-        assert!(r.content.contains("password"));
-        assert!(app.conn_form.open);
-        assert_eq!(
-            app.conn_form.host_input.read(cx).value().as_ref(),
-            "db.internal"
-        );
-        assert_eq!(app.conn_form.port_input.read(cx).value().as_ref(), "5433");
-        assert_eq!(app.conn_form.password_input.read(cx).value().as_ref(), "");
-        // Admin is the person's choice; asking for it leaves the form alone.
-        ask_app(
-            app,
-            window,
-            cx,
-            "open_connection_form",
-            json!({"access_mode": "admin"}),
-        );
-        assert_eq!(app.conn_form.access_mode, "write");
-        let r = ask_app(app, window, cx, "close_overlays", json!({}));
-        assert!(!r.is_error);
-        assert!(!app.conn_form.open);
-
-        // The access mode can be lowered but never raised.
-        app.access_mode = AccessMode::Write;
-        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "read"}));
-        assert!(!r.is_error, "{}", r.content);
-        assert_eq!(app.access_mode, AccessMode::Read);
-        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "write"}));
-        assert!(r.is_error);
-        assert_eq!(app.access_mode, AccessMode::Read);
-
-        // Only harmless preferences can be set.
-        let r = ask_app(
-            app,
-            window,
-            cx,
-            "set_setting",
-            json!({"key": "telemetry_opt_in", "value": true}),
-        );
-        assert!(r.is_error);
-        assert!(!app.env.settings.telemetry_opt_in);
-
-        // Writes are refused as read-only SQL; nothing runs without a connection.
-        let r = ask_app(
-            app,
-            window,
-            cx,
-            "run_readonly_sql",
-            json!({"sql": "DELETE FROM orders"}),
-        );
-        assert!(r.is_error);
-        let r = ask_app(app, window, cx, "run_sql", json!({"sql": "SELECT 1"}));
-        assert!(r.is_error && r.content.contains("not connected"));
-        let r = ask_app(
-            app,
-            window,
-            cx,
-            "delete_connection",
-            json!({"name": "nope"}),
-        );
-        assert!(r.is_error);
-
-        // The summary has columns and counts, never rows.
-        let r = ask_app(app, window, cx, "result_summary", json!({}));
-        assert!(!r.is_error);
-        assert!(r.content.contains("row_count"));
-        assert!(!r.content.contains("\"rows\""));
-
-        // Everything the assistant did that changes something is in the audit log.
-        let log = app.env.state_store.list_audit(50).unwrap_or_default();
-        assert!(
-            log.iter()
-                .any(|e| e.action.starts_with("agent_ui:set_access_mode")),
-            "{:?}",
-            log.iter().map(|e| &e.action).collect::<Vec<_>>()
-        );
-    });
-    draw(&mut cx);
-}
-
-#[gpui_kit::test]
-fn closing_every_tab_shows_the_welcome_page(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
-    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
-    app.update_in(&mut cx, |app, window, cx| {
-        app.open_tab(None, "SELECT 1".into(), window, cx);
-        assert!(app.tabs.len() >= 2);
-        while !app.tabs.is_empty() {
-            app.close_tab(0, window, cx);
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                // Headers, then the body by content-length.
+                loop {
+                    let Ok(n) = sock.read(&mut chunk) else { return };
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(delay);
+                let body = serde_json::json!({
+                    "model": "mock",
+                    "choices": [{"message": {"role": "assistant", "content": content}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}
+                })
+                .to_string();
+                let _ = write!(
+                    sock,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
         }
-        assert!(app.tabs.is_empty());
-        assert_eq!(app.editor.read(cx).value().as_ref(), "");
-        // Ctrl+W on a page returns to the editor area; a new query reopens a tab.
-        app.active_rail = RailSection::Settings;
-        app.close_current(window, cx);
-        assert_eq!(app.active_rail, RailSection::Sql);
-        app.open_tab(None, String::new(), window, cx);
-        assert_eq!(app.tabs.len(), 1);
+    });
+    url
+}
+
+/// Points the assistant at `url`, as a local (Ollama-style) provider, which
+/// HIPAA-strict privacy allows without cloud consent.
+fn use_mock_provider(cx: &mut VisualTestContext, app: &App, url: String) {
+    app.update(cx, |app, _| {
+        app.env.settings.ai = nexql_ai::AiProviderConfig {
+            kind: nexql_ai::AiProviderKind::LocalOllama,
+            base_url: url,
+            ..Default::default()
+        };
+    });
+}
+
+#[gpui_kit::test]
+fn drawer_reply_survives_a_reconnect_and_busy_sends_are_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    use_mock_provider(
+        &mut cx,
+        &app,
+        slow_openai_server(Duration::from_millis(400), "Hello"),
+    );
+
+    app.update(&mut cx, |app, cx| {
+        assert!(app.send_ai_prompt("Why is it slow?".into(), cx));
+        assert!(app.ai.busy, "{:?}", app.ai.messages.last().map(|m| &m.body));
+        // A second message while answering is refused, not swallowed: the
+        // caller keeps it in the composer.
+        assert!(!app.send_ai_prompt("And now?".into(), cx));
+        // The connection changes while the answer is on its way.
+        app.disconnect(cx);
+    });
+    wait_until(&mut cx, &app, "the reply", |app, _| !app.ai.busy);
+    app.read_with(&cx, |app, _| {
+        let last = app.ai.messages.last().unwrap();
+        assert_eq!(last.role, "assistant", "{:?}", last.body);
+        assert_eq!(last.body, "Hello");
     });
     draw(&mut cx);
+
+    // Clearing the chat drops the answer still on its way, and frees the chat.
+    app.update(&mut cx, |app, cx| {
+        assert!(app.send_ai_prompt("Another".into(), cx));
+        app.clear_ai_chat(cx);
+        assert!(!app.ai.busy);
+    });
+    std::thread::sleep(Duration::from_millis(600));
+    cx.run_until_parked();
+    app.read_with(&cx, |app, _| assert!(app.ai.messages.is_empty()));
+}
+
+#[gpui_kit::test]
+fn privacy_can_be_switched_from_hipaa_to_standard_by_clicking(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.active_rail = RailSection::Settings;
+            app.settings_page = super::settings_view::SettingsPage::Privacy;
+            cx.notify();
+        })
+    });
+    draw(&mut cx);
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.env.settings.privacy),
+        PrivacyMode::HipaaStrict
+    );
+    let card = cx
+        .debug_bounds("privacy-standard-btn")
+        .expect("Standard card is drawn");
+    cx.simulate_click(card.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    cx.run_until_parked();
+    let confirm = cx
+        .debug_bounds("privacy-downgrade-confirm")
+        .expect("clicking Standard asks to confirm");
+    let window = cx.update(|window, _| window.bounds().size);
+    assert!(
+        confirm.right() <= window.width,
+        "the confirm button is inside the window: {confirm:?} in {window:?}"
+    );
+    cx.simulate_click(confirm.center(), gpui_kit::Modifiers::none());
+    draw(&mut cx);
+    cx.run_until_parked();
+    assert_eq!(
+        app.read_with(&cx, |a, _| a.env.settings.privacy),
+        PrivacyMode::Standard
+    );
+}
+
+#[gpui_kit::test]
+fn notebook_cells_work_like_vscode(cx: &mut TestAppContext) {
+    use super::notebook_view::CellKey;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        app.select_notebook_cell(0, window, cx);
+        app.leave_notebook_cell(window, cx);
+    });
+    draw(&mut cx);
+    let cells = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            app.notebook
+                .cells
+                .iter()
+                .map(|c| (c.cell.kind.clone(), c.cell.value.clone()))
+                .collect::<Vec<_>>()
+        })
+    };
+    let active = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.notebook.active_cell);
+    let editing = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.notebook_ui.editing);
+    assert_eq!(cells(&mut cx).len(), 3);
+
+    // Command mode: J/K move, B adds a SQL cell below and starts editing it.
+    cx.simulate_keystrokes("j j k");
+    assert_eq!(active(&mut cx), 1);
+    cx.simulate_keystrokes("b");
+    assert_eq!((active(&mut cx), editing(&mut cx)), (2, true));
+    assert_eq!(cells(&mut cx).len(), 4);
+    draw(&mut cx);
+    cx.simulate_keystrokes("s e l e c t space 4 2");
+    assert_eq!(cells(&mut cx)[2], ("sql".into(), "select 42".into()));
+    // Esc leaves the editor; the text stays.
+    cx.simulate_keystrokes("escape");
+    assert!(!editing(&mut cx));
+    assert_eq!(cells(&mut cx)[2].1, "select 42");
+
+    // M makes it a note, Y back to SQL; Alt+Up moves it.
+    cx.simulate_keystrokes("m");
+    assert_eq!(cells(&mut cx)[2].0, "markdown");
+    cx.simulate_keystrokes("y alt-up");
+    assert_eq!(cells(&mut cx)[1], ("sql".into(), "select 42".into()));
+    assert_eq!(active(&mut cx), 1);
+
+    // One D only arms the delete; D D deletes.
+    cx.simulate_keystrokes("d");
+    assert_eq!(cells(&mut cx).len(), 4);
+    cx.simulate_keystrokes("j");
+    cx.simulate_keystrokes("d");
+    assert_eq!(cells(&mut cx).len(), 4, "another key disarms it");
+    cx.simulate_keystrokes("d d");
+    assert_eq!(cells(&mut cx).len(), 3);
+
+    // Clicking a SQL cell edits it; clicking a note only selects it.
+    draw(&mut cx);
+    let sql = cx.debug_bounds("nb-content-1").expect("cell 1 is drawn");
+    cx.simulate_click(sql.center(), gpui_kit::Modifiers::none());
+    assert_eq!((active(&mut cx), editing(&mut cx)), (1, true));
+    draw(&mut cx);
+    let note = cx.debug_bounds("nb-content-0").expect("cell 0 is drawn");
+    cx.simulate_click(note.center(), gpui_kit::Modifiers::none());
+    assert_eq!((active(&mut cx), editing(&mut cx)), (0, false));
+
+    // The plain-SQL view shows every cell and its edits come back.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_notebook_view(window, cx)
+    });
+    draw(&mut cx);
+    let text = app.read_with(&cx, |app, cx| {
+        app.notebook_text_editor.read(cx).value().to_string()
+    });
+    assert!(
+        text.starts_with("-- %% md\n-- # NexQL Scratch Notebook"),
+        "{text}"
+    );
+    assert!(text.contains("-- %%\nselect 42\n"), "{text}");
+    app.update_in(&mut cx, |app, window, cx| {
+        let edited = text.replace("select 42", "select 43") + "-- %%\nSELECT 'new cell';\n";
+        app.notebook_text_editor
+            .update(cx, |editor, cx| editor.set_value(edited, window, cx));
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_notebook_view(window, cx)
+    });
+    draw(&mut cx);
+    let now = cells(&mut cx);
+    assert_eq!(now.len(), 4);
+    assert_eq!(now[1].1, "select 43");
+    assert_eq!(now[3], ("sql".into(), "SELECT 'new cell';".into()));
+
+    // Shift+Enter on the last cell adds a new one, like VS Code.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_notebook_cell(3, window, cx);
+        app.notebook_cell_key(CellKey::Edit, window, cx);
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, _, _| {
+        app.notebook.cells[3].cell.kind = "markdown".into()
+    });
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(cells(&mut cx).len(), 5);
+    assert_eq!((active(&mut cx), editing(&mut cx)), (4, true));
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
+    use super::result_view::{ResultMode, Strip};
+    use crate::notebook::CellOutput;
+    use crate::result_analysis::{ChartKind, CopyFormat};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let rows: Vec<Vec<Option<String>>> = (0..30)
+        .map(|i| {
+            vec![
+                Some(["paid", "open", "void"][i % 3].to_string()),
+                Some(format!("2026-0{}-01", 1 + i % 4)),
+                Some(format!("{}.50", i * 10)),
+                (i % 5 != 0).then(|| i.to_string()),
+            ]
+        })
+        .collect();
+    let id = app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        let cell = &mut app.notebook.cells[1];
+        cell.status = CellRunStatus::Ok {
+            rows: 30,
+            duration_ms: 3,
+        };
+        cell.output = Some(CellOutput::new(
+            vec!["status".into(), "day".into(), "total".into(), "qty".into()],
+            vec![
+                "text".into(),
+                "date".into(),
+                "numeric".into(),
+                "int4".into(),
+            ],
+            rows,
+            30,
+            "SELECT status, day, total, qty FROM public.orders".into(),
+        ));
+        app.select_notebook_cell(1, window, cx);
+        app.leave_notebook_cell(window, cx);
+        cell_id(app)
+    });
+    fn cell_id(app: &NexqlDesktopApp) -> uuid::Uuid {
+        app.notebook.cells[1].id
+    }
+
+    // Every view draws, and each keeps its own settings per cell.
+    for mode in super::result_view::ResultMode::ALL {
+        app.update(&mut cx, |app, _| {
+            app.result_views.entry(Some(id)).or_default().mode = mode;
+        });
+        draw(&mut cx);
+    }
+    for kind in ChartKind::ALL {
+        app.update(&mut cx, |app, _| {
+            let view = app.result_views.entry(Some(id)).or_default();
+            view.mode = ResultMode::Chart;
+            view.chart = Some(crate::result_analysis::ChartSpec {
+                kind,
+                x: 1,
+                ys: vec![2, 3],
+                agg: crate::result_analysis::Agg::Sum,
+            });
+        });
+        draw(&mut cx);
+    }
+
+    // Filtering and sorting decide which rows are copied.
+    app.update(&mut cx, |app, cx| {
+        let view = app.result_views.entry(Some(id)).or_default();
+        view.mode = ResultMode::Table;
+        view.filter = "void".into();
+        view.sort = Some((2, false));
+        app.export_view_rows(Some(id), CopyFormat::Csv, Strip::Copy, cx);
+    });
+    draw(&mut cx);
+    let copied = cx
+        .read_from_clipboard()
+        .and_then(|c| c.text())
+        .expect("copied text");
+    let lines: Vec<&str> = copied.lines().collect();
+    assert_eq!(lines[0], "status,day,total,qty");
+    assert_eq!(lines.len(), 11, "{copied}");
+    assert!(lines[1].starts_with("void,") && lines[1].contains("290.50"));
+    assert!(lines[1..].iter().all(|l| l.starts_with("void,")));
+
+    // SQL INSERT targets the table the cell read.
+    app.update(&mut cx, |app, cx| {
+        app.export_view_rows(Some(id), CopyFormat::SqlInsert, Strip::Copy, cx);
+    });
+    let insert = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(insert.starts_with("INSERT INTO public.orders"), "{insert}");
+
+    // Saving writes a private file under the exports folder.
+    app.update(&mut cx, |app, cx| {
+        app.export_view_rows(Some(id), CopyFormat::Json, Strip::Save, cx);
+    });
+    let exports = dir.path().join("data").join("exports");
+    let saved: Vec<_> = std::fs::read_dir(&exports).unwrap().flatten().collect();
+    assert_eq!(saved.len(), 1);
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(saved[0].path()).unwrap()).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 10);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = saved[0].metadata().unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Clicking a mode button switches the view.
+    app.update(&mut cx, |app, _| {
+        app.result_views.entry(Some(id)).or_default().filter.clear();
+    });
+    draw(&mut cx);
+    let selector: &'static str =
+        Box::leak(format!("rv-mode-stats-{}", id.as_u128() as usize).into_boxed_str());
+    let stats = cx.debug_bounds(selector).expect("the stats button");
+    cx.simulate_click(stats.center(), gpui_kit::Modifiers::none());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.result_view_state(Some(id)).mode, ResultMode::Stats);
+    });
+}
+
+#[gpui_kit::test]
+fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
+    use super::object_menu::MenuCommand;
+    use crate::scripts::{DatabaseScript, SchemaScript, Script};
+    use nexql_desktop_engine::{CatalogColumn, DbObject, ObjectKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let object = |name: &str, kind: ObjectKind| DbObject {
+        oid: 1,
+        schema: "sales".into(),
+        name: name.into(),
+        kind,
+        row_estimate: None,
+        arguments: (kind == ObjectKind::Function).then(|| "amount numeric".into()),
+    };
+    app.update(&mut cx, |app, _| {
+        let mut index = app.schema_index.borrow_mut();
+        index.objects.push(object("orders", ObjectKind::Table));
+        for (name, ty) in [("id", "bigint"), ("total", "numeric")] {
+            index.columns.push(CatalogColumn {
+                schema: "sales".into(),
+                table: "orders".into(),
+                name: name.into(),
+                type_name: ty.into(),
+            });
+        }
+    });
+    let tabs = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.tabs.clone());
+    let before = tabs(&mut cx).len();
+    let run = |cx: &mut VisualTestContext, command: MenuCommand| {
+        app.update_in(cx, |app, window, cx| {
+            app.run_menu_command(command, window, cx)
+        });
+    };
+
+    // Offline, scripts come from the explorer's own columns.
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::SelectColumns),
+    );
+    let tab = tabs(&mut cx).last().cloned().unwrap();
+    assert_eq!(tab.title, "orders_select_columns.sql");
+    assert_eq!(
+        tab.sql,
+        "SELECT\n  id,\n  total\nFROM sales.orders\nLIMIT 100;\n"
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::Insert),
+    );
+    assert!(
+        tabs(&mut cx)
+            .last()
+            .unwrap()
+            .sql
+            .starts_with("INSERT INTO sales.orders (")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::DropCascade),
+    );
+    let drop = tabs(&mut cx).last().cloned().unwrap();
+    assert!(drop.sql.starts_with("-- Drops table"), "{}", drop.sql);
+    assert!(
+        drop.sql
+            .ends_with("DROP TABLE IF EXISTS sales.orders CASCADE;\n")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("add_tax", ObjectKind::Function), Script::Call),
+    );
+    assert!(
+        tabs(&mut cx)
+            .last()
+            .unwrap()
+            .sql
+            .starts_with("SELECT *\nFROM sales.add_tax(")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Schema("sales".into(), SchemaScript::GrantUsage),
+    );
+    assert_eq!(tabs(&mut cx).last().unwrap().title, "sales_grant_usage.sql");
+    run(&mut cx, MenuCommand::Database(DatabaseScript::Roles));
+    assert!(tabs(&mut cx).last().unwrap().sql.contains("pg_roles"));
+    assert_eq!(tabs(&mut cx).len(), before + 6);
+
+    // A script that does not fit says so instead of opening a tab.
+    run(
+        &mut cx,
+        MenuCommand::Script(object("v", ObjectKind::View), Script::Truncate),
+    );
+    assert_eq!(tabs(&mut cx).len(), before + 6);
+
+    // Copy, ERD and dialogs.
+    run(&mut cx, MenuCommand::Copy("sales.orders".into()));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("sales.orders")
+    );
+    run(&mut cx, MenuCommand::Erd("sales".into()));
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.active_rail, RailSection::Erd);
+        assert_eq!(app.erd_schema.as_deref(), Some("sales"));
+    });
+    run(
+        &mut cx,
+        MenuCommand::Dialog(
+            super::ddl_dialog::DialogKind::CreateTable,
+            "sales".into(),
+            String::new(),
+        ),
+    );
+    app.read_with(&cx, |app, _| assert!(app.ddl_dialog.is_some()));
+    draw(&mut cx);
+
+    // The editor tab menu duplicates and closes tabs.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::TabCommand;
+        let n = app.tabs.len();
+        app.run_tab_command(0, TabCommand::Duplicate, window, cx);
+        assert_eq!(app.tabs.len(), n + 1);
+        assert_eq!(app.tabs[1].sql, app.tabs[0].sql);
+        assert!(
+            app.tabs[1].title.ends_with("_copy.sql"),
+            "{}",
+            app.tabs[1].title
+        );
+        assert_eq!(app.active_tab, 1);
+        app.run_tab_command(1, TabCommand::CloseRight, window, cx);
+        assert_eq!(app.tabs.len(), 2);
+        app.run_tab_command(1, TabCommand::CloseOthers, window, cx);
+        assert_eq!(app.tabs.len(), 1);
+        app.run_tab_command(0, TabCommand::CloseAll, window, cx);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].sql.is_empty());
+    });
 }

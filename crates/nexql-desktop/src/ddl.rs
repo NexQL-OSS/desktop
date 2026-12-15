@@ -55,7 +55,7 @@ fn unquoted(text: &str) -> Option<String> {
 }
 
 /// Checks a name typed into `field` and returns it quoted.
-fn name(field: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn name(field: &str, raw: &str) -> Result<String, String> {
     let unquoted = unquoted(raw.trim());
     let trimmed = unquoted.as_deref().unwrap_or(raw.trim());
     if trimmed.is_empty() {
@@ -73,7 +73,7 @@ fn name(field: &str, raw: &str) -> Result<String, String> {
 }
 
 /// `schema.name`, or just `name` when the schema is blank.
-fn qualified(field: &str, schema: &str, object: &str) -> Result<String, String> {
+pub(crate) fn qualified(field: &str, schema: &str, object: &str) -> Result<String, String> {
     let object = name(field, object)?;
     if schema.trim().is_empty() {
         Ok(object)
@@ -83,7 +83,7 @@ fn qualified(field: &str, schema: &str, object: &str) -> Result<String, String> 
 }
 
 /// A role name, allowing the special role keywords.
-fn role(field: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn role(field: &str, raw: &str) -> Result<String, String> {
     let upper = raw.trim().to_ascii_uppercase();
     if matches!(
         upper.as_str(),
@@ -96,7 +96,7 @@ fn role(field: &str, raw: &str) -> Result<String, String> {
 
 /// Rejects text that holds a comment or a statement separator, which could
 /// hide the rest of the generated line or start a new statement.
-fn single_fragment(field: &str, text: &str) -> Result<(), String> {
+pub(crate) fn single_fragment(field: &str, text: &str) -> Result<(), String> {
     let scan = pg_query::scan(text).map_err(|e| format!("{field}: {e}"))?;
     for token in &scan.tokens {
         match Token::try_from(token.token) {
@@ -150,7 +150,7 @@ fn bare_target(select: &SelectStmt) -> Option<&NodeEnum> {
 }
 
 /// Checks a data type such as `numeric(10,2)` or `text[]`.
-fn data_type(field: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn data_type(field: &str, raw: &str) -> Result<String, String> {
     let ty = raw.trim();
     if ty.is_empty() {
         return Err(format!("{field} is empty."));
@@ -168,7 +168,7 @@ fn data_type(field: &str, raw: &str) -> Result<String, String> {
 }
 
 /// Checks one scalar expression such as `now()` or `'draft'`.
-fn expression(field: &str, raw: &str) -> Result<String, String> {
+pub(crate) fn expression(field: &str, raw: &str) -> Result<String, String> {
     let expr = raw.trim();
     if expr.is_empty() {
         return Err(format!("{field} is empty."));
@@ -186,14 +186,14 @@ fn expression(field: &str, raw: &str) -> Result<String, String> {
 }
 
 /// Blank text means "not set".
-fn optional(raw: &str) -> Option<&str> {
+pub(crate) fn optional(raw: &str) -> Option<&str> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
 /// Parses the finished script and checks it holds exactly the statements the
 /// builder meant to write.
-fn verified(sql: String, expected: &[&str]) -> Result<String, String> {
+pub(crate) fn verified(sql: String, expected: &[&str]) -> Result<String, String> {
     let parsed =
         pg_query::parse(&sql).map_err(|e| format!("The generated SQL does not parse: {e}"))?;
     let kinds: Vec<&str> = parsed
@@ -230,6 +230,11 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::CreateSeqStmt(_) => "CREATE SEQUENCE",
         NodeEnum::AlterSeqStmt(_) => "ALTER SEQUENCE",
         NodeEnum::CreateFunctionStmt(_) => "CREATE FUNCTION",
+        NodeEnum::CreateRoleStmt(_) => "CREATE ROLE",
+        NodeEnum::CreateTrigStmt(_) => "CREATE TRIGGER",
+        NodeEnum::GrantStmt(_) => "GRANT",
+        NodeEnum::CreatePolicyStmt(_) => "CREATE POLICY",
+        NodeEnum::CommentStmt(_) => "COMMENT",
         _ => "other",
     }
 }

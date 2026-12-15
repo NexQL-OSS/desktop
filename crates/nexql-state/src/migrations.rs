@@ -3,7 +3,7 @@ use rusqlite::Connection;
 use crate::store::StateError;
 
 /// Current local SQLite schema version.
-pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
 
 const MIGRATION_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -73,20 +73,6 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_created_at ON audit_log(created_at DESC);
 "#;
 
-/// AI chats. Additive: a version 1 binary never reads this table.
-const MIGRATION_V2: &str = r#"
-CREATE TABLE IF NOT EXISTS ai_sessions (
-    id              TEXT PRIMARY KEY,
-    title           TEXT NOT NULL,
-    profile_id      TEXT,
-    model           TEXT NOT NULL DEFAULT '',
-    transcript_json TEXT NOT NULL,
-    created_at      INTEGER NOT NULL,
-    updated_at      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_ai_sessions_updated ON ai_sessions(updated_at DESC);
-"#;
-
 /// Applies forward-only additive migrations.
 ///
 /// Queries must always select explicit columns rather than `SELECT *` so an
@@ -98,13 +84,10 @@ pub fn apply_migrations(conn: &Connection) -> Result<(), StateError> {
     )?;
 
     conn.execute_batch(MIGRATION_V1)?;
-    conn.execute_batch(MIGRATION_V2)?;
     let now = chrono::Utc::now().timestamp();
-    for version in 1..=CURRENT_SCHEMA_VERSION {
-        conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            rusqlite::params![version, now],
-        )?;
-    }
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+        rusqlite::params![CURRENT_SCHEMA_VERSION, now],
+    )?;
     Ok(())
 }

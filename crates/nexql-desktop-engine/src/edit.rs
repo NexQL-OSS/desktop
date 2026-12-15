@@ -296,6 +296,10 @@ mod tests {
             primary_key,
             indexes: Vec::new(),
             constraints: Vec::new(),
+            triggers: Vec::new(),
+            policies: Vec::new(),
+            rls_enabled: false,
+            partitions: Vec::new(),
         }
     }
 

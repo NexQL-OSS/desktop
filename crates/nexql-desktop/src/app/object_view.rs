@@ -1,0 +1,473 @@
+//! The Object tab of the results panel: the selected table, view, sequence
+//! or function, with its actions as icons and keys, its columns as a table,
+//! and its definition coloured.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex};
+use gpui_kit::{
+    Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use nexql_desktop_engine::ObjectKind;
+
+use super::ddl_dialog::DialogKind;
+use super::ui::TextScale as _;
+use super::{NexqlDesktopApp, RailSection};
+
+/// Something the Object tab can do with the selected object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ObjectAction {
+    Preview,
+    Definition,
+    Export,
+    Import,
+    AlterTable,
+    CreateIndex,
+    AlterSequence,
+}
+
+impl ObjectAction {
+    const ALL: [Self; 7] = [
+        Self::Preview,
+        Self::Definition,
+        Self::Export,
+        Self::Import,
+        Self::AlterTable,
+        Self::CreateIndex,
+        Self::AlterSequence,
+    ];
+
+    fn icon(self) -> LucideIcon {
+        match self {
+            Self::Preview => LucideIcon::Eye,
+            Self::Definition => LucideIcon::FileCode,
+            Self::Export => LucideIcon::Download,
+            Self::Import => LucideIcon::Upload,
+            Self::AlterTable | Self::AlterSequence => LucideIcon::Pencil,
+            Self::CreateIndex => LucideIcon::ListTree,
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Preview => "Preview rows (P)",
+            Self::Definition => "Open the definition in the editor (D)",
+            Self::Export => "Export to CSV (E)",
+            Self::Import => "Import from CSV (I)",
+            Self::AlterTable => "Alter table (A)",
+            Self::CreateIndex => "Create an index (N)",
+            Self::AlterSequence => "Alter sequence (A)",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Preview => "object-preview-btn",
+            Self::Definition => "object-definition-btn",
+            Self::Export => "object-export-btn",
+            Self::Import => "object-import-btn",
+            Self::AlterTable => "object-alter-btn",
+            Self::CreateIndex => "object-index-btn",
+            Self::AlterSequence => "object-alter-seq-btn",
+        }
+    }
+
+    /// Whether it applies to `kind`; `has_definition` when the server gave
+    /// one.
+    pub(super) fn applies(self, kind: ObjectKind, has_definition: bool) -> bool {
+        let table = matches!(kind, ObjectKind::Table | ObjectKind::PartitionedTable);
+        match self {
+            Self::Preview => kind.is_relation() && kind != ObjectKind::Sequence,
+            Self::Definition => has_definition,
+            Self::Export | Self::Import | Self::AlterTable | Self::CreateIndex => table,
+            Self::AlterSequence => kind == ObjectKind::Sequence,
+        }
+    }
+
+    pub(super) fn from_key(key: &str, kind: ObjectKind) -> Option<Self> {
+        Some(match key {
+            "p" => Self::Preview,
+            "d" => Self::Definition,
+            "e" => Self::Export,
+            "i" => Self::Import,
+            "a" if kind == ObjectKind::Sequence => Self::AlterSequence,
+            "a" => Self::AlterTable,
+            "n" => Self::CreateIndex,
+            _ => return None,
+        })
+    }
+}
+
+impl NexqlDesktopApp {
+    fn object_definition(&self) -> Option<String> {
+        self.object_detail.as_ref()?.definition.clone()
+    }
+
+    /// Does `action` for the selected object; false if it does not apply.
+    pub(super) fn object_action(
+        &mut self,
+        action: ObjectAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(object) = self.selected_object.clone() else {
+            return false;
+        };
+        let definition = self.object_definition();
+        if !action.applies(object.kind, definition.is_some()) {
+            return false;
+        }
+        match action {
+            ObjectAction::Preview => self.preview_rows(&object, window, cx),
+            ObjectAction::Definition => {
+                let sql = definition.unwrap_or_default();
+                self.open_tab(Some(format!("{}.sql", object.name)), sql, window, cx);
+                self.active_rail = RailSection::Sql;
+            }
+            ObjectAction::Export => self.choose_export_file(object, window, cx),
+            ObjectAction::Import => self.choose_import_file(object, window, cx),
+            ObjectAction::AlterTable => self.open_ddl_dialog(
+                DialogKind::AlterTable,
+                &object.schema,
+                &object.name,
+                window,
+                cx,
+            ),
+            ObjectAction::CreateIndex => self.open_ddl_dialog(
+                DialogKind::CreateIndex,
+                &object.schema,
+                &object.name,
+                window,
+                cx,
+            ),
+            ObjectAction::AlterSequence => self.open_ddl_dialog(
+                DialogKind::AlterSequence,
+                &object.schema,
+                &object.name,
+                window,
+                cx,
+            ),
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_object_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(object) = &self.selected_object else {
+            return v_flex().size_full().child(self.empty_state(
+                LucideIcon::Table,
+                "Nothing selected",
+                "Select a table, view or function in the sidebar.",
+            ));
+        };
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let mono = cx.theme().mono_font_family.clone();
+        let definition = self.object_definition();
+        let info = self.object_detail.as_ref().and_then(|d| d.info.as_ref());
+        let (kind_icon, kind_color) = self.kind_icon(object.kind);
+
+        // Name, kind and counts.
+        let mut header = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(Icon::new(kind_icon).size(px(16.)).text_color(kind_color))
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(format!("{}.{}", object.schema, object.name)),
+            )
+            .child(self.muted(object.kind.label()));
+        if let Some(rows) = object.row_estimate {
+            header = header.child(self.icon_chip(
+                "object-rows",
+                LucideIcon::Rows3,
+                crate::dashboard::fmt_count(rows as f64),
+                "Estimated rows (from the planner's statistics)",
+                muted,
+            ));
+        }
+        if let Some(info) = info {
+            header = header.child(self.icon_chip(
+                "object-cols",
+                LucideIcon::Columns3,
+                info.columns.len().to_string(),
+                "Columns",
+                muted,
+            ));
+            if !info.indexes.is_empty() {
+                header = header.child(self.icon_chip(
+                    "object-indexes",
+                    LucideIcon::ListTree,
+                    info.indexes.len().to_string(),
+                    "Indexes",
+                    muted,
+                ));
+            }
+        }
+
+        let mut tools = h_flex().gap_0p5().items_center();
+        for action in ObjectAction::ALL {
+            if !action.applies(object.kind, definition.is_some()) {
+                continue;
+            }
+            tools = tools.child(
+                self.icon_button(action.id(), action.icon(), action.tip(), false)
+                    .debug_selector(move || action.id().into())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.object_action(action, window, cx);
+                    })),
+            );
+        }
+
+        let mut panel = v_flex().p_3().gap_3().child(
+            h_flex()
+                .gap_3()
+                .items_center()
+                .child(header.flex_1())
+                .child(tools),
+        );
+
+        match &self.object_detail {
+            None => panel = panel.child(self.muted("Loading…")),
+            Some(detail) => {
+                if let Some(error) = &detail.error {
+                    panel = panel.child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .text_ui()
+                            .text_color(self.c(p.err))
+                            .child(Icon::new(LucideIcon::CircleAlert).size(px(14.)))
+                            .child(error.clone()),
+                    );
+                }
+            }
+        }
+
+        if let Some(info) = info {
+            panel = panel.child(self.card(
+                "Columns",
+                self.columns_table(info, mono.clone()).into_any_element(),
+            ));
+            for (title, entries) in [
+                ("Indexes", &info.indexes),
+                ("Constraints", &info.constraints),
+            ] {
+                if entries.is_empty() {
+                    continue;
+                }
+                let mut list = v_flex();
+                for (r, (name, def)) in entries.iter().enumerate() {
+                    list = list.child(
+                        h_flex()
+                            .py_0p5()
+                            .gap_3()
+                            .items_center()
+                            .when(r % 2 == 1, |el| el.bg(self.ca(p.bg2, 0.5)))
+                            .child(
+                                div()
+                                    .w(px(220.))
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .truncate()
+                                    .text_ui()
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(self.sql_line(def, mono.clone())),
+                            ),
+                    );
+                }
+                panel = panel.child(self.card(title, list.into_any_element()));
+            }
+        }
+        if let Some(definition) = definition {
+            panel = panel.child(
+                self.card(
+                    "Definition",
+                    self.code_block("object-definition".into(), definition, mono)
+                        .into_any_element(),
+                ),
+            );
+        }
+        let kind = object.kind;
+        v_flex().child(
+            div()
+                .id("object-panel")
+                .track_focus(&self.object_focus)
+                .key_context("ObjectPanel")
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| this.object_focus.focus(window, cx)),
+                )
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let k = &event.keystroke;
+                    let m = k.modifiers;
+                    if m.platform || m.alt || m.control || m.shift {
+                        return;
+                    }
+                    if let Some(action) = ObjectAction::from_key(&k.key, kind)
+                        && this.object_action(action, window, cx)
+                    {
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(panel),
+        )
+    }
+
+    /// A titled card, as on the dashboard.
+    pub(super) fn card(&self, title: &'static str, body: gpui_kit::AnyElement) -> impl IntoElement {
+        v_flex()
+            .gap_1p5()
+            .p_3()
+            .rounded(px(6.))
+            .bg(self.c(self.palette.bg1))
+            .border_1()
+            .border_color(self.c(self.palette.border))
+            .child(
+                div()
+                    .text_ui()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(body)
+    }
+
+    fn columns_table(
+        &self,
+        info: &nexql_desktop_engine::TableInfo,
+        mono: SharedString,
+    ) -> impl IntoElement {
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let head = |text: &'static str, w: Option<f32>| {
+            let el = div().px_1().text_xs().text_color(muted).child(text);
+            match w {
+                Some(w) => el.w(px(w)).flex_shrink_0(),
+                None => el.flex_1(),
+            }
+        };
+        let mut table = v_flex().child(
+            h_flex()
+                .pb_1()
+                .border_b_1()
+                .border_color(self.c(p.border))
+                .child(head("", Some(22.)))
+                .child(head("Name", Some(220.)))
+                .child(head("Type", Some(180.)))
+                .child(head("Null", Some(48.)))
+                .child(head("Default", None)),
+        );
+        for (r, column) in info.columns.iter().enumerate() {
+            let key = info.primary_key.contains(&column.attnum);
+            let key_id = SharedString::from(format!("col-key-{r}"));
+            let null_id = SharedString::from(format!("col-null-{r}"));
+            table = table.child(
+                h_flex()
+                    .py_0p5()
+                    .items_center()
+                    .text_ui()
+                    .when(r % 2 == 1, |el| el.bg(self.ca(p.bg2, 0.5)))
+                    .child(
+                        div()
+                            .id(key_id)
+                            .w(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_center()
+                            .when(key, |el| {
+                                el.tooltip(|window, cx| {
+                                    Tooltip::new("Primary key").build(window, cx)
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::KeyRound)
+                                        .size(px(12.))
+                                        .text_color(self.c(p.warn)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .w(px(220.))
+                            .flex_shrink_0()
+                            .px_1()
+                            .truncate()
+                            .when(key, |el| el.font_weight(gpui_kit::FontWeight::SEMIBOLD))
+                            .child(column.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .w(px(180.))
+                            .flex_shrink_0()
+                            .px_1()
+                            .truncate()
+                            .font_family(mono.clone())
+                            .text_small()
+                            .text_color(self.c(p.accent))
+                            .child(column.type_name.clone()),
+                    )
+                    .child(div().id(null_id).w(px(48.)).flex_shrink_0().px_1().when(
+                        column.not_null,
+                        |el| {
+                            el.tooltip(|window, cx| Tooltip::new("NOT NULL").build(window, cx))
+                                .child(
+                                    Icon::new(LucideIcon::Asterisk)
+                                        .size(px(12.))
+                                        .text_color(self.c(p.err)),
+                                )
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px_1()
+                            .text_color(muted)
+                            .when_some(column.default.as_ref(), |el, d| {
+                                el.child(self.sql_line(d, mono.clone()))
+                            }),
+                    ),
+            );
+        }
+        table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ObjectAction;
+    use nexql_desktop_engine::ObjectKind;
+
+    #[test]
+    fn actions_fit_the_object() {
+        let table: Vec<_> = ObjectAction::ALL
+            .into_iter()
+            .filter(|a| a.applies(ObjectKind::Table, false))
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ObjectAction::Preview,
+                ObjectAction::Export,
+                ObjectAction::Import,
+                ObjectAction::AlterTable,
+                ObjectAction::CreateIndex
+            ]
+        );
+        assert!(ObjectAction::AlterSequence.applies(ObjectKind::Sequence, false));
+        assert!(!ObjectAction::Preview.applies(ObjectKind::Sequence, false));
+        assert!(ObjectAction::Definition.applies(ObjectKind::View, true));
+        assert_eq!(
+            ObjectAction::from_key("a", ObjectKind::Sequence),
+            Some(ObjectAction::AlterSequence)
+        );
+    }
+}
