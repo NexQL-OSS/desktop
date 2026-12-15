@@ -12,8 +12,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
+    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, px, relative,
 };
 use nexql_policy::AccessMode;
@@ -251,6 +251,7 @@ impl NexqlDesktopApp {
             tabs = tabs.child(
                 h_flex()
                     .id(("tab-item", idx))
+                    .debug_selector(move || format!("tab-item-{idx}"))
                     .group(group.clone())
                     .relative()
                     .h_full()
@@ -281,6 +282,13 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(idx, window, cx);
                     }))
+                    // Middle click closes the tab, as in a browser.
+                    .on_mouse_up(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            this.close_tab(idx, window, cx);
+                        }),
+                    )
                     .child(
                         Icon::new(LucideIcon::FileCode)
                             .size(px(14.))

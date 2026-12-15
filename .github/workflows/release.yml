@@ -82,6 +82,24 @@ jobs:
           name: ${{ matrix.asset }}
           path: desktop/${{ matrix.asset }}
 
+      # Compiled D3D11 shaders, for cross-building Windows from Linux
+      # (GPUI_SHADERS_DIR, see docs/windows-build.md). Kept as a build artifact,
+      # not attached to the release.
+      - name: Collect Windows shaders
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path shaders | Out-Null
+          Get-ChildItem -Path "target/${{ matrix.target }}/release/build/gpui-pre-d3d11-*/out/*.cso" | Copy-Item -Destination shaders
+          (Get-ChildItem shaders).Count
+      - uses: actions/upload-artifact@v4
+        if: runner.os == 'Windows'
+        with:
+          name: windows-shaders-cso
+          path: desktop/shaders/*.cso
+          if-no-files-found: error
+
   publish:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')

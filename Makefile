@@ -1,10 +1,11 @@
 PG_CONTAINER ?= nexql-test-pg
 PG_IMAGE ?= postgres:17
 PG_PORT ?= 55439
+WIN_TARGET ?= x86_64-pc-windows-msvc
 NEXQL_TEST_PG_URL ?= postgres://postgres@127.0.0.1:$(PG_PORT)/postgres?sslmode=disable
 
 .PHONY: help build build-release run run-debug doctor diagnostics smoke gpu-info \
-	fmt fmt-check clippy test check pg-up pg-down test-live test-ssh test-all package-appdir clean-ci
+	fmt fmt-check clippy test check pg-up pg-down test-live test-ssh test-all package-appdir build-windows package-windows clean-ci
 
 help:
 	@echo "NexQL Desktop targets:"
@@ -27,6 +28,8 @@ help:
 	@echo "  test-ssh       Run SSH tunnel integration test (./scripts/test-ssh.sh)"
 	@echo "  test-all       Run check + test-live + test-ssh"
 	@echo "  package-appdir Assemble Linux AppDir / AppImage under target/"
+	@echo "  build-windows  Release build for $(WIN_TARGET); native on Windows, cargo-xwin elsewhere"
+	@echo "  package-windows Zip the Windows exe to nexql-desktop-windows-x86_64.zip"
 	@echo "  clean-ci       Remove target/ci artifacts"
 
 build:
@@ -90,6 +93,30 @@ test-all: check test-live test-ssh
 
 package-appdir: build-release
 	./packaging/linux/build-appimage.sh
+
+# On Windows this builds natively (MSVC + LLVM). Elsewhere it cross-compiles
+# with cargo-xwin (cargo install cargo-xwin; needs clang + lld on PATH). The
+# first run downloads the Windows SDK, which asks you to accept Microsoft's
+# licence. clang >= 21 turns a pointer-type mismatch in pg_query's C into an
+# error, so CL (read by clang-cl) silences it. GPUI's release shaders need
+# fxc.exe, which only runs on Windows: cross-builds take the compiled *.cso
+# files from a Windows build via GPUI_SHADERS_DIR (see docs/windows-build.md).
+build-windows:
+	rustup target add $(WIN_TARGET)
+ifeq ($(OS),Windows_NT)
+	cargo build --release --locked -p nexql-desktop --target $(WIN_TARGET)
+else
+	@[ -n "$$GPUI_SHADERS_DIR" ] || { echo "GPUI_SHADERS_DIR is not set: release shaders need fxc.exe (Windows only). Point it at the *.cso files from a Windows build; see docs/windows-build.md"; exit 1; }
+	@command -v cargo-xwin >/dev/null || { echo "cargo-xwin not found: cargo install --locked cargo-xwin (also needs clang and lld)"; exit 1; }
+	CL='-Wno-incompatible-pointer-types' cargo xwin build --release --locked -p nexql-desktop --target $(WIN_TARGET)
+endif
+
+package-windows: build-windows
+ifeq ($(OS),Windows_NT)
+	powershell -NoProfile -Command "Compress-Archive -Path target/$(WIN_TARGET)/release/nexql-desktop.exe -DestinationPath nexql-desktop-windows-x86_64.zip -Force"
+else
+	cd target/$(WIN_TARGET)/release && zip -j ../../../nexql-desktop-windows-x86_64.zip nexql-desktop.exe
+endif
 
 clean-ci:
 	rm -rf target/ci

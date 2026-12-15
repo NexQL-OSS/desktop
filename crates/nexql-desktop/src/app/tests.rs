@@ -1850,6 +1850,43 @@ fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn middle_click_closes_a_tab(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_tab(Some("keep.sql".into()), "SELECT 1".into(), window, cx);
+        app.open_tab(Some("drop.sql".into()), "SELECT 2".into(), window, cx);
+    });
+    draw(&mut cx);
+    let before = app.read_with(&cx, |a, _| a.tabs.len());
+    let bounds = cx
+        .debug_bounds(Box::leak(
+            format!("tab-item-{}", before - 1).into_boxed_str(),
+        ))
+        .expect("the last tab is drawn");
+    // A left click only selects; the middle button closes.
+    let (position, modifiers) = (bounds.center(), gpui_kit::Modifiers::none());
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Middle,
+        position,
+        modifiers,
+        click_count: 1,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Middle,
+        position,
+        modifiers,
+        click_count: 1,
+    });
+    draw(&mut cx);
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.tabs.len(), before - 1);
+        assert!(a.tabs.iter().all(|t| t.title != "drop.sql"));
+    });
+}
+
+#[gpui_kit::test]
 fn closing_every_tab_shows_the_welcome_page(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
