@@ -85,6 +85,6 @@ jobs:
             -d Version=0.1.0 `
             -d BinPath=nexql-desktop.exe `
             -d IconPath=packaging/icons/nexql-desktop.ico `
-            -sice ICE38 -sice ICE43 -sice ICE57 -sice ICE64 `
+            -sval `
             -o out/test-${{ matrix.arch }}.msi
           Get-ChildItem out
