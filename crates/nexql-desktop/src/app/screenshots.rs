@@ -564,31 +564,208 @@ fn screenshots() {
     s.shoot("07-ai-panel");
 
     s.update(|app, _, _| {
-        use super::ai_view::AiChatEntry;
-        app.ai.messages = vec![
-            AiChatEntry {
-                role: "user",
-                body: "Why is the orders report slow?".into(),
-                candidate_index: None,
-                meta: Some("~420 tok · 0 redacted".into()),
+        use super::ai_chat::{ChatItem, ToolStatus};
+        app.ai.items = vec![
+            ChatItem::User {
+                text: "Why is the orders report slow? Use @orders".into(),
+                refs: vec!["public.orders".into()],
             },
-            AiChatEntry {
-                role: "assistant",
-                body: "The plan scans `orders` sequentially and filters 98% of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\nTest it with hypopg before creating it.".into(),
+            ChatItem::Tool {
+                call_id: "1".into(),
+                name: "explain_query".into(),
+                summary: "SELECT * FROM orders WHERE customer_id = 42".into(),
+                input: "{\"sql\": \"SELECT * FROM orders WHERE customer_id = 42\"}".into(),
+                sql: Some("SELECT * FROM orders WHERE customer_id = 42".into()),
+                status: ToolStatus::Done,
+                output: "Seq Scan on orders (cost=0.00..2400.00 rows=10)".into(),
+            },
+            ChatItem::Assistant {
+                text: "The plan scans `orders` sequentially and filters **98%** of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\n- Test it with hypopg before creating it.\n- Then re-run `EXPLAIN` to confirm.".into(),
+                streaming: false,
+                meta: Some("claude-sonnet · 1.2k in / 310 out tok · $0.0081".into()),
                 candidate_index: Some("CREATE INDEX orders_customer_id_idx ON orders (customer_id)".into()),
-                meta: Some("Offline rule engine".into()),
+            },
+            ChatItem::Tool {
+                call_id: "2".into(),
+                name: "execute_sql".into(),
+                summary: "CREATE INDEX CONCURRENTLY orders_customer_id_idx ...".into(),
+                input: "{}".into(),
+                sql: Some("CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into()),
+                status: ToolStatus::Waiting,
+                output: String::new(),
             },
         ];
-        app.ai.pending_approval = Some(nexql_planner::ApprovalCard {
-            id: uuid::Uuid::nil(),
-            title: "Add an index on orders.customer_id".into(),
-            rationale: "hypopg: cost 1834.2 → 12.6 (-99.3%), reads 1204 → 4".into(),
-            sql: "CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into(),
-            plan_diff: None,
-            requires_mode: nexql_policy::AccessMode::Write,
-        });
+        app.ai.mode = nexql_ai::agent::AgentMode::Agent;
     });
     s.shoot("08-ai-thread");
+
+    s.update(|app, window, cx| {
+        app.ai.prompt_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.insert("/", window, cx);
+        });
+    });
+    s.shoot("09-ai-slash-menu");
+
+    s.update(|app, window, cx| {
+        app.ai.prompt_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.insert("Check @", window, cx);
+        });
+    });
+    s.shoot("10-ai-at-menu");
+
+    s.update(|app, window, cx| {
+        app.ai
+            .prompt_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        app.ai.menu = Some(super::ai_chat::Menu::Model);
+    });
+    s.shoot("11-ai-model-picker");
+
+    s.update(|app, _, _| {
+        app.ai.menu = None;
+        app.ai.items.clear();
+        app.ai.pending_approval = None;
+    });
+    s.shoot("12-ai-welcome-needs-key");
+
+    // The connection editor, empty and then filled in with SSL and SSH open.
+    s.update(|app, window, cx| app.open_new_connection_form(window, cx));
+    s.shoot("13-connection-new");
+    s.update(|app, window, cx| {
+        use super::connection_form::PlatformPreset;
+        app.apply_platform_preset(PlatformPreset::Neon, window, cx);
+        let form = &app.conn_form;
+        for (input, text) in [
+            (&form.name_input, "analytics"),
+            (&form.host_input, "ep-quiet-sun-123.us-east-2.aws.neon.tech"),
+            (&form.database_input, "analytics"),
+            (&form.username_input, "reader"),
+            (&form.ssh_host_input, "bastion.example.com"),
+        ] {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        app.conn_form.ssh_enabled = true;
+        app.conn_form.ssh_section_open = true;
+        app.conn_form.environment = "production".into();
+        app.conn_form.access_mode = "read".into();
+        app.conn_form.status_message = Some((false, "Connected in 84 ms — PostgreSQL 16.4".into()));
+        cx.notify();
+    });
+    s.shoot("14-connection-filled");
+    s.update(|app, _, cx| app.close_connection_form(cx));
+
+    // Saved connections with their latest Test results.
+    s.update(|app, _, cx| {
+        use super::connection_form::{ParsedConnectionForm, ProfileTest, save_profile_to_disk};
+        for (name, host, mode) in [
+            ("analytics", "db.internal", "read"),
+            ("staging", "staging.internal", "write"),
+        ] {
+            let mut form = ParsedConnectionForm {
+                name: name.into(),
+                password: None,
+                profile: Default::default(),
+                desktop: Default::default(),
+            };
+            form.profile.host = Some(host.into());
+            form.profile.port = Some(5432);
+            form.profile.dbname = Some(name.into());
+            form.profile.access_mode = Some(mode.into());
+            save_profile_to_disk(&app.env.config_path, form).unwrap();
+        }
+        app.reload_profiles();
+        app.profile_tests.insert(
+            "analytics".into(),
+            ProfileTest::Passed("Connected in 61 ms — PostgreSQL 16.4".into()),
+        );
+        app.profile_tests.insert(
+            "staging".into(),
+            ProfileTest::Failed("connection refused (os error 111)".into()),
+        );
+        app.active_rail = RailSection::Settings;
+        app.settings_page = super::settings_view::SettingsPage::Connections;
+        cx.notify();
+    });
+    s.shoot("15-connections-list");
+    s.update(|app, _, cx| {
+        app.active_rail = RailSection::Sql;
+        cx.notify();
+    });
+    s.shoot("16-sidebar-connections");
+    s.update(|app, window, cx| {
+        while !app.tabs.is_empty() {
+            app.close_tab(0, window, cx);
+        }
+        cx.notify();
+    });
+    s.shoot("17-welcome");
+    s.update(|app, window, cx| {
+        app.open_tab(None, "SELECT now();".into(), window, cx);
+        app.agent_note = Some((
+            "opened Settings › Connections".into(),
+            std::time::Instant::now(),
+        ));
+        cx.notify();
+    });
+    s.shoot("18-assistant-note");
+    s.update(|app, _, _| app.agent_note = None);
+
+    // Charts in answers, from the shared examples.
+    let example = |name: &str| {
+        nexql_viz::examples::EXAMPLES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, spec)| (*spec).to_string())
+            .unwrap()
+    };
+    let answer = |text: &str, spec: String| super::ai_chat::ChatItem::Assistant {
+        text: format!("{text}\n\n```viz\n{spec}\n```"),
+        streaming: false,
+        meta: None,
+        candidate_index: None,
+    };
+    s.update(|app, _, _| {
+        app.ai_drawer_open = true;
+        app.sidebar_open = false;
+        app.ai.items = vec![answer(
+            "Traffic was normal, about 4,100 sessions an hour. Orders were not: from 14:00 to 17:00 they fell to a sixth of the usual rate.",
+            example("traffic-dip"),
+        )];
+    });
+    s.shoot("19-viz-traffic");
+    s.update(|app, _, _| {
+        app.ai.items = vec![answer(
+            "Nearly all of it is one error, on the payment step, on every device:",
+            example("payment-errors"),
+        )];
+    });
+    s.shoot("20-viz-errors");
+    s.update(|app, _, _| {
+        app.ai.items = vec![
+            answer(
+                "One statement stands out, the query behind the orders page:",
+                example("slow-statements"),
+            ),
+            answer(
+                "It got slow right after the migration:",
+                example("p95-after-migration"),
+            ),
+        ];
+    });
+    s.shoot("21-viz-slow");
+    s.update(|app, _, _| {
+        app.ai.items = vec![answer(
+            "A donut and an area chart with a limit line:",
+            example("mix"),
+        )];
+    });
+    s.shoot("22-viz-mix");
+    s.update(|app, _, _| {
+        app.ai.items.clear();
+        app.sidebar_open = true;
+    });
 }
 
 fn app_is_live(s: &mut Shooter) -> bool {

@@ -1,6 +1,7 @@
 //! NexQL Desktop as a library: [`run`] starts the app. The `nexql-desktop`
 //! binary calls it with no extensions; other builds pass theirs (see [`ext`]).
 
+mod ai_keys;
 mod app;
 mod completion;
 mod dashboard;

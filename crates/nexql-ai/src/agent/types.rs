@@ -49,12 +49,15 @@ pub enum AgentMessage {
 pub struct Usage {
     pub input_tokens: usize,
     pub output_tokens: usize,
+    /// Input tokens the provider served from its prompt cache.
+    pub cache_read_tokens: usize,
 }
 
 impl Usage {
     pub fn add(&mut self, other: Usage) {
         self.input_tokens += other.input_tokens;
         self.output_tokens += other.output_tokens;
+        self.cache_read_tokens += other.cache_read_tokens;
     }
 }
 

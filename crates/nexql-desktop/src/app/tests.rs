@@ -1204,109 +1204,166 @@ fn vim_preset_edits_the_query_editor_modally(cx: &mut TestAppContext) {
     draw(&mut cx);
 }
 
-/// A one-request-per-connection OpenAI-compatible server that answers each
-/// request after `delay` with `content`. Returns its URL.
-fn slow_openai_server(delay: Duration, content: &'static str) -> String {
-    use std::io::{Read, Write};
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!(
-        "http://{}/v1/chat/completions",
-        listener.local_addr().unwrap()
+fn ask_app(
+    app: &mut NexqlDesktopApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<NexqlDesktopApp>,
+    name: &str,
+    args: serde_json::Value,
+) -> nexql_ai::agent::ToolResult {
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.run_app_command(
+        nexql_ai::agent::AppRequest {
+            name: name.into(),
+            args,
+            reply,
+        },
+        window,
+        cx,
     );
-    std::thread::spawn(move || {
-        for sock in listener.incoming() {
-            let Ok(mut sock) = sock else { return };
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                // Headers, then the body by content-length.
-                loop {
-                    let Ok(n) = sock.read(&mut chunk) else { return };
-                    if n == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    let text = String::from_utf8_lossy(&buf).to_string();
-                    if let Some(end) = text.find("\r\n\r\n") {
-                        let len = text[..end]
-                            .lines()
-                            .find_map(|l| {
-                                l.to_ascii_lowercase()
-                                    .strip_prefix("content-length:")
-                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-                            })
-                            .unwrap_or(0);
-                        if buf.len() >= end + 4 + len {
-                            break;
-                        }
-                    }
-                }
-                std::thread::sleep(delay);
-                let body = serde_json::json!({
-                    "model": "mock",
-                    "choices": [{"message": {"role": "assistant", "content": content}}],
-                    "usage": {"prompt_tokens": 3, "completion_tokens": 2}
-                })
-                .to_string();
-                let _ = write!(
-                    sock,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-            });
-        }
-    });
-    url
-}
-
-/// Points the assistant at `url`, as a local (Ollama-style) provider, which
-/// HIPAA-strict privacy allows without cloud consent.
-fn use_mock_provider(cx: &mut VisualTestContext, app: &App, url: String) {
-    app.update(cx, |app, _| {
-        app.env.settings.ai = nexql_ai::AiProviderConfig {
-            kind: nexql_ai::AiProviderKind::LocalOllama,
-            base_url: url,
-            ..Default::default()
-        };
-    });
+    answer.try_recv().expect("the window answered at once")
 }
 
 #[gpui_kit::test]
-fn drawer_reply_survives_a_reconnect_and_busy_sends_are_kept(cx: &mut TestAppContext) {
+fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
+    use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
-    use_mock_provider(
-        &mut cx,
-        &app,
-        slow_openai_server(Duration::from_millis(400), "Hello"),
-    );
 
-    app.update(&mut cx, |app, cx| {
-        assert!(app.send_ai_prompt("Why is it slow?".into(), cx));
-        assert!(app.ai.busy, "{:?}", app.ai.messages.last().map(|m| &m.body));
-        // A second message while answering is refused, not swallowed: the
-        // caller keeps it in the composer.
-        assert!(!app.send_ai_prompt("And now?".into(), cx));
-        // The connection changes while the answer is on its way.
-        app.disconnect(cx);
-    });
-    wait_until(&mut cx, &app, "the reply", |app, _| !app.ai.busy);
-    app.read_with(&cx, |app, _| {
-        let last = app.ai.messages.last().unwrap();
-        assert_eq!(last.role, "assistant", "{:?}", last.body);
-        assert_eq!(last.body, "Hello");
+    app.update_in(&mut cx, |app, window, cx| {
+        // Pages open for the person, and the state reports where they are.
+        let r = ask_app(app, window, cx, "open_settings_page", json!({"page": "ai"}));
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.active_rail, RailSection::Settings);
+        let state = ask_app(app, window, cx, "app_state", json!({}));
+        assert!(
+            state.content.contains("\"page\":\"settings\""),
+            "{}",
+            state.content
+        );
+        assert!(state.content.contains("\"settings_page\":\"ai\""));
+
+        // The free navigation tool cannot reach an action that asks first.
+        let r = ask_app(app, window, cx, "app_navigate", json!({"id": "run_query"}));
+        assert!(r.is_error);
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "app_navigate",
+            json!({"id": "close_everything"}),
+        );
+        assert!(r.is_error);
+
+        // A connection form opens filled in, with the password left empty.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "open_connection_form",
+            json!({"name": "reports", "host": "db.internal", "port": 5433,
+                   "database": "reports", "user": "reader", "access_mode": "read"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("password"));
+        assert!(app.conn_form.open);
+        assert_eq!(
+            app.conn_form.host_input.read(cx).value().as_ref(),
+            "db.internal"
+        );
+        assert_eq!(app.conn_form.port_input.read(cx).value().as_ref(), "5433");
+        assert_eq!(app.conn_form.password_input.read(cx).value().as_ref(), "");
+        // Admin is the person's choice; asking for it leaves the form alone.
+        ask_app(
+            app,
+            window,
+            cx,
+            "open_connection_form",
+            json!({"access_mode": "admin"}),
+        );
+        assert_eq!(app.conn_form.access_mode, "write");
+        let r = ask_app(app, window, cx, "close_overlays", json!({}));
+        assert!(!r.is_error);
+        assert!(!app.conn_form.open);
+
+        // The access mode can be lowered but never raised.
+        app.access_mode = AccessMode::Write;
+        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "read"}));
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.access_mode, AccessMode::Read);
+        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "write"}));
+        assert!(r.is_error);
+        assert_eq!(app.access_mode, AccessMode::Read);
+
+        // Only harmless preferences can be set.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "set_setting",
+            json!({"key": "telemetry_opt_in", "value": true}),
+        );
+        assert!(r.is_error);
+        assert!(!app.env.settings.telemetry_opt_in);
+
+        // Writes are refused as read-only SQL; nothing runs without a connection.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "run_readonly_sql",
+            json!({"sql": "DELETE FROM orders"}),
+        );
+        assert!(r.is_error);
+        let r = ask_app(app, window, cx, "run_sql", json!({"sql": "SELECT 1"}));
+        assert!(r.is_error && r.content.contains("not connected"));
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "delete_connection",
+            json!({"name": "nope"}),
+        );
+        assert!(r.is_error);
+
+        // The summary has columns and counts, never rows.
+        let r = ask_app(app, window, cx, "result_summary", json!({}));
+        assert!(!r.is_error);
+        assert!(r.content.contains("row_count"));
+        assert!(!r.content.contains("\"rows\""));
+
+        // Everything the assistant did that changes something is in the audit log.
+        let log = app.env.state_store.list_audit(50).unwrap_or_default();
+        assert!(
+            log.iter()
+                .any(|e| e.action.starts_with("agent_ui:set_access_mode")),
+            "{:?}",
+            log.iter().map(|e| &e.action).collect::<Vec<_>>()
+        );
     });
     draw(&mut cx);
+}
 
-    // Clearing the chat drops the answer still on its way, and frees the chat.
-    app.update(&mut cx, |app, cx| {
-        assert!(app.send_ai_prompt("Another".into(), cx));
-        app.clear_ai_chat(cx);
-        assert!(!app.ai.busy);
+#[gpui_kit::test]
+fn closing_every_tab_shows_the_welcome_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_tab(None, "SELECT 1".into(), window, cx);
+        assert!(app.tabs.len() >= 2);
+        while !app.tabs.is_empty() {
+            app.close_tab(0, window, cx);
+        }
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.editor.read(cx).value().as_ref(), "");
+        // Ctrl+W on a page returns to the editor area; a new query reopens a tab.
+        app.active_rail = RailSection::Settings;
+        app.close_current(window, cx);
+        assert_eq!(app.active_rail, RailSection::Sql);
+        app.open_tab(None, String::new(), window, cx);
+        assert_eq!(app.tabs.len(), 1);
     });
-    std::thread::sleep(Duration::from_millis(600));
-    cx.run_until_parked();
-    app.read_with(&cx, |app, _| assert!(app.ai.messages.is_empty()));
+    draw(&mut cx);
 }
 
 #[gpui_kit::test]
@@ -1315,6 +1372,9 @@ fn privacy_can_be_switched_from_hipaa_to_standard_by_clicking(cx: &mut TestAppCo
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
     cx.update(|_, cx| {
         app.update(cx, |app, cx| {
+            // Standard is the default; the person has chosen HIPAA strict.
+            app.env.settings.privacy = PrivacyMode::HipaaStrict;
+            app.env.settings.privacy_chosen = true;
             app.active_rail = RailSection::Settings;
             app.settings_page = super::settings_view::SettingsPage::Privacy;
             cx.notify();

@@ -82,3 +82,28 @@ New modules in `nexql-ai`:
 
 - Should sessions sync across extension and desktop (via ADR-006 interop dir) or stay per-app?
 - Sub-agent budgets: separate or shared with the session's monthly cap?
+
+## Status update: built-in assistant (2026-12-13)
+
+The OSS desktop build now has the agent loop itself, so the pro extension is
+no longer the only way to get tool calling. `AgentExtension` is unchanged and
+still replaces the built-in drawer when present.
+
+Done in `nexql-ai` / `nexql-desktop`:
+
+- 11 providers (Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral,
+  OpenRouter, Ollama, LM Studio, custom OpenAI-compatible, offline), SSE
+  streaming, prompt caching for Anthropic, model listing, connection test.
+- Keys live in the OS keyring (encrypted-file fallback), never in
+  `settings.json`; an env var still works as a fallback.
+- Agent loop with `nexql-tools` in-process plus MCP servers from
+  `[mcp_servers.*]`; Ask / Plan are read-only, Agent asks before any write and
+  every approval or refusal is audited. Tools run with the window's access
+  mode as a ceiling.
+- Composer: `/` commands (built-in + `.nexql/commands/*.md`), `@` references
+  (tables, views, saved queries, editor, plan, error, files), file attach and
+  drop, model picker, saved chats, `.nexql/RULES.md`.
+
+Known gaps: OpenAI Responses API (GPT-6 family) and native reasoning replay,
+images in prompts, sub-agents / external agents (Claude Code, opencode),
+notebook generation from a chat, separate chat vs notebook model scopes.

@@ -79,6 +79,17 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.toggle_palette(window, cx);
+        self.perform_action(action, window, cx);
+    }
+
+    /// Does what a palette entry names. The palette and the assistant both
+    /// come through here, so a command behaves the same either way.
+    pub(super) fn perform_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             PaletteAction::RunQuery => self.run_active_sql(cx),
             PaletteAction::ExplainQuery => self.explain_active_sql(false, cx),
@@ -169,7 +180,6 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent = self.palette.accent;
-        let border = self.c(self.palette.border);
         let hover = self.hover_bg();
         let fg_muted = self.c(self.palette.fg_muted);
 
@@ -185,8 +195,8 @@ impl NexqlDesktopApp {
             .items_center()
             .child(
                 div()
-                    .size(px(20.))
-                    .rounded(px(5.))
+                    .size(px(22.))
+                    .rounded(px(7.))
                     .bg(self.c(accent))
                     .flex()
                     .items_center()
@@ -208,14 +218,12 @@ impl NexqlDesktopApp {
             .id("open-palette-btn")
             .w(px(520.))
             .max_w(relative(0.5))
-            .h(px(28.))
             .px_2p5()
             .gap_2()
             .items_center()
-            .rounded(px(RADIUS + 1.))
-            .border_1()
-            .border_color(self.c(self.palette.border_strong))
-            .bg(self.ca(self.palette.fg0, 0.04))
+            .h(px(30.))
+            .rounded(px(15.))
+            .bg(self.ca(self.palette.fg0, 0.06))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(|this, _, window, cx| this.toggle_palette(window, cx)))
@@ -242,10 +250,10 @@ impl NexqlDesktopApp {
         let connection_pill = h_flex()
             .id("title-connection")
             .h(px(28.))
-            .px_2()
+            .px_2p5()
             .gap_2()
             .items_center()
-            .rounded(px(RADIUS))
+            .rounded(px(14.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .on_click(cx.listener(|this, _, window, cx| this.open_palette_with("#", window, cx)))
@@ -256,13 +264,11 @@ impl NexqlDesktopApp {
         let mode_pill = div()
             .id("toggle-mode-btn")
             .h(px(22.))
-            .px_2()
+            .px_2p5()
             .flex()
             .items_center()
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(self.ca(mode_color, 0.6))
-            .bg(self.ca(mode_color, 0.12))
+            .rounded(px(11.))
+            .bg(self.ca(mode_color, 0.16))
             .text_color(self.c(mode_color))
             .text_label()
             .font_weight(FontWeight::BOLD)
@@ -278,9 +284,6 @@ impl NexqlDesktopApp {
             .flex_shrink_0()
             .pl_3()
             .pr_2()
-            .bg(self.c(self.palette.bg1))
-            .border_b_1()
-            .border_color(border)
             .items_center()
             .child(
                 h_flex()
@@ -289,7 +292,6 @@ impl NexqlDesktopApp {
                     .gap_3()
                     .items_center()
                     .child(brand)
-                    .child(div().w(px(1.)).h(px(16.)).bg(border))
                     .child(connection_pill)
                     .child(mode_pill),
             )
@@ -338,6 +340,8 @@ impl NexqlDesktopApp {
         let accent = self.c(self.palette.accent);
         let fg0 = self.c(self.palette.fg0);
         let fg_muted = self.c(self.palette.fg_muted);
+        let accent_bg = self.ca(self.palette.accent, 0.16);
+        let hover_bg = self.hover_bg();
 
         let item = |id: &'static str, icon: LucideIcon, tip: &'static str, active: bool| {
             div()
@@ -349,22 +353,20 @@ impl NexqlDesktopApp {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(if active { fg0 } else { fg_muted })
-                .hover(move |s| s.text_color(fg0))
+                .text_color(if active { accent } else { fg_muted })
+                .hover(move |s| s.text_color(if active { accent } else { fg0 }))
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .when(active, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(8.))
-                            .bottom(px(8.))
-                            .w(px(2.))
-                            .rounded(px(1.))
-                            .bg(accent),
-                    )
-                })
-                .child(Icon::new(icon).size(px(22.)))
+                .child(
+                    div()
+                        .size(px(38.))
+                        .rounded(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .when(active, |el| el.bg(accent_bg))
+                        .hover(move |s| s.bg(hover_bg))
+                        .child(Icon::new(icon).size(px(20.))),
+                )
         };
         let section = |section: RailSection| self.active_rail == section;
         let history_active = self.panel_open
@@ -375,9 +377,6 @@ impl NexqlDesktopApp {
             .w(px(ACTIVITY_BAR_W))
             .h_full()
             .flex_shrink_0()
-            .bg(self.c(self.palette.bg1))
-            .border_r_1()
-            .border_color(self.c(self.palette.border))
             .py_1()
             .items_center()
             .child(
@@ -482,10 +481,11 @@ impl NexqlDesktopApp {
 
     /// One clickable segment of the status bar.
     fn status_item(&self, id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
-        let hover = self.ca(self.palette.status_fg, 0.12);
+        let hover = self.hover_bg();
         h_flex()
             .id(id)
-            .h_full()
+            .h(px(STATUS_BAR_H - 4.))
+            .rounded(px(10.))
             .px_2()
             .gap_1()
             .items_center()
@@ -512,6 +512,7 @@ impl NexqlDesktopApp {
 
         let left = h_flex()
             .h_full()
+            .gap_1()
             .items_center()
             .child(
                 self.status_item("status-connection")
@@ -585,6 +586,7 @@ impl NexqlDesktopApp {
 
         let right = h_flex()
             .h_full()
+            .gap_0p5()
             .items_center()
             .child(
                 self.status_item("status-rows")
@@ -632,10 +634,8 @@ impl NexqlDesktopApp {
         h_flex()
             .h(px(STATUS_BAR_H))
             .flex_shrink_0()
-            .bg(self.c(self.palette.status_bg))
-            .text_color(self.c(self.palette.status_fg))
-            .border_t_1()
-            .border_color(self.c(self.palette.border))
+            .px_2()
+            .text_color(self.c(self.palette.fg_muted))
             .justify_between()
             .items_center()
             .text_small()

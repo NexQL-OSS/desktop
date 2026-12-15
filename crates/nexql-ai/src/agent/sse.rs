@@ -5,7 +5,7 @@ use serde_json::{Map, Value};
 use super::types::{AssistantTurn, ToolCall, Usage};
 use super::wire::{gemini_call, openai_args, provider_error};
 use crate::error::AiError;
-use crate::provider::AiProviderKind;
+use crate::provider::{AiProviderKind, Wire};
 
 /// Splits an arbitrary byte stream into SSE `(event_type, data)` frames.
 #[derive(Default)]
@@ -119,6 +119,11 @@ impl StreamAccumulator {
         })
     }
 
+    /// The error the provider reported mid-stream, if any.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
+    }
+
     /// Feeds one SSE event; returns any newly arrived visible text delta.
     pub fn on_event(&mut self, ev: &SseEvent) -> Option<String> {
         if ev.data == "[DONE]" || ev.data.trim().is_empty() {
@@ -131,9 +136,9 @@ impl StreamAccumulator {
             self.error.get_or_insert(err);
             return None;
         }
-        match self.kind {
-            AiProviderKind::Offline => None,
-            AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+        match self.kind.wire() {
+            Wire::None => None,
+            Wire::OpenAiChat => {
                 if let Some(m) = v["model"].as_str() {
                     self.model = m.to_string();
                 }
@@ -143,6 +148,9 @@ impl StreamAccumulator {
                     }
                     if let Some(o) = u["completion_tokens"].as_u64() {
                         self.usage.output_tokens = o as usize;
+                    }
+                    if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                        self.usage.cache_read_tokens = c as usize;
                     }
                 }
                 let delta = &v["choices"][0]["delta"];
@@ -166,13 +174,16 @@ impl StreamAccumulator {
                 let text = delta["content"].as_str().unwrap_or_default().to_string();
                 self.take_text(&text)
             }
-            AiProviderKind::Anthropic => match v["type"].as_str().unwrap_or_default() {
+            Wire::Anthropic => match v["type"].as_str().unwrap_or_default() {
                 "message_start" => {
                     if let Some(m) = v["message"]["model"].as_str() {
                         self.model = m.to_string();
                     }
                     if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
                         self.usage.input_tokens = i as usize;
+                    }
+                    if let Some(c) = v["message"]["usage"]["cache_read_input_tokens"].as_u64() {
+                        self.usage.cache_read_tokens = c as usize;
                     }
                     None
                 }
@@ -213,7 +224,7 @@ impl StreamAccumulator {
                 }
                 _ => None,
             },
-            AiProviderKind::Gemini => {
+            Wire::Gemini => {
                 if let Some(i) = v["usageMetadata"]["promptTokenCount"].as_u64() {
                     self.usage.input_tokens = i as usize;
                 }

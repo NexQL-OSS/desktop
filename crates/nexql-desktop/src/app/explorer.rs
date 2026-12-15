@@ -14,6 +14,7 @@ use gpui_kit::{
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
 use super::connect::ConnState;
+use super::connection_form::ProfileTest;
 use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab, UiEvent};
@@ -159,7 +160,6 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = self.c(self.palette.border);
         let live = self.live().is_some();
 
         let mut body = v_flex().pb_4();
@@ -180,11 +180,9 @@ impl NexqlDesktopApp {
                         22.,
                         14.,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        this.active_rail = RailSection::Settings;
-                        this.settings_page = super::settings_view::SettingsPage::Connections;
-                        cx.notify();
+                        this.open_new_connection_form(window, cx);
                     })),
                 ),
             )
@@ -246,9 +244,6 @@ impl NexqlDesktopApp {
 
         v_flex()
             .size_full()
-            .bg(self.c(self.palette.bg1))
-            .border_r_1()
-            .border_color(border)
             .child(
                 h_flex()
                     .h(px(PANEL_HEADER_H))
@@ -290,11 +285,32 @@ impl NexqlDesktopApp {
         let active = self.active_profile.as_deref() == Some(name);
         let status = active.then(|| self.connection_dot());
         let target = name.to_string();
+        let edit = name.to_string();
+        let test = name.to_string();
+        let group: SharedString = format!("conn-row-{idx}").into();
+        let tested = self.profile_tests.get(name).map(|t| match t {
+            ProfileTest::Running => (
+                LucideIcon::LoaderCircle,
+                self.c(self.palette.fg_muted),
+                "Testing…".to_string(),
+            ),
+            ProfileTest::Passed(msg) => (
+                LucideIcon::CircleCheck,
+                self.c(self.palette.ok),
+                msg.clone(),
+            ),
+            ProfileTest::Failed(msg) => {
+                (LucideIcon::CircleX, self.c(self.palette.err), msg.clone())
+            }
+        });
         h_flex()
             .id(("conn-prof", idx))
-            .h(px(26.))
+            .group(group.clone())
+            .h(px(28.))
+            .mx_1()
+            .rounded(px(8.))
             .pl(px(indent_px))
-            .pr_2()
+            .pr_1()
             .gap_2()
             .items_center()
             .cursor_pointer()
@@ -323,6 +339,49 @@ impl NexqlDesktopApp {
                     .child(name.to_string()),
             )
             .when_some(status, |el, color| el.child(self.dot(color, 7.)))
+            .when_some(tested, |el, (icon, color, message)| {
+                el.child(
+                    div()
+                        .id(("conn-test-state", idx))
+                        .child(Icon::new(icon).size(px(13.)).text_color(color))
+                        .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx)),
+                )
+            })
+            .child(
+                h_flex()
+                    .opacity(0.)
+                    .group_hover(group, |s| s.opacity(1.))
+                    .child(
+                        self.icon_button_sized(
+                            ("conn-test", idx),
+                            LucideIcon::Plug,
+                            "Test connection",
+                            false,
+                            22.,
+                            13.,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.test_saved_profile(&test, cx);
+                        })),
+                    )
+                    .child(
+                        self.icon_button_sized(
+                            ("conn-edit", idx),
+                            LucideIcon::Pencil,
+                            "Edit connection",
+                            false,
+                            22.,
+                            13.,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_connection_editor_for(&edit, window, cx);
+                            },
+                        )),
+                    ),
+            )
             .context_menu(object_menu::connection_menu(
                 cx.entity().downgrade(),
                 name.to_string(),
@@ -380,10 +439,8 @@ impl NexqlDesktopApp {
                             "Add connection",
                             Btn::Primary,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.active_rail = RailSection::Settings;
-                            this.settings_page = super::settings_view::SettingsPage::Connections;
-                            cx.notify();
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_connection_form(window, cx);
                         })),
                     ),
             );

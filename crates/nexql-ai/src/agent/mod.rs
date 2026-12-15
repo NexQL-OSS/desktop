@@ -1,25 +1,41 @@
 //! Agentic tool-calling loop, permission policy, in-process `nexql-tools`,
 //! SSE streaming, and MCP stdio hub.
 
+pub mod app_control;
 pub mod backend;
+pub mod catalog;
+pub mod commands;
 pub mod mcp;
+pub mod mentions;
 pub mod nexql_tools;
 pub mod permissions;
+pub mod prompt;
+pub mod sensitive;
 pub mod session;
 pub mod sse;
 pub mod types;
 pub mod wire;
 
+pub use app_control::{APP_SERVER, AppControlBackend, AppRequest};
 pub use backend::{ToolBackend, ToolRouter};
+pub use commands::{
+    CommandAction, CommandKind, SlashCommand, all_commands, builtin_commands, expand_template,
+    filter_commands, read_project_rules,
+};
 pub use mcp::{
     McpClient, McpHub, McpServerConfig, ServerStatus, exposed_name, load_mcp_servers,
     load_mcp_servers_merged, parse_mcp_servers,
 };
+pub use mentions::{
+    Trigger, TriggerKind, active_trigger, apply_completion, parse_slash, prepare_item, referenced,
+};
 pub use nexql_tools::{NexqlToolsBackend, spec_to_tool_def, tool_returns_rows};
 pub use permissions::{AgentMode, Decision, PermissionPolicy, Rule, Verdict};
+pub use prompt::{ContextItem, TurnConnection, TurnContext, render_turn_context, system_prompt};
+pub use sensitive::{find_sensitive, is_sensitive_key, mask_url_passwords, scrub_output};
 pub use session::{
-    AgentConfig, AgentEvent, AgentSession, Approver, CancelToken, Completer,
-    DEFAULT_MAX_RESULT_CHARS, DEFAULT_TOOL_TIMEOUT, HttpCompleter, StopReason, clip,
+    AgentConfig, AgentEvent, AgentSession, ApprovalRequest, Approver, CancelToken, ChannelApprover,
+    Completer, DEFAULT_MAX_RESULT_CHARS, DEFAULT_TOOL_TIMEOUT, HttpCompleter, StopReason, clip,
 };
 pub use sse::{SseEvent, SseParser, StreamAccumulator};
 pub use types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, Usage};
