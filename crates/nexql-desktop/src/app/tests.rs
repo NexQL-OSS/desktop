@@ -1275,6 +1275,94 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     run_and_wait(&mut cx, &app, "DROP TABLE ui_dep_t CASCADE");
 
+    // Schema diff compares two schemas, scripts the target toward the
+    // source, and after the script runs only the commented-out drops are
+    // left. The second compare reads the source over another saved
+    // connection.
+    run_and_wait(
+        &mut cx,
+        &app,
+        "CREATE SCHEMA ui_diff_src; CREATE SCHEMA ui_diff_tgt; \
+         CREATE TABLE ui_diff_src.items (id bigint PRIMARY KEY, name text NOT NULL, price numeric(12,2) DEFAULT 0); \
+         CREATE TABLE ui_diff_src.tags (tag text, item_id bigint); \
+         CREATE TABLE ui_diff_tgt.items (id bigint, name text, legacy int); \
+         CREATE TABLE ui_diff_tgt.old (x int)",
+    );
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_dba_tab(DbaTab::SchemaDiff, cx);
+        let d = &app.dba.diff;
+        d.source_schema
+            .update(cx, |i, cx| i.set_value("ui_diff_src", window, cx));
+        d.target_schema
+            .update(cx, |i, cx| i.set_value("ui_diff_tgt", window, cx));
+        app.run_schema_diff(cx);
+        assert!(app.dba.diff.running);
+    });
+    wait_until(&mut cx, &app, "schema diff", |app, _| !app.dba.diff.running);
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(c)) = &app.dba.diff.result else {
+            panic!(
+                "{:?}",
+                app.dba.diff.result.as_ref().map(|r| r.as_ref().err())
+            )
+        };
+        // items differs, tags is only in the source, old only in the target.
+        assert_eq!(c.counts(), [1, 1, 1, 0]);
+        assert!(app.dba.diff.open.contains("items"));
+        assert_eq!(c.target.place, "local / shop");
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_schema_diff_script(window, cx)
+    });
+    app.read_with(&cx, |app, cx| {
+        let sql = app.editor.read(cx).value().to_string();
+        assert!(
+            sql.contains("CREATE TABLE \"ui_diff_tgt\".\"tags\""),
+            "{sql}"
+        );
+        assert!(
+            sql.contains("ADD COLUMN \"price\" numeric(12,2) DEFAULT 0;"),
+            "{sql}"
+        );
+        assert!(sql.contains("--   DROP COLUMN \"legacy\";"), "{sql}");
+        assert!(!sql.contains("does not parse"), "{sql}");
+    });
+    app.update(&mut cx, |app, cx| app.run_active_sql(cx));
+    wait_until(&mut cx, &app, "the diff script", |app, _| {
+        app.running.is_none()
+    });
+    app.update(&mut cx, |app, cx| {
+        app.dba.diff.source_profile = Some("locked".into());
+        app.run_schema_diff(cx);
+    });
+    wait_until(&mut cx, &app, "schema diff again", |app, _| {
+        !app.dba.diff.running
+    });
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(c)) = &app.dba.diff.result else {
+            panic!(
+                "{:?}",
+                app.dba.diff.result.as_ref().map(|r| r.as_ref().err())
+            )
+        };
+        assert_eq!(c.source.place, "locked / shop");
+        // tags now matches; items differs only by the column left to drop.
+        assert_eq!(c.counts(), [1, 0, 1, 1]);
+        let items = c.tables.iter().find(|t| t.name == "items").unwrap();
+        let left: Vec<_> = crate::schema_compare::parts(items)
+            .into_iter()
+            .filter(|p| p.presence != crate::schema_compare::Presence::Identical)
+            .map(|p| p.name)
+            .collect();
+        assert_eq!(left, ["legacy"]);
+    });
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DROP SCHEMA ui_diff_src, ui_diff_tgt CASCADE",
+    );
+
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
     app.update(&mut cx, |app, cx| app.connect_profile("locked", cx));

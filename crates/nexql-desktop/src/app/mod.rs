@@ -27,6 +27,7 @@ mod persist;
 mod psql_view;
 mod query;
 mod result_view;
+mod schema_diff_view;
 #[cfg(test)]
 mod screenshots;
 mod server_tree;

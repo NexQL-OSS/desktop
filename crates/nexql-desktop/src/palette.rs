@@ -34,6 +34,7 @@ pub enum PaletteAction {
     OpenMaintenance,
     OpenBackupRestore,
     OpenServerConfig,
+    OpenSchemaDiff,
     OpenPsqlPane,
     ExportCsv,
     ExportJson,
@@ -195,6 +196,11 @@ const ACTIONS: &[(PaletteAction, &str, &str)] = &[
         PaletteAction::OpenServerConfig,
         "Open server configuration",
         "pg_settings, ALTER SYSTEM and reload",
+    ),
+    (
+        PaletteAction::OpenSchemaDiff,
+        "Open schema diff",
+        "compare two schemas and script the changes",
     ),
     (
         PaletteAction::OpenPsqlPane,

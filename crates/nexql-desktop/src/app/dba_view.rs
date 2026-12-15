@@ -34,6 +34,7 @@ pub(super) enum DbaTab {
     Maintenance,
     Backup,
     Config,
+    SchemaDiff,
 }
 
 const TABS: &[(DbaTab, &str)] = &[
@@ -43,6 +44,7 @@ const TABS: &[(DbaTab, &str)] = &[
     (DbaTab::Maintenance, "Maintenance"),
     (DbaTab::Backup, "Backup / Restore"),
     (DbaTab::Config, "Configuration"),
+    (DbaTab::SchemaDiff, "Schema diff"),
 ];
 
 pub(super) enum DbaReply {
@@ -57,6 +59,8 @@ pub(super) enum DbaReply {
     Locks(Result<Rows, String>),
     Progress(Result<Rows, String>),
     Settings(Result<Rows, String>),
+    /// A finished schema comparison, for compare request `0`.
+    SchemaDiff(u64, Box<Result<crate::schema_compare::Comparison, String>>),
     Signal {
         sql: String,
         result: Result<(), String>,
@@ -82,6 +86,7 @@ pub(super) struct DbaState {
     pub progress_in_flight: bool,
     pub progress_last: Option<std::time::Instant>,
     pub config: super::config_view::ConfigState,
+    pub diff: super::schema_diff_view::SchemaDiffState,
 }
 
 impl DbaState {
@@ -113,6 +118,7 @@ impl DbaState {
             progress_in_flight: false,
             progress_last: None,
             config: super::config_view::ConfigState::new(window, cx),
+            diff: super::schema_diff_view::SchemaDiffState::new(window, cx),
         }
     }
 
@@ -130,6 +136,7 @@ impl DbaState {
         self.progress = None;
         self.restore_armed = false;
         self.config.forget_server();
+        self.diff.forget_server();
     }
 }
 
@@ -201,6 +208,7 @@ impl NexqlDesktopApp {
             DbaTab::Maintenance => self.refresh_vacuum_progress(),
             DbaTab::Backup => {}
             DbaTab::Config => self.refresh_settings(),
+            DbaTab::SchemaDiff => {}
         }
     }
 
@@ -222,6 +230,7 @@ impl NexqlDesktopApp {
                 }
             }
             DbaReply::Settings(result) => self.on_settings(result),
+            DbaReply::SchemaDiff(request, result) => self.on_schema_diff(request, *result),
             DbaReply::Signal { sql, result } => {
                 match result {
                     Ok(()) => self.dba.log(format!("Done: {sql}")),
@@ -452,6 +461,7 @@ impl NexqlDesktopApp {
             DbaTab::Maintenance => self.render_maintenance(cx).into_any_element(),
             DbaTab::Backup => self.render_backup(cx).into_any_element(),
             DbaTab::Config => self.render_config(cx).into_any_element(),
+            DbaTab::SchemaDiff => self.render_schema_diff(cx).into_any_element(),
         };
 
         let mut log = v_flex()

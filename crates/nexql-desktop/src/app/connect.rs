@@ -182,7 +182,7 @@ impl NexqlDesktopApp {
     }
 
     /// The database a profile names, before any switch.
-    fn profile_database(&self, name: &str) -> String {
+    pub(super) fn profile_database(&self, name: &str) -> String {
         let Some(profile) = self.config.profiles.get(name) else {
             return String::new();
         };

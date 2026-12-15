@@ -318,6 +318,7 @@ fn screenshots() {
         (DbaTab::Maintenance, "04-dba-maintenance"),
         (DbaTab::Backup, "04-dba-backup"),
         (DbaTab::Config, "04-dba-config"),
+        (DbaTab::SchemaDiff, "04-dba-schema-diff"),
     ] {
         s.update(move |app, _, cx| app.open_dba_tab(tab, cx));
         if live {
@@ -335,6 +336,19 @@ fn screenshots() {
                             break;
                         }
                     }
+                }
+                // The staging connection's public schema against an older
+                // copy of the shop. Without `shop_v1` the shot shows the
+                // error instead.
+                DbaTab::SchemaDiff => {
+                    s.update(|app, window, cx| {
+                        let d = &mut app.dba.diff;
+                        d.source_profile = Some("staging".into());
+                        d.target_schema
+                            .update(cx, |i, cx| i.set_value("shop_v1", window, cx));
+                        app.run_schema_diff(cx);
+                    });
+                    s.wait("schema diff", |app, _| !app.dba.diff.running);
                 }
                 DbaTab::Config => {
                     s.wait("settings", |app, _| app.dba.config.data.loaded);

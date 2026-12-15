@@ -23,6 +23,7 @@ mod psql;
 mod result_analysis;
 mod row_filter;
 mod row_text;
+mod schema_compare;
 mod scripts;
 mod server_config;
 mod server_objects;

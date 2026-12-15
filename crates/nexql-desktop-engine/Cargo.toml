@@ -18,6 +18,7 @@ getrandom = { workspace = true }
 hmac = "=0.12.1"
 nexql-conn = { workspace = true }
 nexql-policy = { workspace = true }
+nexql-tools = { workspace = true }
 pg_query = { workspace = true }
 russh = { workspace = true }
 serde = { workspace = true }

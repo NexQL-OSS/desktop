@@ -618,6 +618,27 @@ impl PinnedSession {
         Ok(out)
     }
 
+    /// The tables of `schema` with their columns, constraints and indexes,
+    /// read by the shared schema diff loader inside a `READ ONLY`
+    /// transaction, like [`Self::query_rows`].
+    pub async fn schema_snapshot(
+        &self,
+        schema: &str,
+    ) -> Result<nexql_tools::schema_diff::SchemaSnapshot, EngineError> {
+        let _guard = self.run_lock.lock().await;
+        if self.in_transaction() {
+            return Err(EngineError::TransactionOpen);
+        }
+        self.client
+            .batch_execute("BEGIN TRANSACTION READ ONLY")
+            .await?;
+        let result = nexql_tools::schema_diff::load_schema_snapshot(&self.client, schema).await;
+        let ended = self.client.batch_execute("ROLLBACK").await;
+        let snapshot = result.map_err(|e| EngineError::Unsupported(e.to_string()))?;
+        ended?;
+        Ok(snapshot)
+    }
+
     /// Applies grid edits atomically. Every statement must change exactly one
     /// row, otherwise nothing is committed.
     pub async fn apply_edits(&self, statements: &[String]) -> Result<u64, EngineError> {

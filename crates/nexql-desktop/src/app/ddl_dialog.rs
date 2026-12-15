@@ -1599,7 +1599,7 @@ impl NexqlDesktopApp {
     }
 
     /// A small on/off chip.
-    fn toggle_chip(
+    pub(super) fn toggle_chip(
         &self,
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,

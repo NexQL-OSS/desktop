@@ -5287,6 +5287,7 @@ dependencies = [
  "hmac 0.12.1",
  "nexql-conn",
  "nexql-policy",
+ "nexql-tools",
  "pg_query",
  "russh",
  "serde",

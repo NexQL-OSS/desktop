@@ -210,47 +210,72 @@ pub async fn open(
     request: ConnectRequest,
     registry: ActiveQueryRegistry,
 ) -> Result<Opened, ConnectError> {
-    let ConnectRequest {
-        name,
-        profile,
-        desktop,
-        confirmed_fingerprints,
-        ssh_passphrase,
-        database,
-    } = request;
-    // May run `password_command` or talk to the keyring.
-    let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
-        .await
-        .map_err(|e| ConnectError::Failed(e.to_string()))?
-        .map_err(|e| ConnectError::Failed(e.to_string()))?;
-    let params = match database {
-        Some(database) => ConnectionParams {
-            dbname: Some(database),
-            ..split_url(params).map_err(ConnectError::Failed)?
-        },
-        None => params,
-    };
-    let pooler = pooler_mode(desktop.pooler_mode.as_deref());
-
-    let session = open_one(
-        &params,
-        pooler,
-        desktop.ssh.as_ref(),
-        &confirmed_fingerprints,
-        ssh_passphrase.as_ref(),
-        registry.clone(),
-    )
-    .await?;
-    let meta = open_one(
-        &params,
-        pooler,
-        desktop.ssh.as_ref(),
-        &confirmed_fingerprints,
-        ssh_passphrase.as_ref(),
-        registry,
-    )
-    .await?;
+    let target = Target::resolve(request).await?;
+    let session = target.open(registry.clone()).await?;
+    let meta = target.open(registry).await?;
     Ok(Opened { session, meta })
+}
+
+/// One session for `request`, with nothing else opened: a schema diff's
+/// other side.
+pub async fn open_single(
+    request: ConnectRequest,
+    registry: ActiveQueryRegistry,
+) -> Result<PinnedSession, ConnectError> {
+    Target::resolve(request).await?.open(registry).await
+}
+
+/// Where a request connects, with the password already resolved.
+struct Target {
+    params: ConnectionParams,
+    pooler: PoolerMode,
+    desktop: DesktopProfile,
+    confirmed_fingerprints: Vec<String>,
+    ssh_passphrase: Option<SshPassphrase>,
+}
+
+impl Target {
+    async fn resolve(request: ConnectRequest) -> Result<Self, ConnectError> {
+        let ConnectRequest {
+            name,
+            profile,
+            desktop,
+            confirmed_fingerprints,
+            ssh_passphrase,
+            database,
+        } = request;
+        // May run `password_command` or talk to the keyring.
+        let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
+            .await
+            .map_err(|e| ConnectError::Failed(e.to_string()))?
+            .map_err(|e| ConnectError::Failed(e.to_string()))?;
+        let params = match database {
+            Some(database) => ConnectionParams {
+                dbname: Some(database),
+                ..split_url(params).map_err(ConnectError::Failed)?
+            },
+            None => params,
+        };
+        Ok(Self {
+            params,
+            pooler: pooler_mode(desktop.pooler_mode.as_deref()),
+            desktop,
+            confirmed_fingerprints,
+            ssh_passphrase,
+        })
+    }
+
+    async fn open(&self, registry: ActiveQueryRegistry) -> Result<PinnedSession, ConnectError> {
+        open_one(
+            &self.params,
+            self.pooler,
+            self.desktop.ssh.as_ref(),
+            &self.confirmed_fingerprints,
+            self.ssh_passphrase.as_ref(),
+            registry,
+        )
+        .await
+    }
 }
 
 /// Connects once with `request` and reports the server version, for the

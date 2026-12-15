@@ -160,6 +160,12 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "open_schema_diff",
+            PaletteAction::OpenSchemaDiff,
+            "schema diff page: compare two schemas and script the changes",
+            true,
+        ),
+        a(
             "explain_plan",
             PaletteAction::ExplainQuery,
             "Show the plan of the SQL in the editor without running it",
