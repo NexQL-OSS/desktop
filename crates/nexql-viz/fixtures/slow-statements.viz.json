@@ -1,0 +1,5 @@
+{"type":"hbar","title":"Mean time per call (pg_stat_statements)","tone":"blue",
+ "x":["SELECT … orders WHERE status …","SELECT … products JOIN inventory","UPDATE carts SET …","SELECT … customers WHERE id = $1","INSERT INTO events …"],
+ "y":[7900,184,41,3,2],
+ "text":["7.9 s","184 ms","41 ms","3 ms","2 ms"],
+ "mark":[{"from":"SELECT … orders WHERE status …"}]}

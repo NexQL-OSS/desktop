@@ -29,7 +29,11 @@ pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
         description: spec.description.to_string(),
         input_schema: spec.input_schema.clone(),
         server: "nexql".to_string(),
-        read_only: hints.read_only,
+        // Building the schema index reads the catalog and writes only the local
+        // index cache, never the database, so it needs no approval and works in
+        // Ask and Plan too. Without it search_schema finds nothing.
+        read_only: hints.read_only
+            || matches!(spec.name, ToolName::RebuildIndex | ToolName::RefreshIndex),
         returns_rows: tool_returns_rows(spec.name),
     }
 }

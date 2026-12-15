@@ -7,6 +7,9 @@ repository.workspace = true
 rust-version.workspace = true
 description = "Privacy-enforced multi-provider AI client and cost controls for NexQL Desktop"
 
+[dev-dependencies]
+tempfile = { workspace = true }
+
 [dependencies]
 bytes = { workspace = true }
 http = { workspace = true }

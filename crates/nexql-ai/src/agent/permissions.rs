@@ -9,12 +9,12 @@ use super::types::ToolDef;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMode {
-    /// Read-only tools run freely; anything else asks.
+    /// Answer questions. Read-only tools run freely; changes are not made.
     #[default]
     Ask,
-    /// Investigate only: non-read-only tools are denied.
+    /// Investigate, then propose a plan. Changes are not made.
     Plan,
-    /// Same prompts as Ask, intended for multi-step autonomous work.
+    /// Carry out the task. Anything that changes data asks first.
     Agent,
 }
 
@@ -63,8 +63,8 @@ impl PermissionPolicy {
     pub fn decide(&self, tool: &ToolDef, mode: AgentMode) -> Verdict {
         match self.rules.get(&tool.name) {
             Some(Rule::Deny) => return Verdict::Deny("denied by permission rule".into()),
-            // An explicit allow never overrides Plan mode.
-            Some(Rule::Allow) if mode != AgentMode::Plan || tool.read_only => {
+            // An explicit allow never overrides the read-only modes.
+            Some(Rule::Allow) if mode == AgentMode::Agent || tool.read_only => {
                 return Verdict::Allow;
             }
             _ => {}
@@ -72,8 +72,15 @@ impl PermissionPolicy {
         if tool.read_only {
             return Verdict::Allow;
         }
-        if mode == AgentMode::Plan {
-            return Verdict::Deny("Plan mode is read-only; switch to Ask or Agent mode".into());
+        if mode != AgentMode::Agent {
+            return Verdict::Deny(format!(
+                "Not run: {} mode is read-only. Describe the change instead; the user can switch to Agent mode to run it.",
+                if mode == AgentMode::Plan {
+                    "Plan"
+                } else {
+                    "Ask"
+                }
+            ));
         }
         if self.session_allowed.contains(&tool.name) {
             return Verdict::Allow;
@@ -103,7 +110,11 @@ mod tests {
     fn writes_ask_reads_allow_plan_denies() {
         let mut p = PermissionPolicy::default();
         assert_eq!(p.decide(&def("r", true), AgentMode::Ask), Verdict::Allow);
-        assert_eq!(p.decide(&def("w", false), AgentMode::Ask), Verdict::Ask);
+        assert!(matches!(
+            p.decide(&def("w", false), AgentMode::Ask),
+            Verdict::Deny(_)
+        ));
+        assert_eq!(p.decide(&def("w", false), AgentMode::Agent), Verdict::Ask);
         assert!(matches!(
             p.decide(&def("w", false), AgentMode::Plan),
             Verdict::Deny(_)
@@ -122,7 +133,11 @@ mod tests {
         rules.insert("w".to_string(), Rule::Allow);
         rules.insert("r".to_string(), Rule::Deny);
         let p = PermissionPolicy::new(rules);
-        assert_eq!(p.decide(&def("w", false), AgentMode::Ask), Verdict::Allow);
+        assert_eq!(p.decide(&def("w", false), AgentMode::Agent), Verdict::Allow);
+        assert!(matches!(
+            p.decide(&def("w", false), AgentMode::Ask),
+            Verdict::Deny(_)
+        ));
         assert!(matches!(
             p.decide(&def("w", false), AgentMode::Plan),
             Verdict::Deny(_)

@@ -90,8 +90,14 @@ impl NexqlDesktopApp {
             return;
         }
         self.tabs.remove(index);
+        self.workspace_dirty = true;
         if self.tabs.is_empty() {
-            self.open_tab(None, String::new(), window, cx);
+            // No editor has to stay open: the welcome page takes over.
+            self.active_tab = 0;
+            self.syntax = None;
+            self.editor
+                .update(cx, |editor, cx| editor.set_value("", window, cx));
+            cx.notify();
             return;
         }
         let next = if self.active_tab > index {
@@ -171,6 +177,14 @@ impl NexqlDesktopApp {
     pub(super) fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
 
+        if self.active_rail == RailSection::Sql && self.tabs.is_empty() {
+            return div()
+                .size_full()
+                .bg(bg0)
+                .child(self.render_welcome(cx))
+                .into_any_element();
+        }
+
         let top_pane = match self.active_rail {
             RailSection::Notebooks => self.render_notebook_panel(cx).into_any_element(),
             RailSection::Dashboard => self.render_dba_panel(cx).into_any_element(),
@@ -213,7 +227,7 @@ impl NexqlDesktopApp {
                 )
                 .into_any_element()
         };
-        div().size_full().bg(bg0).child(body)
+        div().size_full().bg(bg0).child(body).into_any_element()
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -330,7 +344,7 @@ impl NexqlDesktopApp {
                             false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.close_tab(this.active_tab, window, cx);
+                            this.close_current(window, cx);
                         })),
                     ),
             )
@@ -463,33 +477,28 @@ impl NexqlDesktopApp {
         h_flex()
             .id(("res-tab-btn", tab as usize))
             .relative()
-            .h_full()
-            .px_2()
+            .h(px(26.))
+            .px_3()
             .gap_1p5()
             .items_center()
+            .rounded(px(13.))
             .cursor_pointer()
-            .text_label()
-            .font_weight(FontWeight::SEMIBOLD)
+            .text_small()
+            .font_weight(FontWeight::MEDIUM)
             .when(!active, |el| {
+                let hover = self.hover_bg();
                 el.text_color(self.c(self.palette.fg_muted))
-                    .hover(move |s| s.text_color(fg0))
+                    .hover(move |s| s.bg(hover).text_color(fg0))
             })
             .when(active, |el| {
-                el.text_color(fg0).child(
-                    div()
-                        .absolute()
-                        .bottom_0()
-                        .left_2()
-                        .right_2()
-                        .h(px(2.))
-                        .bg(self.c(self.palette.accent)),
-                )
+                el.text_color(self.c(self.palette.accent))
+                    .bg(self.selected_bg())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_result_tab = tab;
                 cx.notify();
             }))
-            .child(label)
+            .child(crate::kit::sentence_case(label.into()))
             .when_some(badge, |el, (count, color)| {
                 el.child(self.count_badge(count, color))
             })
@@ -525,7 +534,7 @@ impl NexqlDesktopApp {
                         messages_badge,
                         cx,
                     ))
-                    .child(self.result_tab_button("PSQL", ResultTab::Psql, None, cx)),
+                    .child(self.result_tab_button("psql", ResultTab::Psql, None, cx)),
             )
             .child(
                 h_flex()

@@ -1,6 +1,8 @@
 //! Settings pages for appearance, editor and keys, privacy and data, AI and
 //! PostgreSQL client tools, with the form state they edit.
 
+mod ai;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -11,7 +13,6 @@ use gpui_kit::{
     KeyBinding, NoAction, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
-use nexql_ai::AiProviderKind;
 use nexql_state::PrivacyMode;
 use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
 
@@ -202,10 +203,10 @@ pub(super) struct SettingsForm {
     theme_filter: Entity<InputState>,
     results_mb: Entity<InputState>,
     pg_tools_dir: Entity<InputState>,
-    ai_model: Entity<InputState>,
-    ai_base_url: Entity<InputState>,
-    ai_key_env: Entity<InputState>,
-    ai_budget: Entity<InputState>,
+    pub(in crate::app) ai_model: Entity<InputState>,
+    pub(in crate::app) ai_base_url: Entity<InputState>,
+    pub(in crate::app) ai_key_env: Entity<InputState>,
+    pub(in crate::app) ai_budget: Entity<InputState>,
     key_input: Entity<InputState>,
     /// The command whose shortcut is being changed.
     key_target: Option<&'static str>,
@@ -742,6 +743,7 @@ impl NexqlDesktopApp {
             return;
         }
         self.env.settings.privacy = mode;
+        self.env.settings.privacy_chosen = true;
         self.save_settings();
         self.log(format!("Privacy mode set to {mode:?}"));
     }
@@ -1017,65 +1019,6 @@ impl NexqlDesktopApp {
 
     // ----- AI ---------------------------------------------------------------
 
-    fn pick_ai_provider(
-        &mut self,
-        kind: AiProviderKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let ai = &mut self.env.settings.ai;
-        if ai.kind != kind {
-            ai.kind = kind;
-            ai.model = kind.default_model().into();
-            ai.base_url = kind.default_base_url().into();
-            ai.api_key_env = kind.default_api_key_env().into();
-        }
-        let (model, url, env) = (
-            ai.model.clone(),
-            ai.base_url.clone(),
-            ai.api_key_env.clone(),
-        );
-        let form = &self.settings_form;
-        let (m, u, e) = (
-            form.ai_model.clone(),
-            form.ai_base_url.clone(),
-            form.ai_key_env.clone(),
-        );
-        Self::set_form_value(&m, model, window, cx);
-        Self::set_form_value(&u, url, window, cx);
-        Self::set_form_value(&e, env, window, cx);
-        self.save_settings();
-        cx.notify();
-    }
-
-    /// Whether the AI fields differ from what is saved.
-    fn ai_form_dirty(&self, cx: &App) -> bool {
-        let ai = &self.env.settings.ai;
-        let form = &self.settings_form;
-        let budget_changed = parse_budget(&self.form_value(&form.ai_budget, cx))
-            .map_or(true, |b| (b - ai.monthly_budget_usd).abs() > f64::EPSILON);
-        self.form_value(&form.ai_model, cx) != ai.model
-            || self.form_value(&form.ai_base_url, cx) != ai.base_url
-            || self.form_value(&form.ai_key_env, cx) != ai.api_key_env
-            || budget_changed
-    }
-
-    /// Puts the AI fields back to the saved values.
-    fn reset_ai_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ai = self.env.settings.ai.clone();
-        let form = &self.settings_form;
-        let pairs = [
-            (form.ai_model.clone(), ai.model),
-            (form.ai_base_url.clone(), ai.base_url),
-            (form.ai_key_env.clone(), ai.api_key_env),
-            (form.ai_budget.clone(), format!("{}", ai.monthly_budget_usd)),
-        ];
-        for (input, value) in pairs {
-            Self::set_form_value(&input, value, window, cx);
-        }
-        cx.notify();
-    }
-
     /// The footer of an editable card: "All changes saved" at rest, and
     /// Discard / Save once something changed.
     pub(super) fn render_save_bar(
@@ -1134,195 +1077,6 @@ impl NexqlDesktopApp {
             0,
         )
         .into_any_element()
-    }
-
-    fn save_ai_form(&mut self, cx: &mut Context<Self>) {
-        let model = self.form_value(&self.settings_form.ai_model, cx);
-        let base_url = self.form_value(&self.settings_form.ai_base_url, cx);
-        let key_env = self.form_value(&self.settings_form.ai_key_env, cx);
-        let budget = match parse_budget(&self.form_value(&self.settings_form.ai_budget, cx)) {
-            Ok(budget) => budget,
-            Err(why) => {
-                self.settings_note = why;
-                cx.notify();
-                return;
-            }
-        };
-        let kind = self.env.settings.ai.kind;
-        if kind != AiProviderKind::Offline && model.is_empty() {
-            self.settings_note = "Enter a model id.".into();
-        } else if !base_url.is_empty()
-            && !(base_url.starts_with("https://") || base_url.starts_with("http://"))
-        {
-            self.settings_note = "The base URL must start with https:// or http://.".into();
-        } else if !kind.is_local() && base_url.starts_with("http://") {
-            self.settings_note =
-                "Cloud providers need an https:// base URL so the key is never sent in clear text."
-                    .into();
-        } else if !key_env.is_empty() && !valid_env_name(&key_env) {
-            self.settings_note = "The key setting takes the NAME of an environment variable (letters, digits, _), never the key itself.".into();
-        } else {
-            let mut config = self.env.settings.ai.clone();
-            config.model = model;
-            config.base_url = base_url;
-            config.api_key_env = key_env;
-            config.monthly_budget_usd = budget;
-            self.settings_note = match self.host_set_ai_config(config, cx) {
-                Ok(()) => "AI settings saved.".into(),
-                Err(why) => format!("Could not save settings: {why}"),
-            };
-        }
-        cx.notify();
-    }
-
-    pub(super) fn render_ai_settings_section(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let ai = &self.env.settings.ai;
-        let providers: Vec<(AiProviderKind, &'static str)> = AiProviderKind::ALL
-            .into_iter()
-            .map(|k| (k, k.label()))
-            .collect();
-        let kit = self.kit();
-        let mut providers_row = kit.segmented().flex_wrap();
-        for (idx, (kind, label)) in providers.into_iter().enumerate() {
-            providers_row = providers_row.child(
-                kit.segment(("ai-prov", idx), label, ai.kind == kind)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick_ai_provider(kind, window, cx)
-                    })),
-            );
-        }
-        let key_state = if ai.kind.is_local() || ai.api_key_env.is_empty() {
-            None
-        } else {
-            Some(std::env::var_os(&ai.api_key_env).is_some())
-        };
-        let strict = self.env.settings.privacy == PrivacyMode::HipaaStrict;
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            h_flex()
-                .gap_2()
-                .items_center()
-                .child(
-                    div()
-                        .w(px(170.))
-                        .text_small()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(self.c(self.palette.fg1))
-                        .child(label),
-                )
-                .child(div().flex_1().child(Input::new(input).small()))
-        };
-
-        let spent = self.ai.budget.spent_usd;
-        let ratio = if ai.monthly_budget_usd > 0.0 {
-            (spent / ai.monthly_budget_usd).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let tiles = h_flex()
-            .gap_3()
-            .flex_wrap()
-            .child(self.stat_tile("Provider", ai.kind.label(), Some(self.palette.accent), cx))
-            .child(self.stat_tile(
-                "Model",
-                if ai.kind == AiProviderKind::Offline {
-                    "Local rules".to_string()
-                } else {
-                    ai.model.clone()
-                },
-                None,
-                cx,
-            ))
-            .child(
-                self.stat_tile(
-                    "This month",
-                    format!("${spent:.2} of ${:.2}", ai.monthly_budget_usd),
-                    None,
-                    cx,
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded(px(2.))
-                        .bg(self.ca(self.palette.fg0, 0.08))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui_kit::relative(ratio))
-                                .rounded(px(2.))
-                                .bg(self.c(if ratio > 0.9 {
-                                    self.palette.warn
-                                } else {
-                                    self.palette.accent
-                                })),
-                        ),
-                ),
-            );
-        let provider = self
-            .section(
-                "Provider",
-                "Prompts pass the privacy boundary first: SQL literals are scrubbed and PHI is redacted. Offline uses no network.",
-            )
-            .child(providers_row)
-            .child(self.divider())
-            .when(ai.kind != AiProviderKind::Offline, |el| {
-                el.child(field("Model", &self.settings_form.ai_model))
-                    .child(field("Base URL", &self.settings_form.ai_base_url))
-                    .when(!ai.kind.is_local(), |el| {
-                        el.child(field("API key variable", &self.settings_form.ai_key_env))
-                    })
-            })
-            .child(field("Monthly budget (USD)", &self.settings_form.ai_budget))
-            .child(self.divider())
-            .child(self.render_save_bar(
-                "ai",
-                self.ai_form_dirty(cx),
-                cx,
-                |this, _, cx| this.save_ai_form(cx),
-                |this, window, cx| this.reset_ai_form(window, cx),
-            ))
-            .when_some(key_state, |el, set| {
-                el.child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(self.dot(
-                            self.c(if set { self.palette.ok } else { self.palette.warn }),
-                            7.,
-                        ))
-                        .child(self.muted(if set {
-                            format!("{} is set in this session's environment.", ai.api_key_env)
-                        } else {
-                            format!(
-                                "{} is not set. Export it before starting NexQL; keys are never stored in settings.",
-                                ai.api_key_env
-                            )
-                        })),
-                )
-            });
-
-        let cloud = self.section("Cloud models under HIPAA", "A deliberate opt-in, off by default.").child(self.setting_row(
-            "Allow cloud providers in HIPAA strict mode",
-            if strict {
-                "Blocked by default. Allow only if you have a BAA with the provider. Prompts are still scrubbed."
-            } else {
-                "Applies when privacy mode is HIPAA strict. Standard mode already allows cloud providers."
-            },
-            self.toggle(
-                "ai-cloud-hipaa-btn",
-                ai.allow_cloud_under_hipaa,
-                cx,
-                |this, allow, _, _| {
-                    this.env.settings.ai.allow_cloud_under_hipaa = allow;
-                    this.save_settings();
-                },
-            ),
-        ));
-        vec![
-            tiles.into_any_element(),
-            provider.into_any_element(),
-            cloud.into_any_element(),
-        ]
     }
 
     // ----- PostgreSQL client tools -----------------------------------------

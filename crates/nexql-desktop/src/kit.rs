@@ -1,7 +1,7 @@
 //! Shared building blocks and the sizing scale for the whole window.
 //!
-//! The scale follows desktop editors (VS Code, Zed): 13px body text, 12px
-//! secondary text, 11px uppercase section labels, 26px controls, 5px radius.
+//! A soft, rounded scale: 13px body text, 12px secondary text, 11px small
+//! labels, 28px controls, 8px corners (pills for chips and badges).
 //!
 //! This module is public so extension panels (see [`crate::ext`]) draw with
 //! the same controls, colours and spacing as the built-in views.
@@ -24,8 +24,10 @@ pub const TAB_BAR_H: f32 = 36.;
 pub const TOOLBAR_H: f32 = 34.;
 pub const PANEL_HEADER_H: f32 = 34.;
 pub const STATUS_BAR_H: f32 = 24.;
-pub const CONTROL_H: f32 = 26.;
-pub const RADIUS: f32 = 5.;
+pub const CONTROL_H: f32 = 28.;
+pub const RADIUS: f32 = 8.;
+/// Corner radius of cards and floating panels.
+pub const CARD_RADIUS: f32 = 14.;
 
 /// The NexQL brand ribbon (`nexql.ribbon.*` in the VS Code extension): blue,
 /// indigo, purple, magenta, orange, amber. The same in every theme kind.
@@ -352,10 +354,10 @@ impl<'a> Kit<'a> {
     ) -> Stateful<Div> {
         let button = self
             .button_base(id, kind)
-            .h(px(30.))
-            .px_3p5()
+            .h(px(32.))
+            .px_4()
             .gap_1p5()
-            .rounded(px(RADIUS + 1.))
+            .rounded(px(RADIUS + 2.))
             .font_weight(gpui_kit::FontWeight::MEDIUM);
         match icon {
             Some(icon) => button
@@ -372,11 +374,9 @@ impl<'a> Kit<'a> {
             .flex_shrink_0()
             .items_center()
             .gap(px(2.))
-            .p(px(2.))
-            .rounded(px(RADIUS + 2.))
-            .border_1()
-            .border_color(self.c(self.palette.border))
-            .bg(self.c(self.palette.bg0))
+            .p(px(3.))
+            .rounded(px(CONTROL_H))
+            .bg(self.ca(self.palette.fg0, 0.06))
     }
 
     /// One option of a segmented control. The caller adds `on_click`.
@@ -390,19 +390,19 @@ impl<'a> Kit<'a> {
         let fg = self.c(self.palette.fg0);
         let base = div()
             .id(id)
-            .h(px(CONTROL_H - 4.))
-            .px_2p5()
+            .h(px(CONTROL_H - 6.))
+            .px_3()
             .flex()
             .items_center()
-            .rounded(px(RADIUS))
+            .rounded(px(CONTROL_H))
             .text_small()
             .whitespace_nowrap()
             .cursor_pointer()
             .border_1()
             .child(label.into());
         if active {
-            base.bg(self.ca(self.palette.accent, 0.16))
-                .border_color(self.ca(self.palette.accent, 0.45))
+            base.bg(self.ca(self.palette.accent, 0.2))
+                .border_color(gpui_kit::transparent_black())
                 .text_color(self.c(self.palette.accent))
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
         } else {
@@ -414,7 +414,7 @@ impl<'a> Kit<'a> {
 
     /// A rounded badge, e.g. `Custom` or `Restart needed`, tinted with `color`.
     pub fn pill(&self, text: impl Into<SharedString>, color: u32) -> Div {
-        self.chip(text, color).rounded(px(9.)).px_2()
+        self.chip(text, color).px_2()
     }
 
     /// A raised settings card: a header band with a title and an optional
@@ -428,10 +428,8 @@ impl<'a> Kit<'a> {
             .mx(px(-20.))
             .mb_1()
             .px_5()
-            .py_3p5()
-            .bg(self.ca(self.palette.bg0, 0.45))
-            .border_b_1()
-            .border_color(self.c(self.palette.border))
+            .pt_4()
+            .pb_1()
             .child(
                 div()
                     .text_ui()
@@ -454,12 +452,11 @@ impl<'a> Kit<'a> {
             .px_5()
             .pb_5()
             .gap_3()
-            .rounded(px(10.))
+            .rounded(px(CARD_RADIUS))
             .overflow_hidden()
             .bg(self.c(self.palette.bg1))
             .border_1()
-            .border_color(self.c(self.palette.border))
-            .shadow_sm()
+            .border_color(self.ca(self.palette.fg0, 0.07))
             .child(header)
     }
 
@@ -470,13 +467,14 @@ impl<'a> Kit<'a> {
             .child(text.into())
     }
 
-    /// An uppercase label for a group of controls.
+    /// A small label for a group of controls. Callers may pass ALL-CAPS
+    /// text; it is shown in sentence case.
     pub fn label(&self, text: impl Into<SharedString>) -> Div {
         div()
-            .text_label()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_small()
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(self.c(self.palette.fg_muted))
-            .child(text.into())
+            .child(sentence_case(text.into()))
     }
 
     /// A keyboard shortcut hint, e.g. `Ctrl K`.
@@ -486,10 +484,8 @@ impl<'a> Kit<'a> {
             .h(px(18.))
             .flex()
             .items_center()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(self.c(self.palette.border_strong))
-            .bg(self.ca(self.palette.fg0, 0.04))
+            .rounded(px(6.))
+            .bg(self.ca(self.palette.fg0, 0.07))
             .text_label()
             .text_color(self.c(self.palette.fg_muted))
             .whitespace_nowrap()
@@ -505,7 +501,7 @@ impl<'a> Kit<'a> {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(8.))
+            .rounded(px(9.))
             .bg(self.ca(color, 0.18))
             .text_color(self.c(color))
             .text_label()
@@ -520,10 +516,8 @@ impl<'a> Kit<'a> {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .rounded(px(4.))
-            .border_1()
-            .border_color(self.ca(color, 0.45))
-            .bg(self.ca(color, 0.10))
+            .rounded(px(9.))
+            .bg(self.ca(color, 0.14))
             .text_color(self.c(color))
             .text_label()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -540,8 +534,7 @@ impl<'a> Kit<'a> {
             .flex_shrink_0()
     }
 
-    /// The header row every side panel starts with: an icon, an uppercase
-    /// title, and the caller's controls on the right.
+    /// The header row every side panel starts with: an icon, a title, and the caller's controls on the right.
     pub fn panel_header(&self, icon: LucideIcon, title: impl Into<SharedString>) -> Div {
         div()
             .h(px(PANEL_HEADER_H))
@@ -549,16 +542,20 @@ impl<'a> Kit<'a> {
             .flex_shrink_0()
             .items_center()
             .gap_2()
-            .pl_3()
-            .pr_1()
-            .border_b_1()
-            .border_color(self.c(self.palette.border))
+            .pl_3p5()
+            .pr_1p5()
             .child(
                 Icon::new(icon)
-                    .size(px(14.))
+                    .size(px(15.))
                     .text_color(self.c(self.palette.accent)),
             )
-            .child(self.label(title))
+            .child(
+                div()
+                    .text_ui()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(self.c(self.palette.fg0))
+                    .child(title.into()),
+            )
     }
 
     /// Centred placeholder for an empty area.
@@ -589,6 +586,33 @@ impl<'a> Kit<'a> {
             )
             .child(self.muted(hint))
     }
+}
+
+/// "SQL PREVIEW" becomes "SQL preview"; text that already has lowercase
+/// letters is left alone.
+pub fn sentence_case(text: SharedString) -> SharedString {
+    if text.chars().any(|c| c.is_lowercase()) || !text.chars().any(|c| c.is_alphabetic()) {
+        return text;
+    }
+    const ACRONYMS: [&str; 8] = ["SQL", "DDL", "MCP", "AI", "ERD", "PHI", "JSON", "CSV"];
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if ACRONYMS.contains(&word) {
+            out.push_str(word);
+        } else if i == 0 {
+            let mut chars = word.chars();
+            if let Some(first) = chars.next() {
+                out.push(first);
+                out.push_str(&chars.as_str().to_lowercase());
+            }
+        } else {
+            out.push_str(&word.to_lowercase());
+        }
+    }
+    out.into()
 }
 
 /// Splits assistant text into prose and fenced code blocks, so panels can
@@ -679,6 +703,13 @@ mod tests {
                 body: "SELECT 1".into()
             }]
         );
+    }
+
+    #[test]
+    fn labels_use_sentence_case() {
+        assert_eq!(sentence_case("SQL PREVIEW".into()), "SQL preview");
+        assert_eq!(sentence_case("CONNECTIONS".into()), "Connections");
+        assert_eq!(sentence_case("Already Fine".into()), "Already Fine");
     }
 
     #[test]

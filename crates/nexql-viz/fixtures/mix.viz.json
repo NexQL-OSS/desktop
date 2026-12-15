@@ -1,0 +1,5 @@
+[
+  {"type":"donut","title":"Rows by device","x":["mobile","desktop","tablet"],"y":[6200,3100,700]},
+  {"type":"area","title":"Connections","x":["10:00","10:05","10:10","10:15","10:20"],"y":[12,18,40,38,21],"tone":"teal",
+   "rule":[{"y":30,"label":"limit 30","tone":"warn"}]}
+]

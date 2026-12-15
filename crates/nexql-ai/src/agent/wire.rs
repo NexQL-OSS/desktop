@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, Usage};
 use crate::error::AiError;
-use crate::provider::{AiProviderConfig, AiProviderKind, BuiltAiRequest};
+use crate::provider::{AiProviderConfig, AiProviderKind, BuiltAiRequest, Wire, auth_headers};
 
 /// Largest reply asked for, in tokens.
 pub const MAX_OUTPUT_TOKENS: u32 = 4096;
@@ -12,22 +12,6 @@ pub const MAX_OUTPUT_TOKENS: u32 = 4096;
 /// Prefix of call ids we make up for Gemini calls that came without one.
 /// Gemini never saw them, so they are not echoed back.
 const GEMINI_SYNTHETIC_ID: &str = "gemini_";
-
-fn model_of(cfg: &AiProviderConfig) -> String {
-    if cfg.model.trim().is_empty() {
-        cfg.kind.default_model().to_string()
-    } else {
-        cfg.model.trim().to_string()
-    }
-}
-
-fn base_of(cfg: &AiProviderConfig) -> String {
-    if cfg.base_url.trim().is_empty() {
-        cfg.kind.default_base_url().to_string()
-    } else {
-        cfg.base_url.trim().trim_end_matches('/').to_string()
-    }
-}
 
 fn need_key<'a>(cfg: &AiProviderConfig, key: Option<&'a str>) -> Result<&'a str, AiError> {
     key.ok_or_else(|| {
@@ -155,38 +139,25 @@ pub fn build_agent_request(
     tools: &[ToolDef],
     api_key: Option<&str>,
 ) -> Result<BuiltAiRequest, AiError> {
-    let model = model_of(cfg);
-    let base = base_of(cfg);
-    match cfg.kind {
-        AiProviderKind::Offline => Err(AiError::ProviderNotConfigured(
+    let model = cfg.effective_model();
+    let base = cfg.endpoint();
+    let headers = auth_headers(cfg, api_key)?;
+    match cfg.kind.wire() {
+        Wire::None => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "the offline advisor does not call tools".into(),
         )),
-        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
-            let mut headers = vec![("content-type".into(), "application/json".into())];
-            if cfg.kind != AiProviderKind::LocalOllama {
-                let key = need_key(cfg, api_key)?;
-                headers.push(("authorization".into(), format!("Bearer {key}")));
-            }
-            Ok(BuiltAiRequest {
-                url: base,
-                headers,
-                body: openai_body(&model, system_prompt, messages, tools),
-            })
-        }
-        AiProviderKind::Anthropic => {
-            let key = need_key(cfg, api_key)?;
-            Ok(BuiltAiRequest {
-                url: base,
-                headers: vec![
-                    ("content-type".into(), "application/json".into()),
-                    ("x-api-key".into(), key.to_string()),
-                    ("anthropic-version".into(), "2023-06-01".into()),
-                ],
-                body: anthropic_body(&model, system_prompt, messages, tools),
-            })
-        }
-        AiProviderKind::Gemini => {
+        Wire::OpenAiChat => Ok(BuiltAiRequest {
+            url: base,
+            headers,
+            body: openai_body(&model, system_prompt, messages, tools),
+        }),
+        Wire::Anthropic => Ok(BuiltAiRequest {
+            url: base,
+            headers,
+            body: anthropic_body(&model, system_prompt, messages, tools),
+        }),
+        Wire::Gemini => {
             let key = need_key(cfg, api_key)?;
             Ok(BuiltAiRequest {
                 url: format!("{base}/{model}:generateContent"),
@@ -435,9 +406,9 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
         .and_then(Value::as_str)
         .unwrap_or(kind.default_model())
         .to_string();
-    match kind {
-        AiProviderKind::Offline => Err(AiError::UnsupportedProvider("offline".into())),
-        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+    match kind.wire() {
+        Wire::None => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::OpenAiChat => {
             let msg = v
                 .pointer("/choices/0/message")
                 .ok_or_else(|| AiError::Json("response has no choices[0].message".into()))?;
@@ -469,11 +440,12 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                 usage: Usage {
                     input_tokens: usage_at(&v, "/usage/prompt_tokens"),
                     output_tokens: usage_at(&v, "/usage/completion_tokens"),
+                    cache_read_tokens: usage_at(&v, "/usage/prompt_tokens_details/cached_tokens"),
                 },
                 model,
             })
         }
-        AiProviderKind::Anthropic => {
+        Wire::Anthropic => {
             let blocks = v["content"]
                 .as_array()
                 .ok_or_else(|| AiError::Json("response has no content".into()))?;
@@ -502,11 +474,12 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                 usage: Usage {
                     input_tokens: usage_at(&v, "/usage/input_tokens"),
                     output_tokens: usage_at(&v, "/usage/output_tokens"),
+                    cache_read_tokens: usage_at(&v, "/usage/cache_read_input_tokens"),
                 },
                 model,
             })
         }
-        AiProviderKind::Gemini => {
+        Wire::Gemini => {
             let parts = v
                 .pointer("/candidates/0/content/parts")
                 .and_then(Value::as_array)
@@ -538,6 +511,7 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                 usage: Usage {
                     input_tokens: usage_at(&v, "/usageMetadata/promptTokenCount"),
                     output_tokens: usage_at(&v, "/usageMetadata/candidatesTokenCount"),
+                    cache_read_tokens: usage_at(&v, "/usageMetadata/cachedContentTokenCount"),
                 },
                 model,
             })

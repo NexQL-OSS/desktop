@@ -8,10 +8,11 @@ members = [
     "crates/nexql-ai",
     "crates/nexql-planner",
     "crates/nexql-account",
+    "crates/nexql-viz",
     "crates/nexql-desktop",
+    "crates/nexql-viz",
 ]
 default-members = [
-    "crates/nexql-spike",
     "crates/nexql-theme",
     "crates/nexql-state",
     "crates/nexql-desktop-engine",
@@ -19,7 +20,9 @@ default-members = [
     "crates/nexql-ai",
     "crates/nexql-planner",
     "crates/nexql-account",
+    "crates/nexql-viz",
     "crates/nexql-desktop",
+    "crates/nexql-viz",
 ]
 resolver = "2"
 
@@ -56,6 +59,7 @@ nexql-hub = { path = "crates/nexql-hub" }
 nexql-ai = { path = "crates/nexql-ai" }
 nexql-planner = { path = "crates/nexql-planner" }
 nexql-account = { path = "crates/nexql-account" }
+nexql-viz = { path = "crates/nexql-viz" }
 base64 = "0.22"
 ed25519-dalek = "2.2"
 hkdf = "0.12"
@@ -87,6 +91,7 @@ sha2 = "0.10"
 fs2 = "0.4"
 tempfile = "3"
 zeroize = "1"
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 # Co-development override (ADR-002): build the shared crates from a sibling
 # `../mcp` checkout instead of the pinned tag. CI checks out `mcp` at the same
