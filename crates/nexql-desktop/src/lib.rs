@@ -21,6 +21,7 @@ mod pg_tools;
 mod profiles;
 mod psql;
 mod result_analysis;
+mod row_filter;
 mod row_text;
 mod scripts;
 mod server_config;

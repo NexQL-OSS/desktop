@@ -19,6 +19,7 @@ use super::{NexqlDesktopApp, RailSection};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ObjectAction {
     Preview,
+    Filter,
     Definition,
     Export,
     Import,
@@ -28,8 +29,9 @@ pub(super) enum ObjectAction {
 }
 
 impl ObjectAction {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Preview,
+        Self::Filter,
         Self::Definition,
         Self::Export,
         Self::Import,
@@ -41,6 +43,7 @@ impl ObjectAction {
     fn icon(self) -> LucideIcon {
         match self {
             Self::Preview => LucideIcon::Eye,
+            Self::Filter => LucideIcon::Funnel,
             Self::Definition => LucideIcon::FileCode,
             Self::Export => LucideIcon::Download,
             Self::Import => LucideIcon::Upload,
@@ -52,6 +55,7 @@ impl ObjectAction {
     fn tip(self) -> &'static str {
         match self {
             Self::Preview => "Preview rows (P)",
+            Self::Filter => "View filtered rows (F)",
             Self::Definition => "Open the definition in the editor (D)",
             Self::Export => "Export data (E)",
             Self::Import => "Import data (I)",
@@ -64,6 +68,7 @@ impl ObjectAction {
     fn id(self) -> &'static str {
         match self {
             Self::Preview => "object-preview-btn",
+            Self::Filter => "object-filter-btn",
             Self::Definition => "object-definition-btn",
             Self::Export => "object-export-btn",
             Self::Import => "object-import-btn",
@@ -78,7 +83,7 @@ impl ObjectAction {
     pub(super) fn applies(self, kind: ObjectKind, has_definition: bool) -> bool {
         let table = matches!(kind, ObjectKind::Table | ObjectKind::PartitionedTable);
         match self {
-            Self::Preview => kind.is_relation() && kind != ObjectKind::Sequence,
+            Self::Preview | Self::Filter => kind.is_relation() && kind != ObjectKind::Sequence,
             Self::Definition => has_definition,
             Self::Export | Self::Import | Self::AlterTable | Self::CreateIndex => table,
             Self::AlterSequence => kind == ObjectKind::Sequence,
@@ -88,6 +93,7 @@ impl ObjectAction {
     pub(super) fn from_key(key: &str, kind: ObjectKind) -> Option<Self> {
         Some(match key {
             "p" => Self::Preview,
+            "f" => Self::Filter,
             "d" => Self::Definition,
             "e" => Self::Export,
             "i" => Self::Import,
@@ -120,6 +126,7 @@ impl NexqlDesktopApp {
         }
         match action {
             ObjectAction::Preview => self.preview_rows(&object, window, cx),
+            ObjectAction::Filter => self.open_filter_dialog(object, window, cx),
             ObjectAction::Definition => {
                 let sql = definition.unwrap_or_default();
                 self.open_tab(Some(format!("{}.sql", object.name)), sql, window, cx);
@@ -564,6 +571,7 @@ mod tests {
             table,
             [
                 ObjectAction::Preview,
+                ObjectAction::Filter,
                 ObjectAction::Export,
                 ObjectAction::Import,
                 ObjectAction::AlterTable,
@@ -572,6 +580,8 @@ mod tests {
         );
         assert!(ObjectAction::AlterSequence.applies(ObjectKind::Sequence, false));
         assert!(!ObjectAction::Preview.applies(ObjectKind::Sequence, false));
+        assert!(ObjectAction::Filter.applies(ObjectKind::View, false));
+        assert!(!ObjectAction::Filter.applies(ObjectKind::Sequence, false));
         assert!(ObjectAction::Definition.applies(ObjectKind::View, true));
         assert_eq!(
             ObjectAction::from_key("a", ObjectKind::Sequence),

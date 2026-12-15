@@ -697,6 +697,36 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("delta"));
     assert_eq!(cell(&cx, &app, 1, 1).as_deref(), Some("t"));
 
+    // Filtered rows: a checked SELECT that opens in a tab and runs, even in
+    // READ mode; a second statement in the filter is refused.
+    let object = table.clone();
+    let mode = app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(super::object_menu::MenuCommand::Filter(object), window, cx);
+        let dialog = app.ddl_dialog.as_mut().expect("the filter dialog");
+        assert_eq!(dialog.kind(), super::ddl_dialog::DialogKind::FilterRows);
+        assert_eq!(
+            dialog.sql_for_test(cx).unwrap(),
+            "SELECT *\nFROM \"public\".\"ui_t\"\nLIMIT 1000;\n"
+        );
+        dialog.set_filter("true; DROP TABLE ui_t", &[], "", window, cx);
+        assert!(dialog.sql_for_test(cx).is_err());
+        dialog.set_filter("id >= 3", &["id", "id"], "2", window, cx);
+        assert_eq!(
+            dialog.sql_for_test(cx).unwrap(),
+            "SELECT *\nFROM \"public\".\"ui_t\"\nWHERE id >= 3\nORDER BY id DESC\nLIMIT 2;\n"
+        );
+        let mode = std::mem::replace(&mut app.access_mode, AccessMode::Read);
+        app.finish_ddl_dialog(true, window, cx);
+        assert!(app.ddl_dialog.is_none());
+        mode
+    });
+    wait_until(&mut cx, &app, "filtered rows", |app, _| {
+        app.running.is_none()
+    });
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("5"));
+    assert_eq!(cell(&cx, &app, 1, 0).as_deref(), Some("4"));
+    app.update(&mut cx, |app, _| app.access_mode = mode);
+
     // Roles and extensions open under the schemas, with scripts on each.
     app.update(&mut cx, |app, cx| {
         use super::server_tree::ServerGroup;

@@ -633,6 +633,28 @@ fn screenshots() {
         });
         s.shoot("14-export-dialog");
         s.update(|app, window, cx| {
+            let orders = app
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.schema == "public" && o.name == "orders")
+                .cloned();
+            if let Some(orders) = orders {
+                app.open_filter_dialog(orders, window, cx);
+                if let Some(d) = app.ddl_dialog.as_mut() {
+                    d.set_filter(
+                        "status = 'paid' AND total > 100",
+                        &["created_at", "created_at", "id"],
+                        "100",
+                        window,
+                        cx,
+                    );
+                }
+            }
+        });
+        s.shoot("14-filter-rows-dialog");
+        s.update(|app, window, cx| {
             app.open_grant_dialog(
                 crate::ddl_access::GrantObject::Table,
                 "public",

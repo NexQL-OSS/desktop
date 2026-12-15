@@ -27,6 +27,7 @@ use crate::ddl::{
 };
 use crate::ddl_access::{self, GrantObject, PolicyCommand, TriggerEvent, TriggerTiming};
 use crate::profiles::mode_label;
+use crate::row_filter::{self, RowFilter};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DialogKind {
@@ -48,6 +49,7 @@ pub(super) enum DialogKind {
     AlterColumn,
     ExportData,
     ImportData,
+    FilterRows,
 }
 
 impl DialogKind {
@@ -71,6 +73,7 @@ impl DialogKind {
             Self::AlterColumn => "Alter column",
             Self::ExportData => "Export data",
             Self::ImportData => "Import data",
+            Self::FilterRows => "View filtered rows",
         }
     }
 
@@ -94,6 +97,7 @@ impl DialogKind {
             Self::AlterColumn => "alter_column.sql",
             Self::ExportData => "export.sql",
             Self::ImportData => "import.sql",
+            Self::FilterRows => "filtered_rows.sql",
         }
     }
 }
@@ -292,6 +296,10 @@ struct CopyFields {
     filter: Entity<InputState>,
     /// Every column of the table, and whether it is picked.
     columns: Vec<(String, bool)>,
+    /// Filtered rows: sort columns in order, `true` for descending.
+    order: Vec<(String, bool)>,
+    /// Filtered rows: the row limit.
+    limit: Entity<InputState>,
 }
 
 /// Fields of the create database dialog.
@@ -527,12 +535,18 @@ impl DdlDialog {
                     cx,
                 ),
                 filter: text_input(
-                    "rows to export, e.g. created_at > now() - interval '7 days'",
+                    if kind == DialogKind::FilterRows {
+                        "e.g. status = 'paid' AND created_at > now() - interval '7 days'"
+                    } else {
+                        "rows to export, e.g. created_at > now() - interval '7 days'"
+                    },
                     "",
                     window,
                     cx,
                 ),
                 columns: Vec::new(),
+                order: Vec::new(),
+                limit: text_input("every row", row_filter::DEFAULT_LIMIT, window, cx),
             },
             column: ColumnFields {
                 before: ddl::ColumnState::default(),
@@ -988,6 +1002,37 @@ impl DdlDialog {
                     copy_options::import_sql(&table, &options, Some(&line))
                 }
             }
+            DialogKind::FilterRows => {
+                let c = &self.copy;
+                let table = c
+                    .object
+                    .as_ref()
+                    .map(|o| o.qualified_name())
+                    .unwrap_or_default();
+                let picked: Vec<String> = c
+                    .columns
+                    .iter()
+                    .filter(|(_, on)| *on)
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                if picked.is_empty() && !c.columns.is_empty() {
+                    return Err("Pick at least one column.".into());
+                }
+                row_filter::filtered_rows(
+                    &table,
+                    &RowFilter {
+                        // Every column picked is the same as none: `*`.
+                        columns: if picked.len() == c.columns.len() {
+                            Vec::new()
+                        } else {
+                            picked
+                        },
+                        filter: value(&c.filter, cx),
+                        order: c.order.clone(),
+                        limit: value(&c.limit, cx),
+                    },
+                )
+            }
             DialogKind::AlterColumn => {
                 let c = &self.column;
                 ddl::alter_column(&ddl::AlterColumn {
@@ -1068,6 +1113,27 @@ impl DdlDialog {
 impl DdlDialog {
     pub(super) fn kind(&self) -> DialogKind {
         self.kind
+    }
+
+    /// Fills the filtered rows dialog: condition, sort keys (clicked in
+    /// turn, twice for descending) and limit.
+    pub(super) fn set_filter(
+        &mut self,
+        filter: &str,
+        sort_clicks: &[&str],
+        limit: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for column in sort_clicks {
+            row_filter::cycle_sort(&mut self.copy.order, column);
+        }
+        for (input, text) in [
+            (&self.copy.filter, filter.to_string()),
+            (&self.copy.limit, limit.to_string()),
+        ] {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
     }
 
     /// Sets the alter column dialog's new type and comment.
@@ -1153,6 +1219,27 @@ impl NexqlDesktopApp {
         } else {
             DialogKind::ExportData
         };
+        self.open_table_dialog(kind, object, window, cx);
+    }
+
+    /// Opens the filtered rows dialog for a table or view.
+    pub(super) fn open_filter_dialog(
+        &mut self,
+        object: nexql_desktop_engine::DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_table_dialog(DialogKind::FilterRows, object, window, cx);
+    }
+
+    /// A dialog about one relation, with its columns listed.
+    fn open_table_dialog(
+        &mut self,
+        kind: DialogKind,
+        object: nexql_desktop_engine::DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut dialog = DdlDialog::new(kind, &object.schema, &object.name, window, cx);
         dialog.copy.columns = self
             .schema_index
@@ -1307,6 +1394,108 @@ impl NexqlDesktopApp {
             }))
     }
 
+    fn render_filter_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = &dialog.copy;
+        let mut columns = h_flex().gap_1().flex_wrap();
+        for (idx, (name, on)) in c.columns.iter().enumerate() {
+            columns = columns.child(
+                self.toggle_chip(("filter-col", idx), name.clone(), *on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut()
+                            && let Some(col) = d.copy.columns.get_mut(idx)
+                        {
+                            col.1 ^= true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        // One chip per column: click to sort ascending, again for
+        // descending, a third time to drop it. Numbers give the order.
+        let mut sorts = h_flex().gap_1().flex_wrap();
+        for (idx, (name, _)) in c.columns.iter().enumerate() {
+            let at = c.order.iter().position(|(n, _)| n == name);
+            let label = match at {
+                None => name.clone(),
+                Some(i) => {
+                    let arrow = if c.order[i].1 { "↓" } else { "↑" };
+                    if c.order.len() > 1 {
+                        format!("{} {name} {arrow}", i + 1)
+                    } else {
+                        format!("{name} {arrow}")
+                    }
+                }
+            };
+            let column = name.clone();
+            sorts = sorts.child(
+                self.toggle_chip(("filter-sort", idx), label, at.is_some())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            row_filter::cycle_sort(&mut d.copy.order, &column);
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut limits = h_flex().gap_1();
+        let current = c.limit.read(cx).value().to_string();
+        for (idx, (label, text)) in [
+            ("100", "100"),
+            ("1000", "1000"),
+            ("10000", "10000"),
+            ("all", ""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = c.limit.clone();
+            limits = limits.child(
+                self.toggle_chip(("filter-limit", idx), label, current.trim() == text)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        input.update(cx, |input, cx| input.set_value(text, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        let table = c
+            .object
+            .as_ref()
+            .map(|o| o.qualified_name())
+            .unwrap_or_default();
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(self.label("FROM"))
+                    .child(div().text_ui().child(table)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(self.label("COLUMNS"))
+                    .child(columns),
+            )
+            .child(self.field("WHERE", &c.filter))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(self.label("ORDER BY"))
+                    .child(sorts),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_end()
+                    .child(div().w(px(200.)).child(self.field("LIMIT", &c.limit)))
+                    .child(limits),
+            )
+            .child(self.muted(
+                "Click a column under ORDER BY to sort ascending, again for descending, once more to drop it.",
+            ))
+    }
+
     /// Opens the alter column dialog, filled with what the column is now.
     pub(super) fn open_alter_column_dialog(
         &mut self,
@@ -1384,12 +1573,17 @@ impl NexqlDesktopApp {
                 return;
             }
         };
-        let title = dialog.kind.tab_title().to_string();
+        // A filtered view only reads, so it runs in READ mode too.
+        let reads = dialog.kind == DialogKind::FilterRows;
+        let title = match (&dialog.copy.object, reads) {
+            (Some(object), true) => object.name.clone(),
+            _ => dialog.kind.tab_title().to_string(),
+        };
         self.ddl_dialog = None;
         self.active_rail = RailSection::Sql;
         self.open_tab(Some(title), sql, window, cx);
         if run {
-            if self.access_mode == AccessMode::Read {
+            if self.access_mode == AccessMode::Read && !reads {
                 self.warn(
                     "The statement is in a new tab. Switch from READ to WRITE to run it.",
                     cx,
@@ -2669,6 +2863,7 @@ impl NexqlDesktopApp {
             DialogKind::ExportData | DialogKind::ImportData => {
                 body.child(self.render_copy_fields(dialog, cx))
             }
+            DialogKind::FilterRows => body.child(self.render_filter_fields(dialog, cx)),
             DialogKind::AlterDatabase => body
                 .child(
                     h_flex()
@@ -2718,7 +2913,8 @@ impl NexqlDesktopApp {
             }
         }
         let ready = preview.is_ok();
-        let read_only = self.access_mode == AccessMode::Read;
+        let read_only =
+            self.access_mode == AccessMode::Read && dialog.kind != DialogKind::FilterRows;
         let copying = matches!(dialog.kind, DialogKind::ExportData | DialogKind::ImportData);
         let footer_note = match dialog.kind {
             DialogKind::ExportData => "Pick where to save the file next.".to_string(),
@@ -2726,6 +2922,9 @@ impl NexqlDesktopApp {
                 "Switch from READ to WRITE to import.".to_string()
             }
             DialogKind::ImportData => "Pick the file to read next.".to_string(),
+            DialogKind::FilterRows => {
+                "Opens in a new tab and runs. It only reads, so READ mode is fine.".to_string()
+            }
             _ => format!(
                 "Runs in a new tab in {} mode, with the usual checks and audit log.",
                 mode_label(self.access_mode)
@@ -2772,9 +2971,13 @@ impl NexqlDesktopApp {
                             .border_b_1()
                             .border_color(border)
                             .child(
-                                Icon::new(LucideIcon::Plus)
-                                    .size(px(14.))
-                                    .text_color(self.c(self.palette.accent)),
+                                Icon::new(if dialog.kind == DialogKind::FilterRows {
+                                    LucideIcon::Funnel
+                                } else {
+                                    LucideIcon::Plus
+                                })
+                                .size(px(14.))
+                                .text_color(self.c(self.palette.accent)),
                             )
                             .child(div().flex_1().text_ui().child(dialog.kind.title()))
                             .child(

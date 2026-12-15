@@ -26,6 +26,8 @@ use crate::scripts::{
 #[derive(Debug, Clone)]
 pub(super) enum MenuCommand {
     Preview(DbObject),
+    /// The filtered rows dialog.
+    Filter(DbObject),
     Properties(DbObject),
     Script(DbObject, Script),
     /// A script for a column, index, constraint or trigger of a table:
@@ -183,6 +185,12 @@ pub(super) fn object_menu(
                     "View first 100 rows",
                     Some(LucideIcon::Play),
                     MenuCommand::Preview(o.clone()),
+                ))
+                .item(entry(
+                    &weak,
+                    "View filtered rows…",
+                    Some(LucideIcon::Funnel),
+                    MenuCommand::Filter(o.clone()),
                 ))
                 .item(script_entry(&weak, o, Script::Count));
         }
@@ -699,6 +707,7 @@ impl NexqlDesktopApp {
     ) {
         match command {
             MenuCommand::Preview(object) => self.preview_rows(&object, window, cx),
+            MenuCommand::Filter(object) => self.open_filter_dialog(object, window, cx),
             MenuCommand::Properties(object) => {
                 self.panel_open = true;
                 self.select_object(object, window, cx);
