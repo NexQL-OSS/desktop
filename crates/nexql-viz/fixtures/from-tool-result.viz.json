@@ -1,0 +1,1 @@
+{"type":"line","title":"Orders per day","x":"day","y":["orders","refunds"],"y2":["refunds"],"unit":""}

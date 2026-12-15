@@ -1,0 +1,735 @@
+//! The AI assistant settings page: pick a provider, add its key, choose a
+//! model, test it. The flow is the VS Code extension's AI Settings.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use nexql_ai::{AiProviderKind, Wire};
+use nexql_state::PrivacyMode;
+
+use super::{parse_budget, valid_env_name};
+use crate::app::NexqlDesktopApp;
+use crate::app::ai_setup::key_status;
+use crate::app::ui::{Btn, TextScale as _};
+
+fn provider_icon(kind: AiProviderKind) -> LucideIcon {
+    match kind {
+        AiProviderKind::Offline => LucideIcon::WifiOff,
+        AiProviderKind::LocalOllama | AiProviderKind::LmStudio => LucideIcon::HardDrive,
+        AiProviderKind::Custom => LucideIcon::Settings2,
+        AiProviderKind::OpenRouter => LucideIcon::Route,
+        _ => LucideIcon::Sparkles,
+    }
+}
+
+impl NexqlDesktopApp {
+    /// Switches provider, keeping the model last used with each one.
+    pub(in crate::app) fn pick_ai_provider(
+        &mut self,
+        kind: AiProviderKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.env.settings.ai.kind != kind {
+            self.env.settings.ai = self.env.settings.ai.switched_to(kind);
+            self.ai_setup.reset_for_provider();
+            self.ai_setup
+                .key_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.sync_ai_form(window, cx);
+        self.save_settings();
+        self.scan_ai_keys(cx);
+        cx.notify();
+    }
+
+    /// Puts the saved AI settings into the page's fields.
+    pub(in crate::app) fn sync_ai_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ai = self.env.settings.ai.clone();
+        let form = &self.settings_form;
+        let pairs = [
+            (form.ai_model.clone(), ai.model),
+            (form.ai_base_url.clone(), ai.base_url),
+            (form.ai_key_env.clone(), ai.api_key_env),
+            (form.ai_budget.clone(), format!("{}", ai.monthly_budget_usd)),
+        ];
+        for (input, value) in pairs {
+            Self::set_form_value(&input, value, window, cx);
+        }
+    }
+
+    /// Whether the AI fields differ from what is saved.
+    fn ai_form_dirty(&self, cx: &App) -> bool {
+        let ai = &self.env.settings.ai;
+        let form = &self.settings_form;
+        let budget_changed = parse_budget(&self.form_value(&form.ai_budget, cx))
+            .map_or(true, |b| (b - ai.monthly_budget_usd).abs() > f64::EPSILON);
+        self.form_value(&form.ai_model, cx) != ai.model
+            || self.form_value(&form.ai_base_url, cx) != ai.base_url
+            || self.form_value(&form.ai_key_env, cx) != ai.api_key_env
+            || budget_changed
+    }
+
+    fn reset_ai_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_ai_form(window, cx);
+        cx.notify();
+    }
+
+    fn save_ai_form(&mut self, cx: &mut Context<Self>) {
+        let model = self.form_value(&self.settings_form.ai_model, cx);
+        let base_url = self.form_value(&self.settings_form.ai_base_url, cx);
+        let key_env = self.form_value(&self.settings_form.ai_key_env, cx);
+        let budget = match parse_budget(&self.form_value(&self.settings_form.ai_budget, cx)) {
+            Ok(budget) => budget,
+            Err(why) => {
+                self.settings_note = why;
+                cx.notify();
+                return;
+            }
+        };
+        let kind = self.env.settings.ai.kind;
+        if kind != AiProviderKind::Offline && model.is_empty() {
+            self.settings_note = "Enter a model id, or pick one from the list.".into();
+        } else if kind == AiProviderKind::Custom && base_url.is_empty() {
+            self.settings_note =
+                "Enter the server's URL, for example http://localhost:8000/v1.".into();
+        } else if !base_url.is_empty()
+            && !(base_url.starts_with("https://") || base_url.starts_with("http://"))
+        {
+            self.settings_note = "The URL must start with https:// or http://.".into();
+        } else if !kind.is_local()
+            && kind != AiProviderKind::Custom
+            && base_url.starts_with("http://")
+        {
+            self.settings_note =
+                "Cloud providers need an https:// URL so the key is never sent in clear text."
+                    .into();
+        } else if !key_env.is_empty() && !valid_env_name(&key_env) {
+            self.settings_note = "That field takes the NAME of an environment variable (letters, digits, _), never the key itself. Paste the key in the API key box above.".into();
+        } else {
+            let mut config = self.env.settings.ai.clone();
+            config.model = model;
+            config.base_url = base_url;
+            config.api_key_env = key_env;
+            config.monthly_budget_usd = budget;
+            self.settings_note = match self.host_set_ai_config(config, cx) {
+                Ok(()) => "AI settings saved.".into(),
+                Err(why) => format!("Could not save settings: {why}"),
+            };
+        }
+        cx.notify();
+    }
+
+    /// Uses `model` right away.
+    pub(in crate::app) fn choose_ai_model(
+        &mut self,
+        model: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut config = self.env.settings.ai.clone();
+        config
+            .last_models
+            .insert(config.kind.id().into(), model.clone());
+        config.model = model;
+        if let Err(why) = self.host_set_ai_config(config, cx) {
+            self.settings_note = format!("Could not save settings: {why}");
+        }
+        self.sync_ai_form(window, cx);
+        cx.notify();
+    }
+
+    fn render_note(&self, note: &Option<(bool, String)>) -> Option<AnyElement> {
+        let (good, text) = note.as_ref()?;
+        Some(
+            h_flex()
+                .gap_1p5()
+                .items_start()
+                .child(
+                    div().pt(px(2.)).child(
+                        Icon::new(if *good {
+                            LucideIcon::Check
+                        } else {
+                            LucideIcon::CircleX
+                        })
+                        .size(px(13.))
+                        .text_color(self.c(if *good {
+                            self.palette.ok
+                        } else {
+                            self.palette.err
+                        })),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_small()
+                        .text_color(self.c(if *good {
+                            self.palette.fg1
+                        } else {
+                            self.palette.err
+                        }))
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn field_row(
+        &self,
+        label: &'static str,
+        hint: Option<&'static str>,
+        input: &Entity<gpui_kit::component::input::InputState>,
+    ) -> gpui_kit::Div {
+        h_flex()
+            .gap_3()
+            .items_start()
+            .child(
+                v_flex()
+                    .w(px(170.))
+                    .flex_shrink_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg1))
+                            .child(label),
+                    )
+                    .when_some(hint, |el, h| el.child(self.muted(h))),
+            )
+            .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+    }
+
+    fn render_provider_cards(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let ai = &self.env.settings.ai;
+        let mut grid = h_flex().w_full().flex_wrap().gap_2();
+        for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
+            let selected = ai.kind == kind;
+            let (status, ready) = key_status(&self.ai_setup, ai, kind);
+            let hover = self.hover_bg();
+            let card = div()
+                .id(("ai-prov", idx))
+                .w(px(214.))
+                .min_h(px(78.))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2p5()
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .when(selected, |el| {
+                    el.border_color(self.ca(self.palette.accent, 0.7))
+                        .bg(self.ca(self.palette.accent, 0.1))
+                })
+                .when(!selected, |el| {
+                    el.border_color(self.c(self.palette.border))
+                        .bg(self.c(self.palette.bg0))
+                        .hover(move |s| s.bg(hover))
+                })
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            Icon::new(provider_icon(kind))
+                                .size(px(15.))
+                                .text_color(self.c(if selected {
+                                    self.palette.accent
+                                } else {
+                                    self.palette.fg_muted
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_ui()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(self.c(self.palette.fg0))
+                                .child(kind.short_label()),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(self.dot(
+                            self.c(if ready {
+                                self.palette.ok
+                            } else {
+                                self.palette.warn
+                            }),
+                            6.,
+                        ))
+                        .child(self.muted(status)),
+                )
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.pick_ai_provider(kind, window, cx)),
+                );
+            grid = grid.child(card);
+        }
+        grid
+    }
+
+    fn render_key_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let ai = &self.env.settings.ai;
+        let kind = ai.kind;
+        let setup = &self.ai_setup;
+        let saved = setup.saved_keys.get(&kind).copied();
+        let env_name = if ai.api_key_env.is_empty() {
+            kind.default_api_key_env()
+        } else {
+            ai.api_key_env.as_str()
+        };
+        let from_env = !env_name.is_empty() && std::env::var_os(env_name).is_some();
+        let typed = !self.ai_setup.key_input.read(cx).value().trim().is_empty();
+        let key_url = kind.key_url();
+        let status_line = match (saved, from_env) {
+            (Some(home), _) => Some((true, format!("A key is saved in {}.", home.label()))),
+            (None, true) => Some((true, format!("Using the key in ${env_name}."))),
+            (None, false) if kind == AiProviderKind::Custom => Some((
+                true,
+                "No key set. Most local servers do not need one.".into(),
+            )),
+            (None, false) => Some((
+                false,
+                "No key yet. Paste one below to use this provider.".into(),
+            )),
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(170.))
+                            .flex_shrink_0()
+                            .text_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg1))
+                            .child("API key"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&setup.key_input).small().mask_toggle()),
+                    )
+                    .child(
+                        self.button(
+                            "ai-key-save",
+                            if setup.saving_key {
+                                "Saving…"
+                            } else {
+                                "Save key"
+                            },
+                            if typed && !setup.saving_key {
+                                Btn::Primary
+                            } else {
+                                Btn::Disabled
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.save_ai_key(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(div().w(px(170.)).flex_shrink_0())
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .when_some(
+                                self.render_note(&setup.key_note)
+                                    .or_else(|| self.render_note(&status_line)),
+                                |el, n| el.child(n),
+                            )
+                            .child(self.muted(
+                                "Stored in your OS keyring, never in settings.json or logs.",
+                            )),
+                    )
+                    .when(saved.is_some(), |el| {
+                        el.child(
+                            self.button("ai-key-remove", "Remove key", Btn::Ghost)
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_ai_key(cx))),
+                        )
+                    })
+                    .when(!key_url.is_empty(), |el| {
+                        el.child(
+                            self.button("ai-key-get", "Get a key", Btn::Ghost)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(key_url))),
+                        )
+                    }),
+            )
+    }
+
+    fn render_model_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let ai = &self.env.settings.ai;
+        let kind = ai.kind;
+        let setup = &self.ai_setup;
+        let typed = self
+            .form_value(&self.settings_form.ai_model, cx)
+            .to_lowercase();
+        let fetched = setup.models.get(&kind);
+        let pool: Vec<String> = match fetched {
+            Some(models) => models.clone(),
+            None => kind
+                .suggested_models()
+                .iter()
+                .map(|m| m.to_string())
+                .collect(),
+        };
+        let shown: Vec<String> = pool
+            .into_iter()
+            .filter(|m| typed.is_empty() || m.to_lowercase().contains(&typed) || *m == ai.model)
+            .take(24)
+            .collect();
+        let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
+        for (idx, model) in shown.into_iter().enumerate() {
+            let active = model == ai.model;
+            let pick = model.clone();
+            let hover = self.hover_bg();
+            chips = chips.child(
+                div()
+                    .id(("ai-model-chip", idx))
+                    .px_2()
+                    .py_0p5()
+                    .rounded(px(10.))
+                    .border_1()
+                    .text_small()
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.border_color(self.ca(self.palette.accent, 0.6))
+                            .bg(self.ca(self.palette.accent, 0.14))
+                            .text_color(self.c(self.palette.accent))
+                    })
+                    .when(!active, |el| {
+                        el.border_color(self.c(self.palette.border))
+                            .text_color(self.c(self.palette.fg1))
+                            .hover(move |s| s.bg(hover))
+                    })
+                    .child(model)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_ai_model(pick.clone(), window, cx)
+                    })),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(170.))
+                            .flex_shrink_0()
+                            .text_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg1))
+                            .child("Model"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.settings_form.ai_model).small()),
+                    )
+                    .child(
+                        self.icon_label_button(
+                            "ai-fetch-models",
+                            LucideIcon::RefreshCw,
+                            if setup.fetching_models {
+                                "Loading…"
+                            } else {
+                                "Fetch models"
+                            },
+                            Btn::Normal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.fetch_ai_models(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(div().w(px(170.)).flex_shrink_0().child(self.muted(
+                        if fetched.is_some() {
+                            "From the provider"
+                        } else {
+                            "Suggestions"
+                        },
+                    )))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1p5()
+                            .child(chips)
+                            .when_some(self.render_note(&setup.model_note), |el, n| el.child(n)),
+                    ),
+            )
+    }
+
+    pub(in crate::app) fn render_ai_settings_section(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let ai = &self.env.settings.ai;
+        let kind = ai.kind;
+        let strict = self.env.settings.privacy == PrivacyMode::HipaaStrict;
+        let setup = &self.ai_setup;
+
+        let spent = self.ai.budget.spent_usd;
+        let ratio = if ai.monthly_budget_usd > 0.0 {
+            (spent / ai.monthly_budget_usd).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let tiles = h_flex()
+            .gap_3()
+            .flex_wrap()
+            .child(self.stat_tile("Provider", kind.label(), Some(self.palette.accent), cx))
+            .child(self.stat_tile(
+                "Model",
+                if kind == AiProviderKind::Offline {
+                    "Local rules".to_string()
+                } else {
+                    ai.effective_model()
+                },
+                None,
+                cx,
+            ))
+            .child(
+                self.stat_tile(
+                    "This month",
+                    format!("${spent:.2} of ${:.2}", ai.monthly_budget_usd),
+                    None,
+                    cx,
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.))
+                        .rounded(px(2.))
+                        .bg(self.ca(self.palette.fg0, 0.08))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(ratio))
+                                .rounded(px(2.))
+                                .bg(self.c(if ratio > 0.9 {
+                                    self.palette.warn
+                                } else {
+                                    self.palette.accent
+                                })),
+                        ),
+                ),
+            );
+
+        let choose = self
+            .section(
+                "Choose a provider",
+                "Pick where the assistant's answers come from. You can change this any time; each provider keeps its own key and model.",
+            )
+            .child(self.render_provider_cards(cx));
+
+        let mut setup_card = self.section(
+            "Set up the provider",
+            "Prompts pass the privacy boundary first: SQL literals are scrubbed and PHI is redacted before anything leaves this machine.",
+        );
+        if kind == AiProviderKind::Offline {
+            setup_card = setup_card.child(self.muted(
+                "The offline advisor needs no setup. It reads the query and plan on this machine and suggests indexes and rewrites. Pick a provider above for a chat that can use tools and answer open questions.",
+            ));
+        } else {
+            if kind.needs_key() || kind == AiProviderKind::Custom {
+                setup_card = setup_card.child(self.render_key_block(cx));
+            }
+            setup_card = setup_card.child(self.render_model_block(cx));
+            setup_card = setup_card.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        self.icon_label_button(
+                            "ai-test-conn",
+                            LucideIcon::Zap,
+                            if setup.testing {
+                                "Testing…"
+                            } else {
+                                "Test connection"
+                            },
+                            Btn::Normal,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.test_ai_connection(cx))),
+                    )
+                    .when_some(self.render_note(&setup.test), |el, n| {
+                        el.child(div().flex_1().min_w_0().child(n))
+                    }),
+            );
+            setup_card = setup_card.child(self.divider());
+            setup_card = setup_card.child(
+                h_flex()
+                    .id("ai-advanced-toggle")
+                    .gap_1p5()
+                    .items_center()
+                    .cursor_pointer()
+                    .child(
+                        Icon::new(if setup.show_advanced {
+                            LucideIcon::ChevronDown
+                        } else {
+                            LucideIcon::ChevronRight
+                        })
+                        .size(px(13.))
+                        .text_color(self.c(self.palette.fg_muted)),
+                    )
+                    .child(
+                        div()
+                            .text_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg1))
+                            .child(if kind.url_editable() {
+                                "Server URL and advanced"
+                            } else {
+                                "Advanced"
+                            }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.ai_setup.show_advanced = !this.ai_setup.show_advanced;
+                        cx.notify();
+                    })),
+            );
+            if setup.show_advanced || kind == AiProviderKind::Custom {
+                setup_card = setup_card
+                    .child(self.field_row(
+                        "Server URL",
+                        Some(match kind.wire() {
+                            Wire::OpenAiChat => "The base URL or the full /chat/completions URL.",
+                            _ => "Change only for a proxy or gateway.",
+                        }),
+                        &self.settings_form.ai_base_url,
+                    ))
+                    .when(kind.needs_key() || kind == AiProviderKind::Custom, |el| {
+                        el.child(self.field_row(
+                            "Key from environment",
+                            Some("Optional. The NAME of a variable, used when no key is saved."),
+                            &self.settings_form.ai_key_env,
+                        ))
+                    });
+            }
+        }
+        setup_card = setup_card
+            .child(self.divider())
+            .child(self.field_row(
+                "Monthly budget (USD)",
+                Some("Cloud calls stop when it is spent."),
+                &self.settings_form.ai_budget,
+            ))
+            .child(self.render_save_bar(
+                "ai",
+                self.ai_form_dirty(cx),
+                cx,
+                |this, _, cx| this.save_ai_form(cx),
+                |this, window, cx| this.reset_ai_form(window, cx),
+            ));
+
+        let profiles: [(&str, &'static str); 3] =
+            [("query", "Query"), ("dba", "DBA"), ("full", "Full")];
+        let behavior = self
+            .section(
+                "Assistant behavior",
+                "How far the assistant may go on its own. Changes to your data always wait for your approval.",
+            )
+            .child(self.setting_row(
+                "Tools offered to the model",
+                "Query is the lightest. DBA adds health checks, locks and index advice. Full adds everything NexQL's MCP server has.",
+                self.choice(
+                    "ai-tool-profile",
+                    &profiles,
+                    // `&str` options need a Copy key
+                    profiles
+                        .iter()
+                        .find(|(k, _)| *k == ai.tool_profile)
+                        .map_or("full", |(k, _)| *k),
+                    cx,
+                    |this, profile: &'static str, _, cx| {
+                        let mut config = this.env.settings.ai.clone();
+                        config.tool_profile = profile.to_string();
+                        let _ = this.host_set_ai_config(config, cx);
+                    },
+                ),
+            ))
+            .child(self.divider())
+            .child(self.setting_row(
+                "Steps per question",
+                "Most model calls one question may use before the assistant stops and asks.",
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        self.icon_button("ai-steps-down", LucideIcon::Minus, "Fewer", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut config = this.env.settings.ai.clone();
+                                config.agentic_max_steps =
+                                    config.agentic_max_steps.saturating_sub(2).max(1);
+                                let _ = this.host_set_ai_config(config, cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .w(px(34.))
+                            .flex()
+                            .justify_center()
+                            .text_ui()
+                            .child(format!("{}", ai.agentic_max_steps)),
+                    )
+                    .child(
+                        self.icon_button("ai-steps-up", LucideIcon::Plus, "More", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let mut config = this.env.settings.ai.clone();
+                                config.agentic_max_steps = (config.agentic_max_steps + 2).min(100);
+                                let _ = this.host_set_ai_config(config, cx);
+                            })),
+                    ),
+            ));
+
+        let cloud = self.section("Cloud models under HIPAA", "A deliberate opt-in, off by default.").child(self.setting_row(
+            "Allow cloud providers in HIPAA strict mode",
+            if strict {
+                "Blocked by default. Allow only if you have a BAA with the provider. Prompts are still scrubbed."
+            } else {
+                "Applies when privacy mode is HIPAA strict. Standard mode already allows cloud providers."
+            },
+            self.toggle(
+                "ai-cloud-hipaa-btn",
+                ai.allow_cloud_under_hipaa,
+                cx,
+                |this, allow, _, _| {
+                    this.env.settings.ai.allow_cloud_under_hipaa = allow;
+                    this.save_settings();
+                },
+            ),
+        ));
+        vec![
+            tiles.into_any_element(),
+            choose.into_any_element(),
+            setup_card.into_any_element(),
+            behavior.into_any_element(),
+            cloud.into_any_element(),
+        ]
+    }
+}

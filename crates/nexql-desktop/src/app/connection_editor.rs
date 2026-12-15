@@ -1,0 +1,605 @@
+//! The connection editor: a dialog with every connection field, grouped the
+//! way the VS Code extension's connection form is. Paste a URL to fill the
+//! fields, pick a platform for sensible defaults, test, then save. The
+//! password goes to the keyring and never into `config.toml`.
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::input::Escape as InputEscape;
+use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::{
+    Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+};
+
+use super::NexqlDesktopApp;
+use super::connection_form::{ACCESS_MODES, ENVIRONMENTS, POOLER_MODES, PlatformPreset, SSL_MODES};
+use super::ui::{Btn, CARD_RADIUS, TextScale as _};
+use gpui_kit::Entity;
+use gpui_kit::component::input::InputState;
+
+type Chip = gpui_kit::Stateful<gpui_kit::Div>;
+
+impl NexqlDesktopApp {
+    /// A labelled input.
+    fn conn_field(&self, label: &'static str, input: &Entity<InputState>) -> gpui_kit::Div {
+        v_flex()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .child(self.label(label))
+            .child(Input::new(input).small())
+    }
+
+    /// A rounded pill for one choice among several.
+    fn conn_choice(
+        &self,
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        on: bool,
+    ) -> Chip {
+        let hover = self.hover_bg();
+        h_flex()
+            .id(id)
+            .h(px(28.))
+            .px_3()
+            .items_center()
+            .flex_shrink_0()
+            .rounded(px(14.))
+            .cursor_pointer()
+            .text_small()
+            .whitespace_nowrap()
+            .when(on, |el| {
+                el.bg(self.ca(self.palette.accent, 0.2))
+                    .text_color(self.c(self.palette.accent))
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+            })
+            .when(!on, |el| {
+                el.bg(self.ca(self.palette.fg0, 0.06))
+                    .text_color(self.c(self.palette.fg1))
+                    .hover(move |s| s.bg(hover))
+            })
+            .child(label.into())
+    }
+
+    /// A card whose header folds its body away. `summary` is shown while it
+    /// is closed so the choice stays visible.
+    fn conn_fold(
+        &self,
+        id: &'static str,
+        icon: LucideIcon,
+        title: &'static str,
+        summary: String,
+        open: bool,
+    ) -> (gpui_kit::Stateful<gpui_kit::Div>, gpui_kit::Div) {
+        let hover = self.hover_bg();
+        let head = h_flex()
+            .id(id)
+            .h(px(40.))
+            .px_3()
+            .gap_2()
+            .items_center()
+            .rounded(px(12.))
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
+            .child(
+                Icon::new(if open {
+                    LucideIcon::ChevronDown
+                } else {
+                    LucideIcon::ChevronRight
+                })
+                .size(px(14.))
+                .text_color(self.c(self.palette.fg_muted)),
+            )
+            .child(
+                Icon::new(icon)
+                    .size(px(15.))
+                    .text_color(self.c(self.palette.accent)),
+            )
+            .child(
+                div()
+                    .text_ui()
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .child(title),
+            )
+            .child(div().flex_1())
+            .when(!open, |el| el.child(self.muted(summary)));
+        let body = v_flex().gap_2().px_3().pb_3();
+        (head, body)
+    }
+
+    pub(super) fn render_connection_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let form = &self.conn_form;
+        let editing = form.editing_profile.clone();
+        let title = match &editing {
+            Some(name) => format!("Edit {name}"),
+            None => "New connection".to_string(),
+        };
+
+        // Where it runs: platform presets and URL paste.
+        let mut presets = h_flex().flex_wrap().gap_1p5();
+        for (idx, preset) in PlatformPreset::ALL.into_iter().enumerate() {
+            presets = presets.child(
+                self.conn_choice(("conn-preset", idx), preset.label(), form.preset == preset)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.apply_platform_preset(preset, window, cx);
+                    })),
+            );
+        }
+        let start = v_flex()
+            .gap_2()
+            .child(self.label("Platform"))
+            .child(presets)
+            .child(self.muted(form.preset.hint()))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_1()
+                    .child(self.label("Paste a connection URL (optional)"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&form.url_paste_input).small()),
+                            )
+                            .child(
+                                self.button("conn-apply-url", "Fill fields", Btn::Normal)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_url_to_form(window, cx);
+                                    })),
+                            ),
+                    ),
+            );
+
+        // The server itself.
+        let server = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(if editing.is_some() {
+                        v_flex().gap_1().flex_1().child(self.label("Name")).child(
+                            div()
+                                .h(px(28.))
+                                .flex()
+                                .items_center()
+                                .text_ui()
+                                .child(editing.clone().unwrap_or_default()),
+                        )
+                    } else {
+                        self.conn_field("Name", &form.name_input)
+                    })
+                    .child(self.conn_field("Group (optional)", &form.group_input)),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(self.conn_field("Host", &form.host_input))
+                    .child(
+                        div().w(px(110.)).flex_shrink_0().child(
+                            v_flex()
+                                .gap_1()
+                                .child(self.label("Port"))
+                                .child(Input::new(&form.port_input).small()),
+                        ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(self.conn_field("Database", &form.database_input))
+                    .child(self.conn_field("User", &form.username_input)),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(self.label("Password"))
+                    .child(Input::new(&form.password_input).small())
+                    .child(self.muted(if editing.is_some() {
+                        "Leave blank to keep the saved password. Stored in your keyring."
+                    } else {
+                        "Stored in your keyring, never in the config file."
+                    })),
+            );
+
+        // Safety: environment and access mode.
+        let mut env = self.kit().segmented();
+        for (idx, (value, label)) in ENVIRONMENTS.iter().enumerate() {
+            let value = (*value).to_string();
+            env = env.child(
+                self.kit()
+                    .segment(("conn-env", idx), *label, form.environment == value)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.conn_form.environment = value.clone();
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut access = self.kit().segmented();
+        for (idx, (value, label)) in ACCESS_MODES.iter().enumerate() {
+            let value = (*value).to_string();
+            access = access.child(
+                self.kit()
+                    .segment(("conn-access", idx), *label, form.access_mode == value)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.conn_form.access_mode = value.clone();
+                        cx.notify();
+                    })),
+            );
+        }
+        let pooled = matches!(form.preset, PlatformPreset::Neon | PlatformPreset::Supabase);
+        let safety = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .gap_6()
+                    .flex_wrap()
+                    .child(v_flex().gap_1().child(self.label("Environment")).child(env))
+                    .child(v_flex().gap_1().child(self.label("Access")).child(access)),
+            )
+            .child(self.muted(match form.access_mode.as_str() {
+                "read" => "Read-only blocks every statement that changes data.",
+                "admin" => "Admin allows schema changes and role management. Use with care.",
+                _ => "Read / Write allows data changes after the usual checks.",
+            }))
+            .when(pooled, |el| {
+                let mut pooler = self.kit().segmented();
+                for (idx, (value, label)) in POOLER_MODES.iter().enumerate() {
+                    let value = (*value).to_string();
+                    pooler = pooler.child(
+                        self.kit()
+                            .segment(("conn-pooler", idx), *label, form.pooler_mode == value)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.conn_form.pooler_mode = value.clone();
+                                cx.notify();
+                            })),
+                    );
+                }
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(self.label("Pooler mode"))
+                        .child(pooler),
+                )
+            });
+
+        // SSL / TLS.
+        let ssl_summary = SSL_MODES
+            .iter()
+            .find(|(value, _)| *value == form.sslmode)
+            .map(|(_, label)| (*label).to_string())
+            .unwrap_or_default();
+        let (ssl_head, ssl_body) = self.conn_fold(
+            "conn-fold-ssl",
+            LucideIcon::Shield,
+            "SSL / TLS",
+            ssl_summary,
+            form.ssl_section_open,
+        );
+        let ssl_head = ssl_head.on_click(cx.listener(|this, _, _, cx| {
+            this.conn_form.ssl_section_open = !this.conn_form.ssl_section_open;
+            cx.notify();
+        }));
+        let mut modes = h_flex().flex_wrap().gap_1p5();
+        for (idx, (value, label)) in SSL_MODES.iter().enumerate() {
+            let value = (*value).to_string();
+            modes = modes.child(
+                self.conn_choice(("conn-ssl", idx), *label, form.sslmode == value)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.conn_form.sslmode = value.clone();
+                        cx.notify();
+                    })),
+            );
+        }
+        let ssl = v_flex().child(ssl_head).when(form.ssl_section_open, |el| {
+            el.child(
+                ssl_body
+                    .child(self.label("Mode"))
+                    .child(modes)
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.conn_field("CA certificate", &form.sslrootcert_input)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.conn_field("Client certificate", &form.sslcert_input))
+                            .child(self.conn_field("Client key", &form.sslkey_input)),
+                    ),
+            )
+        });
+
+        // SSH tunnel.
+        let ssh_summary = if form.ssh_enabled { "On" } else { "Off" }.to_string();
+        let (ssh_head, ssh_body) = self.conn_fold(
+            "conn-fold-ssh",
+            LucideIcon::Cable,
+            "SSH tunnel",
+            ssh_summary,
+            form.ssh_section_open,
+        );
+        let ssh_head = ssh_head.on_click(cx.listener(|this, _, _, cx| {
+            this.conn_form.ssh_section_open = !this.conn_form.ssh_section_open;
+            cx.notify();
+        }));
+        let ssh = v_flex().child(ssh_head).when(form.ssh_section_open, |el| {
+            el.child(
+                ssh_body
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                self.kit()
+                                    .switch("conn-ssh-switch", form.ssh_enabled, false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.conn_form.ssh_enabled = !this.conn_form.ssh_enabled;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().text_ui().child("Connect through an SSH bastion")),
+                    )
+                    .when(form.ssh_enabled, |el| {
+                        el.child(
+                            h_flex()
+                                .gap_3()
+                                .child(self.conn_field("SSH host", &form.ssh_host_input))
+                                .child(
+                                    div().w(px(110.)).flex_shrink_0().child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(self.label("SSH port"))
+                                            .child(Input::new(&form.ssh_port_input).small()),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .child(self.conn_field("SSH user", &form.ssh_user_input))
+                                .child(self.conn_field("Private key", &form.ssh_key_input)),
+                        )
+                        .child(
+                            h_flex().gap_3().child(
+                                self.conn_field("Jump host (optional)", &form.ssh_jump_input),
+                            ),
+                        )
+                    }),
+            )
+        });
+
+        // Limits.
+        let limits_summary = match (
+            form.max_rows_input.read(cx).value().is_empty(),
+            form.statement_timeout_input.read(cx).value().is_empty(),
+        ) {
+            (true, true) => "None".to_string(),
+            _ => "Set".to_string(),
+        };
+        let (limits_head, limits_body) = self.conn_fold(
+            "conn-fold-limits",
+            LucideIcon::Gauge,
+            "Query limits",
+            limits_summary,
+            form.limits_section_open,
+        );
+        let limits_head = limits_head.on_click(cx.listener(|this, _, _, cx| {
+            this.conn_form.limits_section_open = !this.conn_form.limits_section_open;
+            cx.notify();
+        }));
+        let limits = v_flex()
+            .child(limits_head)
+            .when(form.limits_section_open, |el| {
+                el.child(
+                    limits_body.child(
+                        h_flex()
+                            .gap_3()
+                            .child(self.conn_field("Max rows", &form.max_rows_input))
+                            .child(self.conn_field(
+                                "Statement timeout (ms)",
+                                &form.statement_timeout_input,
+                            )),
+                    ),
+                )
+            });
+
+        let section = |content: gpui_kit::Div| {
+            content
+                .p_4()
+                .rounded(px(CARD_RADIUS))
+                .bg(self.c(self.palette.bg0))
+                .border_1()
+                .border_color(self.ca(self.palette.fg0, 0.07))
+        };
+        let folds = v_flex()
+            .rounded(px(CARD_RADIUS))
+            .bg(self.c(self.palette.bg0))
+            .border_1()
+            .border_color(self.ca(self.palette.fg0, 0.07))
+            .p_1()
+            .gap_0p5()
+            .child(ssl)
+            .child(ssh)
+            .child(limits);
+
+        let status = form.status_message.as_ref().map(|(is_error, text)| {
+            let color = if *is_error {
+                self.palette.err
+            } else {
+                self.palette.ok
+            };
+            h_flex()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .items_center()
+                .rounded(px(12.))
+                .bg(self.ca(color, 0.12))
+                .text_color(self.c(color))
+                .text_small()
+                .child(
+                    Icon::new(if *is_error {
+                        LucideIcon::CircleX
+                    } else {
+                        LucideIcon::CircleCheck
+                    })
+                    .size(px(14.)),
+                )
+                .child(div().flex_1().min_w_0().child(text.clone()))
+        });
+
+        let busy = form.testing || form.saving;
+        let save_label = if form.saving {
+            "Saving…"
+        } else if editing.is_some() {
+            "Save changes"
+        } else {
+            "Save and connect"
+        };
+
+        div()
+            .id("conn-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(gpui_kit::black().opacity(0.35))
+            .flex()
+            .justify_center()
+            .items_center()
+            .on_click(cx.listener(|this, _, _, cx| this.close_connection_form(cx)))
+            .child(
+                v_flex()
+                    .id("conn-box")
+                    .key_context("ConnectionEditor")
+                    .w(px(660.))
+                    .max_w(relative(0.94))
+                    .max_h(relative(0.92))
+                    .bg(self.c(self.palette.bg1))
+                    .rounded(px(CARD_RADIUS + 4.))
+                    .border_1()
+                    .border_color(self.ca(self.palette.fg0, 0.1))
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .capture_action(cx.listener(|this, _: &InputEscape, _, cx| {
+                        cx.stop_propagation();
+                        this.close_connection_form(cx);
+                    }))
+                    // Clicks inside must not close the dialog.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        h_flex()
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .px_4()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                div()
+                                    .size(px(28.))
+                                    .rounded(px(9.))
+                                    .bg(self.ca(self.palette.accent, 0.16))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(LucideIcon::Database)
+                                            .size(px(15.))
+                                            .text_color(self.c(self.palette.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(15.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                self.icon_button("conn-close", LucideIcon::X, "Close (Esc)", false)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_connection_form(cx)
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .id("conn-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px_4()
+                            .pb_4()
+                            .gap_3()
+                            .child(section(start))
+                            .child(section(server))
+                            .child(section(safety))
+                            .child(folds),
+                    )
+                    .when_some(status, |el, status| {
+                        el.child(div().flex_shrink_0().px_4().pb_2().child(status))
+                    })
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_4()
+                            .py_3()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                self.kit()
+                                    .action(
+                                        "conn-test",
+                                        Some(LucideIcon::Plug),
+                                        if form.testing {
+                                            "Testing…"
+                                        } else {
+                                            "Test connection"
+                                        },
+                                        if busy { Btn::Disabled } else { Btn::Normal },
+                                    )
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_connection_form(cx);
+                                        }))
+                                    }),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                self.kit()
+                                    .action("conn-cancel", None, "Cancel", Btn::Ghost)
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| {
+                                            this.close_connection_form(cx)
+                                        }),
+                                    ),
+                            )
+                            .child(
+                                self.kit()
+                                    .action(
+                                        "conn-save",
+                                        None,
+                                        save_label,
+                                        if busy { Btn::Disabled } else { Btn::Primary },
+                                    )
+                                    .when(!busy, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_connection_form(cx);
+                                        }))
+                                    }),
+                            ),
+                    ),
+            )
+    }
+
+    pub(super) fn close_connection_form(&mut self, cx: &mut Context<Self>) {
+        self.conn_form.open = false;
+        self.conn_form.editing_profile = None;
+        self.conn_form.status_message = None;
+        cx.notify();
+    }
+}

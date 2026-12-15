@@ -1,0 +1,8 @@
+[
+  {"type":"line","title":"Orders page, p95 load time (s)","x":["00","01","02","03","04","05","06","07","08","09","10","11"],
+   "y":{"today":[0.4,0.35,0.4,0.35,0.4,0.42,4.6,7.9,8.1,7.8,8.0,7.9],
+        "yesterday":[0.4,0.38,0.4,0.37,0.4,0.4,0.42,0.4,0.41,0.4,0.4,0.4]},
+   "tones":{"today":"bad","yesterday":"muted"},
+   "rule":[{"at":"06:10","label":"migration 06:10"}]},
+  {"type":"stats","items":[["7.9 s","p95 today","bad"],["0.40 s","p95 yesterday","good"],["4,118,402","rows read for 50"],["06:10","when it started"]]}
+]

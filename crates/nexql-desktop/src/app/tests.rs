@@ -786,3 +786,165 @@ fn vim_preset_edits_the_query_editor_modally(cx: &mut TestAppContext) {
     assert_eq!(app.read_with(&cx, |app, _| app.tabs.len()), tabs_before);
     draw(&mut cx);
 }
+
+fn ask_app(
+    app: &mut NexqlDesktopApp,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::Context<NexqlDesktopApp>,
+    name: &str,
+    args: serde_json::Value,
+) -> nexql_ai::agent::ToolResult {
+    let (reply, mut answer) = tokio::sync::oneshot::channel();
+    app.run_app_command(
+        nexql_ai::agent::AppRequest {
+            name: name.into(),
+            args,
+            reply,
+        },
+        window,
+        cx,
+    );
+    answer.try_recv().expect("the window answered at once")
+}
+
+#[gpui_kit::test]
+fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        // Pages open for the person, and the state reports where they are.
+        let r = ask_app(app, window, cx, "open_settings_page", json!({"page": "ai"}));
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.active_rail, RailSection::Settings);
+        let state = ask_app(app, window, cx, "app_state", json!({}));
+        assert!(
+            state.content.contains("\"page\":\"settings\""),
+            "{}",
+            state.content
+        );
+        assert!(state.content.contains("\"settings_page\":\"ai\""));
+
+        // The free navigation tool cannot reach an action that asks first.
+        let r = ask_app(app, window, cx, "app_navigate", json!({"id": "run_query"}));
+        assert!(r.is_error);
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "app_navigate",
+            json!({"id": "close_everything"}),
+        );
+        assert!(r.is_error);
+
+        // A connection form opens filled in, with the password left empty.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "open_connection_form",
+            json!({"name": "reports", "host": "db.internal", "port": 5433,
+                   "database": "reports", "user": "reader", "access_mode": "read"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.contains("password"));
+        assert!(app.conn_form.open);
+        assert_eq!(
+            app.conn_form.host_input.read(cx).value().as_ref(),
+            "db.internal"
+        );
+        assert_eq!(app.conn_form.port_input.read(cx).value().as_ref(), "5433");
+        assert_eq!(app.conn_form.password_input.read(cx).value().as_ref(), "");
+        // Admin is the person's choice; asking for it leaves the form alone.
+        ask_app(
+            app,
+            window,
+            cx,
+            "open_connection_form",
+            json!({"access_mode": "admin"}),
+        );
+        assert_eq!(app.conn_form.access_mode, "write");
+        let r = ask_app(app, window, cx, "close_overlays", json!({}));
+        assert!(!r.is_error);
+        assert!(!app.conn_form.open);
+
+        // The access mode can be lowered but never raised.
+        app.access_mode = AccessMode::Write;
+        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "read"}));
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.access_mode, AccessMode::Read);
+        let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "write"}));
+        assert!(r.is_error);
+        assert_eq!(app.access_mode, AccessMode::Read);
+
+        // Only harmless preferences can be set.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "set_setting",
+            json!({"key": "telemetry_opt_in", "value": true}),
+        );
+        assert!(r.is_error);
+        assert!(!app.env.settings.telemetry_opt_in);
+
+        // Writes are refused as read-only SQL; nothing runs without a connection.
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "run_readonly_sql",
+            json!({"sql": "DELETE FROM orders"}),
+        );
+        assert!(r.is_error);
+        let r = ask_app(app, window, cx, "run_sql", json!({"sql": "SELECT 1"}));
+        assert!(r.is_error && r.content.contains("not connected"));
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "delete_connection",
+            json!({"name": "nope"}),
+        );
+        assert!(r.is_error);
+
+        // The summary has columns and counts, never rows.
+        let r = ask_app(app, window, cx, "result_summary", json!({}));
+        assert!(!r.is_error);
+        assert!(r.content.contains("row_count"));
+        assert!(!r.content.contains("\"rows\""));
+
+        // Everything the assistant did that changes something is in the audit log.
+        let log = app.env.state_store.list_audit(50).unwrap_or_default();
+        assert!(
+            log.iter()
+                .any(|e| e.action.starts_with("agent_ui:set_access_mode")),
+            "{:?}",
+            log.iter().map(|e| &e.action).collect::<Vec<_>>()
+        );
+    });
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn closing_every_tab_shows_the_welcome_page(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_tab(None, "SELECT 1".into(), window, cx);
+        assert!(app.tabs.len() >= 2);
+        while !app.tabs.is_empty() {
+            app.close_tab(0, window, cx);
+        }
+        assert!(app.tabs.is_empty());
+        assert_eq!(app.editor.read(cx).value().as_ref(), "");
+        // Ctrl+W on a page returns to the editor area; a new query reopens a tab.
+        app.active_rail = RailSection::Settings;
+        app.close_current(window, cx);
+        assert_eq!(app.active_rail, RailSection::Sql);
+        app.open_tab(None, String::new(), window, cx);
+        assert_eq!(app.tabs.len(), 1);
+    });
+    draw(&mut cx);
+}

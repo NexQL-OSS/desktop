@@ -1,0 +1,8 @@
+[
+  {"type":"bar","title":"Payment errors per hour · 12 Dec","labels":true,"tone":"blue",
+   "x":[10,11,12,13,14,15,16,17,18,19],"y":[4,3,2,3,1180,1225,1120,2,0,3],
+   "mark":[{"from":14,"to":16}]},
+  {"type":"table","cols":["step","error_code","device","errors"],
+   "rows":[["payment","card_tokenize_timeout","mobile",2914],["payment","card_tokenize_timeout","desktop",611],["shipping","address_invalid","mobile",47]],
+   "tone":{"error_code":"bad"}}
+]

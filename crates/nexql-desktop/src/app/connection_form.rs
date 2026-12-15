@@ -8,12 +8,13 @@ use std::time::Instant;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 use nexql_conn::{ProfileConfig, params_from_url, store_profile_password};
+use nexql_hub::interop::{delete_profile_lossless, set_default_profile_lossless};
 use nexql_hub::{
-    DesktopProfile, SharedProfileUpdate, SshProfile, delete_profile_lossless,
-    load_and_update_profile_lossless, read_desktop_profile, set_default_profile_lossless,
+    DesktopProfile, SharedProfileUpdate, SshProfile, load_and_update_profile_lossless,
+    read_desktop_profile,
 };
 
-use super::{NexqlDesktopApp, RailSection, SettingsTab, UiEvent};
+use super::{NexqlDesktopApp, UiEvent};
 use crate::profiles::{self, ConnectRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -261,6 +262,31 @@ fn set_input(
     input.update(cx, |state, cx| state.set_value(text, window, cx));
 }
 
+/// What the last Test of a saved connection found.
+#[derive(Debug, Clone)]
+pub(super) enum ProfileTest {
+    Running,
+    Passed(String),
+    Failed(String),
+}
+
+fn describe_test_error(err: profiles::ConnectError) -> String {
+    match err {
+        profiles::ConnectError::UnknownHost {
+            host,
+            port,
+            fingerprint,
+        } => format!(
+            "Untrusted SSH host {host}:{port} ({fingerprint}). Connect from the sidebar once to trust its host key."
+        ),
+        profiles::ConnectError::KeyPassphrase { key_path, .. } => format!(
+            "The SSH key {} is encrypted. Connect from the sidebar once to enter its passphrase.",
+            key_path.display()
+        ),
+        profiles::ConnectError::Failed(msg) => msg,
+    }
+}
+
 pub(super) struct ParsedConnectionForm {
     pub name: String,
     pub password: Option<String>,
@@ -269,9 +295,60 @@ pub(super) struct ParsedConnectionForm {
 }
 
 impl NexqlDesktopApp {
+    /// Tests a saved connection without opening it or touching the editor.
+    pub(super) fn test_saved_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        let Some(profile) = self.config.profiles.get(name).cloned() else {
+            return;
+        };
+        if matches!(self.profile_tests.get(name), Some(ProfileTest::Running)) {
+            return;
+        }
+        let desktop = read_desktop_profile(&self.env.config_path, name).unwrap_or_default();
+        self.profile_tests
+            .insert(name.to_string(), ProfileTest::Running);
+        let request = ConnectRequest {
+            name: name.to_string(),
+            profile,
+            desktop,
+            confirmed_fingerprints: self.confirmed_fingerprints.clone(),
+            ssh_passphrase: self.ssh_passphrases.get(name).cloned(),
+        };
+        let name = name.to_string();
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let started = Instant::now();
+            let result = match profiles::test_connection(request).await {
+                Ok(version) => {
+                    let short = version.split(" on ").next().unwrap_or(&version).to_string();
+                    Ok(format!(
+                        "Connected in {} ms — {short}",
+                        started.elapsed().as_millis()
+                    ))
+                }
+                Err(err) => Err(describe_test_error(err)),
+            };
+            let _ = events.send(UiEvent::ProfileTestDone { name, result });
+        });
+        cx.notify();
+    }
+
+    pub(super) fn on_profile_test_done(
+        &mut self,
+        name: String,
+        result: Result<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_tests.insert(
+            name,
+            match result {
+                Ok(msg) => ProfileTest::Passed(msg),
+                Err(msg) => ProfileTest::Failed(msg),
+            },
+        );
+        cx.notify();
+    }
+
     pub(super) fn open_new_connection_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_rail = RailSection::Settings;
-        self.settings_ui.active_tab = SettingsTab::Connections;
         self.conn_form.open = true;
         self.conn_form.editing_profile = None;
         self.conn_form.preset = PlatformPreset::Vanilla;
@@ -310,6 +387,94 @@ impl NexqlDesktopApp {
         set_input(&self.conn_form.port_input, "5432", window, cx);
         set_input(&self.conn_form.ssh_port_input, "22", window, cx);
         cx.notify();
+    }
+
+    /// Fills the open dialog from the assistant's request. Only plain
+    /// connection details are accepted: never the password, key files,
+    /// certificates or tokens, which the person types or picks themselves.
+    /// Returns the names of the fields that were filled.
+    pub(super) fn prefill_connection_form(
+        &mut self,
+        args: &serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<&'static str> {
+        let text = |key: &str| -> Option<String> {
+            match args.get(key)? {
+                serde_json::Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            }
+        };
+        let mut filled = Vec::new();
+        if let Some(platform) = text("platform") {
+            let wanted = platform.to_ascii_lowercase();
+            if let Some(preset) = PlatformPreset::ALL.into_iter().find(|p| {
+                p.label().to_ascii_lowercase() == wanted
+                    || format!("{p:?}").to_ascii_lowercase() == wanted
+            }) {
+                self.apply_platform_preset(preset, window, cx);
+                filled.push("platform");
+            }
+        }
+        for (key, input) in [
+            ("name", self.conn_form.name_input.clone()),
+            ("group", self.conn_form.group_input.clone()),
+            ("host", self.conn_form.host_input.clone()),
+            ("port", self.conn_form.port_input.clone()),
+            ("database", self.conn_form.database_input.clone()),
+            ("user", self.conn_form.username_input.clone()),
+            ("ssh_host", self.conn_form.ssh_host_input.clone()),
+            ("ssh_port", self.conn_form.ssh_port_input.clone()),
+            ("ssh_user", self.conn_form.ssh_user_input.clone()),
+            ("ssh_jump", self.conn_form.ssh_jump_input.clone()),
+        ] {
+            if let Some(value) = text(key) {
+                set_input(&input, value, window, cx);
+                filled.push(match key {
+                    "name" => "name",
+                    "group" => "group",
+                    "host" => "host",
+                    "port" => "port",
+                    "database" => "database",
+                    "user" => "user",
+                    "ssh_host" => "ssh_host",
+                    "ssh_port" => "ssh_port",
+                    "ssh_user" => "ssh_user",
+                    _ => "ssh_jump",
+                });
+            }
+        }
+        if let Some(env) = text("environment")
+            && let Some((value, _)) = ENVIRONMENTS
+                .iter()
+                .find(|(v, label)| !v.is_empty() && (*v == env || label.eq_ignore_ascii_case(&env)))
+        {
+            self.conn_form.environment = (*value).to_string();
+            filled.push("environment");
+        }
+        // The assistant can ask for read-only or read / write. Admin is the
+        // person's choice.
+        if let Some(mode) = text("access_mode").map(|m| m.to_ascii_lowercase())
+            && (mode == "read" || mode == "write")
+        {
+            self.conn_form.access_mode = mode;
+            filled.push("access_mode");
+        }
+        if let Some(mode) = text("sslmode")
+            && SSL_MODES.iter().any(|(v, _)| !v.is_empty() && *v == mode)
+        {
+            self.conn_form.sslmode = mode;
+            self.conn_form.ssl_section_open = true;
+            filled.push("sslmode");
+        }
+        if let Some(enabled) = args.get("ssh_enabled").and_then(|v| v.as_bool()) {
+            self.conn_form.ssh_enabled = enabled;
+            self.conn_form.ssh_section_open = enabled;
+            filled.push("ssh_enabled");
+        }
+        cx.notify();
+        filled
     }
 
     pub(super) fn open_connection_editor_for(
@@ -351,8 +516,6 @@ impl NexqlDesktopApp {
             .or_else(|| url_parsed.as_ref().and_then(|p| p.sslmode.clone()))
             .unwrap_or_default();
 
-        self.active_rail = RailSection::Settings;
-        self.settings_ui.active_tab = SettingsTab::Connections;
         self.conn_form.open = true;
         self.conn_form.editing_profile = Some(name.to_string());
         self.conn_form.preset = PlatformPreset::Vanilla;
@@ -689,6 +852,7 @@ impl NexqlDesktopApp {
         self.reload_profiles();
         match result {
             Ok((name, is_new)) => {
+                self.profile_tests.remove(&name);
                 self.conn_form.open = false;
                 self.conn_form.editing_profile = None;
                 self.conn_form.status_message = None;
@@ -729,7 +893,7 @@ impl NexqlDesktopApp {
             profile: parsed.profile,
             desktop: parsed.desktop,
             confirmed_fingerprints: self.confirmed_fingerprints.clone(),
-            database_override: None,
+            ssh_passphrase: None,
         };
         let events = self.events.clone();
         self.env.runtime.spawn(async move {
@@ -740,14 +904,7 @@ impl NexqlDesktopApp {
                     let short = version.split(" on ").next().unwrap_or(&version);
                     Ok(format!("Connected in {ms} ms — {short}"))
                 }
-                Err(profiles::ConnectError::UnknownHost {
-                    host,
-                    port,
-                    fingerprint,
-                }) => Err(format!(
-                    "Untrusted SSH host {host}:{port} ({fingerprint}). Save and connect via the sidebar to trust its host key."
-                )),
-                Err(profiles::ConnectError::Failed(msg)) => Err(msg),
+                Err(err) => Err(describe_test_error(err)),
             };
             let _ = events.send(UiEvent::ConnectionTestDone(res));
         });
@@ -774,8 +931,12 @@ impl NexqlDesktopApp {
         }
         match delete_profile_lossless(&self.env.config_path, name) {
             Ok(true) => {
-                let _ = nexql_conn::delete_keyring_password(name);
+                // Best effort: the password may never have been stored.
+                if let Ok(entry) = keyring::Entry::new("nexql-mcp", name) {
+                    let _ = entry.delete_credential();
+                }
                 self.reload_profiles();
+                self.profile_tests.remove(name);
                 self.settings_note = format!("Deleted connection \"{name}\".");
             }
             Ok(false) => {

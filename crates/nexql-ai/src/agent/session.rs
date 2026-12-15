@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nexql_state::PrivacyMode;
+use serde_json::Value;
 use tokio::sync::{mpsc::UnboundedSender, watch};
 
 use super::backend::ToolRouter;
@@ -13,7 +14,9 @@ use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, U
 use super::wire::build_agent_request;
 use crate::error::AiError;
 use crate::privacy::{PrivacyBoundary, redact_phi_patterns, wrap_untrusted_db_content};
-use crate::provider::{AiClient, AiProviderConfig, AiProviderKind, resolve_effective_api_key};
+use crate::provider::{
+    AiClient, AiProviderConfig, AiProviderKind, Wire, resolve_effective_api_key,
+};
 
 /// Cooperative cancellation shared between the UI and a running turn.
 #[derive(Clone)]
@@ -75,20 +78,26 @@ impl Completer for HttpCompleter {
         let mut built =
             build_agent_request(&self.cfg, system_prompt, messages, tools, key.as_deref())?;
         // Enable SSE streaming per provider protocol.
-        match self.cfg.kind {
-            AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+        match self.cfg.kind.wire() {
+            Wire::OpenAiChat => {
                 built.body["stream"] = serde_json::json!(true);
-                built.body["stream_options"] = serde_json::json!({"include_usage": true});
+                // Some OpenAI-compatible servers reject `stream_options`.
+                if !matches!(
+                    self.cfg.kind,
+                    AiProviderKind::Custom | AiProviderKind::Moonshot | AiProviderKind::LmStudio
+                ) {
+                    built.body["stream_options"] = serde_json::json!({"include_usage": true});
+                }
             }
-            AiProviderKind::Anthropic => {
+            Wire::Anthropic => {
                 built.body["stream"] = serde_json::json!(true);
             }
-            AiProviderKind::Gemini => {
+            Wire::Gemini => {
                 built.url = built
                     .url
                     .replace(":generateContent?", ":streamGenerateContent?alt=sse&");
             }
-            AiProviderKind::Offline => {}
+            Wire::None => {}
         }
 
         let mut parser = SseParser::default();
@@ -107,6 +116,9 @@ impl Completer for HttpCompleter {
         {
             let _ = events.send(AgentEvent::TextDelta(delta));
         }
+        if let Some(msg) = acc.take_error() {
+            return Err(AiError::Http(msg));
+        }
         Ok(acc.into_turn())
     }
 }
@@ -115,6 +127,35 @@ impl Completer for HttpCompleter {
 #[async_trait]
 pub trait Approver: Send + Sync {
     async fn approve(&self, call: &ToolCall, def: &ToolDef) -> Decision;
+}
+
+/// A question to the person: may this tool call run? Answer on `reply`.
+pub struct ApprovalRequest {
+    pub call: ToolCall,
+    pub def: ToolDef,
+    pub reply: tokio::sync::oneshot::Sender<Decision>,
+}
+
+/// An [`Approver`] that forwards each question to the UI over a channel and
+/// waits for the answer. A dropped reply counts as a refusal.
+pub struct ChannelApprover {
+    pub requests: UnboundedSender<ApprovalRequest>,
+}
+
+#[async_trait]
+impl Approver for ChannelApprover {
+    async fn approve(&self, call: &ToolCall, def: &ToolDef) -> Decision {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let asked = self.requests.send(ApprovalRequest {
+            call: call.clone(),
+            def: def.clone(),
+            reply,
+        });
+        if asked.is_err() {
+            return Decision::Deny;
+        }
+        answer.await.unwrap_or(Decision::Deny)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -168,12 +209,19 @@ impl AgentSession {
     }
 
     /// Redacts, size-caps and wraps a tool result before it reaches the model.
-    fn sanitize(&self, def: Option<&ToolDef>, r: ToolResult) -> ToolResult {
+    fn sanitize(&self, def: Option<&ToolDef>, input: &Value, r: ToolResult) -> ToolResult {
+        // Catalog look-ups (information_schema, pg_catalog) hold no patient data,
+        // so they stay open under HipaaStrict; see `catalog::is_catalog_only`.
+        let catalog_read = def.is_some_and(|d| d.read_only)
+            && super::catalog::sql_of(input).is_some_and(super::catalog::is_catalog_only);
         if self.config.boundary.mode == PrivacyMode::HipaaStrict
             && def.is_none_or(|d| d.returns_rows)
+            && !catalog_read
             && !r.is_error
         {
-            return ToolResult::err("Row data is blocked under HipaaStrict privacy mode");
+            return ToolResult::err(
+                "Row data is blocked under HipaaStrict privacy mode. Catalog queries on information_schema and pg_catalog still work; search_schema and describe_object do not need rows.",
+            );
         }
         let (mut text, _) = redact_phi_patterns(&r.content);
         if text.chars().count() > MAX_RESULT_CHARS {
@@ -208,7 +256,7 @@ impl AgentSession {
             let tools: Vec<ToolDef> = router
                 .tools()
                 .into_iter()
-                .filter(|t| self.mode != AgentMode::Plan || t.read_only)
+                .filter(|t| self.mode == AgentMode::Agent || t.read_only)
                 .collect();
 
             let turn = tokio::select! {
@@ -263,7 +311,7 @@ impl AgentSession {
                                         }
                                         tokio::select! {
                                             _ = cancel.cancelled() => ToolResult::err("cancelled by user"),
-                                            r = router.call(&call.name, call.input.clone()) => self.sanitize(Some(d), r),
+                                            r = router.call(&call.name, call.input.clone()) => self.sanitize(Some(d), &call.input, r),
                                         }
                                     }
                                 }
@@ -377,7 +425,7 @@ mod tests {
     }
 
     fn session(mode: PrivacyMode, max_steps: usize) -> AgentSession {
-        AgentSession::new(
+        let mut s = AgentSession::new(
             AgentConfig {
                 system_prompt: "S".into(),
                 max_steps,
@@ -385,7 +433,9 @@ mod tests {
                 provider: AiProviderKind::LocalOllama,
             },
             PermissionPolicy::default(),
-        )
+        );
+        s.mode = AgentMode::Agent;
+        s
     }
 
     async fn run(
@@ -461,7 +511,7 @@ mod tests {
                     read_only: false,
                     returns_rows: false
                 },
-                AgentMode::Ask
+                AgentMode::Agent
             ),
             Verdict::Allow
         );
@@ -510,6 +560,31 @@ mod tests {
             }
             m => panic!("{m:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn hipaa_strict_still_allows_catalog_queries() {
+        let mut s = session(PrivacyMode::HipaaStrict, 5);
+        let mut catalog = call("1", "rows");
+        catalog.input =
+            json!({"sql": "SELECT table_name FROM information_schema.tables ORDER BY 1"});
+        let mut data = call("2", "rows");
+        data.input = json!({"sql": "SELECT * FROM patients"});
+        let (_, _) = run(
+            &mut s,
+            vec![turn("", vec![catalog, data]), turn("x", vec![])],
+            Decision::Allow,
+        )
+        .await;
+        let results: Vec<bool> = s
+            .messages
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ToolResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, vec![false, true]);
     }
 
     #[tokio::test]

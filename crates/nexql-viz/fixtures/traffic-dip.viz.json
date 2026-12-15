@@ -1,0 +1,9 @@
+[
+  {"type":"line","title":"Sessions and orders per hour · 12 Dec",
+   "x":[10,11,12,13,14,15,16,17,18,19],
+   "y":{"sessions":[3800,3950,4020,4180,4080,4220,4130,4180,4360,4100],
+        "orders":[240,258,255,262,38,30,36,248,268,246]},
+   "y2":["orders"],"tones":{"sessions":"muted","orders":"accent"},
+   "mark":[{"from":14,"to":16,"label":"orders -85%"}]},
+  {"type":"stats","items":[["4,150","sessions / hour"],["36","orders / hour, 14-17h","bad"],["262","orders / hour, usual"],["-85%","conversion","bad"]]}
+]

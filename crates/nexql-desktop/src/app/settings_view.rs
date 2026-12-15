@@ -7,31 +7,29 @@ use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
-use std::time::Duration;
 
 use gpui_kit::{
-    Animation, AnimationExt as _, Context, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window,
-    div, ease_out_quint, prelude::FluentBuilder as _, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use nexql_account::{
     AccountTier, PaidFeature, UpdateChannel, detect_package_manager, hash_license_key,
     open_sync_envelope, require_feature, seal_sync_envelope,
 };
-use nexql_conn::{params_from_url, store_profile_password};
 use nexql_hub::{
-    ImportSource, ImportedConnection, SharedProfileUpdate, import_database_url,
-    import_dbeaver_data_sources_json, import_pg_service_conf, import_pgadmin_servers_json,
-    import_pgpass, import_vscode_settings, load_and_update_profile_lossless, save_imported_profile,
+    ImportSource, ImportedConnection, import_database_url, import_dbeaver_data_sources_json,
+    import_env_file, import_pg_service_conf, import_pgadmin_servers_json, import_pgpass,
+    import_vscode_settings, save_imported_profile,
 };
 
 use super::connect::{load_config, load_profile_groups, sorted_profile_names};
+use super::connection_form::ProfileTest;
 pub(super) use super::settings_pages::{SettingsForm, SettingsPage};
 use super::ui::Btn;
 use super::ui::TextScale as _;
-use super::{NexqlDesktopApp, RailSection, UiEvent};
+use super::{NexqlDesktopApp, RailSection};
 use crate::completion::SqlCompletion;
-use crate::kit::{TRANSITION_MS, enter};
+use crate::kit::enter;
 
 const IMPORTS: &[(ImportSource, &str)] = &[
     (ImportSource::VsCode, "VS Code settings.json"),
@@ -39,6 +37,7 @@ const IMPORTS: &[(ImportSource, &str)] = &[
     (ImportSource::DBeaver, "DBeaver data-sources.json"),
     (ImportSource::PgServiceConf, "pg_service.conf"),
     (ImportSource::PgPass, ".pgpass"),
+    (ImportSource::EnvFile, ".env file"),
 ];
 
 fn parse_import(source: ImportSource, raw: &str) -> Result<Vec<ImportedConnection>, String> {
@@ -48,45 +47,11 @@ fn parse_import(source: ImportSource, raw: &str) -> Result<Vec<ImportedConnectio
         ImportSource::VsCode => import_vscode_settings(raw).map_err(|e| e.to_string()),
         ImportSource::PgServiceConf => Ok(import_pg_service_conf(raw)),
         ImportSource::PgPass => Ok(import_pgpass(raw)),
+        ImportSource::EnvFile => Ok(import_env_file(raw)),
         ImportSource::DatabaseUrl => import_database_url("imported", raw.trim())
             .map(|c| vec![c])
             .map_err(|e| e.to_string()),
     }
-}
-
-/// Saves a new profile. The password goes to the keyring, never into the file.
-fn add_profile(
-    config_path: &Path,
-    name: &str,
-    url: &str,
-    group: Option<&str>,
-) -> Result<String, String> {
-    let connection = import_database_url(name, url).map_err(|e| e.to_string())?;
-    let password = params_from_url(url).map_err(|e| e.to_string())?.password;
-    let saved = save_imported_profile(config_path, &connection)
-        .map_err(|e| e.to_string())?
-        .ok_or("That connection is already in your list.")?;
-    let desktop_group = group
-        .map(str::trim)
-        .filter(|g| !g.is_empty())
-        .map(str::to_string);
-    let stored = match password.filter(|p| !p.is_empty()) {
-        Some(password) => Some(store_profile_password(&saved, &password).map_err(|e| {
-            format!("The connection was added but its password was not stored: {e}")
-        })?),
-        None => None,
-    };
-    if stored.is_some() || desktop_group.is_some() {
-        let update = SharedProfileUpdate {
-            credential_provider: stored.as_ref().map(|s| s.provider.clone()),
-            password_file: stored.and_then(|s| s.password_file),
-            desktop_group,
-            ..Default::default()
-        };
-        load_and_update_profile_lossless(config_path, &saved, &update)
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(saved)
 }
 
 impl NexqlDesktopApp {
@@ -105,69 +70,6 @@ impl NexqlDesktopApp {
         }
         self.profile_names = sorted_profile_names(&self.config);
         self.profile_groups = load_profile_groups(&self.env.config_path, &self.profile_names);
-    }
-
-    pub(super) fn add_connection(&mut self, cx: &mut Context<Self>) {
-        let name = self
-            .connection_name_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let group = self
-            .connection_group_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let url = self
-            .connection_url_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if name.is_empty() || url.is_empty() {
-            self.settings_note = "Enter a name and a postgres:// URL.".into();
-        } else if self.config.profiles.contains_key(&name) {
-            // Checked first so an existing password is never overwritten.
-            self.settings_note = format!("A connection called \"{name}\" already exists.");
-        } else {
-            self.settings_note = "Saving...".into();
-            let path = self.env.config_path.clone();
-            let events = self.events.clone();
-            self.env.runtime.spawn_blocking(move || {
-                let group_opt = (!group.is_empty()).then_some(group.as_str());
-                let _ = events.send(UiEvent::ConnectionAdded(add_profile(
-                    &path, &name, &url, group_opt,
-                )));
-            });
-        }
-        cx.notify();
-    }
-
-    pub(super) fn on_connection_added(
-        &mut self,
-        result: Result<String, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reload_profiles();
-        match result {
-            Ok(name) => {
-                for input in [
-                    &self.connection_name_input,
-                    &self.connection_group_input,
-                    &self.connection_url_input,
-                ] {
-                    input.update(cx, |input, cx| input.set_value("", window, cx));
-                }
-                self.settings_note = format!("Added \"{name}\".");
-                self.finish_onboarding();
-                self.sidebar_open = true;
-                self.connect_profile(&name, cx);
-            }
-            Err(why) => self.settings_note = why,
-        }
     }
 
     pub(super) fn import_file(
@@ -228,7 +130,7 @@ impl NexqlDesktopApp {
         .detach();
     }
 
-    fn finish_onboarding(&mut self) {
+    pub(super) fn finish_onboarding(&mut self) {
         if !self.env.settings.onboarding_done {
             self.env.settings.onboarding_done = true;
             self.save_settings();
@@ -257,12 +159,12 @@ impl NexqlDesktopApp {
     }
 
     /// A monospace, uppercase group label (`.pg-mono-label`).
-    pub(super) fn mono_label(&self, text: &'static str, cx: &Context<Self>) -> gpui_kit::Div {
+    pub(super) fn mono_label(&self, text: &'static str, _cx: &Context<Self>) -> gpui_kit::Div {
         div()
-            .text_label()
-            .font_family(cx.theme().mono_font_family.clone())
+            .text_small()
+            .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(self.c(self.palette.fg_muted))
-            .child(text.to_uppercase())
+            .child(crate::kit::sentence_case(text.to_uppercase().into()))
     }
 
     /// One setting: a title and a description on the left, its control on
@@ -395,8 +297,6 @@ impl NexqlDesktopApp {
             .px_3()
             .gap_0p5()
             .bg(self.ca(self.palette.bg1, 0.9))
-            .border_r_1()
-            .border_color(self.c(self.palette.border))
             .child(
                 v_flex()
                     .px_2()
@@ -426,7 +326,6 @@ impl NexqlDesktopApp {
             let badge = self.settings_badge(item);
             let hover = self.hover_bg();
             let fg0 = self.c(self.palette.fg0);
-            let accent = self.c(self.palette.accent);
             nav = nav.child(
                 h_flex()
                     .id(("settings-nav-item", idx))
@@ -434,7 +333,7 @@ impl NexqlDesktopApp {
                     .gap_3()
                     .px_3()
                     .h(px(36.))
-                    .rounded(px(8.))
+                    .rounded(px(12.))
                     .items_center()
                     .cursor_pointer()
                     .text_ui()
@@ -442,25 +341,6 @@ impl NexqlDesktopApp {
                         el.bg(self.ca(self.palette.accent, 0.13))
                             .text_color(fg0)
                             .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .w(px(3.))
-                                    .rounded(px(2.))
-                                    .bg(accent)
-                                    .with_animation(
-                                        ("settings-nav-bar", idx),
-                                        Animation::new(Duration::from_millis(TRANSITION_MS))
-                                            .with_easing(ease_out_quint()),
-                                        |bar, t| {
-                                            let t =
-                                                if crate::kit::reduce_motion() { 1. } else { t };
-                                            let inset = 18. - 10. * t;
-                                            bar.top(px(inset)).bottom(px(inset)).opacity(t)
-                                        },
-                                    ),
-                            )
                     })
                     .when(!active, |el| {
                         el.text_color(self.c(self.palette.fg1))
@@ -490,6 +370,7 @@ impl NexqlDesktopApp {
             .pb_5()
             .child(
                 h_flex()
+                    .w_full()
                     .gap_3()
                     .items_center()
                     .child(
@@ -521,6 +402,14 @@ impl NexqlDesktopApp {
                                     .text_color(self.c(self.palette.fg_muted))
                                     .child(page.blurb()),
                             ),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        self.icon_button("settings-close", LucideIcon::X, "Close settings", false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.active_rail = RailSection::Sql;
+                                cx.notify();
+                            })),
                     ),
             )
             .child(div().pt_4().child(self.kit().ribbon(3.)));
@@ -665,9 +554,8 @@ impl NexqlDesktopApp {
                             .gap_2()
                             .child(
                                 self.button("onboarding-add-btn", "Add a connection", Btn::Primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings_page = SettingsPage::Connections;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_connection_form(window, cx);
                                     })),
                             )
                             .child(
@@ -848,53 +736,6 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, _, cx| this.pick_import(source, cx))),
             );
         }
-        let add = self
-            .section(
-                "Add a connection",
-                "Paste a postgres:// URL. The password goes to your keyring, never into the file.",
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(160.))
-                            .child(Input::new(&self.connection_name_input).small()),
-                    )
-                    .child(
-                        div()
-                            .w(px(140.))
-                            .child(Input::new(&self.connection_group_input).small()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(Input::new(&self.connection_url_input).small()),
-                    )
-                    .child(
-                        self.kit()
-                            .action(
-                                "save-connection-btn",
-                                Some(LucideIcon::Plus),
-                                "Add",
-                                if self
-                                    .connection_name_input
-                                    .read(cx)
-                                    .value()
-                                    .trim()
-                                    .is_empty()
-                                    || self.connection_url_input.read(cx).value().trim().is_empty()
-                                {
-                                    Btn::Disabled
-                                } else {
-                                    Btn::Primary
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.add_connection(cx))),
-                    ),
-            )
-            .child(self.muted("New connections open in READ mode."));
         let import = self
             .section(
                 "Import",
@@ -902,12 +743,29 @@ impl NexqlDesktopApp {
             )
             .child(imports);
 
-        let mut list = self.section(
-            "Saved connections",
-            "Every profile in config.toml, with its access mode.",
-        );
+        let mut list = self
+            .section(
+                "Your connections",
+                "Every profile in config.toml. Passwords stay in your keyring.",
+            )
+            .child(
+                h_flex().child(
+                    self.kit()
+                        .action(
+                            "conn-new-btn",
+                            Some(LucideIcon::Plus),
+                            "New connection",
+                            Btn::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_new_connection_form(window, cx);
+                        })),
+                ),
+            );
         if self.profile_names.is_empty() {
-            list = list.child(self.muted("No connections yet."));
+            list = list.child(
+                self.muted("No connections yet. Add one, or import from another tool below."),
+            );
         }
         for (idx, name) in self.profile_names.iter().enumerate() {
             let profile = self.config.profiles.get(name);
@@ -928,68 +786,149 @@ impl NexqlDesktopApp {
                 })
                 .unwrap_or_default();
             let connected = self.active_profile.as_deref() == Some(name.as_str());
+            let is_default = self.config.default_profile.as_deref() == Some(name.as_str());
             let connect = name.clone();
+            let edit = name.clone();
+            let delete = name.clone();
+            let default = name.clone();
+            let test = name.clone();
+            let tested = self.profile_tests.get(name).cloned();
             list = list.child(
-                h_flex()
-                    .gap_2()
-                    .py_1()
-                    .items_center()
-                    .px_3()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(self.c(self.palette.border))
+                v_flex()
+                    .rounded(px(12.))
                     .bg(self.c(self.palette.bg0))
                     .child(
-                        Icon::new(LucideIcon::Database)
-                            .size(px(14.))
-                            .text_color(self.c(if connected {
-                                self.palette.ok
-                            } else {
-                                self.palette.fg_muted
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .py_2()
+                            .items_center()
+                            .px_3()
+                            .child(Icon::new(LucideIcon::Database).size(px(15.)).text_color(
+                                self.c(if connected {
+                                    self.palette.ok
+                                } else {
+                                    self.palette.fg_muted
+                                }),
+                            ))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_ui().child(name.clone()))
+                                    .child(self.muted(match &group {
+                                        Some(g) => format!("{target}   ·   {g}"),
+                                        None => target,
+                                    })),
+                            )
+                            .when(is_default, |el| {
+                                el.child(self.kit().chip("Default", self.palette.accent))
+                            })
+                            .child(self.kit().chip(
+                                mode.to_uppercase(),
+                                match mode.as_str() {
+                                    "write" => self.palette.err,
+                                    "admin" => self.palette.warn,
+                                    _ => self.palette.ok,
+                                },
+                            ))
+                            .child(
+                                self.icon_button(
+                                    ("settings-default", idx),
+                                    LucideIcon::Star,
+                                    "Open this connection at startup",
+                                    is_default,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.set_default_connection_profile(&default, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.icon_button(
+                                    ("settings-edit", idx),
+                                    LucideIcon::Pencil,
+                                    "Edit connection",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_connection_editor_for(&edit, window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.icon_button(
+                                    ("settings-delete", idx),
+                                    LucideIcon::Trash,
+                                    "Delete connection",
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.delete_connection_profile(&delete, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.button(
+                                    ("settings-test", idx),
+                                    if matches!(tested, Some(ProfileTest::Running)) {
+                                        "Testing…"
+                                    } else {
+                                        "Test"
+                                    },
+                                    Btn::Normal,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.test_saved_profile(&test, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                self.button(
+                                    ("settings-connect", idx),
+                                    if connected { "Connected" } else { "Connect" },
+                                    if connected { Btn::Active } else { Btn::Normal },
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.active_rail = RailSection::Sql;
+                                        this.sidebar_open = true;
+                                        this.connect_profile(&connect, cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_ui().child(name.clone()))
-                            .child(self.muted(match &group {
-                                Some(g) => format!("{target}   ·   {g}"),
-                                None => target,
-                            })),
-                    )
-                    .child(self.kit().chip(
-                        mode.to_uppercase(),
-                        match mode.as_str() {
-                            "write" => self.palette.err,
-                            "admin" => self.palette.warn,
-                            _ => self.palette.ok,
-                        },
-                    ))
-                    .child(
-                        self.button(
-                            ("settings-connect", idx),
-                            if connected { "Connected" } else { "Connect" },
-                            if connected { Btn::Active } else { Btn::Normal },
+                    .when_some(tested, |el, result| {
+                        let (is_error, text) = match result {
+                            ProfileTest::Running => (false, "Testing…".to_string()),
+                            ProfileTest::Passed(msg) => (false, msg),
+                            ProfileTest::Failed(msg) => (true, msg),
+                        };
+                        let color = if is_error {
+                            self.palette.err
+                        } else {
+                            self.palette.ok
+                        };
+                        el.child(
+                            div()
+                                .mx_3()
+                                .mb_2()
+                                .px_3()
+                                .py_1p5()
+                                .rounded(px(10.))
+                                .bg(self.ca(color, 0.12))
+                                .text_color(self.c(color))
+                                .text_small()
+                                .child(text),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.active_rail = RailSection::Sql;
-                            this.sidebar_open = true;
-                            this.connect_profile(&connect, cx);
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             );
         }
-        list = list.child(self.muted(format!(
-            "Stored in {}. Edit it for SSL, password commands, schema filters and access modes.",
-            self.env.config_path.display()
-        )));
-        vec![
-            add.into_any_element(),
-            import.into_any_element(),
-            list.into_any_element(),
-        ]
+        vec![list.into_any_element(), import.into_any_element()]
     }
 
     fn render_mcp_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1367,19 +1306,24 @@ impl NexqlDesktopApp {
 mod tests {
     use nexql_hub::read_desktop_profile;
 
-    use super::*;
-
     #[test]
-    fn add_profile_persists_optional_desktop_group() {
+    fn save_profile_persists_optional_desktop_group() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
-        let saved = add_profile(
-            &config_path,
-            "analytics_ro",
-            "postgres://reader@db.internal:5432/analytics",
-            Some("  Analytics  "),
-        )
-        .unwrap();
+        let mut form = super::super::connection_form::ParsedConnectionForm {
+            name: "analytics_ro".into(),
+            password: None,
+            profile: Default::default(),
+            desktop: Default::default(),
+        };
+        form.profile.host = Some("db.internal".into());
+        form.profile.port = Some(5432);
+        form.profile.dbname = Some("analytics".into());
+        form.profile.user = Some("reader".into());
+        form.profile.access_mode = Some("read".into());
+        form.desktop.group = Some("Analytics".into());
+        let saved =
+            super::super::connection_form::save_profile_to_disk(&config_path, form).unwrap();
         assert_eq!(saved, "analytics_ro");
 
         let desktop = read_desktop_profile(&config_path, "analytics_ro").unwrap();

@@ -2,8 +2,13 @@
 //! of the screen lives in its own submodule.
 
 mod agent_host;
+mod agent_ui;
+mod ai_chat;
+mod ai_setup;
 mod ai_view;
 mod connect;
+mod connection_editor;
+mod connection_form;
 mod dba_view;
 mod ddl_dialog;
 mod erd_view;
@@ -25,6 +30,8 @@ mod table_copy;
 mod tests;
 mod ui;
 mod vim_view;
+mod viz_view;
+mod welcome_view;
 mod workspace_view;
 
 use std::cell::RefCell;
@@ -46,7 +53,6 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Styled as _,
     Subscription, Window, actions, div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
-use nexql_ai::AiResponse;
 use nexql_conn::ConfigFile;
 use nexql_desktop_engine::{
     ActiveQueryRegistry, CatalogColumn, DbObject, EditTarget, ForeignKeyEdge, QueryEvent,
@@ -191,14 +197,37 @@ enum UiEvent {
     ToolLog(String),
     ToolFinished,
     Copied(String),
-    ConnectionAdded(Result<String, String>),
-    AiReply {
-        generation: u64,
-        result: Result<AiResponse, String>,
+    ConnectionSaved(Result<(String, bool), String>),
+    ConnectionTestDone(Result<String, String>),
+    /// The assistant wants the window to do something.
+    AppCommand(nexql_ai::agent::AppRequest),
+    ProfileTestDone {
+        name: String,
+        result: Result<String, String>,
+    },
+    /// From the assistant's running turn. `turn` drops late events from a
+    /// chat that has since been cleared.
+    Chat {
+        turn: u64,
+        event: ai_chat::ChatEvent,
     },
     WhatIfDone {
         generation: u64,
         result: Box<Result<WhatIfResult, String>>,
+    },
+    /// Which providers have a saved key.
+    AiKeys(std::collections::BTreeMap<nexql_ai::AiProviderKind, crate::ai_keys::KeyHome>),
+    AiKeySaved {
+        kind: nexql_ai::AiProviderKind,
+        result: Result<crate::ai_keys::KeyHome, String>,
+    },
+    AiModels {
+        kind: nexql_ai::AiProviderKind,
+        result: Result<Vec<String>, String>,
+    },
+    AiTest {
+        kind: nexql_ai::AiProviderKind,
+        result: Result<String, String>,
     },
 }
 
@@ -223,6 +252,8 @@ pub struct NexqlDesktopApp {
     /// SSH key passphrases typed this run, by profile. Memory only.
     ssh_passphrases: std::collections::HashMap<String, nexql_desktop_engine::SshPassphrase>,
     ssh_passphrase_input: Entity<InputState>,
+    /// Latest Test result for each saved connection, by name.
+    profile_tests: std::collections::HashMap<String, connection_form::ProfileTest>,
 
     running: Option<Running>,
     last_exec_ms: Option<u128>,
@@ -286,7 +317,7 @@ pub struct NexqlDesktopApp {
     vim: vim_view::VimStates,
 
     dba: DbaState,
-    ai: ai_view::AiDrawerState,
+    ai: ai_chat::AiDrawerState,
     /// The extension's agent panel, once opened. Replaces the built-in drawer.
     agent_panel: Option<std::rc::Rc<dyn crate::ext::AgentPanel>>,
     /// The open create/alter dialog, if any.
@@ -298,15 +329,22 @@ pub struct NexqlDesktopApp {
     /// Identifies the loop redrawing the current terminal.
     psql_epoch: u64,
 
-    connection_name_input: Entity<InputState>,
-    connection_group_input: Entity<InputState>,
-    connection_url_input: Entity<InputState>,
+    conn_form: connection_form::ConnectionFormState,
     license_key_input: Entity<InputState>,
     device_id: String,
     account_tier: nexql_account::AccountTier,
     settings_note: String,
     settings_page: settings_view::SettingsPage,
     settings_form: settings_view::SettingsForm,
+    ai_setup: ai_setup::AiSetup,
+
+    /// What the assistant just did, shown briefly under the title bar.
+    agent_note: Option<(String, Instant)>,
+    /// An assistant call waiting for the query it started to finish.
+    agent_wait: Option<(
+        Uuid,
+        tokio::sync::oneshot::Sender<nexql_ai::agent::ToolResult>,
+    )>,
 
     workspace_dirty: bool,
     smoke_scheduled: bool,
@@ -338,7 +376,7 @@ impl NexqlDesktopApp {
         let tabs = persist::tabs_from(restored.as_ref());
         let active_tab = restored
             .as_ref()
-            .map_or(0, |w| w.active_tab.min(tabs.len() - 1));
+            .map_or(0, |w| w.active_tab.min(tabs.len().saturating_sub(1)));
         let notebook = persist::notebook_from(restored.as_ref());
         let active_profile = restored
             .as_ref()
@@ -348,7 +386,10 @@ impl NexqlDesktopApp {
             .or_else(|| profile_names.first().cloned());
         let sidebar_open = restored.as_ref().is_none_or(|w| w.sidebar_open);
 
-        let initial_sql = tabs[active_tab].sql.clone();
+        let initial_sql = tabs
+            .get(active_tab)
+            .map(|t| t.sql.clone())
+            .unwrap_or_default();
         let schema_index = Rc::new(RefCell::new(SchemaIndex::default()));
         let autocomplete = env.settings.autocomplete;
         let editor = cx.new(|cx| {
@@ -384,13 +425,6 @@ impl NexqlDesktopApp {
         let filter_input = input("Filter objects...", cx);
         let palette_input = input("Type > action, : theme, # connection, @ object", cx);
         let cell_edit_input = input("New value for the selected cell", cx);
-        let connection_name_input = input("Name, e.g. staging", cx);
-        let connection_group_input = input("Group (optional)", cx);
-        let connection_url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("postgres://user:password@host:5432/database")
-                .masked(true)
-        });
         let ssh_passphrase_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("SSH key passphrase")
@@ -408,8 +442,9 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|_| "ephemeral-device".to_string());
         let account_tier = nexql_account::AccountTier::Free;
         let dba = DbaState::new(window, cx, &env.data_dir);
-        let ai = ai_view::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
+        let ai = ai_chat::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
         let ai_prompt_input = ai.prompt_input.clone();
+        let ai_setup = ai_setup::AiSetup::new(window, cx);
 
         let spill = SpillConfig {
             dir: env.data_dir.join("spill"),
@@ -483,13 +518,15 @@ impl NexqlDesktopApp {
             cx.subscribe_in(
                 &ai_prompt_input,
                 window,
-                |this, input, event, window, cx| {
-                    // Enter sends; Shift+Enter is a new line.
-                    if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                        let prompt = input.read(cx).value().to_string();
-                        input.update(cx, |inp, cx| inp.set_value("", window, cx));
-                        this.send_ai_prompt(prompt, cx);
+                |this, _input, event, window, cx| match event {
+                    // Enter picks from the pop-up when one is open, else
+                    // sends. Shift+Enter is a new line.
+                    InputEvent::PressEnter { shift: false, .. } => {
+                        if !this.accept_popup(this.ai.popup_index, window, cx) {
+                            this.submit_chat(window, cx);
+                        }
                     }
+                    other => ai_chat::composer_changed(this, other, cx),
                 },
             ),
         ];
@@ -498,11 +535,11 @@ impl NexqlDesktopApp {
         // character before the editor or the workbench does.
         let vim_target = cx.weak_entity();
         // Settings shows Save / Apply only once a field changes, so redraw on input.
-        for input in settings_form.inputs().into_iter().chain([
-            connection_name_input.clone(),
-            connection_url_input.clone(),
-            license_key_input.clone(),
-        ]) {
+        for input in settings_form
+            .inputs()
+            .into_iter()
+            .chain([license_key_input.clone(), ai_setup.key_input.clone()])
+        {
             subs.push(cx.subscribe(&input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) && this.active_rail == RailSection::Settings
                 {
@@ -510,6 +547,17 @@ impl NexqlDesktopApp {
                 }
             }));
         }
+        let popup_target = cx.weak_entity();
+        subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            let taken = popup_target
+                .update(cx, |app, cx| {
+                    app.composer_keystroke(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if taken {
+                cx.stop_propagation();
+            }
+        }));
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
             let consumed = vim_target
                 .update(cx, |app, cx| {
@@ -568,6 +616,7 @@ impl NexqlDesktopApp {
             passphrase_prompt: None,
             ssh_passphrases: std::collections::HashMap::new(),
             ssh_passphrase_input: ssh_passphrase_input.clone(),
+            profile_tests: std::collections::HashMap::new(),
             running: None,
             last_exec_ms: None,
             last_error: None,
@@ -629,24 +678,27 @@ impl NexqlDesktopApp {
             psql_focus: cx.focus_handle(),
             psql_error: None,
             psql_epoch: 0,
-            connection_name_input,
-            connection_group_input,
-            connection_url_input,
+            conn_form: connection_form::ConnectionFormState::new(window, cx),
             license_key_input,
             device_id,
             account_tier,
             settings_note: String::new(),
             settings_page: settings_view::SettingsPage::General,
             settings_form,
+            ai_setup,
+            agent_note: None,
+            agent_wait: None,
             workspace_dirty: false,
             smoke_scheduled: false,
             _subs: subs,
         };
 
         app.check_syntax(&initial_sql, cx);
+        app.load_slash_commands();
         if !smoke_mode {
             let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
             app.start_background_ticks(cx);
+            app.scan_ai_keys(cx);
             if let Some(profile) = app.active_profile.clone() {
                 app.connect_profile(&profile, cx);
             }
@@ -713,7 +765,10 @@ impl NexqlDesktopApp {
                 generation,
                 id,
                 result,
-            } if generation == self.generation => self.on_query_done(id, result, window, cx),
+            } if generation == self.generation => {
+                self.on_query_done(id, result, window, cx);
+                self.finish_agent_wait(id, cx);
+            }
             UiEvent::EditTarget {
                 generation,
                 result_index,
@@ -733,13 +788,23 @@ impl NexqlDesktopApp {
             UiEvent::ToolLog(line) => self.dba.log(line),
             UiEvent::ToolFinished => self.dba.tool_running = false,
             UiEvent::Copied(message) => self.warn(message, cx),
-            UiEvent::ConnectionAdded(result) => self.on_connection_added(result, window, cx),
-            UiEvent::AiReply { generation, result } if generation == self.generation => {
-                self.on_ai_reply(result, cx);
+            UiEvent::AppCommand(request) => self.run_app_command(request, window, cx),
+            UiEvent::ConnectionSaved(result) => self.on_connection_saved(result, window, cx),
+            UiEvent::ProfileTestDone { name, result } => {
+                self.on_profile_test_done(name, result, cx)
             }
+            UiEvent::ConnectionTestDone(result) => {
+                self.on_connection_test_done(result);
+                cx.notify();
+            }
+            UiEvent::Chat { turn, event } => self.on_chat_event(turn, event, cx),
             UiEvent::WhatIfDone { generation, result } if generation == self.generation => {
                 self.on_what_if_done(*result, cx);
             }
+            UiEvent::AiKeys(keys) => self.on_ai_keys(keys, cx),
+            UiEvent::AiKeySaved { kind, result } => self.on_ai_key_saved(kind, result, window, cx),
+            UiEvent::AiModels { kind, result } => self.on_ai_models(kind, result, cx),
+            UiEvent::AiTest { kind, result } => self.on_ai_test(kind, result, cx),
             // From a connection that has since been replaced.
             _ => return,
         }
@@ -810,7 +875,7 @@ impl Render for NexqlDesktopApp {
                 resizable_panel()
                     .size(px(280.))
                     .size_range(px(200.)..px(520.))
-                    .child(self.render_sidebar(cx)),
+                    .child(self.floating(self.render_sidebar(cx))),
             );
         }
         let center = match self.active_rail {
@@ -818,7 +883,7 @@ impl Render for NexqlDesktopApp {
             _ => self.render_center(cx).into_any_element(),
         };
         let rail_no = self.active_rail as usize;
-        let center = div().size_full().child(center).with_animation(
+        let center = self.floating(center).with_animation(
             ("rail-transition", rail_no),
             Animation::new(std::time::Duration::from_millis(crate::kit::TRANSITION_MS))
                 .with_easing(ease_out_quint()),
@@ -838,9 +903,9 @@ impl Render for NexqlDesktopApp {
             };
             split = split.child(
                 resizable_panel()
-                    .size(px(360.))
-                    .size_range(px(280.)..px(640.))
-                    .child(drawer),
+                    .size(px(440.))
+                    .size_range(px(320.)..px(760.))
+                    .child(self.floating(drawer)),
             );
         }
 
@@ -863,6 +928,8 @@ impl Render for NexqlDesktopApp {
             .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
                 if this.palette_open {
                     this.toggle_palette(window, cx);
+                } else if this.conn_form.open {
+                    this.close_connection_form(cx);
                 } else if this.ddl_dialog.is_some() {
                     this.close_ddl_dialog(cx);
                 }
@@ -878,7 +945,7 @@ impl Render for NexqlDesktopApp {
                 this.open_tab(None, String::new(), window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseQueryTab, window, cx| {
-                this.close_tab(this.active_tab, window, cx);
+                this.close_current(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_sidebar(cx);
@@ -888,7 +955,7 @@ impl Render for NexqlDesktopApp {
             }))
             .size_full()
             .relative()
-            .bg(self.c(self.palette.bg0))
+            .bg(self.c(self.palette.bg1))
             .text_color(self.c(self.palette.fg0))
             .text_size(px(13.))
             .child(self.render_top_bar(cx))
@@ -903,8 +970,12 @@ impl Render for NexqlDesktopApp {
             .when(self.ddl_dialog.is_some(), |el| {
                 el.child(self.render_ddl_dialog(cx))
             })
+            .when(self.conn_form.open, |el| {
+                el.child(self.render_connection_editor(cx))
+            })
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })
+            .children(self.render_agent_note())
     }
 }

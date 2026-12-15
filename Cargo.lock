@@ -5210,6 +5210,7 @@ dependencies = [
  "pg_query",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.23",
@@ -5218,7 +5219,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.7.0"
+version = "0.6.0"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5246,6 +5248,7 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "gpui-pre-wgpu",
+ "keyring",
  "lsp-types",
  "nexql-account",
  "nexql-ai",
@@ -5257,6 +5260,7 @@ dependencies = [
  "nexql-state",
  "nexql-theme",
  "nexql-tools",
+ "nexql-viz",
  "pg_query",
  "portable-pty",
  "serde",
@@ -5320,7 +5324,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.7.0"
+version = "0.6.0"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5348,7 +5353,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.7.0"
+version = "0.6.0"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
 dependencies = [
  "pg_query",
  "serde",
@@ -5359,7 +5365,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.7.0"
+version = "0.6.0"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
 dependencies = [
  "async-trait",
  "axum",
@@ -5409,7 +5416,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.7.0"
+version = "0.6.0"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5428,6 +5436,13 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "nexql-viz"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -11367,3 +11382,23 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
+
+[[patch.unused]]
+name = "nexql-conn"
+version = "0.7.0"
+
+[[patch.unused]]
+name = "nexql-index"
+version = "0.7.0"
+
+[[patch.unused]]
+name = "nexql-policy"
+version = "0.7.0"
+
+[[patch.unused]]
+name = "nexql-proto"
+version = "0.7.0"
+
+[[patch.unused]]
+name = "nexql-tools"
+version = "0.7.0"

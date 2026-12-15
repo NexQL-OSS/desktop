@@ -1,0 +1,12 @@
+[package]
+name = "nexql-viz"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Compact chart, stat-tile and table spec for assistant answers: parser, data binding and axis maths. No UI code."
+
+[dependencies]
+# `preserve_order` keeps series in the order the author wrote them.
+serde_json = { workspace = true, features = ["preserve_order"] }

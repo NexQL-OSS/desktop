@@ -3,7 +3,7 @@
 use serde_json::{Map, Value};
 
 use super::types::{AssistantTurn, ToolCall, Usage};
-use crate::provider::AiProviderKind;
+use crate::provider::{AiProviderKind, Wire};
 
 /// Splits an arbitrary byte stream into SSE `(event_type, data)` frames.
 #[derive(Default)]
@@ -66,6 +66,16 @@ impl SseParser {
     }
 }
 
+/// An error object in a stream event (`{"error": …}`, or Anthropic's `error` event).
+fn stream_error(v: &Value) -> Option<String> {
+    let err = v.get("error").filter(|e| !e.is_null())?;
+    let msg = err["message"]
+        .as_str()
+        .or_else(|| err.as_str())
+        .unwrap_or("the provider reported an error");
+    Some(msg.chars().take(300).collect())
+}
+
 /// Accumulates streamed chunks for OpenAI-compatible, Anthropic, or Gemini SSE.
 pub struct StreamAccumulator {
     kind: AiProviderKind,
@@ -74,6 +84,8 @@ pub struct StreamAccumulator {
     usage: Usage,
     // Pending tool calls keyed by stream index: (id, name, json_args_buf)
     pending_calls: Vec<(String, String, String)>,
+    /// An error the provider reported inside the stream.
+    error: Option<String>,
 }
 
 impl StreamAccumulator {
@@ -84,7 +96,13 @@ impl StreamAccumulator {
             model: kind.default_model().to_string(),
             usage: Usage::default(),
             pending_calls: Vec::new(),
+            error: None,
         }
+    }
+
+    /// The error the provider reported mid-stream, if any.
+    pub fn take_error(&mut self) -> Option<String> {
+        self.error.take()
     }
 
     /// Feeds one SSE event; returns any newly arrived visible text delta.
@@ -95,9 +113,13 @@ impl StreamAccumulator {
         let Ok(v) = serde_json::from_str::<Value>(&ev.data) else {
             return None;
         };
-        match self.kind {
-            AiProviderKind::Offline => None,
-            AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+        if let Some(msg) = stream_error(&v) {
+            self.error.get_or_insert(msg);
+            return None;
+        }
+        match self.kind.wire() {
+            Wire::None => None,
+            Wire::OpenAiChat => {
                 if let Some(m) = v["model"].as_str() {
                     self.model = m.to_string();
                 }
@@ -107,6 +129,9 @@ impl StreamAccumulator {
                     }
                     if let Some(o) = u["completion_tokens"].as_u64() {
                         self.usage.output_tokens = o as usize;
+                    }
+                    if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
+                        self.usage.cache_read_tokens = c as usize;
                     }
                 }
                 let delta = &v["choices"][0]["delta"];
@@ -136,7 +161,7 @@ impl StreamAccumulator {
                         s.to_string()
                     })
             }
-            AiProviderKind::Anthropic => {
+            Wire::Anthropic => {
                 let kind = v["type"].as_str().unwrap_or_default();
                 match kind {
                     "message_start" => {
@@ -145,6 +170,9 @@ impl StreamAccumulator {
                         }
                         if let Some(i) = v["message"]["usage"]["input_tokens"].as_u64() {
                             self.usage.input_tokens = i as usize;
+                        }
+                        if let Some(c) = v["message"]["usage"]["cache_read_input_tokens"].as_u64() {
+                            self.usage.cache_read_tokens = c as usize;
                         }
                         None
                     }
@@ -196,7 +224,7 @@ impl StreamAccumulator {
                     _ => None,
                 }
             }
-            AiProviderKind::Gemini => {
+            Wire::Gemini => {
                 if let Some(i) = v["usageMetadata"]["promptTokenCount"].as_u64() {
                     self.usage.input_tokens = i as usize;
                 }

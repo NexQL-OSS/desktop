@@ -142,9 +142,36 @@ pub struct ToolScope {
     profile_config: Option<nexql_conn::ProfileConfig>,
 }
 
+impl ToolScope {
+    pub(crate) fn new(
+        profile: String,
+        database: String,
+        params: ConnectionParams,
+        profile_config: Option<nexql_conn::ProfileConfig>,
+    ) -> Self {
+        Self {
+            profile,
+            database,
+            params,
+            profile_config,
+        }
+    }
+}
+
 /// Opens a [`ToolSession`] for `scope`. Its connections are always read-only,
 /// whatever the window's mode, so agent tools can never write.
 pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>, String> {
+    tool_session(scope, AccessMode::Read).await
+}
+
+/// Opens a [`ToolSession`] for `scope` that may do no more than `mode`: the
+/// window's own access mode, so the assistant never has more rights than the
+/// person at the keyboard.
+pub async fn tool_session(scope: ToolScope, mode: AccessMode) -> Result<Arc<ToolSession>, String> {
+    let mut policy =
+        policy_from_profile(scope.profile_config.as_ref(), mode, PolicyCaps::default());
+    // The profile may allow more than the window is using right now.
+    policy.access_mode = mode;
     let info = ConnectionInfo {
         id: scope.profile.clone(),
         name: scope.profile.clone(),
@@ -152,11 +179,7 @@ pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>
         port: scope.params.port,
         database: Some(scope.database.clone()),
         params: scope.params,
-        policy: policy_from_profile(
-            scope.profile_config.as_ref(),
-            AccessMode::Read,
-            PolicyCaps::default(),
-        ),
+        policy,
     };
     ToolSession::from_connections(vec![info], Some(scope.profile))
         .await

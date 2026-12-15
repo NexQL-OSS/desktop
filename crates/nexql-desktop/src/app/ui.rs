@@ -6,13 +6,29 @@ use gpui_kit::{Div, ElementId, Hsla, SharedString, Stateful};
 
 use crate::kit::Kit;
 pub(super) use crate::kit::{
-    ACTIVITY_BAR_W, Btn, PANEL_HEADER_H, RADIUS, STATUS_BAR_H, TAB_BAR_H, TITLE_BAR_H, TOOLBAR_H,
-    TextScale,
+    ACTIVITY_BAR_W, Btn, CARD_RADIUS, PANEL_HEADER_H, RADIUS, STATUS_BAR_H, TAB_BAR_H, TITLE_BAR_H,
+    TOOLBAR_H, TextScale,
 };
 
 use super::NexqlDesktopApp;
 
 impl NexqlDesktopApp {
+    /// A rounded panel floating on the window background, with a gap around
+    /// it. The sidebar, editor and assistant each sit in one.
+    pub(super) fn floating(&self, content: impl gpui_kit::IntoElement) -> Div {
+        use gpui_kit::{ParentElement as _, Styled as _, div, px};
+        div().size_full().p(px(4.)).child(
+            div()
+                .size_full()
+                .rounded(px(crate::kit::CARD_RADIUS))
+                .overflow_hidden()
+                .bg(self.c(self.palette.bg0))
+                .border_1()
+                .border_color(self.ca(self.palette.fg0, 0.07))
+                .child(content),
+        )
+    }
+
     pub(super) fn kit(&self) -> Kit<'_> {
         Kit::new(&self.palette)
     }

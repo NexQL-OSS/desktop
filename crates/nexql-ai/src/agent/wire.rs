@@ -4,30 +4,7 @@ use serde_json::{Map, Value, json};
 
 use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, Usage};
 use crate::error::AiError;
-use crate::provider::{AiProviderConfig, AiProviderKind, BuiltAiRequest};
-
-fn model_of(cfg: &AiProviderConfig) -> String {
-    if cfg.model.trim().is_empty() {
-        cfg.kind.default_model().to_string()
-    } else {
-        cfg.model.clone()
-    }
-}
-
-fn base_of(cfg: &AiProviderConfig) -> String {
-    if cfg.base_url.trim().is_empty() {
-        cfg.kind.default_base_url().to_string()
-    } else {
-        cfg.base_url.trim_end_matches('/').to_string()
-    }
-}
-
-fn missing_key(cfg: &AiProviderConfig) -> AiError {
-    AiError::ProviderNotConfigured(
-        cfg.kind.label().into(),
-        format!("set {} in environment", cfg.api_key_env),
-    )
-}
+use crate::provider::{AiProviderConfig, AiProviderKind, BuiltAiRequest, Wire, auth_headers};
 
 /// Gemini accepts only an OpenAPI subset of JSON Schema.
 fn sanitize_gemini_schema(v: &Value) -> Value {
@@ -62,14 +39,15 @@ pub fn build_agent_request(
     tools: &[ToolDef],
     api_key: Option<&str>,
 ) -> Result<BuiltAiRequest, AiError> {
-    let model = model_of(cfg);
-    let base = base_of(cfg);
-    match cfg.kind {
-        AiProviderKind::Offline => Err(AiError::ProviderNotConfigured(
+    let model = cfg.effective_model();
+    let base = cfg.endpoint();
+    let headers = auth_headers(cfg, api_key)?;
+    match cfg.kind.wire() {
+        Wire::None => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "Offline mode has no tool-calling model".into(),
         )),
-        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+        Wire::OpenAiChat => {
             let mut list = vec![json!({"role": "system", "content": system_prompt})];
             for m in messages {
                 list.push(match m {
@@ -99,11 +77,6 @@ pub fn build_agent_request(
                     } => json!({"role": "tool", "tool_call_id": call_id, "content": content}),
                 });
             }
-            let mut headers = vec![("content-type".into(), "application/json".into())];
-            if cfg.kind != AiProviderKind::LocalOllama {
-                let key = api_key.ok_or_else(|| missing_key(cfg))?;
-                headers.push(("authorization".into(), format!("Bearer {key}")));
-            }
             let mut body = json!({"model": model, "messages": list, "temperature": 0.1});
             if !tools.is_empty() {
                 body["tools"] = Value::Array(
@@ -125,8 +98,7 @@ pub fn build_agent_request(
                 body,
             })
         }
-        AiProviderKind::Anthropic => {
-            let key = api_key.ok_or_else(|| missing_key(cfg))?;
+        Wire::Anthropic => {
             let mut list: Vec<Value> = Vec::new();
             for m in messages {
                 match m {
@@ -176,33 +148,35 @@ pub fn build_agent_request(
                     }
                 }
             }
+            // The system prompt and the tool list are the same on every
+            // round-trip: mark them cacheable so repeat turns read them cheaply.
             let mut body = json!({
                 "model": model, "max_tokens": 4096,
-                "system": system_prompt, "messages": list
+                "system": [{"type": "text", "text": system_prompt,
+                            "cache_control": {"type": "ephemeral"}}],
+                "messages": list
             });
             if !tools.is_empty() {
-                body["tools"] = Value::Array(
-                    tools
-                        .iter()
-                        .map(|t| {
-                            json!({"name": t.name, "description": t.description,
-                                   "input_schema": t.input_schema})
-                        })
-                        .collect(),
-                );
+                let mut defs: Vec<Value> = tools
+                    .iter()
+                    .map(|t| {
+                        json!({"name": t.name, "description": t.description,
+                               "input_schema": t.input_schema})
+                    })
+                    .collect();
+                if let Some(last) = defs.last_mut() {
+                    last["cache_control"] = json!({"type": "ephemeral"});
+                }
+                body["tools"] = Value::Array(defs);
             }
             Ok(BuiltAiRequest {
                 url: base,
-                headers: vec![
-                    ("content-type".into(), "application/json".into()),
-                    ("x-api-key".into(), key.to_string()),
-                    ("anthropic-version".into(), "2023-06-01".into()),
-                ],
+                headers,
                 body,
             })
         }
-        AiProviderKind::Gemini => {
-            let key = api_key.ok_or_else(|| missing_key(cfg))?;
+        Wire::Gemini => {
+            let key = api_key.unwrap_or_default().trim();
             let mut contents: Vec<Value> = Vec::new();
             for m in messages {
                 match m {
@@ -264,7 +238,7 @@ pub fn build_agent_request(
             }
             Ok(BuiltAiRequest {
                 url: format!("{base}/{model}:generateContent?key={key}"),
-                headers: vec![("content-type".into(), "application/json".into())],
+                headers,
                 body,
             })
         }
@@ -274,9 +248,9 @@ pub fn build_agent_request(
 /// Parses a tool-enabled response.
 pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<AssistantTurn, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
-    match kind {
-        AiProviderKind::Offline => Err(AiError::UnsupportedProvider("offline".into())),
-        AiProviderKind::LocalOllama | AiProviderKind::OpenAi | AiProviderKind::OpenRouter => {
+    match kind.wire() {
+        Wire::None => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::OpenAiChat => {
             let msg = &v["choices"][0]["message"];
             if msg.is_null() {
                 return Err(AiError::Json("missing choices[0].message".into()));
@@ -309,11 +283,12 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                 usage: Usage {
                     input_tokens: v["usage"]["prompt_tokens"].as_u64().unwrap_or(0) as usize,
                     output_tokens: v["usage"]["completion_tokens"].as_u64().unwrap_or(0) as usize,
+                    ..Default::default()
                 },
                 model: v["model"].as_str().unwrap_or(kind.default_model()).into(),
             })
         }
-        AiProviderKind::Anthropic => {
+        Wire::Anthropic => {
             let blocks = v["content"]
                 .as_array()
                 .ok_or_else(|| AiError::Json("missing content[]".into()))?;
@@ -336,11 +311,12 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                 usage: Usage {
                     input_tokens: v["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize,
                     output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize,
+                    ..Default::default()
                 },
                 model: v["model"].as_str().unwrap_or(kind.default_model()).into(),
             })
         }
-        AiProviderKind::Gemini => {
+        Wire::Gemini => {
             let parts = v["candidates"][0]["content"]["parts"]
                 .as_array()
                 .ok_or_else(|| AiError::Json("missing candidates[0].content.parts".into()))?;
@@ -366,6 +342,7 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                     output_tokens: v["usageMetadata"]["candidatesTokenCount"]
                         .as_u64()
                         .unwrap_or(0) as usize,
+                    ..Default::default()
                 },
                 model: kind.default_model().into(),
             })
