@@ -166,20 +166,52 @@ impl NexqlDesktopApp {
             .map(|(n, d, on)| (n.clone(), d.clone(), LucideIcon::Zap, *on))
             .collect();
 
+        let policies: Vec<(String, String, LucideIcon, bool)> = info
+            .policies
+            .iter()
+            .map(|(n, d)| {
+                (
+                    n.clone(),
+                    d.clone(),
+                    LucideIcon::ShieldCheck,
+                    info.rls_enabled,
+                )
+            })
+            .collect();
+        let partitions: Vec<(String, String, LucideIcon, bool)> = info
+            .partitions
+            .iter()
+            .map(|(n, d)| (n.clone(), d.clone(), LucideIcon::Table2, true))
+            .collect();
+
         let mut out = v_flex().ml(px(26.)).border_l_1().border_color(guide);
         for (kind, items) in [
             (ChildKind::Column, columns),
             (ChildKind::Index, indexes),
             (ChildKind::Constraint, constraints),
             (ChildKind::Trigger, triggers),
+            (ChildKind::Policy, policies),
+            (ChildKind::Partition, partitions),
         ] {
-            if items.is_empty() && kind != ChildKind::Column {
+            // Policies show while row security is on, even with none: then
+            // only the owner sees rows.
+            let keep = kind == ChildKind::Column || (kind == ChildKind::Policy && info.rls_enabled);
+            if items.is_empty() && !keep {
                 continue;
             }
+            let label = if kind == ChildKind::Policy {
+                format!(
+                    "{} · RLS {}",
+                    kind.label(),
+                    if info.rls_enabled { "on" } else { "off" }
+                )
+            } else {
+                kind.label().to_string()
+            };
             let open = self.table_tree.group_open(oid, kind);
             out = out.child(
                 h_flex()
-                    .id(("tbl-group", oid as usize * 4 + kind as usize))
+                    .id(("tbl-group", oid as usize * 8 + kind as usize))
                     .h(px(22.))
                     .pl_1()
                     .gap_1()
@@ -201,13 +233,7 @@ impl NexqlDesktopApp {
                         .size(px(12.))
                         .text_color(muted),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_ui()
-                            .text_color(muted)
-                            .child(kind.label()),
-                    )
+                    .child(div().flex_1().text_ui().text_color(muted).child(label))
                     .child(self.muted(items.len().to_string()).pr_2()),
             );
             if !open {

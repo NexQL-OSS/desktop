@@ -7,6 +7,7 @@
 //! Destructive scripts start with a comment saying what they do.
 
 use nexql_desktop_engine::ObjectKind;
+use nexql_desktop_engine::catalog::{TypeInfo, TypeKind};
 
 use crate::ddl::ident;
 
@@ -136,11 +137,15 @@ pub enum Script {
     Stats,
     Size,
     Dependents,
+    EnableRls,
+    DisableRls,
+    CreatePartition,
+    AttachPartition,
 }
 
 impl Script {
     #[cfg(test)]
-    pub const ALL: [Script; 32] = [
+    pub const ALL: [Script; 36] = [
         Script::SelectAll,
         Script::SelectColumns,
         Script::Count,
@@ -173,6 +178,10 @@ impl Script {
         Script::Stats,
         Script::Size,
         Script::Dependents,
+        Script::EnableRls,
+        Script::DisableRls,
+        Script::CreatePartition,
+        Script::AttachPartition,
     ];
 
     pub fn label(self) -> &'static str {
@@ -209,6 +218,10 @@ impl Script {
             Self::Stats => "Statistics",
             Self::Size => "Size",
             Self::Dependents => "Dependent objects",
+            Self::EnableRls => "Enable row level security",
+            Self::DisableRls => "Disable row level security",
+            Self::CreatePartition => "Create partition",
+            Self::AttachPartition => "Attach partition",
         }
     }
 
@@ -255,6 +268,8 @@ impl Script {
             Self::Call => routine,
             Self::Size => readable || kind == Sequence,
             Self::Dependents => true,
+            Self::EnableRls | Self::DisableRls => plain_table,
+            Self::CreatePartition | Self::AttachPartition => kind == PartitionedTable,
         }
     }
 
@@ -576,6 +591,25 @@ pub fn script(script: Script, target: &ScriptTarget) -> Result<String, String> {
         Script::AddColumn => {
             format!("ALTER TABLE {q}\n  ADD COLUMN new_column text;\n")
         }
+        Script::EnableRls => format!(
+            "ALTER TABLE {q}\n  ENABLE ROW LEVEL SECURITY;\n\
+             -- Without a policy, only the owner sees rows. Add one with Create policy.\n"
+        ),
+        Script::DisableRls => format!("ALTER TABLE {q}\n  DISABLE ROW LEVEL SECURITY;\n"),
+        Script::CreatePartition => format!(
+            "-- Set the bound to match the partition key: FOR VALUES FROM (..) TO (..),\n\
+             -- FOR VALUES IN (..), FOR VALUES WITH (MODULUS m, REMAINDER r) or DEFAULT.\n\
+             CREATE TABLE {}\n  PARTITION OF {q}\n  DEFAULT;\n",
+            ScriptTarget::new(
+                &target.schema,
+                &format!("{}_part", target.name),
+                ObjectKind::Table
+            )
+            .qualified()
+        ),
+        Script::AttachPartition => {
+            format!("ALTER TABLE {q}\n  ATTACH PARTITION other_table\n  DEFAULT;\n")
+        }
         Script::Lock => {
             format!("BEGIN;\nLOCK TABLE {q} IN ACCESS EXCLUSIVE MODE NOWAIT;\n-- ...\nCOMMIT;\n")
         }
@@ -675,6 +709,8 @@ pub enum ChildKind {
     Index,
     Constraint,
     Trigger,
+    Policy,
+    Partition,
 }
 
 impl ChildKind {
@@ -684,6 +720,8 @@ impl ChildKind {
             Self::Index => "Indexes",
             Self::Constraint => "Constraints",
             Self::Trigger => "Triggers",
+            Self::Policy => "Policies",
+            Self::Partition => "Partitions",
         }
     }
 }
@@ -706,6 +744,8 @@ pub enum ChildScript {
     SetDefault,
     Comment,
     DistinctValues,
+    SelectRows,
+    Detach,
 }
 
 impl ChildScript {
@@ -726,6 +766,8 @@ impl ChildScript {
             Self::SetDefault => "Set default",
             Self::Comment => "Comment",
             Self::DistinctValues => "Distinct values",
+            Self::SelectRows => "SELECT rows",
+            Self::Detach => "Detach",
         }
     }
 
@@ -758,6 +800,8 @@ impl ChildScript {
             ],
             ChildKind::Constraint => &[Definition, Validate, Rename, Comment, Drop],
             ChildKind::Trigger => &[Definition, Enable, Disable, Rename, Comment, Drop],
+            ChildKind::Policy => &[Definition, Rename, Drop],
+            ChildKind::Partition => &[SelectRows, Definition, Detach, Drop],
         }
     }
 }
@@ -868,6 +912,30 @@ pub fn child_script(
         (ChildKind::Trigger, ChildScript::Drop) => format!(
             "{}DROP TRIGGER IF EXISTS {n} ON {t};\n",
             warning(&format!("Drops trigger {n}."))
+        ),
+        (ChildKind::Policy, ChildScript::Definition) => {
+            format!("CREATE POLICY {n} ON {t}\n  {definition};\n")
+        }
+        (ChildKind::Policy, ChildScript::Rename) => {
+            format!("ALTER POLICY {n} ON {t}\n  RENAME TO {new_name};\n")
+        }
+        (ChildKind::Policy, ChildScript::Drop) => format!(
+            "{}DROP POLICY IF EXISTS {n} ON {t};\n",
+            warning(&format!("Drops policy {n}."))
+        ),
+        // A partition's name arrives qualified and quoted by the server.
+        (ChildKind::Partition, ChildScript::SelectRows) => {
+            format!("SELECT *\nFROM {name}\nLIMIT 100;\n")
+        }
+        (ChildKind::Partition, ChildScript::Definition) => {
+            format!("CREATE TABLE {name}\n  PARTITION OF {t}\n  {definition};\n")
+        }
+        (ChildKind::Partition, ChildScript::Detach) => {
+            format!("ALTER TABLE {t}\n  DETACH PARTITION {name};\n")
+        }
+        (ChildKind::Partition, ChildScript::Drop) => format!(
+            "{}DROP TABLE IF EXISTS {name};\n",
+            warning(&format!("Drops partition {name} and its rows."))
         ),
         _ => return Err(format!("{} does not apply here.", script.label())),
     })
@@ -1226,6 +1294,135 @@ pub fn extension_script(script: ExtensionScript, extension: &str) -> String {
     }
 }
 
+/// Scripts for a user-defined type: an enum, a domain, a composite or a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeScript {
+    Definition,
+    Usage,
+    AddValue,
+    RenameValue,
+    AddCheck,
+    Rename,
+    Comment,
+    Drop,
+    DropCascade,
+}
+
+impl TypeScript {
+    pub const ALL: [TypeScript; 9] = [
+        TypeScript::Definition,
+        TypeScript::Usage,
+        TypeScript::AddValue,
+        TypeScript::RenameValue,
+        TypeScript::AddCheck,
+        TypeScript::Rename,
+        TypeScript::Comment,
+        TypeScript::Drop,
+        TypeScript::DropCascade,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Definition => "CREATE script",
+            Self::Usage => "Columns that use it",
+            Self::AddValue => "Add a value",
+            Self::RenameValue => "Rename a value",
+            Self::AddCheck => "Add a CHECK constraint",
+            Self::Rename => "Rename",
+            Self::Comment => "Comment",
+            Self::Drop => "Drop",
+            Self::DropCascade => "Drop cascade",
+        }
+    }
+
+    pub fn destructive(self) -> bool {
+        matches!(self, Self::Drop | Self::DropCascade)
+    }
+
+    pub fn applies(self, kind: TypeKind) -> bool {
+        match self {
+            Self::AddValue | Self::RenameValue => kind == TypeKind::Enum,
+            Self::AddCheck => kind == TypeKind::Domain,
+            _ => true,
+        }
+    }
+}
+
+pub fn type_script(script: TypeScript, info: &TypeInfo) -> String {
+    let q = format!("{}.{}", ident(&info.schema), ident(&info.name));
+    let noun = if info.kind == TypeKind::Domain {
+        "DOMAIN"
+    } else {
+        "TYPE"
+    };
+    let literal = |text: &str| format!("'{}'", text.replace('\'', "''"));
+    match script {
+        TypeScript::Definition => format!("{}\n", info.definition),
+        TypeScript::Usage => format!(
+            "SELECT c.oid::regclass AS relation, a.attname AS column\n\
+             FROM pg_catalog.pg_attribute a\n\
+             JOIN pg_catalog.pg_class c ON c.oid = a.attrelid\n\
+             WHERE a.atttypid = {}::regtype\n  \
+             AND a.attnum > 0\n  \
+             AND NOT a.attisdropped\n\
+             ORDER BY 1, a.attnum;\n",
+            literal(&q)
+        ),
+        TypeScript::AddValue => {
+            let after = info
+                .labels
+                .last()
+                .map(|l| format!(" AFTER {}", literal(l)))
+                .unwrap_or_default();
+            format!(
+                "-- A new value cannot be used in the transaction that adds it.\n\
+                 ALTER TYPE {q} ADD VALUE IF NOT EXISTS 'new_value'{after};\n"
+            )
+        }
+        TypeScript::RenameValue => {
+            let old = info.labels.first().map(String::as_str).unwrap_or("value");
+            format!(
+                "ALTER TYPE {q} RENAME VALUE {} TO 'new_value';\n",
+                literal(old)
+            )
+        }
+        TypeScript::AddCheck => format!(
+            "-- Existing values must pass; add NOT VALID to skip them.\n\
+             ALTER DOMAIN {q}\n  ADD CONSTRAINT {} CHECK (VALUE IS NOT NULL);\n",
+            ident(&format!("{}_check", info.name))
+        ),
+        TypeScript::Rename => format!(
+            "ALTER {noun} {q} RENAME TO {};\n",
+            ident(&format!("{}_new", info.name))
+        ),
+        TypeScript::Comment => format!("COMMENT ON {noun} {q} IS 'Describe this type';\n"),
+        TypeScript::Drop => format!(
+            "{}DROP {noun} IF EXISTS {q};\n",
+            warning(&format!("Drops {} {q}.", info.kind.label()))
+        ),
+        TypeScript::DropCascade => format!(
+            "{}DROP {noun} IF EXISTS {q} CASCADE;\n",
+            warning(&format!(
+                "Drops {} {q} and every column and object that uses it.",
+                info.kind.label()
+            ))
+        ),
+    }
+}
+
+/// A template that creates a new type of this kind in `public`.
+pub fn new_type_script(kind: TypeKind) -> String {
+    match kind {
+        TypeKind::Enum => "CREATE TYPE public.status AS ENUM ('draft', 'active', 'archived');\n",
+        TypeKind::Domain => {
+            "CREATE DOMAIN public.email AS text\n  NOT NULL\n  CONSTRAINT email_check CHECK (VALUE ~ '^[^@]+@[^@]+$');\n"
+        }
+        TypeKind::Composite => "CREATE TYPE public.address AS (\n  street text,\n  city text,\n  zip text\n);\n",
+        TypeKind::Range => "CREATE TYPE public.price_range AS RANGE (\n  SUBTYPE = numeric\n);\n",
+    }
+    .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,6 +1510,57 @@ mod tests {
     }
 
     #[test]
+    fn type_scripts_parse_for_every_kind() {
+        let kinds = [
+            (
+                TypeKind::Enum,
+                "CREATE TYPE public.mood AS ENUM ('sad', 'it''s ok');",
+            ),
+            (
+                TypeKind::Domain,
+                "CREATE DOMAIN public.mood AS numeric(10,2) NOT NULL CONSTRAINT p CHECK (VALUE >= 0);",
+            ),
+            (
+                TypeKind::Composite,
+                "CREATE TYPE public.mood AS (a text, b int);",
+            ),
+            (
+                TypeKind::Range,
+                "CREATE TYPE public.mood AS RANGE (SUBTYPE = integer);",
+            ),
+        ];
+        for (kind, definition) in kinds {
+            let info = TypeInfo {
+                schema: "public".into(),
+                name: "mood".into(),
+                kind,
+                definition: definition.into(),
+                labels: vec!["sad".into(), "it's ok".into()],
+            };
+            for s in TypeScript::ALL.into_iter().filter(|s| s.applies(kind)) {
+                let sql = type_script(s, &info);
+                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{kind:?} {s:?}: {e}\n{sql}"));
+                assert_eq!(s.destructive(), sql.contains("cannot be undone"), "{s:?}");
+                let domain = sql.contains("DOMAIN");
+                if matches!(s, TypeScript::Rename | TypeScript::Drop) {
+                    assert_eq!(domain, kind == TypeKind::Domain, "{kind:?} {s:?}");
+                }
+            }
+        }
+        assert!(TypeScript::AddValue.applies(TypeKind::Enum));
+        assert!(!TypeScript::AddValue.applies(TypeKind::Domain));
+        assert!(TypeScript::AddCheck.applies(TypeKind::Domain));
+        for kind in [
+            TypeKind::Enum,
+            TypeKind::Domain,
+            TypeKind::Composite,
+            TypeKind::Range,
+        ] {
+            pg_query::parse(&new_type_script(kind)).unwrap();
+        }
+    }
+
+    #[test]
     fn child_scripts_parse_for_every_part() {
         let t = orders();
         let parts = [
@@ -1332,6 +1580,16 @@ mod tests {
                 "orders_audit",
                 "CREATE TRIGGER orders_audit AFTER INSERT ON public.orders \
                  FOR EACH ROW EXECUTE FUNCTION audit()",
+            ),
+            (
+                ChildKind::Policy,
+                "own rows",
+                "AS PERMISSIVE FOR SELECT TO PUBLIC USING ((owner = CURRENT_USER))",
+            ),
+            (
+                ChildKind::Partition,
+                "public.orders_2026",
+                "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
             ),
         ];
         for (kind, name, def) in parts {

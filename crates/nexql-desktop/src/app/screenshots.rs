@@ -479,6 +479,16 @@ fn screenshots() {
                 && matches!(app.server_tree.extensions, Some(Ok(_)))
         });
         s.shoot("12-roles-extensions");
+        s.update(|app, _, cx| {
+            use super::server_tree::ServerGroup;
+            app.toggle_server_group(ServerGroup::Roles, cx);
+            app.toggle_server_group(ServerGroup::Extensions, cx);
+            app.toggle_server_group(ServerGroup::Types, cx);
+        });
+        s.wait("the types", |app, _| {
+            matches!(app.server_tree.types, Some(Ok(_)))
+        });
+        s.shoot("12-types");
         s.update(|app, window, cx| {
             app.open_grant_dialog(
                 crate::ddl_access::GrantObject::Table,

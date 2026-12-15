@@ -17,8 +17,8 @@ use super::{NexqlDesktopApp, RailSection, UiEvent};
 use crate::ddl_access::GrantObject;
 use crate::scripts::{
     ChildKind, ChildScript, DatabaseScript, ExtensionScript, RoleScript, SchemaScript, Script,
-    ScriptColumn, ScriptTarget, child_script, database_script, extension_script, role_script,
-    schema_script, script,
+    ScriptColumn, ScriptTarget, TypeScript, child_script, database_script, extension_script,
+    new_type_script, role_script, schema_script, script, type_script,
 };
 
 /// What a menu entry does.
@@ -53,6 +53,10 @@ pub(super) enum MenuCommand {
     Role(String, RoleScript),
     /// A script for an extension.
     Extension(String, ExtensionScript),
+    /// A script for a user-defined type.
+    Type(catalog::TypeInfo, TypeScript),
+    /// A template that creates a new type.
+    NewType(catalog::TypeKind),
     /// Reads the roles or extensions again.
     RefreshServer(ServerGroup),
     /// Something done to the editor tab at this index.
@@ -316,6 +320,10 @@ pub(super) fn object_menu(
                     Script::GrantSelect,
                     Script::GrantAll,
                     Script::Lock,
+                    Script::EnableRls,
+                    Script::DisableRls,
+                    Script::CreatePartition,
+                    Script::AttachPartition,
                 ] {
                     if s.applies(obj.kind) {
                         menu = menu.item(script_entry(&w, &obj, s));
@@ -728,6 +736,23 @@ impl NexqlDesktopApp {
                 self.open_script_tab(
                     format!("{ext}_{verb}.sql"),
                     extension_script(s, &ext),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::Type(info, s) => {
+                let verb = s.label().to_ascii_lowercase().replace(' ', "_");
+                self.open_script_tab(
+                    format!("{}_{verb}.sql", info.name),
+                    type_script(s, &info),
+                    window,
+                    cx,
+                );
+            }
+            MenuCommand::NewType(kind) => {
+                self.open_script_tab(
+                    format!("new_{}.sql", kind.label()),
+                    new_type_script(kind),
                     window,
                     cx,
                 );
@@ -1235,6 +1260,67 @@ pub(super) fn extension_menu(
                 None,
                 MenuCommand::Extension(extension.clone(), s),
             );
+            menu = menu.item(if s.destructive() { e.danger() } else { e });
+        }
+        menu
+    }
+}
+
+/// The menu on the Types group.
+pub(super) fn types_group_menu(
+    weak: Weak,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    use catalog::TypeKind;
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(200.));
+        for (label, kind) in [
+            ("New enum type", TypeKind::Enum),
+            ("New domain", TypeKind::Domain),
+            ("New composite type", TypeKind::Composite),
+            ("New range type", TypeKind::Range),
+        ] {
+            menu = menu.item(entry(
+                &weak,
+                label,
+                Some(LucideIcon::Plus),
+                MenuCommand::NewType(kind),
+            ));
+        }
+        menu.separator().item(entry(
+            &weak,
+            "Refresh",
+            Some(LucideIcon::RefreshCw),
+            MenuCommand::RefreshServer(ServerGroup::Types),
+        ))
+    }
+}
+
+/// The menu for one user-defined type.
+pub(super) fn type_menu(
+    weak: Weak,
+    info: catalog::TypeInfo,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _window, _cx| {
+        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut separated = false;
+        for s in TypeScript::ALL.into_iter().filter(|s| s.applies(info.kind)) {
+            if s.destructive() && !separated {
+                menu = menu
+                    .separator()
+                    .item(entry(
+                        &weak,
+                        "Copy name",
+                        Some(LucideIcon::Copy),
+                        MenuCommand::Copy(format!(
+                            "{}.{}",
+                            crate::ddl::ident(&info.schema),
+                            crate::ddl::ident(&info.name)
+                        )),
+                    ))
+                    .separator();
+                separated = true;
+            }
+            let e = entry(&weak, s.label(), None, MenuCommand::Type(info.clone(), s));
             menu = menu.item(if s.destructive() { e.danger() } else { e });
         }
         menu

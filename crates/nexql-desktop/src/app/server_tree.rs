@@ -1,5 +1,5 @@
 //! The server-wide groups above the schemas, as pgAdmin shows them: login
-//! and group roles, and extensions. Each opens on demand and every row has a
+//! and group roles, extensions, and the types users created. Each opens on demand and every row has a
 //! right-click menu of scripts.
 
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
 };
-use nexql_desktop_engine::catalog::{self, ExtensionInfo, RoleInfo};
+use nexql_desktop_engine::catalog::{self, ExtensionInfo, RoleInfo, TypeInfo, TypeKind};
 
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
@@ -23,6 +23,8 @@ pub(super) enum ServerGroup {
     Extensions,
     /// Extensions the server could install.
     Available,
+    /// Enums, domains, composite and range types.
+    Types,
 }
 
 /// What a background read of a server group returned.
@@ -30,6 +32,7 @@ pub(super) enum ServerGroup {
 pub(super) enum ServerList {
     Roles(Result<Vec<RoleInfo>, String>),
     Extensions(Result<Vec<ExtensionInfo>, String>),
+    Types(Result<Vec<TypeInfo>, String>),
 }
 
 #[derive(Default)]
@@ -37,8 +40,10 @@ pub(super) struct ServerTree {
     pub roles_open: bool,
     pub extensions_open: bool,
     pub available_open: bool,
+    pub types_open: bool,
     pub roles: Option<Result<Vec<RoleInfo>, String>>,
     pub extensions: Option<Result<Vec<ExtensionInfo>, String>>,
+    pub types: Option<Result<Vec<TypeInfo>, String>>,
 }
 
 impl ServerTree {
@@ -63,6 +68,12 @@ impl NexqlDesktopApp {
                     self.load_server_group(ServerGroup::Extensions);
                 }
             }
+            ServerGroup::Types => {
+                tree.types_open ^= true;
+                if tree.types_open && !matches!(tree.types, Some(Ok(_))) {
+                    self.load_server_group(ServerGroup::Types);
+                }
+            }
             ServerGroup::Available => tree.available_open ^= true,
         }
         cx.notify();
@@ -75,7 +86,8 @@ impl NexqlDesktopApp {
         };
         match group {
             ServerGroup::Roles => self.server_tree.roles = None,
-            _ => self.server_tree.extensions = None,
+            ServerGroup::Types => self.server_tree.types = None,
+            ServerGroup::Extensions | ServerGroup::Available => self.server_tree.extensions = None,
         }
         let (events, generation) = (self.events.clone(), self.generation);
         self.env.runtime.spawn(async move {
@@ -83,7 +95,10 @@ impl NexqlDesktopApp {
                 ServerGroup::Roles => {
                     ServerList::Roles(catalog::list_roles(&meta).await.map_err(|e| e.to_string()))
                 }
-                _ => ServerList::Extensions(
+                ServerGroup::Types => {
+                    ServerList::Types(catalog::list_types(&meta).await.map_err(|e| e.to_string()))
+                }
+                ServerGroup::Extensions | ServerGroup::Available => ServerList::Extensions(
                     catalog::list_extensions(&meta)
                         .await
                         .map_err(|e| e.to_string()),
@@ -108,12 +123,16 @@ impl NexqlDesktopApp {
         if self.server_tree.extensions_open {
             self.load_server_group(ServerGroup::Extensions);
         }
+        if self.server_tree.types_open {
+            self.load_server_group(ServerGroup::Types);
+        }
     }
 
     pub(super) fn on_server_list(&mut self, list: ServerList) {
         match list {
             ServerList::Roles(r) => self.server_tree.roles = Some(r),
             ServerList::Extensions(e) => self.server_tree.extensions = Some(e),
+            ServerList::Types(t) => self.server_tree.types = Some(t),
         }
     }
 
@@ -346,6 +365,62 @@ impl NexqlDesktopApp {
                     }
                     list = list.child(more);
                 }
+            }
+            out = out.child(list);
+        }
+
+        let types: Vec<&TypeInfo> = match &tree.types {
+            Some(Ok(list)) => list
+                .iter()
+                .filter(|t| matches(&t.name) || matches(&t.schema))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let type_count = matches!(tree.types, Some(Ok(_))).then_some(types.len());
+        out = out.child(
+            self.server_group_row(
+                ServerGroup::Types,
+                LucideIcon::Shapes,
+                "Types",
+                type_count,
+                tree.types_open,
+                cx,
+            )
+            .context_menu(object_menu::types_group_menu(weak.clone())),
+        );
+        if tree.types_open {
+            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
+            if let Some(note) = self.server_note(tree.types.as_ref()) {
+                list = list.child(note);
+            }
+            if types.is_empty() && matches!(tree.types, Some(Ok(_))) {
+                list = list.child(
+                    div()
+                        .pl(px(8.))
+                        .h(px(22.))
+                        .child(self.muted("No user types")),
+                );
+            }
+            for (ix, info) in types.into_iter().enumerate() {
+                let icon = match info.kind {
+                    TypeKind::Enum => LucideIcon::ListTree,
+                    TypeKind::Domain => LucideIcon::ShieldCheck,
+                    TypeKind::Composite => LucideIcon::Braces,
+                    TypeKind::Range => LucideIcon::Rows3,
+                };
+                let name = if info.schema == "public" {
+                    info.name.clone()
+                } else {
+                    format!("{}.{}", info.schema, info.name)
+                };
+                let detail = match info.kind {
+                    TypeKind::Enum => format!("enum · {}", info.labels.len()),
+                    kind => kind.label().to_string(),
+                };
+                list = list.child(
+                    self.server_item(("server-type", ix), icon, &name, detail, false)
+                        .context_menu(object_menu::type_menu(weak.clone(), info.clone())),
+                );
             }
             out = out.child(list);
         }

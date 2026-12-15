@@ -320,7 +320,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     run_and_wait(
         &mut cx,
         &app,
-        "DROP TABLE IF EXISTS ui_t; CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
+        "DROP TABLE IF EXISTS ui_t; DROP TYPE IF EXISTS ui_mood; CREATE TYPE ui_mood AS ENUM ('low', 'high'); CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
     );
     app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
 
@@ -611,10 +611,12 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         use super::server_tree::ServerGroup;
         app.toggle_server_group(ServerGroup::Roles, cx);
         app.toggle_server_group(ServerGroup::Extensions, cx);
+        app.toggle_server_group(ServerGroup::Types, cx);
     });
-    wait_until(&mut cx, &app, "roles and extensions", |app, _| {
+    wait_until(&mut cx, &app, "roles, extensions and types", |app, _| {
         matches!(app.server_tree.roles, Some(Ok(_)))
             && matches!(app.server_tree.extensions, Some(Ok(_)))
+            && matches!(app.server_tree.types, Some(Ok(_)))
     });
     draw(&mut cx);
     app.update_in(&mut cx, |app, window, cx| {
@@ -652,8 +654,26 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
             cx,
         );
         assert!(app.tabs.last().unwrap().sql.contains("'plpgsql'"));
-        app.close_tab(app.tabs.len() - 1, window, cx);
-        app.close_tab(app.tabs.len() - 1, window, cx);
+        let Some(Ok(types)) = &app.server_tree.types else {
+            unreachable!()
+        };
+        let mood = types
+            .iter()
+            .find(|t| t.name == "ui_mood")
+            .expect("the enum")
+            .clone();
+        assert_eq!(mood.labels, ["low", "high"]);
+        app.run_menu_command(
+            MenuCommand::Type(mood, crate::scripts::TypeScript::AddValue),
+            window,
+            cx,
+        );
+        assert!(app.tabs.last().unwrap().sql.contains(
+            "ALTER TYPE public.ui_mood ADD VALUE IF NOT EXISTS 'new_value' AFTER 'high'"
+        ));
+        for _ in 0..3 {
+            app.close_tab(app.tabs.len() - 1, window, cx);
+        }
     });
 
     // Dashboard and activity come from the second connection.
@@ -850,7 +870,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert_eq!(app.notebook.cells[2].status, CellRunStatus::Idle);
     });
     visit_every_screen(&mut cx, &app);
-    run_and_wait(&mut cx, &app, "DROP TABLE ui_t");
+    run_and_wait(&mut cx, &app, "DROP TABLE ui_t; DROP TYPE ui_mood");
 
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
