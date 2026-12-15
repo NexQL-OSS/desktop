@@ -24,6 +24,7 @@ use crate::ddl::{
     FunctionLanguage, FunctionReturns, IndexColumn, IndexMethod, ReturnColumn, SequenceType,
     Volatility,
 };
+use crate::ddl_access::{self, GrantObject, PolicyCommand, TriggerEvent, TriggerTiming};
 use crate::profiles::mode_label;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +38,10 @@ pub(super) enum DialogKind {
     CreateSequence,
     AlterSequence,
     CreateFunction,
+    CreateRole,
+    CreateTrigger,
+    Grant,
+    CreatePolicy,
 }
 
 impl DialogKind {
@@ -51,6 +56,10 @@ impl DialogKind {
             Self::CreateSequence => "Create sequence",
             Self::AlterSequence => "Alter sequence",
             Self::CreateFunction => "Create function",
+            Self::CreateRole => "Create role",
+            Self::CreateTrigger => "Create trigger",
+            Self::Grant => "Grant or revoke privileges",
+            Self::CreatePolicy => "Create row security policy",
         }
     }
 
@@ -65,6 +74,10 @@ impl DialogKind {
             Self::CreateSequence => "create_sequence.sql",
             Self::AlterSequence => "alter_sequence.sql",
             Self::CreateFunction => "create_function.sql",
+            Self::CreateRole => "create_role.sql",
+            Self::CreateTrigger => "create_trigger.sql",
+            Self::Grant => "grant.sql",
+            Self::CreatePolicy => "create_policy.sql",
         }
     }
 }
@@ -203,6 +216,42 @@ struct FunctionFields {
     body: Entity<EditorState>,
 }
 
+/// Fields of the role, trigger, grant and policy dialogs.
+struct AccessFields {
+    // Role.
+    login: bool,
+    superuser: bool,
+    create_db: bool,
+    create_role: bool,
+    inherit: bool,
+    replication: bool,
+    bypass_rls: bool,
+    connection_limit: Entity<InputState>,
+    valid_until: Entity<InputState>,
+    /// Role memberships, or a policy's roles, or grantees.
+    roles: Entity<InputState>,
+    comment: Entity<InputState>,
+    // Trigger.
+    timing: TriggerTiming,
+    events: Vec<TriggerEvent>,
+    update_columns: Entity<InputState>,
+    for_each_row: bool,
+    /// A trigger's WHEN, or a policy's USING.
+    condition: Entity<InputState>,
+    function: Entity<InputState>,
+    arguments: Entity<InputState>,
+    // Grant.
+    object: GrantObject,
+    privileges: Vec<&'static str>,
+    with_grant_option: bool,
+    revoke: bool,
+    // Policy.
+    restrictive: bool,
+    command: PolicyCommand,
+    with_check: Entity<InputState>,
+    enable_rls: bool,
+}
+
 const SQL_BODY: &str = "SELECT arg + 1;";
 const PLPGSQL_BODY: &str = "BEGIN\n    RETURN arg + 1;\nEND;";
 
@@ -229,6 +278,7 @@ pub(super) struct DdlDialog {
     method: IndexMethod,
     sequence: SequenceFields,
     function: FunctionFields,
+    access: AccessFields,
 }
 
 fn text_input(
@@ -321,6 +371,7 @@ impl DdlDialog {
                 "",
             ),
             DialogKind::CreateSchema | DialogKind::AlterSchema => (schema, ""),
+            DialogKind::CreateTrigger | DialogKind::CreatePolicy => ("", object),
             _ => (object, ""),
         };
         let query = cx.new(|cx| {
@@ -328,7 +379,53 @@ impl DdlDialog {
                 .language("sql")
                 .default_value("SELECT *\nFROM ")
         });
+        let roles_hint = match kind {
+            DialogKind::CreateRole => "member of, e.g. pg_read_all_data (optional)",
+            DialogKind::Grant => "roles, e.g. analyst, PUBLIC",
+            _ => "roles (blank: everyone)",
+        };
+        let condition_hint = match kind {
+            DialogKind::CreatePolicy => "USING: rows it may see, e.g. owner = current_user",
+            _ => "WHEN condition (optional), e.g. OLD.* IS DISTINCT FROM NEW.*",
+        };
+        let access = AccessFields {
+            login: true,
+            superuser: false,
+            create_db: false,
+            create_role: false,
+            inherit: true,
+            replication: false,
+            bypass_rls: false,
+            connection_limit: text_input("connection limit (default: none)", "", window, cx),
+            valid_until: text_input("valid until, e.g. 2027-01-01 (optional)", "", window, cx),
+            roles: text_input(roles_hint, "", window, cx),
+            comment: text_input("comment (optional)", "", window, cx),
+            timing: TriggerTiming::After,
+            events: vec![TriggerEvent::Insert, TriggerEvent::Update],
+            update_columns: text_input("UPDATE OF columns (optional)", "", window, cx),
+            for_each_row: true,
+            condition: text_input(condition_hint, "", window, cx),
+            function: text_input("function, e.g. audit.log_change", "", window, cx),
+            arguments: text_input(
+                match kind {
+                    DialogKind::Grant => "function arguments, e.g. integer, text",
+                    _ => "arguments (optional), e.g. orders, full",
+                },
+                "",
+                window,
+                cx,
+            ),
+            object: GrantObject::Table,
+            privileges: vec!["SELECT"],
+            with_grant_option: false,
+            revoke: false,
+            restrictive: false,
+            command: PolicyCommand::All,
+            with_check: text_input("WITH CHECK: rows it may write (optional)", "", window, cx),
+            enable_rls: true,
+        };
         let mut dialog = Self {
+            access,
             kind,
             schema: text_input("schema", schema, window, cx),
             name: text_input(
@@ -406,6 +503,12 @@ impl DdlDialog {
                 }),
             },
         };
+        if kind == DialogKind::CreateTrigger && !object.is_empty() {
+            let name = format!("{object}_trigger");
+            dialog
+                .name
+                .update(cx, |input, cx| input.set_value(name, window, cx));
+        }
         if kind == DialogKind::CreateFunction {
             dialog.add_arg("arg", "integer", window, cx);
         }
@@ -679,6 +782,65 @@ impl DdlDialog {
                     body: f.body.read(cx).value().to_string(),
                 })
             }
+            DialogKind::CreateRole => {
+                let a = &self.access;
+                ddl_access::create_role(&ddl_access::CreateRole {
+                    name,
+                    login: a.login,
+                    superuser: a.superuser,
+                    create_db: a.create_db,
+                    create_role: a.create_role,
+                    inherit: a.inherit,
+                    replication: a.replication,
+                    bypass_rls: a.bypass_rls,
+                    connection_limit: value(&a.connection_limit, cx),
+                    valid_until: value(&a.valid_until, cx),
+                    member_of: parse_list(&value(&a.roles, cx)),
+                    comment: value(&a.comment, cx),
+                })
+            }
+            DialogKind::CreateTrigger => {
+                let a = &self.access;
+                ddl_access::create_trigger(&ddl_access::CreateTrigger {
+                    schema,
+                    table: value(&self.target, cx),
+                    name,
+                    timing: a.timing,
+                    events: a.events.clone(),
+                    update_columns: parse_list(&value(&a.update_columns, cx)),
+                    for_each_row: a.for_each_row,
+                    when: value(&a.condition, cx),
+                    function: value(&a.function, cx),
+                    arguments: parse_list(&value(&a.arguments, cx)),
+                })
+            }
+            DialogKind::Grant => {
+                let a = &self.access;
+                ddl_access::grant(&ddl_access::Grant {
+                    object: a.object,
+                    schema,
+                    name,
+                    arguments: value(&a.arguments, cx),
+                    privileges: a.privileges.iter().map(|p| p.to_string()).collect(),
+                    grantees: parse_list(&value(&a.roles, cx)),
+                    with_grant_option: a.with_grant_option,
+                    revoke: a.revoke,
+                })
+            }
+            DialogKind::CreatePolicy => {
+                let a = &self.access;
+                ddl_access::create_policy(&ddl_access::CreatePolicy {
+                    schema,
+                    table: value(&self.target, cx),
+                    name,
+                    restrictive: a.restrictive,
+                    command: a.command,
+                    roles: parse_list(&value(&a.roles, cx)),
+                    using: value(&a.condition, cx),
+                    with_check: value(&a.with_check, cx),
+                    enable_rls: a.enable_rls,
+                })
+            }
         }
     }
 }
@@ -707,6 +869,35 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.ddl_dialog = Some(DdlDialog::new(kind, schema, object, window, cx));
+        if matches!(
+            kind,
+            DialogKind::CreateRole | DialogKind::CreatePolicy | DialogKind::Grant
+        ) {
+            self.ensure_roles_loaded();
+        }
+        cx.notify();
+    }
+
+    /// Opens the grant dialog for one object.
+    pub(super) fn open_grant_dialog(
+        &mut self,
+        object: GrantObject,
+        schema: &str,
+        name: &str,
+        arguments: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dialog = DdlDialog::new(DialogKind::Grant, schema, name, window, cx);
+        dialog.access.object = object;
+        dialog.access.privileges = vec![object.privileges()[0]];
+        let arguments = arguments.to_string();
+        dialog
+            .access
+            .arguments
+            .update(cx, |input, cx| input.set_value(arguments, window, cx));
+        self.ddl_dialog = Some(dialog);
+        self.ensure_roles_loaded();
         cx.notify();
     }
 
@@ -1373,6 +1564,340 @@ impl NexqlDesktopApp {
             })
     }
 
+    /// A chip that flips one boolean of the open dialog.
+    fn flag_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        flip: fn(&mut DdlDialog),
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.toggle_chip(id, label, on)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(d) = this.dialog_mut() {
+                    flip(d);
+                }
+                cx.notify();
+            }))
+    }
+
+    /// Chips of the server's roles that add a name to `input`.
+    fn role_chips(
+        &self,
+        id: &'static str,
+        input: &Entity<InputState>,
+        public: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut names: Vec<String> = match &self.server_tree.roles {
+            Some(Ok(roles)) => roles.iter().map(|r| r.name.clone()).collect(),
+            _ => Vec::new(),
+        };
+        if public {
+            names.push("PUBLIC".into());
+        }
+        let current = parse_list(&value(input, cx));
+        let mut chips = h_flex().gap_1().flex_wrap();
+        for (idx, name) in names.into_iter().enumerate() {
+            let on = current.iter().any(|c| c.eq_ignore_ascii_case(&name));
+            let input = input.clone();
+            chips = chips.child(self.toggle_chip((id, idx), name.clone(), on).on_click(
+                cx.listener(move |_, _, window, cx| {
+                    let mut list = parse_list(&value(&input, cx));
+                    if let Some(at) = list.iter().position(|c| c.eq_ignore_ascii_case(&name)) {
+                        list.remove(at);
+                    } else {
+                        list.push(name.clone());
+                    }
+                    let next = list.join(", ");
+                    input.update(cx, |input, cx| input.set_value(next, window, cx));
+                    cx.notify();
+                }),
+            ));
+        }
+        chips
+    }
+
+    fn render_role_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &dialog.access;
+        let flags = h_flex()
+            .gap_1()
+            .flex_wrap()
+            .child(self.flag_chip(
+                "role-login",
+                "LOGIN",
+                a.login,
+                |d| d.access.login ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-super",
+                "SUPERUSER",
+                a.superuser,
+                |d| d.access.superuser ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-db",
+                "CREATEDB",
+                a.create_db,
+                |d| d.access.create_db ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-role",
+                "CREATEROLE",
+                a.create_role,
+                |d| d.access.create_role ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-inherit",
+                "INHERIT",
+                a.inherit,
+                |d| d.access.inherit ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-repl",
+                "REPLICATION",
+                a.replication,
+                |d| d.access.replication ^= true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "role-rls",
+                "BYPASSRLS",
+                a.bypass_rls,
+                |d| d.access.bypass_rls ^= true,
+                cx,
+            ));
+        v_flex()
+            .gap_2()
+            .child(v_flex().gap_1().child(self.label("ATTRIBUTES")).child(flags))
+            .child(self.field("MEMBER OF", &a.roles))
+            .child(self.role_chips("role-member", &a.roles, false, cx))
+            .child(self.field("COMMENT", &a.comment))
+            .when(a.login, |el| {
+                el.child(self.muted(
+                    "Passwords never go into scripts or history. Set one afterwards with \\password in psql.",
+                ))
+            })
+    }
+
+    fn render_trigger_fields(
+        &self,
+        dialog: &DdlDialog,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let a = &dialog.access;
+        let mut timing = h_flex().gap_1();
+        for (idx, t) in TriggerTiming::ALL.into_iter().enumerate() {
+            timing = timing.child(
+                self.toggle_chip(("trg-timing", idx), t.sql(), a.timing == t)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.access.timing = t;
+                            if t == TriggerTiming::InsteadOf {
+                                d.access.for_each_row = true;
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut events = h_flex().gap_1();
+        for (idx, e) in TriggerEvent::ALL.into_iter().enumerate() {
+            events = events.child(
+                self.toggle_chip(("trg-event", idx), e.sql(), a.events.contains(&e))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            let list = &mut d.access.events;
+                            if let Some(at) = list.iter().position(|x| *x == e) {
+                                list.remove(at);
+                            } else {
+                                list.push(e);
+                            }
+                            if e == TriggerEvent::Truncate && list.contains(&e) {
+                                d.access.for_each_row = false;
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let level = h_flex()
+            .gap_1()
+            .child(self.flag_chip(
+                "trg-row",
+                "FOR EACH ROW",
+                a.for_each_row,
+                |d| d.access.for_each_row = true,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "trg-stmt",
+                "FOR EACH STATEMENT",
+                !a.for_each_row,
+                |d| d.access.for_each_row = false,
+                cx,
+            ));
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(v_flex().gap_1().child(self.label("TIMING")).child(timing))
+                    .child(v_flex().gap_1().child(self.label("EVENTS")).child(events)),
+            )
+            .child(v_flex().gap_1().child(self.label("LEVEL")).child(level))
+            .child(self.field("UPDATE OF", &a.update_columns))
+            .child(self.field("WHEN", &a.condition))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("FUNCTION", &a.function))
+                    .child(self.field("ARGUMENTS", &a.arguments)),
+            )
+    }
+
+    fn render_grant_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &dialog.access;
+        let mut objects = h_flex().gap_1().flex_wrap();
+        for (idx, o) in GrantObject::ALL.into_iter().enumerate() {
+            objects = objects.child(
+                self.toggle_chip(("grant-object", idx), o.label(), a.object == o)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.access.object = o;
+                            d.access.privileges.retain(|p| o.privileges().contains(p));
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut privileges = h_flex().gap_1().flex_wrap();
+        for (idx, p) in a.object.privileges().iter().copied().enumerate() {
+            privileges = privileges.child(
+                self.toggle_chip(("grant-priv", idx), p, a.privileges.contains(&p))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            let list = &mut d.access.privileges;
+                            if let Some(at) = list.iter().position(|x| *x == p) {
+                                list.remove(at);
+                            } else {
+                                list.push(p);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let names = match a.object {
+            GrantObject::Schema | GrantObject::AllTables => {
+                h_flex().gap_2().child(self.field("SCHEMA", &dialog.schema))
+            }
+            GrantObject::Function => h_flex()
+                .gap_2()
+                .child(self.field("SCHEMA", &dialog.schema))
+                .child(self.field("FUNCTION", &dialog.name))
+                .child(self.field("ARGUMENTS", &a.arguments)),
+            _ => h_flex()
+                .gap_2()
+                .child(self.field("SCHEMA", &dialog.schema))
+                .child(self.field("NAME", &dialog.name)),
+        };
+        v_flex()
+            .gap_2()
+            .child(v_flex().gap_1().child(self.label("ON")).child(objects))
+            .child(names)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(self.label("PRIVILEGES (none picked: ALL)"))
+                    .child(privileges),
+            )
+            .child(self.field("ROLES", &a.roles))
+            .child(self.role_chips("grant-role", &a.roles, true, cx))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(self.flag_chip(
+                        "grant-grant",
+                        "GRANT",
+                        !a.revoke,
+                        |d| d.access.revoke = false,
+                        cx,
+                    ))
+                    .child(self.flag_chip(
+                        "grant-revoke",
+                        "REVOKE",
+                        a.revoke,
+                        |d| d.access.revoke = true,
+                        cx,
+                    ))
+                    .child(self.flag_chip(
+                        "grant-option",
+                        "GRANT OPTION",
+                        a.with_grant_option,
+                        |d| d.access.with_grant_option ^= true,
+                        cx,
+                    )),
+            )
+    }
+
+    fn render_policy_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &dialog.access;
+        let mut commands = h_flex().gap_1();
+        for (idx, c) in PolicyCommand::ALL.into_iter().enumerate() {
+            commands = commands.child(
+                self.toggle_chip(("policy-cmd", idx), c.sql(), a.command == c)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.access.command = c;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let kind = h_flex()
+            .gap_1()
+            .child(self.flag_chip(
+                "policy-perm",
+                "PERMISSIVE",
+                !a.restrictive,
+                |d| d.access.restrictive = false,
+                cx,
+            ))
+            .child(self.flag_chip(
+                "policy-restr",
+                "RESTRICTIVE",
+                a.restrictive,
+                |d| d.access.restrictive = true,
+                cx,
+            ));
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_4()
+                    .child(v_flex().gap_1().child(self.label("FOR")).child(commands))
+                    .child(v_flex().gap_1().child(self.label("KIND")).child(kind)),
+            )
+            .child(self.field("ROLES", &a.roles))
+            .child(self.role_chips("policy-role", &a.roles, true, cx))
+            .child(self.field("USING", &a.condition))
+            .child(self.field("WITH CHECK", &a.with_check))
+            .child(h_flex().child(self.flag_chip(
+                "policy-enable",
+                "ENABLE ROW LEVEL SECURITY",
+                a.enable_rls,
+                |d| d.access.enable_rls ^= true,
+                cx,
+            )))
+    }
+
     fn if_not_exists_chip(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
         self.toggle_chip("ddl-if-not-exists", "IF NOT EXISTS", dialog.if_not_exists)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1498,6 +2023,34 @@ impl NexqlDesktopApp {
                         .child(self.field("FUNCTION", &dialog.name)),
                 )
                 .child(self.render_function_fields(dialog, cx)),
+            DialogKind::CreateRole => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("ROLE", &dialog.name))
+                        .child(self.field("CONNECTION LIMIT", &dialog.access.connection_limit))
+                        .child(self.field("VALID UNTIL", &dialog.access.valid_until)),
+                )
+                .child(self.render_role_fields(dialog, cx)),
+            DialogKind::CreateTrigger => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TABLE", &dialog.target))
+                        .child(self.field("TRIGGER", &dialog.name)),
+                )
+                .child(self.render_trigger_fields(dialog, cx)),
+            DialogKind::Grant => body.child(self.render_grant_fields(dialog, cx)),
+            DialogKind::CreatePolicy => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TABLE", &dialog.target))
+                        .child(self.field("POLICY", &dialog.name)),
+                )
+                .child(self.render_policy_fields(dialog, cx)),
         };
 
         let preview = dialog.sql(cx);

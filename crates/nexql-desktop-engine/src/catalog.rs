@@ -90,6 +90,8 @@ pub struct TableInfo {
     pub indexes: Vec<(String, String)>,
     /// `(name, definition)`.
     pub constraints: Vec<(String, String)>,
+    /// `(name, definition, enabled)`; user triggers only.
+    pub triggers: Vec<(String, String, bool)>,
 }
 
 /// One column of a user relation, used for autocomplete.
@@ -306,6 +308,16 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
             .await?,
     );
 
+    let triggers = session
+        .query_rows(&format!(
+            "SELECT tgname, pg_catalog.pg_get_triggerdef(oid), tgenabled <> 'D' \
+             FROM pg_catalog.pg_trigger WHERE tgrelid = {oid} AND NOT tgisinternal ORDER BY 1"
+        ))
+        .await?
+        .iter()
+        .map(|row| (text(row, 0), text(row, 1), text(row, 2) == "t"))
+        .collect();
+
     Ok(TableInfo {
         oid,
         schema: text(head, 0),
@@ -318,6 +330,7 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
             .collect(),
         indexes,
         constraints,
+        triggers,
     })
 }
 
@@ -341,12 +354,90 @@ pub async fn resolve_relation_oid(
     Ok(rows.first().and_then(|row| number(row, 0)))
 }
 
-/// Source of a view, materialized view or routine.
+/// `CREATE TABLE` for `info`, with its constraints, then the indexes that
+/// no constraint creates, the way `pg_dump` lays them out.
+pub fn table_ddl(info: &TableInfo) -> String {
+    let qualified = format!("{}.{}", quote_ident(&info.schema), quote_ident(&info.name));
+    let mut lines: Vec<String> = info
+        .columns
+        .iter()
+        .map(|c| {
+            let mut line = format!("    {} {}", quote_ident(&c.name), c.type_name);
+            if let Some(default) = &c.default {
+                line.push_str(&format!(" DEFAULT {default}"));
+            }
+            if c.not_null {
+                line.push_str(" NOT NULL");
+            }
+            line
+        })
+        .collect();
+    for (name, definition) in &info.constraints {
+        // NOT NULL constraints (PostgreSQL 18) are already on the columns.
+        if definition.starts_with("NOT NULL") {
+            continue;
+        }
+        lines.push(format!("    CONSTRAINT {} {definition}", quote_ident(name)));
+    }
+    let mut out = format!("CREATE TABLE {qualified} (\n{}\n);\n", lines.join(",\n"));
+    for (name, definition) in &info.indexes {
+        if info.constraints.iter().any(|(c, _)| c == name) {
+            continue;
+        }
+        out.push_str(&format!("\n{definition};\n"));
+    }
+    for (name, definition, enabled) in &info.triggers {
+        out.push_str(&format!("\n{definition};\n"));
+        if !enabled {
+            out.push_str(&format!(
+                "ALTER TABLE {qualified} DISABLE TRIGGER {};\n",
+                quote_ident(name)
+            ));
+        }
+    }
+    out
+}
+
+/// Source of a table, sequence, view, materialized view or routine. Views
+/// give their query only.
 pub async fn object_definition(
     session: &PinnedSession,
     object: &DbObject,
 ) -> Result<Option<String>, EngineError> {
     let oid = object.oid;
+    match object.kind {
+        ObjectKind::Table | ObjectKind::PartitionedTable => {
+            return Ok(Some(table_ddl(&table_info(session, oid).await?)));
+        }
+        ObjectKind::Sequence => {
+            let rows = session
+                .query_rows(&format!(
+                    "SELECT pg_catalog.format_type(s.seqtypid, NULL), s.seqstart, \
+                            s.seqincrement, s.seqmin, s.seqmax, s.seqcache, s.seqcycle \
+                     FROM pg_catalog.pg_sequence s WHERE s.seqrelid = {oid}"
+                ))
+                .await?;
+            return Ok(rows.first().map(|row| {
+                format!(
+                    "CREATE SEQUENCE {}\n    AS {}\n    START WITH {}\n    INCREMENT BY {}\n    \
+                     MINVALUE {}\n    MAXVALUE {}\n    CACHE {}{};\n",
+                    object.qualified_name(),
+                    text(row, 0),
+                    text(row, 1),
+                    text(row, 2),
+                    text(row, 3),
+                    text(row, 4),
+                    text(row, 5),
+                    if text(row, 6) == "t" {
+                        "\n    CYCLE"
+                    } else {
+                        ""
+                    },
+                )
+            }));
+        }
+        _ => {}
+    }
     let sql = match object.kind {
         ObjectKind::View | ObjectKind::MaterializedView => {
             format!("SELECT pg_catalog.pg_get_viewdef({oid}::oid, true)")
@@ -363,9 +454,149 @@ pub async fn object_definition(
         .and_then(|row| row.first().cloned().flatten()))
 }
 
+/// A login or group role on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleInfo {
+    pub name: String,
+    pub login: bool,
+    pub superuser: bool,
+    pub create_db: bool,
+    pub create_role: bool,
+    pub replication: bool,
+    pub bypass_rls: bool,
+    /// -1 for no limit.
+    pub connection_limit: i32,
+    pub valid_until: Option<String>,
+    /// Roles it is a member of.
+    pub member_of: Vec<String>,
+}
+
+/// Every role except the built-in `pg_*` ones.
+pub async fn list_roles(session: &PinnedSession) -> Result<Vec<RoleInfo>, EngineError> {
+    let sql = "SELECT r.rolname, r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, \
+                      r.rolreplication, r.rolbypassrls, r.rolconnlimit, r.rolvaliduntil::text, \
+                      (SELECT string_agg(g.rolname, ',' ORDER BY g.rolname) \
+                       FROM pg_catalog.pg_auth_members m \
+                       JOIN pg_catalog.pg_roles g ON g.oid = m.roleid \
+                       WHERE m.member = r.oid) \
+               FROM pg_catalog.pg_roles r \
+               WHERE r.rolname !~ '^pg_' \
+               ORDER BY 1";
+    let rows = session.query_rows(sql).await?;
+    let flag = |row: &[Option<String>], i: usize| text(row, i) == "t";
+    Ok(rows
+        .iter()
+        .map(|row| RoleInfo {
+            name: text(row, 0),
+            login: flag(row, 1),
+            superuser: flag(row, 2),
+            create_db: flag(row, 3),
+            create_role: flag(row, 4),
+            replication: flag(row, 5),
+            bypass_rls: flag(row, 6),
+            connection_limit: number(row, 7).unwrap_or(-1),
+            valid_until: row.get(8).cloned().flatten(),
+            member_of: row
+                .get(9)
+                .cloned()
+                .flatten()
+                .map(|s| s.split(',').map(str::to_string).collect())
+                .unwrap_or_default(),
+        })
+        .collect())
+}
+
+/// An extension that is installed, or could be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionInfo {
+    pub name: String,
+    /// The installed version, if installed.
+    pub installed: Option<String>,
+    /// The version `CREATE EXTENSION` or `ALTER EXTENSION UPDATE` gives.
+    pub default_version: Option<String>,
+    /// The schema its objects live in, if installed.
+    pub schema: Option<String>,
+    pub comment: String,
+}
+
+impl ExtensionInfo {
+    /// Installed, and a newer default version is available.
+    pub fn update_available(&self) -> bool {
+        matches!((&self.installed, &self.default_version), (Some(a), Some(b)) if a != b)
+    }
+}
+
+/// Installed extensions first, then the ones the server could install.
+pub async fn list_extensions(session: &PinnedSession) -> Result<Vec<ExtensionInfo>, EngineError> {
+    let sql = "SELECT a.name, e.extversion, a.default_version, n.nspname, coalesce(a.comment, '') \
+               FROM pg_catalog.pg_available_extensions a \
+               LEFT JOIN pg_catalog.pg_extension e ON e.extname = a.name \
+               LEFT JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+               ORDER BY e.extname IS NULL, a.name";
+    let rows = session.query_rows(sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| ExtensionInfo {
+            name: text(row, 0),
+            installed: row.get(1).cloned().flatten(),
+            default_version: row.get(2).cloned().flatten(),
+            schema: row.get(3).cloned().flatten(),
+            comment: text(row, 4),
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_ddl_lists_columns_constraints_and_other_indexes() {
+        let info = TableInfo {
+            oid: 1,
+            schema: "public".into(),
+            name: "orders".into(),
+            relkind: 'r',
+            columns: vec![
+                ColumnInfo {
+                    attnum: 1,
+                    name: "id".into(),
+                    type_name: "bigint".into(),
+                    not_null: true,
+                    default: Some("nextval('orders_id_seq'::regclass)".into()),
+                },
+                ColumnInfo {
+                    attnum: 2,
+                    name: "total".into(),
+                    type_name: "numeric(10,2)".into(),
+                    not_null: false,
+                    default: None,
+                },
+            ],
+            primary_key: vec![1],
+            indexes: vec![
+                (
+                    "orders_pkey".into(),
+                    "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)".into(),
+                ),
+                (
+                    "orders_total_idx".into(),
+                    "CREATE INDEX orders_total_idx ON public.orders USING btree (total)".into(),
+                ),
+            ],
+            constraints: vec![
+                ("orders_pkey".into(), "PRIMARY KEY (id)".into()),
+                ("orders_id_not_null".into(), "NOT NULL id".into()),
+            ],
+            triggers: Vec::new(),
+        };
+        assert_eq!(
+            table_ddl(&info),
+            "CREATE TABLE \"public\".\"orders\" (\n    \"id\" bigint DEFAULT nextval('orders_id_seq'::regclass) NOT NULL,\n    \
+             \"total\" numeric(10,2),\n    CONSTRAINT \"orders_pkey\" PRIMARY KEY (id)\n);\n\n\
+             CREATE INDEX orders_total_idx ON public.orders USING btree (total);\n"
+        );
+    }
 
     #[test]
     fn quoting_handles_quotes_dots_and_backslashes() {

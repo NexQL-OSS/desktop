@@ -341,6 +341,22 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     draw(&mut cx);
 
+    // The cell menu copies the row, writes filtered queries and stages edits.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::CellCommand;
+        app.run_cell_command(0, 1, CellCommand::CopyInsert, window, cx);
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(copied.starts_with("INSERT INTO"), "{copied}");
+        app.run_cell_command(0, 1, CellCommand::FilterEqual, window, cx);
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, "name_filter.sql");
+        assert!(tab.sql.contains("WHERE q.name = "), "{}", tab.sql);
+        app.close_tab(app.tabs.len() - 1, window, cx);
+        app.run_cell_command(0, 1, CellCommand::SetNull, window, cx);
+        assert!(app.staging_preview.as_deref().unwrap().contains("NULL"));
+        app.discard_staging(cx);
+    });
+
     // Edit a cell and commit it.
     app.update_in(&mut cx, |app, window, cx| {
         app.select_cell(0, 1, true, window, cx);
@@ -416,6 +432,29 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(app.history_key(HistoryKey::FailedOnly, window, cx));
         assert!(app.history_key(HistoryKey::Close, window, cx));
         assert_eq!(app.history_ui.expanded, None);
+        {
+            use super::object_menu::{HistoryCommand, MenuCommand};
+            let tabs = app.tabs.len();
+            let sql = newest.sql_text.clone();
+            app.run_menu_command(
+                MenuCommand::History(sql.clone(), HistoryCommand::Copy),
+                window,
+                cx,
+            );
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|c| c.text()),
+                Some(sql.clone())
+            );
+            app.run_menu_command(
+                MenuCommand::History(sql.clone(), HistoryCommand::Open),
+                window,
+                cx,
+            );
+            assert_eq!(app.tabs.len(), tabs + 1);
+            assert_eq!(app.tabs.last().unwrap().sql, sql);
+            app.close_tab(app.tabs.len() - 1, window, cx);
+            app.show_result_tab(ResultTab::History);
+        }
         let tabs = app.tabs.len();
         assert!(app.history_key(HistoryKey::Open, window, cx));
         assert_eq!(app.tabs.len(), tabs + 1);
@@ -445,6 +484,86 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         let info = app.object_detail.as_ref().unwrap().info.as_ref().unwrap();
         assert_eq!(info.columns.len(), 2);
+    });
+    draw(&mut cx);
+    // The right-click scripts read the key from the server and open a tab;
+    // the CREATE script comes from the server too.
+    for (script, title) in [
+        (crate::scripts::Script::Update, "ui_t_update.sql"),
+        (crate::scripts::Script::Delete, "ui_t_delete.sql"),
+    ] {
+        let object = table.clone();
+        app.update_in(&mut cx, |app, window, cx| {
+            app.run_menu_command(
+                super::object_menu::MenuCommand::Script(object, script),
+                window,
+                cx,
+            );
+        });
+        wait_until(&mut cx, &app, title, |app, _| {
+            app.tabs.iter().any(|t| t.title == title)
+        });
+        app.read_with(&cx, |app, _| {
+            let tab = app.tabs.iter().find(|t| t.title == title).unwrap();
+            assert!(tab.sql.contains("WHERE id = 0"), "{}", tab.sql);
+            assert_eq!(app.active_rail, RailSection::Sql);
+        });
+    }
+    // Opening the table in the tree lists its columns, key and indexes.
+    let opened = table.clone();
+    app.update(&mut cx, |app, cx| app.toggle_table(&opened, cx));
+    wait_until(&mut cx, &app, "table parts", |app, _| {
+        matches!(app.table_tree.parts.get(&table.oid), Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(info)) = app.table_tree.parts.get(&table.oid) else {
+            unreachable!()
+        };
+        assert_eq!(info.columns.len(), 2);
+        assert!(info.indexes.iter().any(|(n, _)| n == "ui_t_pkey"));
+    });
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            super::object_menu::MenuCommand::Child(
+                object,
+                crate::scripts::ChildKind::Column,
+                "name".into(),
+                "text".into(),
+                crate::scripts::ChildScript::DistinctValues,
+            ),
+            window,
+            cx,
+        );
+    });
+    app.read_with(&cx, |app, _| {
+        let tab = app.tabs.last().unwrap();
+        assert_eq!(tab.title, "name_distinct_values.sql");
+        assert!(tab.sql.contains("GROUP BY name"));
+    });
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            super::object_menu::MenuCommand::Definition(object),
+            window,
+            cx,
+        );
+    });
+    wait_until(&mut cx, &app, "the CREATE script", |app, _| {
+        app.tabs.iter().any(|t| t.title == "ui_t_create.sql")
+    });
+    app.read_with(&cx, |app, _| {
+        let tab = app
+            .tabs
+            .iter()
+            .find(|t| t.title == "ui_t_create.sql")
+            .unwrap();
+        assert!(
+            tab.sql.to_ascii_uppercase().contains("CREATE TABLE"),
+            "{}",
+            tab.sql
+        );
     });
     draw(&mut cx);
     run_and_wait(&mut cx, &app, "SELECT * FROM ui_t");
@@ -486,6 +605,56 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     run_and_wait(&mut cx, &app, "SELECT name FROM ui_t WHERE id = 3");
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("gamma"));
+
+    // Roles and extensions open under the schemas, with scripts on each.
+    app.update(&mut cx, |app, cx| {
+        use super::server_tree::ServerGroup;
+        app.toggle_server_group(ServerGroup::Roles, cx);
+        app.toggle_server_group(ServerGroup::Extensions, cx);
+    });
+    wait_until(&mut cx, &app, "roles and extensions", |app, _| {
+        matches!(app.server_tree.roles, Some(Ok(_)))
+            && matches!(app.server_tree.extensions, Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::MenuCommand;
+        use crate::scripts::{ExtensionScript, RoleScript};
+        let Some(Ok(roles)) = &app.server_tree.roles else {
+            unreachable!()
+        };
+        assert!(roles.iter().all(|r| !r.name.starts_with("pg_")));
+        let me = roles
+            .first()
+            .expect("at least the connecting role")
+            .name
+            .clone();
+        let Some(Ok(exts)) = &app.server_tree.extensions else {
+            unreachable!()
+        };
+        let plpgsql = exts.iter().find(|e| e.name == "plpgsql").expect("plpgsql");
+        assert!(plpgsql.installed.is_some());
+        app.run_menu_command(
+            MenuCommand::Role(me.clone(), RoleScript::Privileges),
+            window,
+            cx,
+        );
+        assert!(
+            app.tabs
+                .last()
+                .unwrap()
+                .title
+                .ends_with("_table_privileges.sql")
+        );
+        app.run_menu_command(
+            MenuCommand::Extension("plpgsql".into(), ExtensionScript::Objects),
+            window,
+            cx,
+        );
+        assert!(app.tabs.last().unwrap().sql.contains("'plpgsql'"));
+        app.close_tab(app.tabs.len() - 1, window, cx);
+        app.close_tab(app.tabs.len() - 1, window, cx);
+    });
 
     // Dashboard and activity come from the second connection.
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
@@ -546,6 +715,19 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     }
     let pid = sleeper.expect("the running statement is listed");
     draw(&mut cx);
+    // Its right-click menu copies the process id and opens the query.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::SessionCommand;
+        app.run_session_command(pid, SessionCommand::CopyPid, window, cx);
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied, Some(pid.to_string()));
+        let tabs = app.tabs.len();
+        app.run_session_command(pid, SessionCommand::OpenQuery, window, cx);
+        assert_eq!(app.tabs.len(), tabs + 1);
+        assert!(app.tabs.last().unwrap().sql.contains("from_activity_tab"));
+        app.close_tab(app.tabs.len() - 1, window, cx);
+        app.active_rail = RailSection::Dashboard;
+    });
     let row = cx
         .debug_bounds(Box::leak(format!("activity-row-{pid}").into_boxed_str()))
         .expect("the session has a row");
@@ -767,6 +949,10 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
         DialogKind::CreateSequence,
         DialogKind::AlterSequence,
         DialogKind::CreateFunction,
+        DialogKind::CreateRole,
+        DialogKind::CreateTrigger,
+        DialogKind::Grant,
+        DialogKind::CreatePolicy,
     ] {
         app.update_in(&mut cx, |app, window, cx| {
             app.open_ddl_dialog(kind, "public", "orders", window, cx);
@@ -776,6 +962,45 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
             assert_eq!(app.ddl_dialog.as_ref().map(|d| d.kind()), Some(kind));
         });
     }
+
+    // The role, trigger, grant and policy dialogs start from what the menu
+    // knew and build their statements.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::MenuCommand;
+        use crate::ddl_access::GrantObject;
+        app.run_menu_command(
+            MenuCommand::Dialog(DialogKind::CreateTrigger, "public".into(), "orders".into()),
+            window,
+            cx,
+        );
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        let err = dialog.sql(cx).unwrap_err();
+        assert!(err.contains("Trigger function"), "{err}");
+        app.run_menu_command(
+            MenuCommand::Grant(
+                GrantObject::Function,
+                "public".into(),
+                "total".into(),
+                "amount numeric".into(),
+            ),
+            window,
+            cx,
+        );
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        assert!(dialog.sql(cx).unwrap_err().contains("PUBLIC"));
+        app.open_ddl_dialog(DialogKind::CreateRole, "", "", window, cx);
+        let dialog = app.ddl_dialog.as_ref().unwrap();
+        dialog.set_name("reporter", window, cx);
+        let sql = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap();
+        assert!(
+            sql.contains("CREATE ROLE reporter WITH\n    LOGIN"),
+            "{sql}"
+        );
+        app.open_ddl_dialog(DialogKind::CreatePolicy, "public", "orders", window, cx);
+        let err = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap_err();
+        assert!(err.contains("Policy name"), "{err}");
+        app.close_ddl_dialog(cx);
+    });
 
     // Create table starts with an identity key and a text column.
     app.update_in(&mut cx, |app, window, cx| {
@@ -1328,5 +1553,144 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
     cx.simulate_click(stats.center(), gpui_kit::Modifiers::none());
     app.read_with(&cx, |app, _| {
         assert_eq!(app.result_view_state(Some(id)).mode, ResultMode::Stats);
+    });
+}
+
+#[gpui_kit::test]
+fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
+    use super::object_menu::MenuCommand;
+    use crate::scripts::{DatabaseScript, SchemaScript, Script};
+    use nexql_desktop_engine::{CatalogColumn, DbObject, ObjectKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let object = |name: &str, kind: ObjectKind| DbObject {
+        oid: 1,
+        schema: "sales".into(),
+        name: name.into(),
+        kind,
+        row_estimate: None,
+        arguments: (kind == ObjectKind::Function).then(|| "amount numeric".into()),
+    };
+    app.update(&mut cx, |app, _| {
+        let mut index = app.schema_index.borrow_mut();
+        index.objects.push(object("orders", ObjectKind::Table));
+        for (name, ty) in [("id", "bigint"), ("total", "numeric")] {
+            index.columns.push(CatalogColumn {
+                schema: "sales".into(),
+                table: "orders".into(),
+                name: name.into(),
+                type_name: ty.into(),
+            });
+        }
+    });
+    let tabs = |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.tabs.clone());
+    let before = tabs(&mut cx).len();
+    let run = |cx: &mut VisualTestContext, command: MenuCommand| {
+        app.update_in(cx, |app, window, cx| {
+            app.run_menu_command(command, window, cx)
+        });
+    };
+
+    // Offline, scripts come from the explorer's own columns.
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::SelectColumns),
+    );
+    let tab = tabs(&mut cx).last().cloned().unwrap();
+    assert_eq!(tab.title, "orders_select_columns.sql");
+    assert_eq!(
+        tab.sql,
+        "SELECT\n  id,\n  total\nFROM sales.orders\nLIMIT 100;\n"
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::Insert),
+    );
+    assert!(
+        tabs(&mut cx)
+            .last()
+            .unwrap()
+            .sql
+            .starts_with("INSERT INTO sales.orders (")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("orders", ObjectKind::Table), Script::DropCascade),
+    );
+    let drop = tabs(&mut cx).last().cloned().unwrap();
+    assert!(drop.sql.starts_with("-- Drops table"), "{}", drop.sql);
+    assert!(
+        drop.sql
+            .ends_with("DROP TABLE IF EXISTS sales.orders CASCADE;\n")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Script(object("add_tax", ObjectKind::Function), Script::Call),
+    );
+    assert!(
+        tabs(&mut cx)
+            .last()
+            .unwrap()
+            .sql
+            .starts_with("SELECT *\nFROM sales.add_tax(")
+    );
+    run(
+        &mut cx,
+        MenuCommand::Schema("sales".into(), SchemaScript::GrantUsage),
+    );
+    assert_eq!(tabs(&mut cx).last().unwrap().title, "sales_grant_usage.sql");
+    run(&mut cx, MenuCommand::Database(DatabaseScript::Roles));
+    assert!(tabs(&mut cx).last().unwrap().sql.contains("pg_roles"));
+    assert_eq!(tabs(&mut cx).len(), before + 6);
+
+    // A script that does not fit says so instead of opening a tab.
+    run(
+        &mut cx,
+        MenuCommand::Script(object("v", ObjectKind::View), Script::Truncate),
+    );
+    assert_eq!(tabs(&mut cx).len(), before + 6);
+
+    // Copy, ERD and dialogs.
+    run(&mut cx, MenuCommand::Copy("sales.orders".into()));
+    assert_eq!(
+        cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("sales.orders")
+    );
+    run(&mut cx, MenuCommand::Erd("sales".into()));
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.active_rail, RailSection::Erd);
+        assert_eq!(app.erd_schema.as_deref(), Some("sales"));
+    });
+    run(
+        &mut cx,
+        MenuCommand::Dialog(
+            super::ddl_dialog::DialogKind::CreateTable,
+            "sales".into(),
+            String::new(),
+        ),
+    );
+    app.read_with(&cx, |app, _| assert!(app.ddl_dialog.is_some()));
+    draw(&mut cx);
+
+    // The editor tab menu duplicates and closes tabs.
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::object_menu::TabCommand;
+        let n = app.tabs.len();
+        app.run_tab_command(0, TabCommand::Duplicate, window, cx);
+        assert_eq!(app.tabs.len(), n + 1);
+        assert_eq!(app.tabs[1].sql, app.tabs[0].sql);
+        assert!(
+            app.tabs[1].title.ends_with("_copy.sql"),
+            "{}",
+            app.tabs[1].title
+        );
+        assert_eq!(app.active_tab, 1);
+        app.run_tab_command(1, TabCommand::CloseRight, window, cx);
+        assert_eq!(app.tabs.len(), 2);
+        app.run_tab_command(1, TabCommand::CloseOthers, window, cx);
+        assert_eq!(app.tabs.len(), 1);
+        app.run_tab_command(0, TabCommand::CloseAll, window, cx);
+        assert_eq!(app.tabs.len(), 1);
+        assert!(app.tabs[0].sql.is_empty());
     });
 }

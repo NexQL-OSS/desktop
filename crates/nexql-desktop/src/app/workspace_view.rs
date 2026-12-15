@@ -2,6 +2,7 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Editor, EditorState, Input, RopeExt as _},
@@ -18,6 +19,7 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use uuid::Uuid;
 
+use super::object_menu::{self, TabCommand};
 use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
@@ -100,6 +102,72 @@ impl NexqlDesktopApp {
         self.select_tab(next, window, cx);
     }
 
+    /// Runs an entry of an editor tab's right-click menu.
+    pub(super) fn run_tab_command(
+        &mut self,
+        index: usize,
+        command: TabCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tabs.get(index).cloned() else {
+            return;
+        };
+        match command {
+            TabCommand::Run | TabCommand::Explain => {
+                if index != self.active_tab {
+                    self.select_tab(index, window, cx);
+                }
+                if command == TabCommand::Run {
+                    self.run_active_sql(cx);
+                } else {
+                    self.explain_active_sql(false, cx);
+                }
+            }
+            TabCommand::Duplicate => {
+                let stem = tab.title.trim_end_matches(".sql");
+                let title = (1..)
+                    .map(|n| {
+                        if n == 1 {
+                            format!("{stem}_copy.sql")
+                        } else {
+                            format!("{stem}_copy_{n}.sql")
+                        }
+                    })
+                    .find(|name| self.tabs.iter().all(|t| &t.title != name))
+                    .expect("an unused tab name exists");
+                self.tabs.insert(
+                    index + 1,
+                    QueryTab {
+                        id: Uuid::new_v4(),
+                        title,
+                        sql: tab.sql,
+                    },
+                );
+                self.select_tab(index + 1, window, cx);
+            }
+            TabCommand::CopySql => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(tab.sql));
+                self.log(format!("Copied the SQL of {}", tab.title));
+            }
+            TabCommand::Close => self.close_tab(index, window, cx),
+            TabCommand::CloseOthers => {
+                self.tabs = vec![tab];
+                self.select_tab(0, window, cx);
+            }
+            TabCommand::CloseRight => {
+                self.tabs.truncate(index + 1);
+                let next = self.active_tab.min(index);
+                self.select_tab(next, window, cx);
+            }
+            TabCommand::CloseAll => {
+                self.tabs.clear();
+                self.open_tab(None, String::new(), window, cx);
+            }
+        }
+        self.workspace_dirty = true;
+    }
+
     pub(super) fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
 
@@ -161,6 +229,8 @@ impl NexqlDesktopApp {
             .flex_1()
             .min_w_0()
             .overflow_x_scroll();
+        let weak = cx.entity().downgrade();
+        let count = self.tabs.len();
         for (idx, tab) in self.tabs.iter().enumerate() {
             let active = idx == self.active_tab;
             let group: SharedString = format!("tab-{idx}").into();
@@ -221,7 +291,8 @@ impl NexqlDesktopApp {
                                 this.close_tab(idx, window, cx);
                             }))
                             .child(Icon::new(LucideIcon::X).size(px(13.))),
-                    ),
+                    )
+                    .context_menu(object_menu::tab_menu(weak.clone(), idx, count)),
             );
         }
         tabs = tabs.child(div().flex_1().h_full().border_b_1().border_color(border));

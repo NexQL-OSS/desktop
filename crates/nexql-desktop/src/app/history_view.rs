@@ -9,10 +9,12 @@ use gpui_kit::{
 };
 use nexql_state::HistoryEntry;
 
+use super::object_menu;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
 use crate::dashboard::fmt_duration;
 use crate::sql_pretty;
+use gpui_kit::component::menu::ContextMenuExt as _;
 
 const SHORTCUTS: &str = "↑ ↓ or J K  select a query\n\
 Enter  show or hide it\n\
@@ -83,7 +85,7 @@ impl NexqlDesktopApp {
     }
 
     /// Opens `sql` in a new editor tab, and runs it when `run` is set.
-    fn reopen_query(
+    pub(super) fn reopen_query(
         &mut self,
         sql: String,
         run: bool,
@@ -222,6 +224,7 @@ impl NexqlDesktopApp {
         if shown.is_empty() {
             list = list.child(div().p_3().child(self.muted("No failed queries.")));
         }
+        let weak = cx.entity().downgrade();
         for entry in shown {
             let id = entry.id.clone();
             let open = self.history_ui.expanded.as_ref() == Some(&id);
@@ -325,6 +328,10 @@ impl NexqlDesktopApp {
                         .child(ago(entry.created_at, now)),
                 )
                 .child(self.history_actions(entry, cx));
+            let row = row.context_menu(object_menu::history_menu(
+                weak.clone(),
+                entry.sql_text.clone(),
+            ));
             list = list.child(row);
             if open {
                 list = list.child(self.history_details(entry, mono.clone()));

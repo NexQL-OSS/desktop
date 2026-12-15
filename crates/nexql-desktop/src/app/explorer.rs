@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -16,6 +17,7 @@ use super::connect::ConnState;
 use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab, UiEvent};
+use super::{object_menu, table_tree};
 
 /// Rows drawn in the tree before asking the user to filter.
 const MAX_TREE_ROWS: usize = 400;
@@ -321,6 +323,11 @@ impl NexqlDesktopApp {
                     .child(name.to_string()),
             )
             .when_some(status, |el, color| el.child(self.dot(color, 7.)))
+            .context_menu(object_menu::connection_menu(
+                cx.entity().downgrade(),
+                name.to_string(),
+                active,
+            ))
     }
 
     fn render_connection_group_header(
@@ -604,6 +611,7 @@ impl NexqlDesktopApp {
     }
 
     fn render_object_tree(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
         let fg_muted = self.c(self.palette.fg_muted);
         let hover = self.hover_bg();
         let selected_bg = self.selected_bg();
@@ -711,6 +719,7 @@ impl NexqlDesktopApp {
             })));
         }
 
+        tree = tree.child(self.render_server_groups(filter, cx));
         let mut drawn = 0;
         for (schema_ix, (schema, objects)) in schemas.into_iter().enumerate() {
             let expanded = !filter.is_empty() || self.expanded_schemas.contains(schema);
@@ -780,7 +789,8 @@ impl NexqlDesktopApp {
                                 )),
                             ),
                     )
-                    .child(self.muted(objects.len().to_string())),
+                    .child(self.muted(objects.len().to_string()))
+                    .context_menu(object_menu::schema_menu(weak.clone(), schema.to_string())),
             );
             if !expanded {
                 continue;
@@ -805,6 +815,28 @@ impl NexqlDesktopApp {
                 let preview = object.clone();
                 let previewable = object.kind.is_relation() && object.kind != ObjectKind::Sequence;
                 let group: SharedString = format!("obj-{}", object.oid).into();
+                let opens = table_tree::expandable(object.kind);
+                let is_open = self.table_tree.open.contains(&object.oid);
+                let toggled = object.clone();
+                let chevron = div()
+                    .id(("obj-open", object.oid as usize))
+                    .w(px(12.))
+                    .flex_shrink_0()
+                    .when(opens, |el| {
+                        el.child(
+                            Icon::new(if is_open {
+                                LucideIcon::ChevronDown
+                            } else {
+                                LucideIcon::ChevronRight
+                            })
+                            .size(px(12.))
+                            .text_color(fg_muted),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_table(&toggled, cx);
+                        }))
+                    });
                 children = children.child(
                     h_flex()
                         .id(("obj-row", object.oid as usize))
@@ -825,6 +857,7 @@ impl NexqlDesktopApp {
                                 this.select_object(target.clone(), window, cx);
                             }
                         }))
+                        .child(chevron)
                         .child(Icon::new(icon).size(px(14.)).text_color(color))
                         .child(
                             div()
@@ -867,8 +900,12 @@ impl NexqlDesktopApp {
                                     ),
                             )
                         })
-                        .relative(),
+                        .relative()
+                        .context_menu(object_menu::object_menu(weak.clone(), (*object).clone())),
                 );
+                if is_open {
+                    children = children.child(self.render_table_parts(object, cx));
+                }
             }
             tree = tree.child(children);
         }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
@@ -16,6 +17,7 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 
 use super::dba_view::{DbaReply, DbaTab, execute};
+use super::object_menu::{self, SessionCommand};
 use super::query::audit;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
@@ -377,14 +379,14 @@ impl NexqlDesktopApp {
         true
     }
 
-    fn copy_query(&mut self, query: String, cx: &mut Context<Self>) {
+    pub(super) fn copy_query(&mut self, query: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(query));
         self.dba.log("Query copied.".into());
         cx.notify();
     }
 
     /// Opens `query`, laid out for reading, in a new editor tab.
-    fn open_query_in_editor(
+    pub(super) fn open_query_in_editor(
         &mut self,
         pid: i32,
         query: &str,
@@ -405,7 +407,7 @@ impl NexqlDesktopApp {
     }
 
     /// Cancels the statement of, or terminates, session `pid`.
-    fn signal_pid(&mut self, pid: i32, terminate: bool, cx: &mut Context<Self>) {
+    pub(super) fn signal_pid(&mut self, pid: i32, terminate: bool, cx: &mut Context<Self>) {
         let allowed = match self.access_mode {
             AccessMode::Admin => true,
             AccessMode::Write => !terminate,
@@ -454,6 +456,46 @@ impl NexqlDesktopApp {
                 reply: DbaReply::Signal { sql, result },
             });
         });
+        cx.notify();
+    }
+
+    /// Runs an entry of a session's right-click menu.
+    pub(super) fn run_session_command(
+        &mut self,
+        pid: i32,
+        command: SessionCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sessions = &self.dba.sessions;
+        let row = sessions
+            .activity
+            .iter()
+            .chain(sessions.locks.iter().map(|(_, s)| s))
+            .find(|s| s.pid == pid)
+            .cloned();
+        match command {
+            SessionCommand::OpenQuery => {
+                let query = row.map(|s| s.query).unwrap_or_default();
+                self.open_query_in_editor(pid, &query, window, cx);
+            }
+            SessionCommand::CopyQuery => {
+                self.copy_query(row.map(|s| s.query).unwrap_or_default(), cx)
+            }
+            SessionCommand::CopyPid => {
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(pid.to_string()));
+                self.dba.log(format!("Copied process id {pid}."));
+            }
+            SessionCommand::GoToBlocker => {
+                if let Some(blocker) = row.and_then(|s| s.blocked_by.first().copied()) {
+                    let s = &mut self.dba.sessions;
+                    s.selected = Some(blocker);
+                    s.expanded = Some(blocker);
+                }
+            }
+            SessionCommand::Cancel => self.signal_pid(pid, false, cx),
+            SessionCommand::Terminate => self.signal_pid(pid, true, cx),
+        }
         cx.notify();
     }
 
@@ -775,6 +817,7 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let mono = cx.theme().mono_font_family.clone();
         let focus = self.dba.sessions_focus.clone();
+        let weak = cx.entity().downgrade();
         for (r, (depth, s)) in rows.iter().enumerate() {
             let pid = s.pid;
             let open = self.dba.sessions.expanded == Some(pid);
@@ -891,6 +934,11 @@ impl NexqlDesktopApp {
                 };
                 line = line.child(el);
             }
+            let line = line.context_menu(object_menu::session_menu(
+                weak.clone(),
+                pid,
+                !s.blocked_by.is_empty(),
+            ));
             table = table.child(line);
             if open {
                 table = table.child(self.session_details(id, s, mono.clone(), cx));

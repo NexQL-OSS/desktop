@@ -15,6 +15,7 @@ pub mod harness;
 mod history_view;
 mod maint_view;
 mod notebook_view;
+mod object_menu;
 mod object_view;
 mod persist;
 mod psql_view;
@@ -22,11 +23,13 @@ mod query;
 mod result_view;
 #[cfg(test)]
 mod screenshots;
+mod server_tree;
 mod sessions_view;
 mod settings_pages;
 mod settings_view;
 mod shell;
 mod table_copy;
+mod table_tree;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -116,6 +119,7 @@ enum ResultTab {
     Psql,
 }
 
+#[derive(Clone)]
 struct QueryTab {
     id: Uuid,
     title: String,
@@ -195,6 +199,24 @@ enum UiEvent {
         generation: u64,
         reply: dba_view::DbaReply,
     },
+    /// The columns, indexes, constraints and triggers of a table opened in
+    /// the explorer.
+    TableParts {
+        generation: u64,
+        oid: u32,
+        result: Box<Result<nexql_desktop_engine::TableInfo, String>>,
+    },
+    /// Roles or extensions, for the explorer.
+    ServerList {
+        generation: u64,
+        list: server_tree::ServerList,
+    },
+    /// A script built in the background, for a new editor tab.
+    OpenScript {
+        generation: u64,
+        title: String,
+        sql: String,
+    },
     ToolLog(String),
     ToolFinished,
     Copied(String),
@@ -269,6 +291,8 @@ pub struct NexqlDesktopApp {
     schema_index: Rc<RefCell<SchemaIndex>>,
     catalog_loading: bool,
     expanded_schemas: BTreeSet<String>,
+    table_tree: table_tree::TableTree,
+    server_tree: server_tree::ServerTree,
     selected_object: Option<DbObject>,
     object_detail: Option<ObjectDetail>,
     saved_queries: Vec<SavedQuery>,
@@ -467,6 +491,14 @@ impl NexqlDesktopApp {
             TableState::new(ResultGridDelegate::empty(&palette, spill), window, cx)
                 .cell_selectable(true)
         });
+        {
+            let weak = cx.weak_entity();
+            table.update(cx, |table, _| {
+                table.delegate_mut().set_cell_menu(std::rc::Rc::new(
+                    move |row, col, menu, _, cx| object_menu::cell_menu(&weak, row, col, menu, cx),
+                ));
+            });
+        }
 
         let mut subs = vec![
             cx.observe_window_bounds(window, |this, window, _| this.fit_psql(window)),
@@ -683,6 +715,8 @@ impl NexqlDesktopApp {
             schema_index,
             catalog_loading: false,
             expanded_schemas: BTreeSet::from(["public".to_string()]),
+            table_tree: Default::default(),
+            server_tree: Default::default(),
             selected_object: None,
             object_detail: None,
             saved_queries,
@@ -809,6 +843,21 @@ impl NexqlDesktopApp {
                 id,
                 event,
             } if generation == self.generation => self.on_query_event(id, event, cx),
+            UiEvent::TableParts {
+                generation,
+                oid,
+                result,
+            } if generation == self.generation => {
+                self.table_tree.parts.insert(oid, *result);
+            }
+            UiEvent::ServerList { generation, list } if generation == self.generation => {
+                self.on_server_list(list)
+            }
+            UiEvent::OpenScript {
+                generation,
+                title,
+                sql,
+            } if generation == self.generation => self.open_script_tab(title, sql, window, cx),
             UiEvent::QueryDone {
                 generation,
                 id,

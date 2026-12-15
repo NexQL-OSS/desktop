@@ -93,6 +93,52 @@ impl Shooter {
         self.settle();
     }
 
+    /// Presses and releases `button` at `(x, y)` in window pixels.
+    fn click_at(&mut self, x: f32, y: f32, button: gpui_kit::MouseButton) {
+        let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                        button,
+                        position,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                        button,
+                        position,
+                        modifiers: Default::default(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        self.settle();
+    }
+
+    fn hover_at(&mut self, x: f32, y: f32) {
+        let position = gpui_kit::point(gpui_kit::px(x), gpui_kit::px(y));
+        self.cx
+            .update_window(self.window, |_, window, cx| {
+                window.dispatch_event(
+                    gpui_kit::PlatformInput::MouseMove(gpui_kit::MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers: Default::default(),
+                    }),
+                    cx,
+                );
+            })
+            .unwrap();
+        self.settle();
+    }
+
     fn read<T>(&mut self, f: impl Fn(&NexqlDesktopApp) -> T) -> T {
         let app = self.app.clone();
         self.cx.update(|cx| f(app.read(cx)))
@@ -387,6 +433,95 @@ fn screenshots() {
             app.erd_selected = Some("public.orders".into());
         });
         s.shoot("10-erd");
+        // Right-click menus in the explorer, pgAdmin style.
+        s.update(|app, _, _| {
+            app.active_rail = RailSection::Sql;
+            app.panel_open = false;
+        });
+        s.click_at(113., 369., gpui_kit::MouseButton::Right);
+        s.shoot("11-object-menu");
+        s.hover_at(150., 470.);
+        s.shoot("11-object-menu-scripts");
+        s.click_at(1200., 700., gpui_kit::MouseButton::Left);
+        // A table opened in the tree, with its parts.
+        s.update(|app, _, cx| {
+            let orders = app
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.schema == "public" && o.name == "orders")
+                .cloned();
+            if let Some(orders) = orders {
+                app.toggle_table(&orders, cx);
+                for kind in [
+                    crate::scripts::ChildKind::Index,
+                    crate::scripts::ChildKind::Constraint,
+                ] {
+                    app.table_tree.toggled.insert((orders.oid, kind));
+                }
+            }
+        });
+        s.wait("the table parts", |app, _| {
+            !app.table_tree.parts.is_empty() && app.table_tree.parts.values().all(|p| p.is_ok())
+        });
+        s.shoot("11-table-parts");
+        // Roles and extensions, and the dialogs they lead to.
+        s.update(|app, _, cx| {
+            app.table_tree.clear();
+            app.expanded_schemas.clear();
+            use super::server_tree::ServerGroup;
+            app.toggle_server_group(ServerGroup::Roles, cx);
+            app.toggle_server_group(ServerGroup::Extensions, cx);
+        });
+        s.wait("roles and extensions", |app, _| {
+            matches!(app.server_tree.roles, Some(Ok(_)))
+                && matches!(app.server_tree.extensions, Some(Ok(_)))
+        });
+        s.shoot("12-roles-extensions");
+        s.update(|app, window, cx| {
+            app.open_grant_dialog(
+                crate::ddl_access::GrantObject::Table,
+                "public",
+                "orders",
+                "",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-grant-dialog");
+        s.update(|app, window, cx| {
+            app.open_ddl_dialog(
+                super::ddl_dialog::DialogKind::CreateTrigger,
+                "public",
+                "orders",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-trigger-dialog");
+        s.update(|app, window, cx| {
+            app.open_ddl_dialog(
+                super::ddl_dialog::DialogKind::CreateRole,
+                "",
+                "",
+                window,
+                cx,
+            );
+        });
+        s.shoot("12-role-dialog");
+        s.update(|app, _, cx| {
+            app.close_ddl_dialog(cx);
+            app.server_tree.clear();
+            app.panel_open = true;
+        });
+        // The editor tab menu and the result cell menu.
+        s.click_at(393., 57., gpui_kit::MouseButton::Right);
+        s.shoot("13-tab-menu");
+        s.click_at(1200., 700., gpui_kit::MouseButton::Left);
+        s.click_at(535., 768., gpui_kit::MouseButton::Right);
+        s.shoot("13-cell-menu");
+        s.click_at(1200., 300., gpui_kit::MouseButton::Left);
     }
 
     s.update(|app, _, _| app.active_rail = RailSection::Settings);

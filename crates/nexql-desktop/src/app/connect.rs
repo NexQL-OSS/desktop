@@ -137,6 +137,8 @@ impl NexqlDesktopApp {
         self.stop_psql();
         self.dba.forget_server();
         *self.schema_index.borrow_mut() = SchemaIndex::default();
+        self.table_tree.clear();
+        self.server_tree.clear();
         self.erd_selected = None;
         self.erd_schema = None;
         self.catalog_loading = false;
@@ -352,6 +354,13 @@ impl NexqlDesktopApp {
 
     pub(super) fn on_catalog(&mut self, result: Result<CatalogSnapshot, String>) {
         self.catalog_loading = false;
+        // Objects may have changed; opened tables read their parts again.
+        let open: Vec<u32> = self.table_tree.open.iter().copied().collect();
+        self.table_tree.parts.clear();
+        for oid in open {
+            self.load_table_parts(oid);
+        }
+        self.reload_server_groups();
         match result {
             Ok((objects, columns, foreign_keys)) => {
                 let mut schemas = objects.iter().map(|o| o.schema.clone());
