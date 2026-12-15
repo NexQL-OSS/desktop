@@ -1,0 +1,90 @@
+name: Installers
+
+# Builds each installer around a stand-in binary, with no Rust compile, so a
+# packaging mistake shows up in minutes instead of at the end of a release
+# build. Runs when packaging changes, or by hand.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths: ["packaging/**", ".github/workflows/installers.yml"]
+  push:
+    branches: [main]
+    paths: ["packaging/**", ".github/workflows/installers.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            deb: amd64
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            deb: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build AppImage and .deb
+        env:
+          ARCH: ${{ matrix.arch }}
+          DEB_ARCH: ${{ matrix.deb }}
+          OUT_DIR: ${{ github.workspace }}/out
+        run: |
+          printf '#!/bin/sh\necho stand-in\n' > nexql-desktop && chmod +x nexql-desktop
+          export BIN_PATH="$PWD/nexql-desktop"
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
+          chmod +x /tmp/appimagetool
+          printf '#!/bin/sh\nAPPIMAGE_EXTRACT_AND_RUN=1 exec /tmp/appimagetool "$@"\n' | sudo tee /usr/local/bin/appimagetool >/dev/null
+          sudo chmod +x /usr/local/bin/appimagetool
+          packaging/linux/build-appimage.sh
+          packaging/linux/build-deb.sh
+          dpkg-deb --info out/*.deb
+          dpkg-deb --contents out/*.deb
+          ls -la out
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build .dmg
+        env:
+          LABEL: arm64
+          OUT_DIR: ${{ github.workspace }}/out
+        run: |
+          echo 'int main(void){return 0;}' | clang -x c - -o nexql-desktop
+          export BIN_PATH="$PWD/nexql-desktop"
+          packaging/macos/build-dmg.sh
+          ls -la out
+
+  windows:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: x64
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          Set-Content -Path nexql-desktop.exe -Value "MZ"
+          New-Item -ItemType Directory -Force -Path out | Out-Null
+          wix build packaging/windows/nexql-desktop.wxs `
+            -arch ${{ matrix.arch }} `
+            -d Version=0.1.0 `
+            -d BinPath=nexql-desktop.exe `
+            -d IconPath=packaging/icons/nexql-desktop.ico `
+            -sice ICE38 -sice ICE43 -sice ICE57 -sice ICE64 `
+            -o out/test-${{ matrix.arch }}.msi
+          Get-ChildItem out

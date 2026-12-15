@@ -17,9 +17,8 @@
             <Extension Id="pgsql" ContentType="application/x-nexql-notebook">
               <Verb Id="open" Command="Open" TargetFile="NexqlExe" Argument="&quot;%1&quot;" />
             </Extension>
-            <Extension Id="nexql" ContentType="application/x-nexql-notebook">
-              <Verb Id="open" Command="Open" TargetFile="NexqlExe" Argument="&quot;%1&quot;" />
-            </Extension>
+            <!-- The open verb lives on the ProgId, so it is declared once. -->
+            <Extension Id="nexql" ContentType="application/x-nexql-notebook" />
           </ProgId>
           <RegistryValue Root="HKCU" Key="Software\Classes\nexql" Name="URL Protocol" Value="" Type="string" />
           <RegistryValue Root="HKCU" Key="Software\Classes\nexql\shell\open\command" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot; &quot;%1&quot;" Type="string" />
