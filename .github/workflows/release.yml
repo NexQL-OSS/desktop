@@ -72,8 +72,11 @@ jobs:
             libfontconfig-dev libfreetype-dev
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+      # rust-toolchain.toml pins the compiler, so the target has to be added
+      # to that toolchain, from inside the repository.
+      - name: Add target
+        working-directory: desktop
+        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
