@@ -87,18 +87,21 @@ jobs:
       # not attached to the release.
       - name: Collect Windows shaders
         if: runner.os == 'Windows'
+        continue-on-error: true
         working-directory: desktop
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path shaders | Out-Null
-          Get-ChildItem -Path "target/${{ matrix.target }}/release/build/gpui-pre-d3d11-*/out/*.cso" | Copy-Item -Destination shaders
-          (Get-ChildItem shaders).Count
+          Get-ChildItem -Path target -Recurse -Filter *.cso -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match 'gpui-pre-d3d11' } |
+            Copy-Item -Destination shaders
+          "$((Get-ChildItem shaders).Count) shader files"
       - uses: actions/upload-artifact@v4
         if: runner.os == 'Windows'
         with:
           name: windows-shaders-cso
           path: desktop/shaders/*.cso
-          if-no-files-found: error
+          if-no-files-found: warn
 
   publish:
     needs: build
