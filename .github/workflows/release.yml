@@ -106,6 +106,66 @@ jobs:
           name: ${{ matrix.asset }}
           path: desktop/${{ matrix.asset }}
 
+      # ---- Installers -------------------------------------------------------
+      # The archives above are the portable binary; these are the proper
+      # installs: AppImage and .deb, .dmg with an app bundle, and an MSI.
+      - name: Linux AppImage and .deb
+        if: runner.os == 'Linux'
+        working-directory: desktop
+        env:
+          BIN_PATH: target/${{ matrix.target }}/release/${{ matrix.bin }}
+          OUT_DIR: ${{ github.workspace }}/installers
+        run: |
+          case "${{ matrix.target }}" in
+            x86_64-*)  export ARCH=x86_64  DEB_ARCH=amd64 ;;
+            aarch64-*) export ARCH=aarch64 DEB_ARCH=arm64 ;;
+          esac
+          BIN_PATH="$PWD/$BIN_PATH"
+          curl -fsSL -o /tmp/appimagetool \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
+          chmod +x /tmp/appimagetool
+          # Runners have no FUSE: run the tool extracted.
+          printf '#!/bin/sh\nAPPIMAGE_EXTRACT_AND_RUN=1 exec /tmp/appimagetool "$@"\n' | sudo tee /usr/local/bin/appimagetool >/dev/null
+          sudo chmod +x /usr/local/bin/appimagetool
+          packaging/linux/build-appimage.sh
+          packaging/linux/build-deb.sh
+
+      - name: macOS app bundle and .dmg
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        env:
+          OUT_DIR: ${{ github.workspace }}/installers
+        run: |
+          case "${{ matrix.target }}" in
+            aarch64-*) export LABEL=arm64 ;;
+            x86_64-*)  export LABEL=x86_64 ;;
+          esac
+          export BIN_PATH="$PWD/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          packaging/macos/build-dmg.sh
+
+      - name: Windows MSI
+        if: runner.os == 'Windows'
+        working-directory: desktop
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 4.0.5
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $arch = if ('${{ matrix.target }}' -like 'aarch64-*') { 'arm64' } else { 'x64' }
+          $label = if ($arch -eq 'arm64') { 'arm64' } else { 'x86_64' }
+          New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/installers" | Out-Null
+          wix build packaging/windows/nexql-desktop.wxs `
+            -arch $arch `
+            -d Version=$version `
+            -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
+            -d IconPath=packaging/icons/nexql-desktop.ico `
+            -o "${{ github.workspace }}/installers/nexql-desktop-windows-$label.msi"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers-${{ matrix.target }}
+          path: installers/*
+          if-no-files-found: error
+
       # Compiled D3D11 shaders, for cross-building Windows from Linux
       # (GPUI_SHADERS_DIR, see docs/windows-build.md). Kept as a build artifact,
       # not attached to the release.
