@@ -460,12 +460,8 @@ impl NexqlDesktopApp {
             "Save and connect"
         };
 
-        div()
-            .id("conn-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui_kit::black().opacity(0.35))
+        self.kit()
+            .modal_backdrop("conn-backdrop")
             .flex()
             .justify_center()
             .items_center()

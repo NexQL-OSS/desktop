@@ -128,6 +128,25 @@ impl<'a> Kit<'a> {
         with_alpha(rgba_to_hsla(rgba), alpha)
     }
 
+    /// The full-window layer behind a dialog or modal. It swallows clicks
+    /// and mouse events so nothing underneath reacts, and washes the window
+    /// in a frosted, theme-tinted veil. GPUI cannot blur what is already
+    /// drawn (it has no backdrop filter), so the veil is the closest
+    /// effect: it mutes the page and pulls the eye to the dialog. The
+    /// caller adds `on_click`, layout and the dialog child.
+    pub fn modal_backdrop(&self, id: impl Into<ElementId>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(self.ca(self.palette.bg0, 0.52), 0.),
+                linear_color_stop(self.ca(self.palette.bg0, 0.74), 1.),
+            ))
+    }
+
     /// Fill for a hovered row or ghost control.
     pub fn hover_bg(&self) -> Hsla {
         self.ca(self.palette.fg0, 0.07)

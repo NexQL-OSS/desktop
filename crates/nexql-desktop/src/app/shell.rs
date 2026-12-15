@@ -764,12 +764,8 @@ impl NexqlDesktopApp {
                 .child(self.muted(what))
         };
 
-        div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui_kit::black().opacity(0.25))
+        self.kit()
+            .modal_backdrop("palette-backdrop")
             .flex()
             .justify_center()
             .items_start()

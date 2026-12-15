@@ -2932,12 +2932,8 @@ impl NexqlDesktopApp {
         };
         let file_blocked = !ready || (dialog.kind == DialogKind::ImportData && read_only);
 
-        div()
-            .id("ddl-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(gpui_kit::black().opacity(0.25))
+        self.kit()
+            .modal_backdrop("ddl-backdrop")
             .flex()
             .justify_center()
             .items_start()
