@@ -1,6 +1,7 @@
-//! Scripts for server-level objects: tablespaces, publications,
-//! subscriptions, foreign data wrappers, foreign servers, user mappings and
-//! event triggers. They open in a tab; nothing here runs.
+//! Scripts for server-level objects (tablespaces, publications,
+//! subscriptions, foreign data wrappers, foreign servers, user mappings,
+//! event triggers) and for collations, text search configurations,
+//! aggregates and operators. They open in a tab; nothing here runs.
 //!
 //! Subscription connection strings and user mapping options can hold
 //! passwords: they are never read, and scripts carry placeholders instead.
@@ -80,8 +81,11 @@ impl ServerObjectScript {
             Self::Refresh => o.kind == K::Subscription,
             Self::Enable => matches!(o.kind, K::Subscription | K::EventTrigger) && !o.enabled,
             Self::Disable => matches!(o.kind, K::Subscription | K::EventTrigger) && o.enabled,
-            Self::Rename | Self::AlterOwner | Self::Comment => o.kind != K::UserMapping,
-            Self::DropCascade => matches!(o.kind, K::ForeignDataWrapper | K::ForeignServer),
+            Self::Rename => !matches!(o.kind, K::UserMapping | K::Operator),
+            Self::AlterOwner | Self::Comment => o.kind != K::UserMapping,
+            Self::DropCascade => {
+                matches!(o.kind, K::ForeignDataWrapper | K::ForeignServer) || o.kind.in_schema()
+            }
         }
     }
 }
@@ -96,6 +100,10 @@ fn keyword(kind: ServerObjectKind) -> &'static str {
         ServerObjectKind::ForeignServer => "SERVER",
         ServerObjectKind::UserMapping => "USER MAPPING",
         ServerObjectKind::EventTrigger => "EVENT TRIGGER",
+        ServerObjectKind::Collation => "COLLATION",
+        ServerObjectKind::TextSearchConfig => "TEXT SEARCH CONFIGURATION",
+        ServerObjectKind::Aggregate => "AGGREGATE",
+        ServerObjectKind::Operator => "OPERATOR",
     }
 }
 
@@ -141,6 +149,9 @@ fn checked(sql: String, count: usize) -> Result<String, String> {
 
 fn create(o: &ServerObject) -> String {
     let name = ident(&o.name);
+    if !o.definition.is_empty() {
+        return o.definition.clone();
+    }
     match o.kind {
         ServerObjectKind::Tablespace => {
             let with = if o.detail.is_empty() {
@@ -217,6 +228,12 @@ fn create(o: &ServerObject) -> String {
                 o.parent, o.detail
             )
         }
+        // The server writes these; without it there is nothing to rebuild.
+        _ => format!(
+            "-- The server gave no definition for {} {}.",
+            o.kind.label(),
+            o.name
+        ),
     }
 }
 
@@ -235,21 +252,33 @@ pub fn server_object_script(s: ServerObjectScript, o: &ServerObject) -> Result<S
     let name = ident(&o.name);
     let target = if o.kind == ServerObjectKind::UserMapping {
         mapping_target(o)
+    } else if !o.identity.is_empty() {
+        // The server quoted it, e.g. `public.total(integer)`.
+        o.identity.clone()
     } else {
         name.clone()
     };
     let (sql, count) = match s {
         S::Create => {
             let mut sql = create(o);
+            // A server-built definition may hold several statements.
+            let statements = if o.definition.is_empty() {
+                1
+            } else {
+                pg_query::parse(&o.definition)
+                    .map_err(|e| format!("The definition does not parse: {e}"))?
+                    .protobuf
+                    .stmts
+                    .len()
+            };
             let commented = !o.comment.is_empty() && o.kind != ServerObjectKind::UserMapping;
             if commented {
                 sql.push_str(&format!(
-                    "\nCOMMENT ON {kw} {name} IS {};",
+                    "\nCOMMENT ON {kw} {target} IS {};",
                     quote_literal(&o.comment)
                 ));
             }
-            let count = 1 + usize::from(commented);
-            (sql, count)
+            (sql, statements + usize::from(commented))
         }
         S::AlterOptions => {
             let body = if o.items.is_empty() || o.kind == ServerObjectKind::UserMapping {
@@ -275,15 +304,15 @@ pub fn server_object_script(s: ServerObjectScript, o: &ServerObject) -> Result<S
         S::Disable => (format!("ALTER {kw} {name} DISABLE;"), 1),
         S::Rename => (
             format!(
-                "ALTER {kw} {name} RENAME TO {};",
+                "ALTER {kw} {target} RENAME TO {};",
                 ident(&format!("{}_new", o.name))
             ),
             1,
         ),
-        S::AlterOwner => (format!("ALTER {kw} {name} OWNER TO CURRENT_USER;"), 1),
+        S::AlterOwner => (format!("ALTER {kw} {target} OWNER TO CURRENT_USER;"), 1),
         S::Comment => (
             format!(
-                "COMMENT ON {kw} {name} IS {};",
+                "COMMENT ON {kw} {target} IS {};",
                 quote_literal(if o.comment.is_empty() {
                     "…"
                 } else {
@@ -320,6 +349,19 @@ pub fn new_server_object_script(kind: ServerObjectKind) -> String {
         ServerObjectKind::EventTrigger => "CREATE OR REPLACE FUNCTION public.log_ddl() RETURNS event_trigger\nLANGUAGE plpgsql AS $$\nBEGIN\n    RAISE NOTICE 'DDL: % %', tg_event, tg_tag;\nEND\n$$;\n\n\
              CREATE EVENT TRIGGER log_ddl ON ddl_command_end\n    EXECUTE FUNCTION public.log_ddl();\n"
             .into(),
+        ServerObjectKind::Collation => "-- ICU collations work on every platform; deterministic = false allows case-insensitive ones.\n\
+             CREATE COLLATION public.case_insensitive (provider = icu, locale = 'und-u-ks-level2', deterministic = false);\n"
+            .into(),
+        ServerObjectKind::TextSearchConfig => "CREATE TEXT SEARCH CONFIGURATION public.my_english (COPY = pg_catalog.english);\n\
+             ALTER TEXT SEARCH CONFIGURATION public.my_english\n    ALTER MAPPING FOR asciiword, word WITH english_stem;\n"
+            .into(),
+        ServerObjectKind::Aggregate => "-- The product of a column, as sum() is its total.\n\
+             CREATE AGGREGATE public.product(numeric) (SFUNC = numeric_mul, STYPE = numeric, INITCOND = '1');\n"
+            .into(),
+        ServerObjectKind::Operator => "CREATE FUNCTION public.approx_equal(a float8, b float8) RETURNS boolean\n\
+             LANGUAGE sql IMMUTABLE AS $$ SELECT abs(a - b) < 1e-9 $$;\n\n\
+             CREATE OPERATOR public.~= (FUNCTION = public.approx_equal, LEFTARG = float8, RIGHTARG = float8, COMMUTATOR = ~=);\n"
+            .into(),
     }
 }
 
@@ -338,6 +380,9 @@ mod tests {
             enabled: true,
             built_in: false,
             comment: String::new(),
+            schema: String::new(),
+            identity: String::new(),
+            definition: String::new(),
         }
     }
 
@@ -366,6 +411,27 @@ mod tests {
                     o.parent = "ddl_command_end".into();
                     o.detail = "public.log_ddl".into();
                     o.items = vec!["CREATE TABLE".into()];
+                }
+                ServerObjectKind::Collation => {
+                    o.identity = "public.\"My Obj\"".into();
+                    o.definition =
+                        "CREATE COLLATION public.\"My Obj\" (provider = icu, locale = 'und');"
+                            .into();
+                }
+                ServerObjectKind::TextSearchConfig => {
+                    o.identity = "public.\"My Obj\"".into();
+                    o.definition = "CREATE TEXT SEARCH CONFIGURATION public.\"My Obj\" (PARSER = pg_catalog.\"default\");\n\
+                         ALTER TEXT SEARCH CONFIGURATION public.\"My Obj\" ADD MAPPING FOR word WITH simple;"
+                        .into();
+                }
+                ServerObjectKind::Aggregate => {
+                    o.identity = "public.\"My Obj\"(numeric)".into();
+                    o.definition = "CREATE AGGREGATE public.\"My Obj\"(numeric) (SFUNC = numeric_mul, STYPE = numeric);".into();
+                }
+                ServerObjectKind::Operator => {
+                    o.name = "~=".into();
+                    o.identity = "public.~=(double precision, double precision)".into();
+                    o.definition = "CREATE OPERATOR public.~= (FUNCTION = public.f, LEFTARG = float8, RIGHTARG = float8);".into();
                 }
             }
             o.comment = "it's ours".into();
@@ -437,6 +503,20 @@ mod tests {
         assert!(ServerObjectScript::Comment.applies(&builtin));
 
         // A name with a quote stays one statement.
+        let mut agg = object(ServerObjectKind::Aggregate, "total");
+        agg.identity = "public.total(integer)".into();
+        assert_eq!(
+            server_object_script(ServerObjectScript::Drop, &agg).unwrap(),
+            "DROP AGGREGATE public.total(integer);"
+        );
+        assert_eq!(
+            server_object_script(ServerObjectScript::Rename, &agg).unwrap(),
+            "ALTER AGGREGATE public.total(integer) RENAME TO total_new;"
+        );
+        let mut op = object(ServerObjectKind::Operator, "~=");
+        op.identity = "public.~=(double precision, double precision)".into();
+        assert!(!ServerObjectScript::Rename.applies(&op));
+
         let evil = object(ServerObjectKind::Publication, "x\"; DROP TABLE t; --");
         let sql = server_object_script(ServerObjectScript::Drop, &evil).unwrap();
         assert_eq!(sql, "DROP PUBLICATION \"x\"\"; DROP TABLE t; --\";");

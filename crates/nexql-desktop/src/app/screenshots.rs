@@ -532,8 +532,57 @@ fn screenshots() {
                 for group in GROUPS {
                     app.toggle_server_group(group, cx);
                 }
-                app.toggle_server_group(ServerGroup::Databases, cx);
+                app.toggle_server_group(ServerGroup::SchemaObjects, cx);
             });
+            s.wait("the schema objects", |app, _| {
+                ServerGroup::SchemaObjects
+                    .object_kinds()
+                    .iter()
+                    .all(|k| app.server_tree.objects.contains_key(k))
+            });
+            s.update(|app, window, cx| {
+                use super::object_menu::MenuCommand;
+                use nexql_desktop_engine::catalog::ServerObjectKind;
+                let product = app
+                    .server_tree
+                    .objects
+                    .get(&ServerObjectKind::Aggregate)
+                    .and_then(|l| l.as_ref().ok())
+                    .and_then(|l| l.first().cloned());
+                if let Some(product) = product {
+                    app.run_menu_command(
+                        MenuCommand::ServerObject(
+                            product,
+                            crate::server_objects::ServerObjectScript::Create,
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            });
+            s.shoot("14-schema-objects");
+            s.update(|app, window, cx| {
+                app.toggle_server_group(ServerGroup::SchemaObjects, cx);
+                app.toggle_server_group(ServerGroup::Databases, cx);
+                app.open_ddl_dialog(
+                    super::ddl_dialog::DialogKind::CreateView,
+                    "public",
+                    "customer_totals",
+                    window,
+                    cx,
+                );
+                if let Some(dialog) = app.ddl_dialog.as_mut() {
+                    dialog.set_materialized(
+                        true,
+                        "SELECT customer_id, count(*) AS orders, sum(total) AS spent\nFROM orders\nGROUP BY customer_id",
+                        "",
+                        window,
+                        cx,
+                    );
+                }
+            });
+            s.shoot("14-materialized-view-dialog");
+            s.update(|app, _, cx| app.close_ddl_dialog(cx));
         }
         s.update(|app, window, cx| {
             app.open_ddl_dialog(

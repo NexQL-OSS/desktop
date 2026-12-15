@@ -787,10 +787,14 @@ pub enum ServerObjectKind {
     ForeignServer,
     UserMapping,
     EventTrigger,
+    Collation,
+    TextSearchConfig,
+    Aggregate,
+    Operator,
 }
 
 impl ServerObjectKind {
-    pub const ALL: [ServerObjectKind; 7] = [
+    pub const ALL: [ServerObjectKind; 11] = [
         Self::Tablespace,
         Self::Publication,
         Self::Subscription,
@@ -798,6 +802,10 @@ impl ServerObjectKind {
         Self::ForeignServer,
         Self::UserMapping,
         Self::EventTrigger,
+        Self::Collation,
+        Self::TextSearchConfig,
+        Self::Aggregate,
+        Self::Operator,
     ];
 
     pub fn label(self) -> &'static str {
@@ -809,12 +817,140 @@ impl ServerObjectKind {
             Self::ForeignServer => "foreign server",
             Self::UserMapping => "user mapping",
             Self::EventTrigger => "event trigger",
+            Self::Collation => "collation",
+            Self::TextSearchConfig => "text search configuration",
+            Self::Aggregate => "aggregate",
+            Self::Operator => "operator",
         }
     }
 
+    /// Lives in a schema.
+    pub fn in_schema(self) -> bool {
+        matches!(
+            self,
+            Self::Collation | Self::TextSearchConfig | Self::Aggregate | Self::Operator
+        )
+    }
+
     /// One row per object: name, owner, parent, detail, items (one per
-    /// line), enabled, built in, comment.
-    fn sql(self) -> &'static str {
+    /// line), enabled, built in, comment, and for schema objects also
+    /// schema, identity and definition.
+    fn sql(self) -> String {
+        let not_extension = |class: &str, oid: &str| {
+            format!(
+                "NOT EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                 WHERE d.classid = '{class}'::regclass AND d.objid = {oid} AND d.deptype = 'e')"
+            )
+        };
+        match self {
+            // detail: provider and locale.
+            Self::Collation => format!(
+                "SELECT c.collname, pg_catalog.pg_get_userbyid(c.collowner), '', \
+                        concat_ws(' · ', l.provider, l.locale), NULL, true, false, \
+                        pg_catalog.obj_description(c.oid, 'pg_collation'), n.nspname, \
+                        format('%I.%I', n.nspname, c.collname), \
+                        format('CREATE COLLATION %I.%I (provider = %s, %s%s);', n.nspname, c.collname, \
+                               l.provider, \
+                               CASE WHEN l.provider = 'libc' \
+                                    THEN format('lc_collate = %L, lc_ctype = %L', c.collcollate, c.collctype) \
+                                    ELSE format('locale = %L', l.locale) END, \
+                               CASE WHEN NOT c.collisdeterministic THEN ', deterministic = false' ELSE '' END) \
+                 FROM pg_catalog.pg_collation c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.collnamespace \
+                 CROSS JOIN LATERAL (SELECT \
+                     CASE c.collprovider WHEN 'i' THEN 'icu' WHEN 'c' THEN 'libc' \
+                          WHEN 'b' THEN 'builtin' ELSE 'default' END AS provider, \
+                     coalesce(to_jsonb(c) ->> 'colllocale', to_jsonb(c) ->> 'colliculocale', \
+                              c.collcollate) AS locale) l \
+                 WHERE {USER_SCHEMA_FILTER} AND {} ORDER BY n.nspname, c.collname",
+                not_extension("pg_catalog.pg_collation", "c.oid")
+            ),
+            // detail: parser; the definition adds each token mapping.
+            Self::TextSearchConfig => format!(
+                "SELECT c.cfgname, pg_catalog.pg_get_userbyid(c.cfgowner), '', \
+                        p.parser, NULL, true, false, \
+                        pg_catalog.obj_description(c.oid, 'pg_ts_config'), n.nspname, \
+                        format('%I.%I', n.nspname, c.cfgname), \
+                        format('CREATE TEXT SEARCH CONFIGURATION %I.%I (PARSER = %s);', \
+                               n.nspname, c.cfgname, p.parser) || \
+                        coalesce((SELECT string_agg(format(E'\\nALTER TEXT SEARCH CONFIGURATION %I.%I \
+                                      ADD MAPPING FOR %s WITH %s;', n.nspname, c.cfgname, t.alias, m.dicts), \
+                                      '' ORDER BY t.alias) \
+                                  FROM (SELECT mt.maptokentype, string_agg(mt.mapdict::regdictionary::text, \
+                                               ', ' ORDER BY mt.mapseqno) AS dicts \
+                                        FROM pg_catalog.pg_ts_config_map mt WHERE mt.mapcfg = c.oid \
+                                        GROUP BY 1) m \
+                                  JOIN pg_catalog.ts_token_type(c.cfgparser) t ON t.tokid = m.maptokentype), '') \
+                 FROM pg_catalog.pg_ts_config c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.cfgnamespace \
+                 CROSS JOIN LATERAL (SELECT format('%I.%I', pn.nspname, pr.prsname) AS parser \
+                     FROM pg_catalog.pg_ts_parser pr \
+                     JOIN pg_catalog.pg_namespace pn ON pn.oid = pr.prsnamespace \
+                     WHERE pr.oid = c.cfgparser) p \
+                 WHERE {USER_SCHEMA_FILTER} AND {} ORDER BY n.nspname, c.cfgname",
+                not_extension("pg_catalog.pg_ts_config", "c.oid")
+            ),
+            // detail: argument types.
+            Self::Aggregate => format!(
+                "SELECT p.proname, pg_catalog.pg_get_userbyid(p.proowner), '', \
+                        pg_catalog.pg_get_function_identity_arguments(p.oid), NULL, true, false, \
+                        pg_catalog.obj_description(p.oid, 'pg_proc'), n.nspname, \
+                        format('%I.%I(%s)', n.nspname, p.proname, \
+                               pg_catalog.pg_get_function_identity_arguments(p.oid)), \
+                        format('CREATE AGGREGATE %I.%I(%s) (SFUNC = %s, STYPE = %s%s%s%s%s);', \
+                               n.nspname, p.proname, pg_catalog.pg_get_function_arguments(p.oid), \
+                               a.aggtransfn::regproc, pg_catalog.format_type(a.aggtranstype, NULL), \
+                               CASE WHEN a.aggfinalfn <> 0 THEN ', FINALFUNC = ' || a.aggfinalfn::regproc END, \
+                               CASE WHEN a.aggcombinefn <> 0 THEN ', COMBINEFUNC = ' || a.aggcombinefn::regproc END, \
+                               CASE WHEN a.agginitval IS NOT NULL \
+                                    THEN ', INITCOND = ' || quote_literal(a.agginitval) END, \
+                               CASE WHEN a.aggsortop <> 0 THEN ', SORTOP = ' || \
+                                    (SELECT format('OPERATOR(%I.%s)', sn.nspname, so.oprname) \
+                                     FROM pg_catalog.pg_operator so \
+                                     JOIN pg_catalog.pg_namespace sn ON sn.oid = so.oprnamespace \
+                                     WHERE so.oid = a.aggsortop) END) \
+                 FROM pg_catalog.pg_proc p \
+                 JOIN pg_catalog.pg_aggregate a ON a.aggfnoid = p.oid \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+                 WHERE a.aggkind = 'n' AND {USER_SCHEMA_FILTER} AND {} \
+                 ORDER BY n.nspname, p.proname, 4",
+                not_extension("pg_catalog.pg_proc", "p.oid")
+            ),
+            // detail: left and right argument types.
+            Self::Operator => format!(
+                "SELECT o.oprname, pg_catalog.pg_get_userbyid(o.oprowner), '', \
+                        concat_ws(', ', coalesce(pg_catalog.format_type(nullif(o.oprleft, 0), NULL), 'NONE'), \
+                                  coalesce(pg_catalog.format_type(nullif(o.oprright, 0), NULL), 'NONE')), \
+                        NULL, true, false, pg_catalog.obj_description(o.oid, 'pg_operator'), n.nspname, \
+                        format('%I.%s(%s, %s)', n.nspname, o.oprname, \
+                               coalesce(pg_catalog.format_type(nullif(o.oprleft, 0), NULL), 'NONE'), \
+                               coalesce(pg_catalog.format_type(nullif(o.oprright, 0), NULL), 'NONE')), \
+                        format('CREATE OPERATOR %I.%s (FUNCTION = %s%s%s%s%s%s%s);', n.nspname, o.oprname, \
+                               o.oprcode::regproc, \
+                               CASE WHEN o.oprleft <> 0 \
+                                    THEN ', LEFTARG = ' || pg_catalog.format_type(o.oprleft, NULL) END, \
+                               CASE WHEN o.oprright <> 0 \
+                                    THEN ', RIGHTARG = ' || pg_catalog.format_type(o.oprright, NULL) END, \
+                               (SELECT format(', COMMUTATOR = OPERATOR(%I.%s)', cn.nspname, co.oprname) \
+                                FROM pg_catalog.pg_operator co \
+                                JOIN pg_catalog.pg_namespace cn ON cn.oid = co.oprnamespace \
+                                WHERE co.oid = o.oprcom), \
+                               (SELECT format(', NEGATOR = OPERATOR(%I.%s)', gn.nspname, go.oprname) \
+                                FROM pg_catalog.pg_operator go \
+                                JOIN pg_catalog.pg_namespace gn ON gn.oid = go.oprnamespace \
+                                WHERE go.oid = o.oprnegate), \
+                               CASE WHEN o.oprrest <> 0 THEN ', RESTRICT = ' || o.oprrest::regproc END, \
+                               CASE WHEN o.oprjoin <> 0 THEN ', JOIN = ' || o.oprjoin::regproc END) \
+                 FROM pg_catalog.pg_operator o \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = o.oprnamespace \
+                 WHERE {USER_SCHEMA_FILTER} AND {} ORDER BY n.nspname, o.oprname, 4",
+                not_extension("pg_catalog.pg_operator", "o.oid")
+            ),
+            _ => self.global_sql().to_string(),
+        }
+    }
+
+    fn global_sql(self) -> &'static str {
         match self {
             // parent: location; detail: options.
             Self::Tablespace => {
@@ -884,6 +1020,7 @@ impl ServerObjectKind {
                         pg_catalog.obj_description(e.oid, 'pg_event_trigger') \
                  FROM pg_catalog.pg_event_trigger e ORDER BY 1"
             }
+            _ => unreachable!("schema objects have their own query"),
         }
     }
 }
@@ -905,6 +1042,14 @@ pub struct ServerObject {
     /// `pg_default` and `pg_global`.
     pub built_in: bool,
     pub comment: String,
+    /// The schema, for schema objects.
+    pub schema: String,
+    /// How a statement names it, e.g. `public.agg(integer)`; blank for
+    /// server objects, which their name identifies.
+    pub identity: String,
+    /// Its CREATE statement, built by the server; blank where the client
+    /// builds it.
+    pub definition: String,
 }
 
 /// Reads one kind of server object.
@@ -912,7 +1057,7 @@ pub async fn list_server_objects(
     session: &PinnedSession,
     kind: ServerObjectKind,
 ) -> Result<Vec<ServerObject>, EngineError> {
-    let rows = session.query_rows(kind.sql()).await?;
+    let rows = session.query_rows(&kind.sql()).await?;
     Ok(rows
         .iter()
         .map(|row| ServerObject {
@@ -931,6 +1076,9 @@ pub async fn list_server_objects(
             enabled: text(row, 5) == "t",
             built_in: text(row, 6) == "t",
             comment: text(row, 7),
+            schema: text(row, 8),
+            identity: text(row, 9),
+            definition: text(row, 10),
         })
         .collect())
 }

@@ -578,3 +578,81 @@ async fn server_objects_are_listed_without_secrets() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn schema_objects_definitions_rebuild_them() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE COLLATION {schema}.nocase (provider = icu, locale = 'und-u-ks-level2', deterministic = false); \
+             CREATE COLLATION {schema}.c_like (provider = libc, locale = 'C'); \
+             CREATE TEXT SEARCH CONFIGURATION {schema}.simple_en (COPY = pg_catalog.english); \
+             CREATE AGGREGATE {schema}.product(numeric) (SFUNC = numeric_mul, STYPE = numeric, INITCOND = '1'); \
+             CREATE FUNCTION {schema}.near(a float8, b float8) RETURNS boolean LANGUAGE sql IMMUTABLE \
+               AS $$ SELECT abs(a - b) < 1e-9 $$; \
+             CREATE OPERATOR {schema}.~= (FUNCTION = {schema}.near, LEFTARG = float8, RIGHTARG = float8, \
+               COMMUTATOR = OPERATOR({schema}.~=)); \
+             COMMENT ON AGGREGATE {schema}.product(numeric) IS 'multiplies'"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    use catalog::ServerObjectKind as K;
+    let mine = |list: Vec<catalog::ServerObject>, schema: &str| -> Vec<catalog::ServerObject> {
+        list.into_iter().filter(|o| o.schema == schema).collect()
+    };
+    let mut originals = Vec::new();
+    for kind in [K::Collation, K::TextSearchConfig, K::Aggregate, K::Operator] {
+        let list = mine(
+            catalog::list_server_objects(&s, kind).await.unwrap(),
+            &schema,
+        );
+        assert!(!list.is_empty(), "{kind:?} not listed");
+        originals.extend(list);
+    }
+    let names: Vec<&str> = originals.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(names, ["c_like", "nocase", "simple_en", "product", "~="]);
+    let product = &originals[3];
+    assert_eq!(product.identity, format!("{schema}.product(numeric)"));
+    assert_eq!(product.comment, "multiplies");
+    assert!(originals[1].definition.contains("deterministic = false"));
+    assert!(originals[2].definition.contains("ADD MAPPING FOR"));
+    assert!(originals[4].definition.contains("COMMUTATOR"));
+    assert_eq!(
+        originals[4].identity,
+        format!("{schema}.~=(double precision, double precision)")
+    );
+
+    // Each definition creates the same object in another schema.
+    let copy = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE FUNCTION {copy}.near(a float8, b float8) RETURNS boolean LANGUAGE sql IMMUTABLE \
+               AS $$ SELECT abs(a - b) < 1e-9 $$"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    for o in &originals {
+        ok(&s, &o.definition.replace(&schema, &copy), AccessMode::Write).await;
+    }
+    let mut copies = Vec::new();
+    for kind in [K::Collation, K::TextSearchConfig, K::Aggregate, K::Operator] {
+        copies.extend(mine(
+            catalog::list_server_objects(&s, kind).await.unwrap(),
+            &copy,
+        ));
+    }
+    for (a, b) in originals.iter().zip(&copies) {
+        assert_eq!(a.definition.replace(&schema, &copy), b.definition);
+    }
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE; DROP SCHEMA {copy} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}

@@ -324,6 +324,8 @@ pub(super) struct DdlDialog {
     if_not_exists: bool,
     or_replace: bool,
     materialized: bool,
+    /// A materialized view created `WITH NO DATA`.
+    no_data: bool,
     unique: bool,
     concurrently: bool,
     method: IndexMethod,
@@ -494,6 +496,7 @@ impl DdlDialog {
             target: text_input(
                 match kind {
                     DialogKind::AlterSchema | DialogKind::AlterDatabase => "new name (optional)",
+                    DialogKind::CreateView => "default tablespace",
                     _ => "table",
                 },
                 target,
@@ -566,6 +569,7 @@ impl DdlDialog {
             if_not_exists: false,
             or_replace: false,
             materialized: false,
+            no_data: false,
             unique: false,
             concurrently: false,
             method: IndexMethod::Btree,
@@ -817,6 +821,13 @@ impl DdlDialog {
                 or_replace: self.or_replace,
                 materialized: self.materialized,
                 query: self.query.read(cx).value().to_string(),
+                no_data: self.materialized && self.no_data,
+                tablespace: if self.materialized {
+                    value(&self.target, cx)
+                } else {
+                    String::new()
+                },
+                if_not_exists: self.materialized && self.if_not_exists,
             }),
             DialogKind::CreateSchema => ddl::create_schema(&ddl::CreateSchema {
                 name,
@@ -1073,6 +1084,25 @@ impl DdlDialog {
         ] {
             input.update(cx, |input, cx| input.set_value(text, window, cx));
         }
+    }
+
+    /// Makes the view dialog a materialized view, with its options.
+    pub(super) fn set_materialized(
+        &mut self,
+        no_data: bool,
+        query: &str,
+        tablespace: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.materialized = true;
+        self.or_replace = false;
+        self.no_data = no_data;
+        let (query, tablespace) = (query.to_string(), tablespace.to_string());
+        self.query
+            .update(cx, |editor, cx| editor.set_value(query, window, cx));
+        self.target
+            .update(cx, |input, cx| input.set_value(tablespace, window, cx));
     }
 
     pub(super) fn sql_for_test(&self, cx: &App) -> Result<String, String> {
@@ -2546,8 +2576,26 @@ impl NexqlDesktopApp {
                                     }
                                     cx.notify();
                                 })),
-                        ),
+                        )
+                        .when(dialog.materialized, |el| {
+                            el.child(self.if_not_exists_chip(dialog, cx)).child(
+                                self.toggle_chip("ddl-view-nodata", "WITH NO DATA", dialog.no_data)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(d) = this.dialog_mut() {
+                                            d.no_data = !d.no_data;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
                 )
+                .when(dialog.materialized, |el| {
+                    el.child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.field("TABLESPACE (optional)", &dialog.target)),
+                    )
+                })
                 .child(self.label("QUERY"))
                 .child(
                     div()

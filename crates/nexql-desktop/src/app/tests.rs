@@ -1338,6 +1338,20 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
             sql.contains("CREATE ROLE reporter WITH\n    LOGIN"),
             "{sql}"
         );
+        // The view dialog writes a materialized view with its options.
+        app.open_ddl_dialog(DialogKind::CreateView, "public", "order_totals", window, cx);
+        app.ddl_dialog.as_mut().unwrap().set_materialized(
+            true,
+            "SELECT customer_id, sum(total) FROM orders GROUP BY 1",
+            "",
+            window,
+            cx,
+        );
+        let sql = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap();
+        assert_eq!(
+            sql,
+            "CREATE MATERIALIZED VIEW public.order_totals AS\nSELECT customer_id, sum(total) FROM orders GROUP BY 1\nWITH NO DATA;\n"
+        );
         app.open_ddl_dialog(DialogKind::CreatePolicy, "public", "orders", window, cx);
         let err = app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap_err();
         assert!(err.contains("Policy name"), "{err}");

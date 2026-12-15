@@ -38,6 +38,8 @@ pub(super) enum ServerGroup {
     /// Wrappers, their servers and the servers' user mappings.
     ForeignData,
     EventTriggers,
+    /// Collations, text search configurations, aggregates and operators.
+    SchemaObjects,
 }
 
 impl ServerGroup {
@@ -53,6 +55,12 @@ impl ServerGroup {
                 ServerObjectKind::UserMapping,
             ],
             Self::EventTriggers => &[ServerObjectKind::EventTrigger],
+            Self::SchemaObjects => &[
+                ServerObjectKind::Collation,
+                ServerObjectKind::TextSearchConfig,
+                ServerObjectKind::Aggregate,
+                ServerObjectKind::Operator,
+            ],
             _ => &[],
         }
     }
@@ -312,12 +320,20 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(px(110.))
                     .truncate()
                     .text_ui()
                     .child(name.to_string()),
             )
-            .child(div().text_small().text_color(muted).child(detail))
+            // The detail gives way before the name does.
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_small()
+                    .text_color(muted)
+                    .child(detail),
+            )
     }
 
     /// Roles and Extensions, drawn above the schemas.
@@ -586,6 +602,7 @@ impl NexqlDesktopApp {
             ServerGroup::Subscriptions,
             ServerGroup::ForeignData,
             ServerGroup::EventTriggers,
+            ServerGroup::SchemaObjects,
         ] {
             out = out.child(self.object_group(group, filter, cx));
         }
@@ -599,14 +616,27 @@ impl NexqlDesktopApp {
         let open = tree.open.contains(&group);
         let kinds = group.object_kinds();
         let (icon, label) = group_look(group);
-        let matches =
-            |o: &&ServerObject| filter.is_empty() || o.name.to_ascii_lowercase().contains(filter);
-        let first = kinds[0];
-        let shown: Vec<&ServerObject> = match tree.objects.get(&first) {
-            Some(Ok(list)) => list.iter().filter(matches).collect(),
-            _ => Vec::new(),
+        let matches = |o: &&ServerObject| {
+            filter.is_empty()
+                || o.name.to_ascii_lowercase().contains(filter)
+                || o.schema.to_ascii_lowercase().contains(filter)
         };
-        let count = matches!(tree.objects.get(&first), Some(Ok(_))).then_some(shown.len());
+        let listed = |kind: &ServerObjectKind| -> Vec<&ServerObject> {
+            match tree.objects.get(kind) {
+                Some(Ok(list)) => list.iter().filter(matches).collect(),
+                _ => Vec::new(),
+            }
+        };
+        // Foreign data counts its wrappers; servers and mappings nest.
+        let counted: &[ServerObjectKind] = if group == ServerGroup::ForeignData {
+            &kinds[..1]
+        } else {
+            kinds
+        };
+        let loaded = counted
+            .iter()
+            .all(|k| matches!(tree.objects.get(k), Some(Ok(_))));
+        let count = loaded.then(|| counted.iter().map(|k| listed(k).len()).sum::<usize>());
         let header = self
             .server_group_row(group, icon, label, count, open, cx)
             .context_menu(object_menu::server_objects_group_menu(weak.clone(), group));
@@ -620,52 +650,77 @@ impl NexqlDesktopApp {
                 list = list.child(note);
             }
         }
-        if shown.is_empty() && count.is_some() {
+        if count == Some(0) {
             list = list.child(
                 div()
                     .pl(px(8.))
                     .h(px(22.))
-                    .child(self.muted(format!("No {}s", first.label()))),
+                    .child(self.muted(format!("No {}s", counted[0].label()))),
             );
         }
-        let all = |kind: ServerObjectKind| -> Vec<ServerObject> {
-            match tree.objects.get(&kind) {
-                Some(Ok(list)) => list.clone(),
-                _ => Vec::new(),
-            }
-        };
-        let (servers, mappings) = if group == ServerGroup::ForeignData {
-            (
-                all(ServerObjectKind::ForeignServer),
-                all(ServerObjectKind::UserMapping),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
         let mut ix = 0usize;
         let mut row = |this: &Self, o: &ServerObject, depth: f32| {
             ix += 1;
+            let name = if o.schema.is_empty() || o.schema == "public" {
+                o.name.clone()
+            } else {
+                format!("{}.{}", o.schema, o.name)
+            };
             div().pl(px(depth * 14.)).child(
                 this.server_item(
                     ("server-object", ix),
                     kind_icon(o.kind),
-                    &o.name,
+                    &name,
                     object_detail(o),
                     o.built_in || !o.enabled,
                 )
                 .context_menu(object_menu::server_object_menu(weak.clone(), o.clone())),
             )
         };
-        for o in shown {
-            list = list.child(row(self, o, 0.));
-            for server in servers.iter().filter(|s| s.parent == o.name) {
-                list = list.child(row(self, server, 1.));
-                for mapping in mappings.iter().filter(|m| m.parent == server.name) {
-                    list = list.child(row(self, mapping, 2.));
+        if group == ServerGroup::ForeignData {
+            let servers = listed(&ServerObjectKind::ForeignServer);
+            let mappings = listed(&ServerObjectKind::UserMapping);
+            for o in listed(&ServerObjectKind::ForeignDataWrapper) {
+                list = list.child(row(self, o, 0.));
+                for server in servers.iter().filter(|s| s.parent == o.name) {
+                    list = list.child(row(self, server, 1.));
+                    for mapping in mappings.iter().filter(|m| m.parent == server.name) {
+                        list = list.child(row(self, mapping, 2.));
+                    }
+                }
+            }
+        } else {
+            for kind in kinds {
+                let objects = listed(kind);
+                if kinds.len() > 1 {
+                    if objects.is_empty() {
+                        continue;
+                    }
+                    list = list.child(
+                        div()
+                            .pl(px(8.))
+                            .pt_1()
+                            .text_small()
+                            .text_color(self.c(self.palette.fg_muted))
+                            .child(format!("{} · {}", kind_heading(*kind), objects.len())),
+                    );
+                }
+                for o in objects {
+                    list = list.child(row(self, o, 0.));
                 }
             }
         }
         v_flex().child(header).child(list).into_any_element()
+    }
+}
+
+fn kind_heading(kind: ServerObjectKind) -> &'static str {
+    match kind {
+        ServerObjectKind::Collation => "Collations",
+        ServerObjectKind::TextSearchConfig => "Text search configurations",
+        ServerObjectKind::Aggregate => "Aggregates",
+        ServerObjectKind::Operator => "Operators",
+        _ => "",
     }
 }
 
@@ -676,6 +731,7 @@ fn group_look(group: ServerGroup) -> (LucideIcon, &'static str) {
         ServerGroup::Subscriptions => (LucideIcon::Inbox, "Subscriptions"),
         ServerGroup::ForeignData => (LucideIcon::Globe, "Foreign data"),
         ServerGroup::EventTriggers => (LucideIcon::Zap, "Event triggers"),
+        ServerGroup::SchemaObjects => (LucideIcon::Sigma, "Collations, search & operators"),
         _ => (LucideIcon::Database, ""),
     }
 }
@@ -689,6 +745,10 @@ fn kind_icon(kind: ServerObjectKind) -> LucideIcon {
         ServerObjectKind::ForeignServer => LucideIcon::Server,
         ServerObjectKind::UserMapping => LucideIcon::KeyRound,
         ServerObjectKind::EventTrigger => LucideIcon::Zap,
+        ServerObjectKind::Collation => LucideIcon::ArrowDownAZ,
+        ServerObjectKind::TextSearchConfig => LucideIcon::TextSearch,
+        ServerObjectKind::Aggregate => LucideIcon::Sigma,
+        ServerObjectKind::Operator => LucideIcon::Equal,
     }
 }
 
@@ -725,6 +785,12 @@ pub(super) fn object_detail(o: &ServerObject) -> String {
         } else {
             "disabled".into()
         }),
+        ServerObjectKind::Collation | ServerObjectKind::TextSearchConfig => {
+            parts.push(o.detail.clone())
+        }
+        ServerObjectKind::Aggregate | ServerObjectKind::Operator => {
+            parts.push(format!("({})", o.detail))
+        }
     }
     parts.retain(|p| !p.is_empty());
     parts.join(" · ")

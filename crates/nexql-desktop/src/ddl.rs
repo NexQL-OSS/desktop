@@ -885,11 +885,25 @@ pub struct CreateView {
     pub or_replace: bool,
     pub materialized: bool,
     pub query: String,
+    /// Materialized only: `WITH NO DATA`, populated by a later REFRESH.
+    pub no_data: bool,
+    /// Materialized only; blank for the default.
+    pub tablespace: String,
+    /// Materialized only.
+    pub if_not_exists: bool,
 }
 
 pub fn create_view(spec: &CreateView) -> Result<String, String> {
     if spec.or_replace && spec.materialized {
         return Err("Materialized views cannot use OR REPLACE.".into());
+    }
+    let tablespace = optional(&spec.tablespace)
+        .map(|t| name("Tablespace", t))
+        .transpose()?;
+    if !spec.materialized && (spec.no_data || spec.if_not_exists || tablespace.is_some()) {
+        return Err(
+            "WITH NO DATA, IF NOT EXISTS and a tablespace need a materialized view.".into(),
+        );
     }
     let view = qualified("View name", &spec.schema, &spec.name)?;
     let query = spec.query.trim().trim_end_matches(';').trim_end();
@@ -912,15 +926,23 @@ pub fn create_view(spec: &CreateView) -> Result<String, String> {
         .tokens
         .last()
         .is_some_and(|t| Token::try_from(t.token) == Ok(Token::SqlComment));
-    let head = match (spec.materialized, spec.or_replace) {
-        (true, _) => "CREATE MATERIALIZED VIEW",
-        (false, true) => "CREATE OR REPLACE VIEW",
-        (false, false) => "CREATE VIEW",
+    let head = match (spec.materialized, spec.or_replace, spec.if_not_exists) {
+        (true, _, true) => "CREATE MATERIALIZED VIEW IF NOT EXISTS",
+        (true, _, false) => "CREATE MATERIALIZED VIEW",
+        (false, true, _) => "CREATE OR REPLACE VIEW",
+        (false, false, _) => "CREATE VIEW",
     };
-    let sql = format!(
-        "{head} {view} AS\n{query}{};\n",
-        if ends_in_comment { "\n" } else { "" }
-    );
+    let space = tablespace
+        .map(|t| format!(" TABLESPACE {t}"))
+        .unwrap_or_default();
+    let tail = if spec.no_data {
+        "\nWITH NO DATA"
+    } else if ends_in_comment {
+        "\n"
+    } else {
+        ""
+    };
+    let sql = format!("{head} {view}{space} AS\n{query}{tail};\n");
     verified(
         sql,
         &[if spec.materialized {
@@ -2052,6 +2074,7 @@ mod tests {
             or_replace: true,
             materialized: false,
             query: "SELECT id, status\nFROM orders\nWHERE status = 'open';\n".into(),
+            ..Default::default()
         };
         assert_eq!(
             create_view(&spec).unwrap(),
@@ -2073,6 +2096,24 @@ mod tests {
         assert_eq!(
             create_view(&materialized).unwrap(),
             "CREATE MATERIALIZED VIEW public.open_orders AS\nVALUES (1);\n"
+        );
+        let empty = CreateView {
+            no_data: true,
+            if_not_exists: true,
+            tablespace: "fast disk".into(),
+            query: "SELECT 1 -- one".into(),
+            ..materialized.clone()
+        };
+        assert_eq!(
+            create_view(&empty).unwrap(),
+            "CREATE MATERIALIZED VIEW IF NOT EXISTS public.open_orders TABLESPACE \"fast disk\" AS\nSELECT 1 -- one\nWITH NO DATA;\n"
+        );
+        assert!(
+            create_view(&CreateView {
+                no_data: true,
+                ..spec.clone()
+            })
+            .is_err()
         );
         for query in [
             "",
