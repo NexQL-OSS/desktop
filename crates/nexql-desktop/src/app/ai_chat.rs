@@ -1011,6 +1011,17 @@ impl NexqlDesktopApp {
                 _ => {}
             }
         }
+        // Provider label and outcome only; never the prompt, model reply or key.
+        crate::telemetry::track(
+            "ai_request",
+            &[
+                ("provider", self.env.settings.ai.kind.label().into()),
+                (
+                    "success",
+                    matches!(done.result, Ok(StopReason::Done | StopReason::MaxSteps)).into(),
+                ),
+            ],
+        );
         let max_steps = self.env.settings.ai.agentic_max_steps;
         match done.result {
             Ok(StopReason::Done) => {}

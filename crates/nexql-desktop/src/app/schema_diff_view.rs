@@ -255,6 +255,7 @@ impl NexqlDesktopApp {
         let Some(Ok(c)) = &self.dba.diff.result else {
             return;
         };
+        crate::telemetry::track("feature_used", &[("feature", "schema_diff_script".into())]);
         let sql = c.script();
         self.active_rail = RailSection::Sql;
         self.open_tab(Some("schema_diff.sql".into()), sql, window, cx);

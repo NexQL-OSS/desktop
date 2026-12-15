@@ -62,6 +62,20 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// Applies the opt-in and privacy mode to the telemetry sender.
+    pub(super) fn sync_telemetry(&self) {
+        let s = &self.env.settings;
+        let on = !self.env.smoke_mode
+            && crate::telemetry::allowed(
+                s.telemetry_opt_in,
+                s.privacy == nexql_state::PrivacyMode::HipaaStrict,
+            );
+        crate::telemetry::set_enabled(on);
+        if on {
+            crate::telemetry::track_daily_active();
+        }
+    }
+
     pub(super) fn reload_profiles(&mut self) {
         let mut problems = Vec::new();
         self.config = load_config(&self.env.config_path, &mut problems);
@@ -618,8 +632,18 @@ impl NexqlDesktopApp {
                         |this, on, _, _| {
                             this.env.settings.telemetry_opt_in = on;
                             this.save_settings();
+                            this.sync_telemetry();
                         },
                     ),
+                ))
+                .child(self.divider())
+                .child(self.setting_row(
+                    "What is sent",
+                    "Every event, what is never collected, and how it is used.",
+                    self.button("telemetry-info-btn", "Read more", Btn::Normal)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.open_url("https://nexql.astrx.dev/telemetry")
+                        })),
                 ))
                 .child(self.divider())
                 .child(self.setting_row(

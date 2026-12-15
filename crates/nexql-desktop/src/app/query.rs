@@ -338,6 +338,20 @@ impl NexqlDesktopApp {
         };
         let elapsed = running.started.elapsed().as_millis();
         self.last_exec_ms = Some(elapsed);
+        crate::telemetry::track(
+            "query_executed",
+            &[
+                ("success", result.is_ok().into()),
+                (
+                    "durationBucket",
+                    crate::telemetry::duration_bucket(elapsed).into(),
+                ),
+                (
+                    "resultSizeBucket",
+                    crate::telemetry::row_bucket(running.rows as u64).into(),
+                ),
+            ],
+        );
         if running.origin != Origin::Explain {
             self.last_sql = running.sql.clone();
         }

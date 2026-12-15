@@ -187,6 +187,10 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn open_dba_tab(&mut self, tab: DbaTab, cx: &mut Context<Self>) {
+        crate::telemetry::track(
+            "feature_used",
+            &[("feature", format!("dba_{tab:?}").to_lowercase().into())],
+        );
         self.dba.tab = tab;
         // If another tab's read is still running, the ticker reads this
         // one as soon as it lands.

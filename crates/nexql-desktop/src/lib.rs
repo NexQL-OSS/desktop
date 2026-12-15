@@ -30,6 +30,7 @@ mod server_objects;
 mod settings;
 mod sql_pretty;
 mod staging;
+mod telemetry;
 mod vim;
 mod window_state;
 
@@ -308,6 +309,19 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         }
     };
 
+    telemetry::init(
+        runtime.clone(),
+        &data_dir,
+        env!("CARGO_PKG_VERSION"),
+        !smoke_mode
+            && telemetry::allowed(
+                settings.telemetry_opt_in,
+                settings.privacy == nexql_state::PrivacyMode::HipaaStrict,
+            ),
+    );
+    telemetry::track("app_started", &[]);
+    telemetry::track_daily_active();
+
     let env = AppEnv {
         config_path,
         config_dir: config_dir.clone(),
@@ -354,5 +368,6 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
             )
             .detach_and_log_err(cx);
         });
+    telemetry::shutdown();
     ExitCode::SUCCESS
 }

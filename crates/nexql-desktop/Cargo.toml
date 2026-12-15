@@ -10,8 +10,14 @@ description = "NexQL Desktop — fast native GPUI PostgreSQL workbench"
 [dependencies]
 anyhow = "=1.0.105"
 async-trait = { workspace = true }
+bytes = { workspace = true }
+http = { workspace = true }
 chrono = { workspace = true }
 gpui-kit = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-rustls = { workspace = true }
+hyper-util = { workspace = true }
 keyring = { workspace = true }
 lsp-types = "=0.97.0"
 nexql-ai = { workspace = true }
@@ -49,6 +55,9 @@ keyring = { workspace = true, features = ["windows-native"] }
 keyring = { workspace = true, features = ["apple-native"] }
 
 [features]
+default = ["telemetry"]
+# Usage telemetry code. Build with --no-default-features to leave it out.
+telemetry = []
 # An offscreen window harness (`nexql_desktop::testing`) for screenshot tests
 # in crates that extend the app. Never enabled in release builds.
 test-support = ["gpui-kit/test-support", "dep:gpui_wgpu", "dep:tempfile"]

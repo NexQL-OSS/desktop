@@ -743,6 +743,7 @@ impl NexqlDesktopApp {
             return;
         }
         self.env.settings.privacy = mode;
+        self.sync_telemetry();
         self.env.settings.privacy_chosen = true;
         self.save_settings();
         self.log(format!("Privacy mode set to {mode:?}"));

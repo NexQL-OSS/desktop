@@ -269,6 +269,10 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn on_connected(&mut self, opened: Opened) {
+        crate::telemetry::track(
+            "connection_opened",
+            &[("connectionKind", "postgres".into())],
+        );
         let live = Live {
             session: Arc::new(opened.session),
             meta: Arc::new(opened.meta),
@@ -296,6 +300,10 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn on_connect_failed(&mut self, error: ConnectError) {
+        crate::telemetry::track(
+            "connection_error",
+            &[("errorCategory", "connect_failed".into())],
+        );
         match error {
             ConnectError::UnknownHost {
                 host,
