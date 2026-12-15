@@ -158,7 +158,6 @@ jobs:
             -d Version=$version `
             -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
             -d IconPath=packaging/icons/nexql-desktop.ico `
-            -sval `
             -o "${{ github.workspace }}/installers/nexql-desktop-windows-$label.msi"
 
       - uses: actions/upload-artifact@v4
