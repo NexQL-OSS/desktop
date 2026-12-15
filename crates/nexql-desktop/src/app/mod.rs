@@ -407,6 +407,15 @@ pub struct NexqlDesktopApp {
     )>,
 
     workspace_dirty: bool,
+    /// Pane sizes in pixels; what the user last dragged them to.
+    sidebar_w: f32,
+    drawer_w: f32,
+    results_h: f32,
+    /// Layout as last written to disk.
+    last_ui: persist::SavedUi,
+    /// The window as it is now, and as last written to disk.
+    window_now: Option<crate::window_state::SavedWindow>,
+    last_window: Option<crate::window_state::SavedWindow>,
     smoke_scheduled: bool,
     _subs: Vec<Subscription>,
 }
@@ -445,6 +454,14 @@ impl NexqlDesktopApp {
             .filter(|p| config.profiles.contains_key(p))
             .or_else(|| profile_names.first().cloned());
         let sidebar_open = restored.as_ref().is_none_or(|w| w.sidebar_open);
+        let ui = restored
+            .as_ref()
+            .map(|w| w.ui.clone())
+            .unwrap_or_default()
+            .clamped();
+        let env_state_store = env.state_store.clone();
+        let last_rail = ui.rail();
+        let last_result_tab = ui.result_tab();
 
         let initial_sql = tabs
             .get(active_tab)
@@ -539,7 +556,12 @@ impl NexqlDesktopApp {
         }
 
         let mut subs = vec![
-            cx.observe_window_bounds(window, |this, window, _| this.fit_psql(window)),
+            cx.observe_window_bounds(window, |this, window, _| {
+                this.fit_psql(window);
+                this.window_now = Some(crate::window_state::SavedWindow::from_bounds(
+                    window.window_bounds(),
+                ));
+            }),
             cx.subscribe(&editor, |this, editor, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     let sql = editor.read(cx).value().to_string();
@@ -701,8 +723,13 @@ impl NexqlDesktopApp {
         .detach();
 
         let weak = cx.weak_entity();
-        window.on_window_should_close(cx, move |_, cx| {
-            let _ = weak.update(cx, |app, _| app.save_workspace_now());
+        window.on_window_should_close(cx, move |window, cx| {
+            let bounds = crate::window_state::SavedWindow::from_bounds(window.window_bounds());
+            let _ = weak.update(cx, |app, _| {
+                app.window_now = Some(bounds);
+                app.note_ui_changes();
+                app.save_workspace_now();
+            });
             true
         });
 
@@ -750,22 +777,22 @@ impl NexqlDesktopApp {
             active_rail: if onboarding {
                 RailSection::Settings
             } else {
-                RailSection::Sql
+                last_rail
             },
-            active_result_tab: ResultTab::Results,
+            active_result_tab: last_result_tab,
             sidebar_open,
-            panel_open: true,
-            panel_maximized: false,
-            ai_drawer_open: false,
+            panel_open: ui.panel_open,
+            panel_maximized: ui.panel_maximized,
+            ai_drawer_open: ui.ai_drawer_open,
             palette_open: false,
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: ScrollHandle::new(),
-            collapsed_sections: BTreeSet::new(),
+            collapsed_sections: ui.collapsed_sections(),
             table_filter: String::new(),
             schema_index,
             catalog_loading: false,
-            expanded_schemas: BTreeSet::from(["public".to_string()]),
+            expanded_schemas: ui.expanded_schemas.iter().cloned().collect(),
             table_tree: Default::default(),
             server_tree: Default::default(),
             selected_object: None,
@@ -818,12 +845,20 @@ impl NexqlDesktopApp {
             device_id,
             account_tier,
             settings_note: String::new(),
-            settings_page: settings_view::SettingsPage::General,
+            settings_page: ui.settings_page(),
             settings_form,
             ai_setup,
             agent_note: None,
             agent_wait: None,
             workspace_dirty: false,
+            sidebar_w: ui.sidebar_w,
+            drawer_w: ui.drawer_w,
+            results_h: ui.results_h,
+            last_ui: ui,
+            window_now: Some(crate::window_state::SavedWindow::from_bounds(
+                window.window_bounds(),
+            )),
+            last_window: crate::window_state::load(&env_state_store),
             smoke_scheduled: false,
             _subs: subs,
         };
@@ -849,6 +884,7 @@ impl NexqlDesktopApp {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let alive = this.update(cx, |app, cx| {
+                    app.note_ui_changes();
                     if app.workspace_dirty {
                         app.save_workspace_now();
                     }
@@ -1019,12 +1055,31 @@ impl Render for NexqlDesktopApp {
             });
         }
 
-        let mut split = h_resizable("desktop-main-split");
+        let show_sidebar = self.sidebar_open && self.active_rail != RailSection::Settings;
+        // Settings is a page of its own: the agent drawer steps aside and
+        // comes back, at its saved width, when Settings closes.
+        let show_drawer = self.ai_drawer_open && self.active_rail != RailSection::Settings;
+        let weak = cx.weak_entity();
+        let mut split = h_resizable((
+            "desktop-main-split",
+            usize::from(show_sidebar) * 2 + usize::from(show_drawer),
+        ))
+        .on_resize(move |state, _, cx| {
+            let sizes = state.read(cx).sizes().clone();
+            let _ = weak.update(cx, |app, _| {
+                if show_sidebar && let Some(w) = sizes.first() {
+                    app.sidebar_w = f32::from(*w);
+                }
+                if show_drawer && let Some(w) = sizes.last() {
+                    app.drawer_w = f32::from(*w);
+                }
+            });
+        });
         // Settings is a full page of its own; the explorer would only crowd it.
         if self.sidebar_open && self.active_rail != RailSection::Settings {
             split = split.child(
                 resizable_panel()
-                    .size(px(280.))
+                    .size(px(self.sidebar_w))
                     .size_range(px(200.)..px(520.))
                     .child(self.floating(self.render_sidebar(cx))),
             );
@@ -1047,14 +1102,14 @@ impl Render for NexqlDesktopApp {
             },
         );
         split = split.child(resizable_panel().child(center));
-        if self.ai_drawer_open {
+        if show_drawer {
             let drawer = match self.ensure_agent_panel(window, cx) {
                 Some(panel) => panel.view().into_any_element(),
                 None => self.render_ai_drawer(cx).into_any_element(),
             };
             split = split.child(
                 resizable_panel()
-                    .size(px(440.))
+                    .size(px(self.drawer_w))
                     .size_range(px(320.)..px(760.))
                     .child(self.floating(drawer)),
             );

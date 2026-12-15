@@ -1014,12 +1014,18 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     .unwrap();
     run_and_wait(&mut cx, &app, &create);
     app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
-    app.update(&mut cx, |app, cx| {
-        app.toggle_server_group(ServerGroup::Databases, cx)
+    // The databases are open under the connection from the start.
+    app.read_with(&cx, |app, _| assert!(app.server_tree.databases_open));
+    app.update(&mut cx, |app, _| {
+        app.load_server_group(ServerGroup::Databases)
     });
-    wait_until(&mut cx, &app, "databases", |app, _| {
-        matches!(app.server_tree.databases, Some(Ok(_)))
-    });
+    // The list refreshes in place, so wait for the new database to show up.
+    wait_until(
+        &mut cx,
+        &app,
+        "databases",
+        |app, _| matches!(&app.server_tree.databases, Some(Ok(l)) if l.iter().any(|d| d.name == "ui_db_tmp")),
+    );
     draw(&mut cx);
     app.read_with(&cx, |app, _| {
         let Some(Ok(list)) = &app.server_tree.databases else {
@@ -2192,6 +2198,7 @@ fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
         kind,
         row_estimate: None,
         arguments: (kind == ObjectKind::Function).then(|| "amount numeric".into()),
+        from_extension: false,
     };
     app.update(&mut cx, |app, _| {
         let mut index = app.schema_index.borrow_mut();

@@ -27,6 +27,8 @@ pub(super) struct TableTree {
     pub parts: HashMap<u32, Result<TableInfo, String>>,
     /// Groups the user closed; Columns starts open, the rest closed.
     pub toggled: std::collections::BTreeSet<(u32, ChildKind)>,
+    /// Object groups (schema, group name) the user folded; all start open.
+    pub closed_groups: std::collections::BTreeSet<(String, &'static str)>,
 }
 
 impl TableTree {
@@ -34,6 +36,7 @@ impl TableTree {
         self.open.clear();
         self.parts.clear();
         self.toggled.clear();
+        self.closed_groups.clear();
     }
 
     pub fn group_open(&self, oid: u32, kind: ChildKind) -> bool {
@@ -78,7 +81,9 @@ impl NexqlDesktopApp {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        self.table_tree.parts.remove(&oid);
+        if matches!(self.table_tree.parts.get(&oid), Some(Err(_))) {
+            self.table_tree.parts.remove(&oid);
+        }
         let (events, generation) = (self.events.clone(), self.generation);
         self.env.runtime.spawn(async move {
             let result = catalog::table_info(&meta, oid)

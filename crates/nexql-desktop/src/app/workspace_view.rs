@@ -217,11 +217,20 @@ impl NexqlDesktopApp {
         } else if self.panel_maximized {
             results.into_any_element()
         } else {
+            let weak = cx.weak_entity();
             v_resizable("workspace-split")
+                .on_resize(move |state, _, cx| {
+                    let last = state.read(cx).sizes().last().copied();
+                    let _ = weak.update(cx, |app, _| {
+                        if let Some(h) = last {
+                            app.results_h = f32::from(h);
+                        }
+                    });
+                })
                 .child(resizable_panel().child(top_pane))
                 .child(
                     resizable_panel()
-                        .size(px(320.))
+                        .size(px(self.results_h))
                         .size_range(px(120.)..px(2000.))
                         .child(results),
                 )

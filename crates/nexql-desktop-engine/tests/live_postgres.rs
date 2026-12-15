@@ -729,3 +729,48 @@ async fn dependencies_go_both_ways_and_through_views() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn catalog_separates_extension_and_system_objects() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    // pg_trgm may not be installable everywhere; the user side is checked anyway.
+    let _ = run(
+        &s,
+        &format!("CREATE EXTENSION IF NOT EXISTS pg_trgm SCHEMA {schema}"),
+        AccessMode::Write,
+    )
+    .await;
+    ok(
+        &s,
+        &format!("CREATE TABLE {schema}.mine(id int)"),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let mine = objects
+        .iter()
+        .find(|o| o.schema == schema && o.name == "mine")
+        .unwrap();
+    assert!(!mine.from_extension);
+    if let Some(f) = objects
+        .iter()
+        .find(|o| o.schema == schema && o.name == "similarity")
+    {
+        assert!(f.from_extension);
+    }
+    let system = catalog::list_system_objects(&s).await.unwrap();
+    assert!(
+        system
+            .iter()
+            .all(|o| o.schema == "pg_catalog" || o.schema == "information_schema")
+    );
+    assert!(system.iter().any(|o| o.name == "pg_class"));
+    assert!(!objects.iter().any(|o| o.schema == "pg_catalog"));
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}

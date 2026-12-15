@@ -311,6 +311,7 @@ mod tests {
             kind: ObjectKind::Table,
             row_estimate: None,
             arguments: None,
+            from_extension: false,
         }];
         let themes = [(
             "nexql-sentinel-prod".to_string(),

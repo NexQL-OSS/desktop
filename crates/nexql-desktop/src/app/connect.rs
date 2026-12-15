@@ -116,6 +116,13 @@ impl NexqlDesktopApp {
     /// Drops the connection and everything that came from it, so nothing from
     /// one server can be shown or edited against another.
     pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.drop_connection(false, cx);
+    }
+
+    /// `same_server` keeps the server-wide lists of the explorer (databases,
+    /// roles, tablespaces) on screen, for a switch between the databases of
+    /// one server.
+    fn drop_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
         self.generation += 1;
         if let Some(running) = self.running.take() {
             let registry = self.registry.clone();
@@ -142,7 +149,11 @@ impl NexqlDesktopApp {
         self.dba.forget_server();
         *self.schema_index.borrow_mut() = SchemaIndex::default();
         self.table_tree.clear();
-        self.server_tree.clear();
+        if same_server {
+            self.server_tree.forget_database();
+        } else {
+            self.server_tree.clear();
+        }
         self.erd_selected = None;
         self.erd_schema = None;
         self.catalog_loading = false;
@@ -152,7 +163,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn connect_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.connect_profile_to(name, None, cx);
+        self.connect_profile_to(name, None, false, cx);
     }
 
     /// Opens another database on the server of the active profile.
@@ -161,24 +172,23 @@ impl NexqlDesktopApp {
             return;
         };
         let database = (database != self.profile_database(&name)).then(|| database.to_string());
-        // The same groups stay open; they read again once connected.
-        let t = &self.server_tree;
-        let open = (
-            t.databases_open,
-            t.roles_open,
-            t.extensions_open,
-            t.types_open,
-            t.open.clone(),
-        );
-        self.connect_profile_to(&name, database, cx);
-        let t = &mut self.server_tree;
-        (
-            t.databases_open,
-            t.roles_open,
-            t.extensions_open,
-            t.types_open,
-            t.open,
-        ) = open;
+        self.connect_profile_to(&name, database, true, cx);
+        // The new database opens; the rest of the tree stays as it was.
+        self.collapsed_sections.remove("active-db");
+    }
+
+    /// The database the explorer shows as connected: the live one, or the one
+    /// being connected to.
+    pub(super) fn active_database(&self) -> Option<String> {
+        if self.live().is_some() {
+            return Some(self.database_name());
+        }
+        let name = self.active_profile.as_deref()?;
+        Some(
+            self.database_override
+                .clone()
+                .unwrap_or_else(|| self.profile_database(name)),
+        )
     }
 
     /// The database a profile names, before any switch.
@@ -199,8 +209,20 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|| "postgres".into())
     }
 
-    fn connect_profile_to(&mut self, name: &str, database: Option<String>, cx: &mut Context<Self>) {
-        self.disconnect(cx);
+    fn connect_profile_to(
+        &mut self,
+        name: &str,
+        database: Option<String>,
+        same_server: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let same_server = same_server && self.active_profile.as_deref() == Some(name);
+        self.drop_connection(same_server, cx);
+        if !same_server {
+            // A new connection opens unfolded.
+            self.collapsed_sections.remove("active-connection");
+            self.collapsed_sections.remove("active-db");
+        }
         self.active_profile = Some(name.to_string());
         self.database_override = database.clone();
         self.workspace_dirty = true;
@@ -408,9 +430,9 @@ impl NexqlDesktopApp {
 
     pub(super) fn on_catalog(&mut self, result: Result<CatalogSnapshot, String>) {
         self.catalog_loading = false;
-        // Objects may have changed; opened tables read their parts again.
+        // Objects may have changed; opened tables read their parts again,
+        // and keep showing the old ones until the new ones arrive.
         let open: Vec<u32> = self.table_tree.open.iter().copied().collect();
-        self.table_tree.parts.clear();
         for oid in open {
             self.load_table_parts(oid);
         }

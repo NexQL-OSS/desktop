@@ -60,6 +60,8 @@ pub struct DbObject {
     pub row_estimate: Option<i64>,
     /// Argument list for functions and procedures.
     pub arguments: Option<String>,
+    /// Owned by an extension (PostGIS tables and functions, say), not created by a person.
+    pub from_extension: bool,
 }
 
 impl DbObject {
@@ -114,6 +116,8 @@ pub struct CatalogColumn {
 
 const USER_SCHEMA_FILTER: &str = "n.nspname <> 'information_schema' AND n.nspname !~ '^pg_'";
 
+const SYSTEM_SCHEMA_FILTER: &str = "n.nspname IN ('information_schema', 'pg_catalog')";
+
 fn text(row: &[Option<String>], i: usize) -> String {
     row.get(i).cloned().flatten().unwrap_or_default()
 }
@@ -138,20 +142,39 @@ pub async fn list_databases(session: &PinnedSession) -> Result<Vec<String>, Engi
 
 /// Every table, view, sequence and routine outside the system schemas.
 pub async fn list_objects(session: &PinnedSession) -> Result<Vec<DbObject>, EngineError> {
+    list_objects_in(session, USER_SCHEMA_FILTER).await
+}
+
+/// What `pg_catalog` and `information_schema` hold. Large, so it is read
+/// only when the System schemas group is opened.
+pub async fn list_system_objects(session: &PinnedSession) -> Result<Vec<DbObject>, EngineError> {
+    list_objects_in(session, SYSTEM_SCHEMA_FILTER).await
+}
+
+async fn list_objects_in(
+    session: &PinnedSession,
+    schema_filter: &str,
+) -> Result<Vec<DbObject>, EngineError> {
     let sql = format!(
         "SELECT c.oid, n.nspname, c.relname, c.relkind::text, \
                 CASE WHEN c.relkind IN ('r','p','m') THEN greatest(c.reltuples, 0)::bigint END, \
-                NULL::text \
+                NULL::text, \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                        WHERE d.classid = 'pg_catalog.pg_class'::regclass \
+                          AND d.objid = c.oid AND d.deptype = 'e') \
          FROM pg_catalog.pg_class c \
          JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
-         WHERE c.relkind IN ('r','p','f','v','m','S') AND {USER_SCHEMA_FILTER} \
+         WHERE c.relkind IN ('r','p','f','v','m','S') AND {schema_filter} \
          UNION ALL \
          SELECT p.oid, n.nspname, p.proname, \
                 CASE p.prokind WHEN 'p' THEN 'P' ELSE 'F' END, \
-                NULL::bigint, pg_catalog.pg_get_function_identity_arguments(p.oid) \
+                NULL::bigint, pg_catalog.pg_get_function_identity_arguments(p.oid), \
+                EXISTS (SELECT 1 FROM pg_catalog.pg_depend d \
+                        WHERE d.classid = 'pg_catalog.pg_proc'::regclass \
+                          AND d.objid = p.oid AND d.deptype = 'e') \
          FROM pg_catalog.pg_proc p \
          JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
-         WHERE p.prokind IN ('f','p') AND {USER_SCHEMA_FILTER} \
+         WHERE p.prokind IN ('f','p') AND {schema_filter} \
          ORDER BY 2, 3 \
          LIMIT 20000"
     );
@@ -177,6 +200,7 @@ pub async fn list_objects(session: &PinnedSession) -> Result<Vec<DbObject>, Engi
                 kind,
                 row_estimate: number(row, 4),
                 arguments: row.get(5).cloned().flatten(),
+                from_extension: matches!(text(row, 6).as_str(), "t" | "true"),
             })
         })
         .collect())

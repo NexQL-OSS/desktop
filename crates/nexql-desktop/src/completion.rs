@@ -404,6 +404,7 @@ mod tests {
             kind: ObjectKind::Table,
             row_estimate: None,
             arguments: None,
+            from_extension: false,
         };
         let column = |table: &str, name: &str| CatalogColumn {
             schema: "public".into(),

@@ -18,6 +18,7 @@ use nexql_desktop_engine::catalog::{
     self, DatabaseInfo, ExtensionInfo, RoleInfo, ServerObject, ServerObjectKind, TypeInfo, TypeKind,
 };
 
+use super::connect::ConnState;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
 
@@ -74,9 +75,9 @@ pub(super) enum ServerList {
     Types(Result<Vec<TypeInfo>, String>),
     Databases(Result<Vec<DatabaseInfo>, String>),
     Objects(ServerObjectKind, Result<Vec<ServerObject>, String>),
+    SystemObjects(Result<Vec<catalog::DbObject>, String>),
 }
 
-#[derive(Default)]
 pub(super) struct ServerTree {
     pub roles_open: bool,
     pub extensions_open: bool,
@@ -87,14 +88,55 @@ pub(super) struct ServerTree {
     pub extensions: Option<Result<Vec<ExtensionInfo>, String>>,
     pub types: Option<Result<Vec<TypeInfo>, String>>,
     pub databases: Option<Result<Vec<DatabaseInfo>, String>>,
+    /// The System schemas group is open (not remembered: it is large).
+    pub system_open: bool,
+    /// pg_catalog and information_schema, read when the group first opens.
+    pub system_objects: Option<Result<Vec<catalog::DbObject>, String>>,
     /// Groups of server objects that are open.
     pub open: HashSet<ServerGroup>,
     pub objects: HashMap<ServerObjectKind, Result<Vec<ServerObject>, String>>,
 }
 
+/// Whether a list's last read failed.
+fn stale_error<T>(r: &Option<Result<T, String>>) -> bool {
+    matches!(r, Some(Err(_)))
+}
+
+impl Default for ServerTree {
+    fn default() -> Self {
+        Self {
+            roles_open: false,
+            extensions_open: false,
+            available_open: false,
+            types_open: false,
+            // The databases are the first thing under a connection.
+            databases_open: true,
+            roles: None,
+            extensions: None,
+            types: None,
+            databases: None,
+            system_open: false,
+            system_objects: None,
+            open: HashSet::new(),
+            objects: HashMap::new(),
+        }
+    }
+}
+
 impl ServerTree {
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Drops what belongs to one database, for a switch to another database
+    /// of the same server. The server-wide lists (databases, roles,
+    /// tablespaces) stay on screen and refresh in place.
+    pub fn forget_database(&mut self) {
+        self.extensions = None;
+        self.types = None;
+        self.system_objects = None;
+        self.objects
+            .retain(|kind, _| *kind == ServerObjectKind::Tablespace);
     }
 }
 
@@ -143,6 +185,27 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// Opens or closes the System schemas group, reading it the first time.
+    pub(super) fn toggle_system_schemas(&mut self, cx: &mut Context<Self>) {
+        let tree = &mut self.server_tree;
+        tree.system_open ^= true;
+        if tree.system_open && !matches!(tree.system_objects, Some(Ok(_))) {
+            tree.system_objects = None;
+            if let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) {
+                let (events, generation) = (self.events.clone(), self.generation);
+                self.env.runtime.spawn(async move {
+                    let list = ServerList::SystemObjects(
+                        catalog::list_system_objects(&meta)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    );
+                    let _ = events.send(UiEvent::ServerList { generation, list });
+                });
+            }
+        }
+        cx.notify();
+    }
+
     /// Reads a group again, in the background.
     pub(super) fn load_server_group(&mut self, group: ServerGroup) {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
@@ -150,8 +213,12 @@ impl NexqlDesktopApp {
         };
         let kinds = group.object_kinds();
         if !kinds.is_empty() {
+            // The old rows stay until the new ones arrive, so a refresh does
+            // not flash the tree; only a failed read is retried from blank.
             for kind in kinds {
-                self.server_tree.objects.remove(kind);
+                if matches!(self.server_tree.objects.get(kind), Some(Err(_))) {
+                    self.server_tree.objects.remove(kind);
+                }
             }
             let (events, generation) = (self.events.clone(), self.generation);
             self.env.runtime.spawn(async move {
@@ -165,11 +232,14 @@ impl NexqlDesktopApp {
             });
             return;
         }
+        let tree = &mut self.server_tree;
         match group {
-            ServerGroup::Roles => self.server_tree.roles = None,
-            ServerGroup::Types => self.server_tree.types = None,
-            ServerGroup::Databases => self.server_tree.databases = None,
-            ServerGroup::Extensions | ServerGroup::Available => self.server_tree.extensions = None,
+            ServerGroup::Roles if stale_error(&tree.roles) => tree.roles = None,
+            ServerGroup::Types if stale_error(&tree.types) => tree.types = None,
+            ServerGroup::Databases if stale_error(&tree.databases) => tree.databases = None,
+            ServerGroup::Extensions | ServerGroup::Available if stale_error(&tree.extensions) => {
+                tree.extensions = None
+            }
             _ => {}
         }
         let (events, generation) = (self.events.clone(), self.generation);
@@ -230,6 +300,7 @@ impl NexqlDesktopApp {
             ServerList::Extensions(e) => self.server_tree.extensions = Some(e),
             ServerList::Types(t) => self.server_tree.types = Some(t),
             ServerList::Databases(d) => self.server_tree.databases = Some(d),
+            ServerList::SystemObjects(o) => self.server_tree.system_objects = Some(o),
             ServerList::Objects(kind, list) => {
                 self.server_tree.objects.insert(kind, list);
             }
@@ -336,80 +407,191 @@ impl NexqlDesktopApp {
             )
     }
 
-    /// Roles and Extensions, drawn above the schemas.
-    pub(super) fn render_server_groups(&self, filter: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// The databases of the connected server. The connected one opens into
+    /// its schemas and objects; a click on any other one switches to it, so
+    /// the tree never needs a double-click or a menu to move around.
+    pub(super) fn render_databases(&self, filter: &str, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let tree = &self.server_tree;
-        let guide = self.ca(self.palette.fg_muted, 0.25);
-        let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
-        let mut out = v_flex()
-            .mb_1()
-            .pb_1()
-            .border_b_1()
-            .border_color(self.ca(self.palette.border, 0.6));
+        let hover = self.hover_bg();
+        let muted = self.c(self.palette.fg_muted);
+        let current = self.active_database().unwrap_or_default();
+        let matches = |name: &str| {
+            filter.is_empty() || name == current || name.to_ascii_lowercase().contains(filter)
+        };
 
-        let databases: Vec<&DatabaseInfo> = match &tree.databases {
+        let infos: Vec<&DatabaseInfo> = match &tree.databases {
             Some(Ok(list)) => list.iter().filter(|d| matches(&d.name)).collect(),
             _ => Vec::new(),
         };
-        let db_count = matches!(tree.databases, Some(Ok(_))).then_some(databases.len());
-        out = out.child(
+        let loaded = matches!(tree.databases, Some(Ok(_)));
+        let count = loaded.then_some(infos.len());
+        let mut out = v_flex().child(
             self.server_group_row(
                 ServerGroup::Databases,
                 LucideIcon::Database,
                 "Databases",
-                db_count,
+                count,
                 tree.databases_open,
                 cx,
             )
             .context_menu(object_menu::databases_group_menu(weak.clone())),
         );
-        if tree.databases_open {
-            let current = self.database_name();
-            let mut list = v_flex().ml(px(18.)).border_l_1().border_color(guide);
-            if let Some(note) = self.server_note(tree.databases.as_ref()) {
-                list = list.child(note);
-            }
-            for (ix, info) in databases.into_iter().enumerate() {
-                let is_current = info.name == current;
-                let mut tags = Vec::new();
-                if is_current {
-                    tags.push("connected".to_string());
-                }
+        if !tree.databases_open {
+            return out.into_any_element();
+        }
+
+        // Until the server's list arrives the connected database stands
+        // alone, so the tree has its shape from the first frame.
+        let mut rows: Vec<(String, Option<&DatabaseInfo>)> =
+            infos.iter().map(|d| (d.name.clone(), Some(*d))).collect();
+        if !loaded && !current.is_empty() {
+            rows.push((current.clone(), None));
+        }
+
+        // postgres, template0 and template1 are the server's own: they sit
+        // under System, below the databases people created.
+        let is_system = |name: &str, info: Option<&DatabaseInfo>| {
+            info.is_some_and(|i| i.is_template)
+                || matches!(name, "postgres" | "template0" | "template1")
+        };
+        rows.sort_by_key(|(name, info)| is_system(name, *info));
+        let system_count = rows.iter().filter(|(n, i)| is_system(n, *i)).count();
+        let open = self.section_open("active-db");
+        let busy = matches!(self.conn, ConnState::Connecting) || self.catalog_loading;
+        let mut list = self.nest();
+        let mut system_list = self.nest();
+        if let Some(Err(_)) = &tree.databases
+            && let Some(note) = self.server_note(tree.databases.as_ref())
+        {
+            list = list.child(note);
+        }
+        for (ix, (name, info)) in rows.into_iter().enumerate() {
+            let is_current = name == current;
+            let system = is_system(&name, info);
+            let allowed = info.is_none_or(|i| i.allow_connections);
+            let mut tags = Vec::new();
+            if let Some(info) = info {
                 if info.is_template {
-                    tags.push("template".into());
+                    tags.push("template".to_string());
                 }
                 if let Some(bytes) = info.size_bytes {
                     tags.push(crate::dashboard::fmt_bytes(bytes as f64));
                 }
-                let target = info.name.clone();
-                list = list.child(
-                    self.server_item(
-                        ("server-db", ix),
-                        LucideIcon::Database,
-                        &info.name,
-                        tags.join(" · "),
-                        !info.allow_connections,
-                    )
-                    .when(is_current, |el| el.text_color(self.c(self.palette.accent)))
-                    .when(!is_current && info.allow_connections, |el| {
-                        el.cursor_pointer().on_click(cx.listener(
-                            move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                                if event.click_count() >= 2 {
+            }
+            let target = name.clone();
+            let row =
+                h_flex()
+                    .id(("server-db", ix))
+                    .h(px(24.))
+                    .pl(px(4.))
+                    .pr_2()
+                    .gap_1()
+                    .items_center()
+                    .when(!allowed, |el| el.opacity(0.6))
+                    .when(is_current, |el| el.bg(self.selected_bg()))
+                    .when(!is_current, |el| el.hover(move |s| s.bg(hover)))
+                    .when(allowed, |el| {
+                        el.cursor_pointer()
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if is_current {
+                                    this.toggle_section("active-db", cx);
+                                } else {
                                     this.switch_database(&target, cx);
                                 }
-                            },
-                        ))
+                            }))
                     })
+                    .child(div().w(px(14.)).flex_shrink_0().when(is_current, |el| {
+                        el.child(
+                            Icon::new(if open {
+                                LucideIcon::ChevronDown
+                            } else {
+                                LucideIcon::ChevronRight
+                            })
+                            .size(px(14.))
+                            .text_color(muted),
+                        )
+                    }))
+                    .child(Icon::new(LucideIcon::Database).size(px(14.)).text_color(
+                        if is_current {
+                            self.c(self.palette.accent)
+                        } else {
+                            muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(80.))
+                            .truncate()
+                            .text_ui()
+                            .when(is_current, |el| el.text_color(self.c(self.palette.accent)))
+                            .child(name.clone()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_small()
+                            .text_color(muted)
+                            .child(tags.join(" · ")),
+                    )
+                    .when(is_current, |el| {
+                        el.child(if busy {
+                            Icon::new(LucideIcon::LoaderCircle)
+                                .size(px(12.))
+                                .text_color(muted)
+                                .into_any_element()
+                        } else {
+                            self.dot(self.connection_dot(), 7.).into_any_element()
+                        })
+                    });
+            let row = match info {
+                Some(info) => row
                     .context_menu(object_menu::server_database_menu(
                         weak.clone(),
                         info.clone(),
                         is_current,
-                    )),
-                );
+                    ))
+                    .into_any_element(),
+                None => row.into_any_element(),
+            };
+            let children = (is_current && open).then(|| self.render_database_children(filter, cx));
+            let target = if system { &mut system_list } else { &mut list };
+            *target = std::mem::replace(target, v_flex()).child(row);
+            if let Some(children) = children {
+                *target = std::mem::replace(target, v_flex()).child(children);
             }
-            out = out.child(list);
         }
+        out = out.child(list);
+        if system_count > 0 {
+            let show = self.section_open("db-system");
+            out = out.child(self.group_fold_row(
+                "db-system",
+                LucideIcon::Settings,
+                "System",
+                system_count,
+                cx,
+            ));
+            if show {
+                out = out.child(system_list);
+            }
+        }
+        out.into_any_element()
+    }
+
+    /// Roles and tablespaces: the groups of the server itself, under the
+    /// connection and beside its databases.
+    pub(super) fn render_server_level_groups(
+        &self,
+        filter: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let tree = &self.server_tree;
+        let guide = self.ca(self.palette.fg_muted, 0.25);
+        let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
+        let mut out = v_flex();
 
         let roles: Vec<&RoleInfo> = match &tree.roles {
             Some(Ok(list)) => list.iter().filter(|r| matches(&r.name)).collect(),
@@ -459,6 +641,22 @@ impl NexqlDesktopApp {
         }
 
         out = out.child(self.object_group(ServerGroup::Tablespaces, filter, cx));
+
+        out.into_any_element()
+    }
+
+    /// Extensions, types and the other groups that belong to the connected
+    /// database, drawn inside it.
+    pub(super) fn render_database_level_groups(
+        &self,
+        filter: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let tree = &self.server_tree;
+        let guide = self.ca(self.palette.fg_muted, 0.25);
+        let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
+        let mut out = v_flex();
 
         let (installed, available): (Vec<&ExtensionInfo>, Vec<&ExtensionInfo>) =
             match &tree.extensions {

@@ -168,6 +168,11 @@ fn script_entry(weak: &Weak, object: &DbObject, s: Script) -> PopupMenuItem {
 }
 
 /// The menu for one object in the tree.
+/// The server's own schemas: read-only here, so nothing that changes them is offered.
+pub(super) fn is_system_schema(schema: &str) -> bool {
+    matches!(schema, "pg_catalog" | "information_schema")
+}
+
 pub(super) fn object_menu(
     weak: Weak,
     object: DbObject,
@@ -175,6 +180,7 @@ pub(super) fn object_menu(
     move |menu, window, cx| {
         let kind = object.kind;
         let o = &object;
+        let system = is_system_schema(&o.schema);
         let table = matches!(kind, ObjectKind::Table | ObjectKind::PartitionedTable);
         let readable = kind.is_relation() && kind != ObjectKind::Sequence;
         let mut menu = menu.min_w(gpui_kit::px(220.));
@@ -253,111 +259,113 @@ pub(super) fn object_menu(
 
         // Edit: dialogs and ALTER templates.
         let (w, obj) = (weak.clone(), o.clone());
-        menu = menu.submenu_with_icon(
-            Some(LucideIcon::Pencil.into()),
-            "Edit",
-            window,
-            cx,
-            move |menu, _, _| {
-                let mut menu = menu;
-                let dialog = |kind: DialogKind| {
-                    MenuCommand::Dialog(kind, obj.schema.clone(), obj.name.clone())
-                };
-                if matches!(obj.kind, ObjectKind::Table | ObjectKind::PartitionedTable) {
-                    menu = menu
-                        .item(entry(
-                            &w,
-                            "Alter table…",
-                            None,
-                            dialog(DialogKind::AlterTable),
-                        ))
-                        .item(entry(
-                            &w,
-                            "Create index…",
-                            None,
-                            dialog(DialogKind::CreateIndex),
-                        ))
-                        .item(script_entry(&w, &obj, Script::AddColumn))
-                        .item(entry(
+        if !system {
+            menu = menu.submenu_with_icon(
+                Some(LucideIcon::Pencil.into()),
+                "Edit",
+                window,
+                cx,
+                move |menu, _, _| {
+                    let mut menu = menu;
+                    let dialog = |kind: DialogKind| {
+                        MenuCommand::Dialog(kind, obj.schema.clone(), obj.name.clone())
+                    };
+                    if matches!(obj.kind, ObjectKind::Table | ObjectKind::PartitionedTable) {
+                        menu = menu
+                            .item(entry(
+                                &w,
+                                "Alter table…",
+                                None,
+                                dialog(DialogKind::AlterTable),
+                            ))
+                            .item(entry(
+                                &w,
+                                "Create index…",
+                                None,
+                                dialog(DialogKind::CreateIndex),
+                            ))
+                            .item(script_entry(&w, &obj, Script::AddColumn))
+                            .item(entry(
+                                &w,
+                                "Create trigger…",
+                                None,
+                                dialog(DialogKind::CreateTrigger),
+                            ))
+                            .item(entry(
+                                &w,
+                                "Create policy…",
+                                None,
+                                dialog(DialogKind::CreatePolicy),
+                            ));
+                    }
+                    if obj.kind == ObjectKind::View {
+                        menu = menu.item(entry(
                             &w,
                             "Create trigger…",
                             None,
                             dialog(DialogKind::CreateTrigger),
-                        ))
-                        .item(entry(
-                            &w,
-                            "Create policy…",
-                            None,
-                            dialog(DialogKind::CreatePolicy),
                         ));
-                }
-                if obj.kind == ObjectKind::View {
-                    menu = menu.item(entry(
-                        &w,
-                        "Create trigger…",
-                        None,
-                        dialog(DialogKind::CreateTrigger),
-                    ));
-                }
-                if obj.kind == ObjectKind::MaterializedView {
-                    menu = menu.item(entry(
-                        &w,
-                        "Create index…",
-                        None,
-                        dialog(DialogKind::CreateIndex),
-                    ));
-                }
-                if obj.kind == ObjectKind::Sequence {
-                    menu = menu.item(entry(
-                        &w,
-                        "Alter sequence…",
-                        None,
-                        dialog(DialogKind::AlterSequence),
-                    ));
-                }
-                let grant_on = match obj.kind {
-                    ObjectKind::Sequence => GrantObject::Sequence,
-                    ObjectKind::Function | ObjectKind::Procedure => GrantObject::Function,
-                    ObjectKind::Table
-                    | ObjectKind::PartitionedTable
-                    | ObjectKind::View
-                    | ObjectKind::MaterializedView
-                    | ObjectKind::ForeignTable => GrantObject::Table,
-                };
-                {
-                    let on = grant_on;
-                    menu = menu.item(entry(
-                        &w,
-                        "Grant or revoke…",
-                        Some(LucideIcon::ShieldCheck),
-                        MenuCommand::Grant(
-                            on,
-                            obj.schema.clone(),
-                            obj.name.clone(),
-                            obj.arguments.clone().unwrap_or_default(),
-                        ),
-                    ));
-                }
-                for s in [
-                    Script::Rename,
-                    Script::SetSchema,
-                    Script::Owner,
-                    Script::Comment,
-                    Script::GrantSelect,
-                    Script::GrantAll,
-                    Script::Lock,
-                    Script::EnableRls,
-                    Script::DisableRls,
-                    Script::CreatePartition,
-                    Script::AttachPartition,
-                ] {
-                    if s.applies(obj.kind) {
-                        menu = menu.item(script_entry(&w, &obj, s));
                     }
-                }
-                menu
-            },
-        );
+                    if obj.kind == ObjectKind::MaterializedView {
+                        menu = menu.item(entry(
+                            &w,
+                            "Create index…",
+                            None,
+                            dialog(DialogKind::CreateIndex),
+                        ));
+                    }
+                    if obj.kind == ObjectKind::Sequence {
+                        menu = menu.item(entry(
+                            &w,
+                            "Alter sequence…",
+                            None,
+                            dialog(DialogKind::AlterSequence),
+                        ));
+                    }
+                    let grant_on = match obj.kind {
+                        ObjectKind::Sequence => GrantObject::Sequence,
+                        ObjectKind::Function | ObjectKind::Procedure => GrantObject::Function,
+                        ObjectKind::Table
+                        | ObjectKind::PartitionedTable
+                        | ObjectKind::View
+                        | ObjectKind::MaterializedView
+                        | ObjectKind::ForeignTable => GrantObject::Table,
+                    };
+                    {
+                        let on = grant_on;
+                        menu = menu.item(entry(
+                            &w,
+                            "Grant or revoke…",
+                            Some(LucideIcon::ShieldCheck),
+                            MenuCommand::Grant(
+                                on,
+                                obj.schema.clone(),
+                                obj.name.clone(),
+                                obj.arguments.clone().unwrap_or_default(),
+                            ),
+                        ));
+                    }
+                    for s in [
+                        Script::Rename,
+                        Script::SetSchema,
+                        Script::Owner,
+                        Script::Comment,
+                        Script::GrantSelect,
+                        Script::GrantAll,
+                        Script::Lock,
+                        Script::EnableRls,
+                        Script::DisableRls,
+                        Script::CreatePartition,
+                        Script::AttachPartition,
+                    ] {
+                        if s.applies(obj.kind) {
+                            menu = menu.item(script_entry(&w, &obj, s));
+                        }
+                    }
+                    menu
+                },
+            );
+        }
 
         let maintenance = [
             Script::Vacuum,
@@ -370,7 +378,8 @@ pub(super) fn object_menu(
             Script::VacuumFull,
             Script::SequenceReset,
         ];
-        if maintenance.iter().any(|s| s.applies(kind)) {
+
+        if !system && maintenance.iter().any(|s| s.applies(kind)) {
             let (w, obj) = (weak.clone(), o.clone());
             menu = menu.submenu_with_icon(
                 Some(LucideIcon::Wrench.into()),
@@ -407,6 +416,14 @@ pub(super) fn object_menu(
         );
 
         if table {
+            menu = menu.separator().item(entry(
+                &weak,
+                "Export data…",
+                Some(LucideIcon::Download),
+                MenuCommand::Export(o.clone()),
+            ));
+        }
+        if table && !system {
             menu = menu
                 .separator()
                 .item(entry(
@@ -422,7 +439,7 @@ pub(super) fn object_menu(
                     MenuCommand::Import(o.clone()),
                 ));
         }
-        if table || kind == ObjectKind::View || kind == ObjectKind::MaterializedView {
+        if !system && (table || kind == ObjectKind::View || kind == ObjectKind::MaterializedView) {
             menu = menu.item(entry(
                 &weak,
                 "Show in ERD",
@@ -444,8 +461,11 @@ pub(super) fn object_menu(
                 "Copy qualified name",
                 None,
                 MenuCommand::Copy(ScriptTarget::new(&o.schema, &o.name, kind).qualified()),
-            ))
-            .separator();
+            ));
+        if system {
+            return menu;
+        }
+        menu = menu.separator();
         if Script::Truncate.applies(kind) {
             menu = menu
                 .item(script_entry(&weak, o, Script::Truncate))
@@ -511,6 +531,14 @@ pub(super) fn schema_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, window, cx| {
         let s = &schema;
+        if is_system_schema(s) {
+            return menu.min_w(gpui_kit::px(160.)).item(entry(
+                &weak,
+                "Copy name",
+                Some(LucideIcon::Copy),
+                MenuCommand::Copy(s.clone()),
+            ));
+        }
         let dialog = |kind: DialogKind| MenuCommand::Dialog(kind, s.clone(), String::new());
         let mut menu = menu
             .min_w(gpui_kit::px(220.))

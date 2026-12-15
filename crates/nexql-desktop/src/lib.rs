@@ -31,6 +31,7 @@ mod settings;
 mod sql_pretty;
 mod staging;
 mod vim;
+mod window_state;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -330,11 +331,19 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
             let mut env = env;
             env.startup_messages.extend(bind_keys(&config_dir, cx));
 
-            let bounds = gpui_kit::Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let bounds = window_state::load(&env.state_store)
+                .map(|saved| saved.to_options(cx))
+                .unwrap_or_else(|| {
+                    WindowBounds::Windowed(gpui_kit::Bounds::centered(
+                        None,
+                        size(px(1440.), px(900.)),
+                        cx,
+                    ))
+                });
             let mut env = Some(env);
             gpui_kit::open_window(
                 WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_bounds: Some(bounds),
                     ..Default::default()
                 },
                 cx,

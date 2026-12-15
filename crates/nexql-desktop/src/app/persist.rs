@@ -8,7 +8,8 @@ use nexql_state::{SavedQuery, StateStore, WorkspaceLayout};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{NexqlDesktopApp, QueryTab};
+use super::settings_view::SettingsPage;
+use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::notebook::NotebookDocument;
 
 const WORKSPACE_ID: &str = "default";
@@ -21,6 +22,99 @@ pub(super) struct SavedTab {
     sql: String,
 }
 
+/// Sidebar sections that can be folded; the explorer's keys are static.
+const SECTION_KEYS: [&str; 6] = [
+    "sec-saved",
+    "active-connection",
+    "active-db",
+    "db-saved",
+    "db-system",
+    "ext-objects",
+];
+const RAILS: [RailSection; 5] = [
+    RailSection::Sql,
+    RailSection::Notebooks,
+    RailSection::Dashboard,
+    RailSection::Erd,
+    RailSection::Settings,
+];
+
+/// Layout and navigation: what page is open, how big the panes are, what is
+/// folded. Compared against the last save to notice a change.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(default)]
+pub(super) struct SavedUi {
+    pub rail: usize,
+    pub result_tab: usize,
+    pub settings_page: usize,
+    pub panel_open: bool,
+    pub panel_maximized: bool,
+    pub ai_drawer_open: bool,
+    pub sidebar_w: f32,
+    pub drawer_w: f32,
+    pub results_h: f32,
+    pub collapsed: Vec<String>,
+    pub expanded_schemas: Vec<String>,
+}
+
+impl Default for SavedUi {
+    fn default() -> Self {
+        Self {
+            rail: 0,
+            result_tab: 0,
+            settings_page: 0,
+            panel_open: true,
+            panel_maximized: false,
+            ai_drawer_open: false,
+            sidebar_w: 280.,
+            drawer_w: 440.,
+            results_h: 320.,
+            collapsed: Vec::new(),
+            expanded_schemas: vec!["public".into()],
+        }
+    }
+}
+
+impl SavedUi {
+    pub fn rail(&self) -> RailSection {
+        RAILS.get(self.rail).copied().unwrap_or(RailSection::Sql)
+    }
+
+    /// Tabs that need a live query or terminal come back as Results.
+    pub fn result_tab(&self) -> ResultTab {
+        match self.result_tab {
+            x if x == ResultTab::History as usize => ResultTab::History,
+            x if x == ResultTab::Messages as usize => ResultTab::Messages,
+            _ => ResultTab::Results,
+        }
+    }
+
+    pub fn settings_page(&self) -> SettingsPage {
+        SettingsPage::ALL
+            .get(self.settings_page)
+            .copied()
+            .unwrap_or(SettingsPage::General)
+    }
+
+    pub fn collapsed_sections(&self) -> std::collections::BTreeSet<&'static str> {
+        SECTION_KEYS
+            .into_iter()
+            .filter(|k| self.collapsed.iter().any(|c| c == k))
+            .collect()
+    }
+
+    /// Widths come from a file anyone can edit: keep them usable.
+    pub fn clamped(mut self) -> Self {
+        let fix = |v: f32, lo: f32, hi: f32, d: f32| {
+            if v.is_finite() { v.clamp(lo, hi) } else { d }
+        };
+        self.sidebar_w = fix(self.sidebar_w, 200., 520., 280.);
+        self.drawer_w = fix(self.drawer_w, 320., 760., 440.);
+        self.results_h = fix(self.results_h, 120., 2000., 320.);
+        self
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct SavedWorkspace {
     tabs: Vec<SavedTab>,
@@ -30,6 +124,8 @@ pub(super) struct SavedWorkspace {
     notebook_path: Option<PathBuf>,
     pub profile: Option<String>,
     pub sidebar_open: bool,
+    #[serde(default)]
+    pub ui: SavedUi,
 }
 
 pub(super) fn restore(store: &StateStore) -> Option<SavedWorkspace> {
@@ -74,6 +170,45 @@ pub(super) fn notebook_from(saved: Option<&SavedWorkspace>) -> NotebookDocument 
 }
 
 impl NexqlDesktopApp {
+    pub(super) fn ui_snapshot(&self) -> SavedUi {
+        SavedUi {
+            rail: self.active_rail as usize,
+            result_tab: self.active_result_tab as usize,
+            settings_page: SettingsPage::ALL
+                .iter()
+                .position(|p| *p == self.settings_page)
+                .unwrap_or(0),
+            panel_open: self.panel_open,
+            panel_maximized: self.panel_maximized,
+            ai_drawer_open: self.ai_drawer_open,
+            sidebar_w: self.sidebar_w,
+            drawer_w: self.drawer_w,
+            results_h: self.results_h,
+            collapsed: self
+                .collapsed_sections
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            expanded_schemas: self.expanded_schemas.iter().cloned().collect(),
+        }
+    }
+
+    /// Called every tick: a changed layout or page marks the workspace dirty,
+    /// and a moved or resized window is written on its own.
+    pub(super) fn note_ui_changes(&mut self) {
+        if self.ui_snapshot() != self.last_ui {
+            self.workspace_dirty = true;
+        }
+        if let Some(now) = self.window_now
+            && self.last_window != Some(now)
+        {
+            match crate::window_state::save(&self.env.state_store, &now) {
+                Ok(()) => self.last_window = Some(now),
+                Err(why) => self.log(format!("Could not save the window position: {why}")),
+            }
+        }
+    }
+
     pub(super) fn save_workspace_now(&mut self) {
         let snapshot = SavedWorkspace {
             tabs: self
@@ -91,6 +226,7 @@ impl NexqlDesktopApp {
             notebook_path: self.notebook.path.clone(),
             profile: self.active_profile.clone(),
             sidebar_open: self.sidebar_open,
+            ui: self.ui_snapshot(),
         };
         let saved = serde_json::to_string(&snapshot)
             .map_err(|e| e.to_string())
@@ -105,7 +241,10 @@ impl NexqlDesktopApp {
                     .map_err(|e| e.to_string())
             });
         match saved {
-            Ok(()) => self.workspace_dirty = false,
+            Ok(()) => {
+                self.workspace_dirty = false;
+                self.last_ui = snapshot.ui;
+            }
             Err(why) => self.log(format!("Could not save open tabs: {why}")),
         }
     }
@@ -122,7 +261,7 @@ impl NexqlDesktopApp {
             id: tab.id.to_string(),
             title: tab.title.clone(),
             profile_id: self.active_profile.clone(),
-            database_name: None,
+            database_name: self.live().map(|_| self.database_name()),
             sql_text: tab.sql.clone(),
             tags_json: "[]".into(),
             updated_at: chrono::Utc::now().timestamp(),
@@ -171,5 +310,45 @@ impl NexqlDesktopApp {
             .list_saved_queries()
             .unwrap_or_default();
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn layout_round_trips_and_old_saves_still_load() {
+        let ui = SavedUi {
+            rail: RailSection::Notebooks as usize,
+            result_tab: ResultTab::History as usize,
+            settings_page: 2,
+            panel_open: false,
+            sidebar_w: 333.,
+            collapsed: vec!["sec-saved".into(), "bogus".into()],
+            ..SavedUi::default()
+        };
+        let back: SavedUi = serde_json::from_str(&serde_json::to_string(&ui).unwrap()).unwrap();
+        assert!(back == ui);
+        assert_eq!(back.rail(), RailSection::Notebooks);
+        assert_eq!(back.result_tab(), ResultTab::History);
+        assert_eq!(back.settings_page(), SettingsPage::Editor);
+        assert_eq!(back.collapsed_sections().len(), 1);
+
+        // A workspace saved before the layout was stored has no `ui` key.
+        let old = r#"{"tabs":[],"active_tab":0,"notebook":null,"notebook_title":"","notebook_path":null,"profile":null,"sidebar_open":true}"#;
+        let w: SavedWorkspace = serde_json::from_str(old).unwrap();
+        assert!(w.ui == SavedUi::default());
+
+        // Hand-edited nonsense is pulled back into range.
+        let wild = SavedUi {
+            sidebar_w: 99999.,
+            drawer_w: f32::NAN,
+            rail: 77,
+            ..SavedUi::default()
+        }
+        .clamped();
+        assert_eq!((wild.sidebar_w, wild.drawer_w), (520., 440.));
+        assert_eq!(wild.rail(), RailSection::Sql);
     }
 }
