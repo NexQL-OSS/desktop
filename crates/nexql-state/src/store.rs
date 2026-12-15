@@ -1,3 +1,4 @@
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -81,8 +82,15 @@ fn is_plaintext_database(path: &Path) -> bool {
         && &header == b"SQLite format 3\0"
 }
 
+#[cfg(unix)]
 fn restrict_to_owner(path: &Path, mode: u32) -> std::io::Result<()> {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+/// Windows has no mode bits; the file keeps its profile folder's per-user ACL.
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn open_with_key(path: &Path, key_hex: &str) -> Result<Connection, StateError> {

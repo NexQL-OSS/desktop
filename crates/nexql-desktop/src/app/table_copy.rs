@@ -17,10 +17,11 @@ use crate::copy_options::{self, CopyOptions};
 /// is private from the first byte, and a failed export leaves nothing behind.
 async fn export(session: &PinnedSession, sql: &str, path: &Path) -> Result<u64, String> {
     let part = path.with_extension("nexql-part");
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = tokio::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(&part)
         .await
         .map_err(|e| format!("could not create {}: {e}", part.display()))?;

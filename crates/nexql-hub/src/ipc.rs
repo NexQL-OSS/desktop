@@ -1,11 +1,17 @@
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nexql_proto::{McpHandler, StdioServer, ToolBackend};
+use nexql_proto::ToolBackend;
+#[cfg(unix)]
+use nexql_proto::{McpHandler, StdioServer};
+#[cfg(unix)]
 use tokio::net::UnixListener;
+#[cfg(unix)]
 use tokio::task::JoinHandle;
+#[cfg(unix)]
 use uuid::Uuid;
 
 use crate::error::HubError;
@@ -121,6 +127,7 @@ impl ClientAllowlist {
     }
 }
 
+#[cfg(unix)]
 fn command_line(pid: i32) -> Vec<String> {
     std::fs::read(format!("/proc/{pid}/cmdline"))
         .map(|raw| {
@@ -132,6 +139,7 @@ fn command_line(pid: i32) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[cfg(unix)]
 fn parent_pid(pid: i32) -> Option<i32> {
     let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     status
@@ -144,6 +152,7 @@ fn parent_pid(pid: i32) -> Option<i32> {
 
 /// Works out which program is on the other end. When it is our own
 /// `attach` bridge, the program that launched the bridge is the real client.
+#[cfg(unix)]
 fn identify_client(pid: i32) -> Option<PendingClient> {
     let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
     let is_bridge = std::env::current_exe().is_ok_and(|own| own == exe)
@@ -175,11 +184,38 @@ pub type BackendFactory = Arc<dyn Fn(&str) -> Arc<dyn ToolBackend> + Send + Sync
 
 /// Unix Domain Socket MCP Hub listener (`0600` perms, `SO_PEERCRED` UID check,
 /// and per-program approval).
+#[cfg(unix)]
 pub struct McpHubServer {
     socket_path: PathBuf,
     accept_task: JoinHandle<()>,
 }
 
+/// Windows has no hub listener yet (ADR-005 plans a named pipe with a user-SID
+/// ACL); `bind` reports that instead of serving.
+#[cfg(not(unix))]
+pub struct McpHubServer {
+    socket_path: PathBuf,
+}
+
+#[cfg(not(unix))]
+impl McpHubServer {
+    pub fn bind(
+        _socket_path: impl AsRef<Path>,
+        _expected_uid: u32,
+        _allowlist: ClientAllowlist,
+        _backend_factory: BackendFactory,
+    ) -> Result<Self, HubError> {
+        Err(HubError::Config(
+            "the MCP hub is not available on Windows yet".into(),
+        ))
+    }
+
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[cfg(unix)]
 impl McpHubServer {
     pub fn bind(
         socket_path: impl AsRef<Path>,
@@ -265,11 +301,18 @@ impl McpHubServer {
     }
 }
 
+#[cfg(unix)]
 impl Drop for McpHubServer {
     fn drop(&mut self) {
         self.accept_task.abort();
         let _ = std::fs::remove_file(&self.socket_path);
     }
+}
+
+/// Windows has no UIDs; the hub does not run there yet.
+#[cfg(not(unix))]
+pub fn current_uid() -> u32 {
+    0
 }
 
 #[cfg(unix)]

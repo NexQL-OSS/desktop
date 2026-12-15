@@ -424,11 +424,26 @@ fn decode_private_key(
     decode_secret_key(content, Some(passphrase.expose())).map_err(|_| KeyLoadError::WrongPassphrase)
 }
 
+/// The running `ssh-agent`: `SSH_AUTH_SOCK` on Unix, the OpenSSH agent's named
+/// pipe on Windows (`SSH_AUTH_SOCK` names another pipe when set).
+#[cfg(unix)]
+async fn connect_agent() -> Result<AgentClient<tokio::net::UnixStream>, russh::keys::Error> {
+    AgentClient::connect_env().await
+}
+
+#[cfg(windows)]
+async fn connect_agent()
+-> Result<AgentClient<tokio::net::windows::named_pipe::NamedPipeClient>, russh::keys::Error> {
+    let pipe =
+        std::env::var_os("SSH_AUTH_SOCK").unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
+    AgentClient::connect_named_pipe(pipe).await
+}
+
 /// Tries the `ssh-agent` identity that matches `public`, if an agent is
 /// running and holds it. Agent problems are not errors here: the key file is
 /// the fallback.
 async fn try_agent_key(session: &mut Session, user: &str, public: &PublicKey) -> bool {
-    let Ok(mut agent) = AgentClient::connect_env().await else {
+    let Ok(mut agent) = connect_agent().await else {
         return false;
     };
     let Ok(identities) = agent.request_identities().await else {
@@ -489,7 +504,7 @@ async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineE
                 .map_err(|e| EngineError::Ssh(e.to_string()))?
         }
         SshAuthMethod::Agent => {
-            let mut agent = AgentClient::connect_env()
+            let mut agent = connect_agent()
                 .await
                 .map_err(|e| EngineError::Ssh(format!("ssh-agent: {e}")))?;
             let identities = agent

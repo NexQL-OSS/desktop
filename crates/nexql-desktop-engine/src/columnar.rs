@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -233,16 +234,17 @@ impl SpillStore {
             encoded
         };
 
-        DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.spill_dir)?;
+        let mut dir = DirBuilder::new();
+        dir.recursive(true);
+        #[cfg(unix)]
+        dir.mode(0o700);
+        dir.create(&self.spill_dir)?;
         let path = self.spill_dir.join(format!("page_{page_index:08}.bin"));
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(&path)?;
         file.write_all(&disk_payload)?;
         self.spilled.insert(
             page_index,

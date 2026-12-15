@@ -1,11 +1,15 @@
 use std::path::Path;
 
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+#[cfg(unix)]
+use tokio::io::copy_bidirectional;
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::error::HubError;
 
 /// Bridges an arbitrary stdio/stream pair into a running NexQL Desktop UDS hub.
+#[cfg(unix)]
 pub async fn attach_stream<S>(socket_path: impl AsRef<Path>, mut stdio: S) -> Result<(), HubError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -15,7 +19,18 @@ where
     Ok(())
 }
 
-#[cfg(test)]
+/// Windows has no hub to attach to yet (see `McpHubServer`).
+#[cfg(not(unix))]
+pub async fn attach_stream<S>(_socket_path: impl AsRef<Path>, _stdio: S) -> Result<(), HubError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    Err(HubError::Config(
+        "the MCP hub is not available on Windows yet".into(),
+    ))
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::sync::Arc;
 
