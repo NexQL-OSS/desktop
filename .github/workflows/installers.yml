@@ -80,7 +80,6 @@ jobs:
           dotnet tool install --global wix --version 4.0.5
           Set-Content -Path nexql-desktop.exe -Value "MZ"
           New-Item -ItemType Directory -Force -Path out | Out-Null
-          wix build -? | Select-String -Pattern "val|ice" | Out-Host
           wix build packaging/windows/nexql-desktop.wxs `
             -arch ${{ matrix.arch }} `
             -d Version=0.1.0 `
