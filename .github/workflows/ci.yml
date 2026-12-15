@@ -80,6 +80,63 @@ jobs:
           cargo check --workspace --all-targets
         working-directory: desktop
 
+  # Every platform the release ships has to keep compiling, not only the one
+  # the tests run on. Release builds are in release.yml; this is the cheaper
+  # `cargo check`, on each pull request.
+  portability:
+    needs: check
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15
+            target: x86_64-apple-darwin
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            experimental: true
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
+    steps:
+      # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
+      # the mcp tag in Cargo.toml.
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: v0.7.1
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: ${{ matrix.target }}
+      - name: Check
+        run: cargo check -p nexql-desktop --all-targets --target ${{ matrix.target }}
+        working-directory: desktop
+
   # Renders the app offscreen on Mesa's software Vulkan driver (lavapipe) and
   # uploads the PNGs for review. With NEXQL_TEST_PG_URL set, the connected
   # screens are captured too. Not gating while lavapipe rendering settles.

@@ -305,6 +305,13 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
         return;
     };
+    // The database the URL names: CI uses `postgres`, a workstation its own.
+    let database = url
+        .split('?')
+        .next()
+        .and_then(|u| u.rsplit('/').next())
+        .unwrap_or("postgres")
+        .to_string();
     let dir = tempfile::tempdir().unwrap();
     let config = format!(
         "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.locked]\nurl = \"{url}\"\naccess_mode = \"read\"\n"
@@ -1315,7 +1322,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         // items differs, tags is only in the source, old only in the target.
         assert_eq!(c.counts(), [1, 1, 1, 0]);
         assert!(app.dba.diff.open.contains("items"));
-        assert_eq!(c.target.place, "local / shop");
+        assert_eq!(c.target.place, format!("local / {database}"));
     });
     draw(&mut cx);
     app.update_in(&mut cx, |app, window, cx| {
@@ -1352,7 +1359,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
                 app.dba.diff.result.as_ref().map(|r| r.as_ref().err())
             )
         };
-        assert_eq!(c.source.place, "locked / shop");
+        assert_eq!(c.source.place, format!("locked / {database}"));
         // tags now matches; items differs only by the column left to drop.
         assert_eq!(c.counts(), [1, 0, 1, 1]);
         let items = c.tables.iter().find(|t| t.name == "items").unwrap();

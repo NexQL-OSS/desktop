@@ -747,7 +747,8 @@ pub async fn list_types(session: &PinnedSession) -> Result<Vec<TypeInfo>, Engine
                      CASE WHEN t.typnotnull THEN ' NOT NULL' ELSE '' END, \
                      coalesce((SELECT string_agg(' CONSTRAINT ' || quote_ident(c.conname) || ' ' \
                                    || pg_catalog.pg_get_constraintdef(c.oid), '' ORDER BY c.conname) \
-                               FROM pg_catalog.pg_constraint c WHERE c.contypid = t.oid), '')) \
+                               FROM pg_catalog.pg_constraint c \
+                               WHERE c.contypid = t.oid AND c.contype <> 'n'), '')) \
                 WHEN 'c' THEN format('CREATE TYPE %I.%I AS (%s);', n.nspname, t.typname, \
                      (SELECT string_agg(quote_ident(a.attname) || ' ' \
                                  || pg_catalog.format_type(a.atttypid, a.atttypmod), ', ' ORDER BY a.attnum) \

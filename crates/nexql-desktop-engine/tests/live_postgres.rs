@@ -543,7 +543,9 @@ async fn server_objects_are_listed_without_secrets() {
 
     let mappings = list(K::UserMapping).await.unwrap();
     let m = mappings.iter().find(|m| m.parent == n("srv")).unwrap();
-    assert_eq!(m.name, "nexql");
+    // The mapping is FOR CURRENT_USER: whichever role the test connected as.
+    let who = ok(&s, "SELECT current_user", AccessMode::Read).await;
+    assert_eq!(Some(m.name.as_str()), who.cell(0, 0, 0).as_deref());
     assert!(m.items.is_empty());
 
     let e = find(list(K::EventTrigger).await.unwrap(), &n("evt"));

@@ -19,16 +19,34 @@ jobs:
             target: x86_64-unknown-linux-gnu
             asset: nexql-desktop-linux-x86_64.tar.gz
             bin: nexql-desktop
-          - os: macos-14
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: nexql-desktop-linux-aarch64.tar.gz
+            bin: nexql-desktop
+          # Both Macs build on the Apple-silicon runner; the Intel one is a
+          # cross build, so it does not depend on an Intel runner being free.
+          - os: macos-15
             target: aarch64-apple-darwin
             asset: nexql-desktop-macos-arm64.tar.gz
+            bin: nexql-desktop
+          - os: macos-15
+            target: x86_64-apple-darwin
+            asset: nexql-desktop-macos-x86_64.tar.gz
             bin: nexql-desktop
           - os: windows-2022
             target: x86_64-pc-windows-msvc
             asset: nexql-desktop-windows-x86_64.zip
             bin: nexql-desktop.exe
+          # Windows on ARM is new for the GPU and TLS dependencies: a failure
+          # here is reported but does not hold back the other platforms.
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            asset: nexql-desktop-windows-arm64.zip
+            bin: nexql-desktop.exe
+            experimental: true
 
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental == true }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,9 +72,12 @@ jobs:
             libfontconfig-dev libfreetype-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: desktop
+          key: ${{ matrix.target }}
 
       - name: Build release binary
         working-directory: desktop
@@ -86,7 +107,7 @@ jobs:
       # (GPUI_SHADERS_DIR, see docs/windows-build.md). Kept as a build artifact,
       # not attached to the release.
       - name: Collect Windows shaders
-        if: runner.os == 'Windows'
+        if: matrix.target == 'x86_64-pc-windows-msvc'
         continue-on-error: true
         working-directory: desktop
         shell: pwsh
@@ -97,7 +118,7 @@ jobs:
             Copy-Item -Destination shaders
           "$((Get-ChildItem shaders).Count) shader files"
       - uses: actions/upload-artifact@v4
-        if: runner.os == 'Windows'
+        if: matrix.target == 'x86_64-pc-windows-msvc'
         with:
           name: windows-shaders-cso
           path: desktop/shaders/*.cso
