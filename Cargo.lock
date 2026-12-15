@@ -5224,8 +5224,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.6.0"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
+version = "0.7.1"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5330,8 +5330,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.6.0"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
+version = "0.7.1"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5359,8 +5359,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.6.0"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
+version = "0.7.1"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
 dependencies = [
  "pg_query",
  "serde",
@@ -5371,8 +5371,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.6.0"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
+version = "0.7.1"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
 dependencies = [
  "async-trait",
  "axum",
@@ -5422,8 +5422,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.6.0"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.6.0#1f11fdfd93b2a9cfc7961323c1640d65b220ed71"
+version = "0.7.1"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -10065,7 +10065,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.48.0",
 ]
 
 [[package]]
@@ -11435,20 +11435,20 @@ dependencies = [
 
 [[patch.unused]]
 name = "nexql-conn"
-version = "0.7.0"
+version = "0.6.0"
 
 [[patch.unused]]
 name = "nexql-index"
-version = "0.7.0"
+version = "0.6.0"
 
 [[patch.unused]]
 name = "nexql-policy"
-version = "0.7.0"
+version = "0.6.0"
 
 [[patch.unused]]
 name = "nexql-proto"
-version = "0.7.0"
+version = "0.6.0"
 
 [[patch.unused]]
 name = "nexql-tools"
-version = "0.7.0"
+version = "0.6.0"
