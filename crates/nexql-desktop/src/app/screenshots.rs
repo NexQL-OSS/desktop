@@ -524,6 +524,19 @@ fn screenshots() {
         });
         s.shoot("14-alter-column-dialog");
         s.update(|app, window, cx| {
+            let orders = app
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .find(|o| o.schema == "public" && o.name == "orders")
+                .cloned();
+            if let Some(orders) = orders {
+                app.open_copy_dialog(orders, false, window, cx);
+            }
+        });
+        s.shoot("14-export-dialog");
+        s.update(|app, window, cx| {
             app.open_grant_dialog(
                 crate::ddl_access::GrantObject::Table,
                 "public",

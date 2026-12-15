@@ -392,13 +392,13 @@ pub(super) fn object_menu(
                 .separator()
                 .item(entry(
                     &weak,
-                    "Export to CSV…",
+                    "Export data…",
                     Some(LucideIcon::Download),
                     MenuCommand::Export(o.clone()),
                 ))
                 .item(entry(
                     &weak,
-                    "Import from CSV…",
+                    "Import data…",
                     Some(LucideIcon::Upload),
                     MenuCommand::Import(o.clone()),
                 ));
@@ -708,8 +708,8 @@ impl NexqlDesktopApp {
             MenuCommand::Dialog(kind, schema, object) => {
                 self.open_ddl_dialog(kind, &schema, &object, window, cx)
             }
-            MenuCommand::Export(object) => self.choose_export_file(object, window, cx),
-            MenuCommand::Import(object) => self.choose_import_file(object, window, cx),
+            MenuCommand::Export(object) => self.open_copy_dialog(object, false, window, cx),
+            MenuCommand::Import(object) => self.open_copy_dialog(object, true, window, cx),
             MenuCommand::Copy(text) => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.clone()));
                 self.log(format!("Copied {text}"));

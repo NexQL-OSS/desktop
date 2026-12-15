@@ -613,7 +613,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // back into the right ones.
     let exported = dir.path().join("ui_t.csv");
     app.update(&mut cx, |app, cx| {
-        app.export_table(&table, exported.clone(), cx)
+        app.export_table(&table, exported.clone(), &Default::default(), cx)
     });
     wait_until(&mut cx, &app, "table export", |app, _| {
         app.messages.iter().any(|m| m.starts_with("Exported "))
@@ -629,16 +629,68 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     std::fs::write(&incoming, "name,id\ngamma,3\n").unwrap();
     app.update(&mut cx, |app, cx| {
         let mode = std::mem::replace(&mut app.access_mode, AccessMode::Read);
-        app.import_table(&table, incoming.clone(), cx);
+        app.import_table(&table, incoming.clone(), &Default::default(), cx);
         assert!(app.messages.last().unwrap().contains("READ to WRITE"));
         app.access_mode = mode;
-        app.import_table(&table, incoming.clone(), cx);
+        app.import_table(&table, incoming.clone(), &Default::default(), cx);
     });
     wait_until(&mut cx, &app, "table import", |app, _| {
         app.messages.iter().any(|m| m.contains("Imported 1 row(s)"))
     });
     run_and_wait(&mut cx, &app, "SELECT name FROM ui_t WHERE id = 3");
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("gamma"));
+
+    // The import and export dialog previews its COPY statement; its options
+    // pick columns, filter rows and change the format both ways.
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(super::object_menu::MenuCommand::Export(object), window, cx);
+        let dialog = app.ddl_dialog.as_ref().expect("the export dialog");
+        assert_eq!(dialog.kind(), super::ddl_dialog::DialogKind::ExportData);
+        assert_eq!(
+            dialog.sql_for_test(cx).unwrap(),
+            "COPY (SELECT * FROM \"public\".\"ui_t\") TO STDOUT WITH (FORMAT csv, HEADER true)"
+        );
+        app.close_ddl_dialog(cx);
+    });
+    let some = dir.path().join("some.csv");
+    let options = crate::copy_options::CopyOptions {
+        delimiter: ";".into(),
+        columns: vec!["name".into(), "id".into()],
+        filter: "id = 3".into(),
+        ..Default::default()
+    };
+    app.update(&mut cx, |app, cx| {
+        app.export_table(&table, some.clone(), &options, cx)
+    });
+    wait_until(&mut cx, &app, "filtered export", |app, _| {
+        app.messages.iter().any(|m| m.ends_with("some.csv"))
+    });
+    assert_eq!(
+        std::fs::read_to_string(&some).unwrap(),
+        "name;id\ngamma;3\n"
+    );
+    let tabbed = dir.path().join("in.txt");
+    std::fs::write(&tabbed, "4\tdelta\n5\t\\N\n").unwrap();
+    let options = crate::copy_options::CopyOptions {
+        format: crate::copy_options::CopyFormat::Text,
+        header: false,
+        columns: vec!["id".into(), "name".into()],
+        ..Default::default()
+    };
+    app.update(&mut cx, |app, cx| {
+        app.import_table(&table, tabbed.clone(), &options, cx)
+    });
+    wait_until(&mut cx, &app, "text import", |app, _| {
+        app.messages.iter().any(|m| m.contains("Imported 2 row(s)"))
+    });
+    run_and_wait(
+        &mut cx,
+        &app,
+        "SELECT name, name IS NULL FROM ui_t WHERE id IN (4, 5) ORDER BY id",
+    );
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("delta"));
+    assert_eq!(cell(&cx, &app, 1, 1).as_deref(), Some("t"));
 
     // Roles and extensions open under the schemas, with scripts on each.
     app.update(&mut cx, |app, cx| {

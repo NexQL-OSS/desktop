@@ -19,6 +19,7 @@ use nexql_policy::AccessMode;
 
 use super::ui::{Btn, RADIUS, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
+use crate::copy_options::{self, CopyFormat, CopyOptions};
 use crate::ddl::{
     self, AlterAction, ArgMode, ColumnSpec, FkAction, ForeignKeySpec, FunctionArg,
     FunctionLanguage, FunctionReturns, IndexColumn, IndexMethod, ReturnColumn, SequenceType,
@@ -45,6 +46,8 @@ pub(super) enum DialogKind {
     CreateDatabase,
     AlterDatabase,
     AlterColumn,
+    ExportData,
+    ImportData,
 }
 
 impl DialogKind {
@@ -66,6 +69,8 @@ impl DialogKind {
             Self::CreateDatabase => "Create database",
             Self::AlterDatabase => "Alter database",
             Self::AlterColumn => "Alter column",
+            Self::ExportData => "Export data",
+            Self::ImportData => "Import data",
         }
     }
 
@@ -87,6 +92,8 @@ impl DialogKind {
             Self::CreateDatabase => "create_database.sql",
             Self::AlterDatabase => "alter_database.sql",
             Self::AlterColumn => "alter_column.sql",
+            Self::ExportData => "export.sql",
+            Self::ImportData => "import.sql",
         }
     }
 }
@@ -272,6 +279,21 @@ struct ColumnFields {
     not_null: bool,
 }
 
+/// Fields of the import and export dialog.
+struct CopyFields {
+    object: Option<nexql_desktop_engine::DbObject>,
+    format: CopyFormat,
+    header: bool,
+    delimiter: Entity<InputState>,
+    quote: Entity<InputState>,
+    escape: Entity<InputState>,
+    null: Entity<InputState>,
+    encoding: Entity<InputState>,
+    filter: Entity<InputState>,
+    /// Every column of the table, and whether it is picked.
+    columns: Vec<(String, bool)>,
+}
+
 /// Fields of the create database dialog.
 struct DatabaseFields {
     template: Entity<InputState>,
@@ -310,6 +332,7 @@ pub(super) struct DdlDialog {
     access: AccessFields,
     database: DatabaseFields,
     column: ColumnFields,
+    copy: CopyFields,
 }
 
 fn text_input(
@@ -486,6 +509,28 @@ impl DdlDialog {
                 window,
                 cx,
             ),
+            copy: CopyFields {
+                object: None,
+                format: CopyFormat::Csv,
+                header: true,
+                delimiter: text_input("delimiter (default: , or tab)", "", window, cx),
+                quote: text_input("quote (default: \")", "", window, cx),
+                escape: text_input("escape (default: the quote)", "", window, cx),
+                null: text_input("NULL as (default: empty, or \\N)", "", window, cx),
+                encoding: text_input(
+                    "encoding, e.g. UTF8 (default: the client's)",
+                    "",
+                    window,
+                    cx,
+                ),
+                filter: text_input(
+                    "rows to export, e.g. created_at > now() - interval '7 days'",
+                    "",
+                    window,
+                    cx,
+                ),
+                columns: Vec::new(),
+            },
             column: ColumnFields {
                 before: ddl::ColumnState::default(),
                 rename_to: text_input("new name (optional)", "", window, cx),
@@ -906,6 +951,32 @@ impl DdlDialog {
                     comment: value(&self.access.comment, cx),
                 })
             }
+            DialogKind::ExportData | DialogKind::ImportData => {
+                let options = self.copy_options(cx);
+                let table = self
+                    .copy
+                    .object
+                    .as_ref()
+                    .map(|o| o.qualified_name())
+                    .unwrap_or_default();
+                if self.kind == DialogKind::ExportData {
+                    copy_options::export_sql(&table, &options)
+                } else {
+                    // The file's header decides the columns; until a file is
+                    // picked, show the picked (or all) columns in its place.
+                    let shown: Vec<String> = if options.columns.is_empty() {
+                        self.copy.columns.iter().map(|(n, _)| n.clone()).collect()
+                    } else {
+                        options.columns.clone()
+                    };
+                    let line = shown
+                        .iter()
+                        .map(|n| format!("\"{}\"", n.replace('"', "\"\"")))
+                        .collect::<Vec<_>>()
+                        .join(&options.split_char().to_string());
+                    copy_options::import_sql(&table, &options, Some(&line))
+                }
+            }
             DialogKind::AlterColumn => {
                 let c = &self.column;
                 ddl::alter_column(&ddl::AlterColumn {
@@ -944,6 +1015,40 @@ impl DdlDialog {
                     enable_rls: a.enable_rls,
                 })
             }
+        }
+    }
+}
+
+impl DdlDialog {
+    /// What the import and export fields say.
+    fn copy_options(&self, cx: &App) -> CopyOptions {
+        let c = &self.copy;
+        let picked: Vec<String> = c
+            .columns
+            .iter()
+            .filter(|(_, on)| *on)
+            .map(|(n, _)| n.clone())
+            .collect();
+        CopyOptions {
+            format: c.format,
+            header: c.header,
+            // Not trimmed: a space is a fair delimiter.
+            delimiter: c.delimiter.read(cx).value().to_string(),
+            quote: c.quote.read(cx).value().to_string(),
+            escape: c.escape.read(cx).value().to_string(),
+            null: c.null.read(cx).value().to_string(),
+            encoding: value(&c.encoding, cx),
+            // Every column picked is the same as none: all of them.
+            columns: if picked.len() == c.columns.len() {
+                Vec::new()
+            } else {
+                picked
+            },
+            filter: if self.kind == DialogKind::ExportData {
+                value(&c.filter, cx)
+            } else {
+                String::new()
+            },
         }
     }
 }
@@ -1003,6 +1108,173 @@ impl NexqlDesktopApp {
             self.ensure_roles_loaded();
         }
         cx.notify();
+    }
+
+    /// Opens the import or export dialog for a table, with its columns.
+    pub(super) fn open_copy_dialog(
+        &mut self,
+        object: nexql_desktop_engine::DbObject,
+        import: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if import {
+            DialogKind::ImportData
+        } else {
+            DialogKind::ExportData
+        };
+        let mut dialog = DdlDialog::new(kind, &object.schema, &object.name, window, cx);
+        dialog.copy.columns = self
+            .schema_index
+            .borrow()
+            .columns
+            .iter()
+            .filter(|c| c.schema == object.schema && c.table == object.name)
+            .map(|c| (c.name.clone(), true))
+            .collect();
+        dialog.copy.object = Some(object);
+        self.ddl_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// Closes the import or export dialog and asks for the file.
+    pub(super) fn finish_copy_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dialog) = &self.ddl_dialog else {
+            return;
+        };
+        if let Err(why) = dialog.sql(cx) {
+            self.warn(why, cx);
+            return;
+        }
+        let options = dialog.copy_options(cx);
+        let import = dialog.kind == DialogKind::ImportData;
+        let Some(object) = dialog.copy.object.clone() else {
+            return;
+        };
+        if import && self.access_mode == AccessMode::Read {
+            self.warn("Switch from READ to WRITE before importing.", cx);
+            return;
+        }
+        self.ddl_dialog = None;
+        if import {
+            self.choose_import_file(object, options, window, cx);
+        } else {
+            self.choose_export_file(object, options, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn render_copy_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = &dialog.copy;
+        let export = dialog.kind == DialogKind::ExportData;
+        let mut formats = h_flex().gap_1();
+        for (idx, format) in CopyFormat::ALL.into_iter().enumerate() {
+            formats = formats.child(
+                self.toggle_chip(("copy-format", idx), format.label(), c.format == format)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.copy.format = format;
+                            if format != CopyFormat::Csv {
+                                d.copy.header = false;
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let mut delimiters = h_flex().gap_1();
+        let current = c.delimiter.read(cx).value().to_string();
+        for (idx, (label, text)) in [(",", ","), (";", ";"), ("tab", "\\t"), ("|", "|")]
+            .into_iter()
+            .enumerate()
+        {
+            let input = c.delimiter.clone();
+            delimiters = delimiters.child(
+                self.toggle_chip(("copy-delim", idx), label, current == text)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        input.update(cx, |input, cx| input.set_value(text, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        let csv = c.format == CopyFormat::Csv;
+        let binary = c.format == CopyFormat::Binary;
+        let mut columns = h_flex().gap_1().flex_wrap();
+        for (idx, (name, on)) in c.columns.iter().enumerate() {
+            columns = columns.child(
+                self.toggle_chip(("copy-col", idx), name.clone(), *on)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut()
+                            && let Some(col) = d.copy.columns.get_mut(idx)
+                        {
+                            col.1 ^= true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let table = c
+            .object
+            .as_ref()
+            .map(|o| o.qualified_name())
+            .unwrap_or_default();
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(self.label(if export { "EXPORT FROM" } else { "IMPORT INTO" }))
+                    .child(div().text_ui().child(table)),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(self.label("FORMAT"))
+                    .child(formats)
+                    .when(csv, |el| {
+                        el.child(self.flag_chip(
+                            "copy-header",
+                            "HEADER",
+                            c.header,
+                            |d| d.copy.header ^= true,
+                            cx,
+                        ))
+                    }),
+            )
+            .when(!binary, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("DELIMITER", &c.delimiter))
+                        .child(self.field("NULL AS", &c.null))
+                        .child(self.field("ENCODING", &c.encoding)),
+                )
+                .child(delimiters)
+            })
+            .when(csv, |el| {
+                el.child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("QUOTE", &c.quote))
+                        .child(self.field("ESCAPE", &c.escape)),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(self.label("COLUMNS"))
+                    .child(columns),
+            )
+            .when(export, |el| el.child(self.field("WHERE", &c.filter)))
+            .child(self.muted(if export {
+                "The file is written only to your machine, readable by you alone. Exports work in READ mode."
+            } else if c.header {
+                "The file's first line names the columns. COPY is all or nothing: one bad row and nothing is added."
+            } else {
+                "Columns are read in the order picked above. COPY is all or nothing: one bad row and nothing is added."
+            }))
     }
 
     /// Opens the alter column dialog, filled with what the column is now.
@@ -2346,6 +2618,9 @@ impl NexqlDesktopApp {
             DialogKind::Grant => body.child(self.render_grant_fields(dialog, cx)),
             DialogKind::CreateDatabase => body.child(self.render_database_fields(dialog, cx)),
             DialogKind::AlterColumn => body.child(self.render_column_fields(dialog, cx)),
+            DialogKind::ExportData | DialogKind::ImportData => {
+                body.child(self.render_copy_fields(dialog, cx))
+            }
             DialogKind::AlterDatabase => body
                 .child(
                     h_flex()
@@ -2396,6 +2671,19 @@ impl NexqlDesktopApp {
         }
         let ready = preview.is_ok();
         let read_only = self.access_mode == AccessMode::Read;
+        let copying = matches!(dialog.kind, DialogKind::ExportData | DialogKind::ImportData);
+        let footer_note = match dialog.kind {
+            DialogKind::ExportData => "Pick where to save the file next.".to_string(),
+            DialogKind::ImportData if read_only => {
+                "Switch from READ to WRITE to import.".to_string()
+            }
+            DialogKind::ImportData => "Pick the file to read next.".to_string(),
+            _ => format!(
+                "Runs in a new tab in {} mode, with the usual checks and audit log.",
+                mode_label(self.access_mode)
+            ),
+        };
+        let file_blocked = !ready || (dialog.kind == DialogKind::ImportData && read_only);
 
         div()
             .id("ddl-backdrop")
@@ -2471,37 +2759,58 @@ impl NexqlDesktopApp {
                             .items_center()
                             .border_t_1()
                             .border_color(border)
-                            .child(self.muted(format!(
-                                "Runs in a new tab in {} mode, with the usual checks and audit log.",
-                                mode_label(self.access_mode)
-                            )))
+                            .child(self.muted(footer_note))
                             .child(div().flex_1())
                             .child(
-                                self.button("ddl-cancel", "Cancel", Btn::Normal)
-                                    .on_click(cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx))),
+                                self.button("ddl-cancel", "Cancel", Btn::Normal).on_click(
+                                    cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx)),
+                                ),
                             )
-                            .child(
-                                self.button("ddl-open", "Open in editor", Btn::Normal)
-                                    .when(!ready, |el| el.opacity(0.5))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.finish_ddl_dialog(false, window, cx);
-                                    })),
-                            )
-                            .child(
-                                self.button(
-                                    "ddl-run",
-                                    "Run",
-                                    if ready && !read_only {
-                                        Btn::Primary
-                                    } else {
-                                        Btn::Normal
-                                    },
+                            .when(copying, |el| {
+                                el.child(
+                                    self.button(
+                                        "ddl-file",
+                                        "Choose file…",
+                                        if file_blocked {
+                                            Btn::Normal
+                                        } else {
+                                            Btn::Primary
+                                        },
+                                    )
+                                    .when(file_blocked, |el| el.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.finish_copy_dialog(window, cx);
+                                        },
+                                    )),
                                 )
-                                .when(!ready || read_only, |el| el.opacity(0.5))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.finish_ddl_dialog(true, window, cx);
-                                })),
-                            ),
+                            })
+                            .when(!copying, |el| {
+                                el.child(
+                                    self.button("ddl-open", "Open in editor", Btn::Normal)
+                                        .when(!ready, |el| el.opacity(0.5))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.finish_ddl_dialog(false, window, cx);
+                                        })),
+                                )
+                                .child(
+                                    self.button(
+                                        "ddl-run",
+                                        "Run",
+                                        if ready && !read_only {
+                                            Btn::Primary
+                                        } else {
+                                            Btn::Normal
+                                        },
+                                    )
+                                    .when(!ready || read_only, |el| el.opacity(0.5))
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            this.finish_ddl_dialog(true, window, cx);
+                                        },
+                                    )),
+                                )
+                            }),
                     ),
             )
             .into_any_element()

@@ -53,8 +53,8 @@ impl ObjectAction {
         match self {
             Self::Preview => "Preview rows (P)",
             Self::Definition => "Open the definition in the editor (D)",
-            Self::Export => "Export to CSV (E)",
-            Self::Import => "Import from CSV (I)",
+            Self::Export => "Export data (E)",
+            Self::Import => "Import data (I)",
             Self::AlterTable => "Alter table (A)",
             Self::CreateIndex => "Create an index (N)",
             Self::AlterSequence => "Alter sequence (A)",
@@ -125,8 +125,8 @@ impl NexqlDesktopApp {
                 self.open_tab(Some(format!("{}.sql", object.name)), sql, window, cx);
                 self.active_rail = RailSection::Sql;
             }
-            ObjectAction::Export => self.choose_export_file(object, window, cx),
-            ObjectAction::Import => self.choose_import_file(object, window, cx),
+            ObjectAction::Export => self.open_copy_dialog(object, false, window, cx),
+            ObjectAction::Import => self.open_copy_dialog(object, true, window, cx),
             ObjectAction::AlterTable => self.open_ddl_dialog(
                 DialogKind::AlterTable,
                 &object.schema,

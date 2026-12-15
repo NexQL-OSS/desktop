@@ -4,6 +4,7 @@
 mod ai_keys;
 mod app;
 mod completion;
+mod copy_options;
 mod dashboard;
 mod dba;
 mod ddl;

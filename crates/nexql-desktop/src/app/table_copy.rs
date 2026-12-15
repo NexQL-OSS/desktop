@@ -1,15 +1,17 @@
-//! Whole-table CSV export and import over `COPY`.
+//! Table export and import over `COPY`, with the options the import and
+//! export dialog picked.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::{Context, PathPromptOptions, Window};
-use nexql_desktop_engine::{DbObject, PinnedSession, quote_ident};
+use nexql_desktop_engine::{DbObject, PinnedSession};
 use nexql_policy::AccessMode;
 use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 use super::query::audit;
 use super::{NexqlDesktopApp, UiEvent};
+use crate::copy_options::{self, CopyOptions};
 
 /// Streams a table into a new CSV file. The data can be sensitive, so the file
 /// is private from the first byte, and a failed export leaves nothing behind.
@@ -35,45 +37,24 @@ async fn export(session: &PinnedSession, sql: &str, path: &Path) -> Result<u64, 
     written
 }
 
-/// The column names on the first line of a CSV file.
-fn parse_header(line: &str) -> Option<Vec<String>> {
-    let line = line
-        .trim_start_matches('\u{feff}')
-        .trim_end_matches(['\r', '\n']);
-    let mut names = vec![String::new()];
-    let mut chars = line.chars().peekable();
-    let mut quoted = false;
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                names.last_mut()?.push('"');
-            }
-            '"' => quoted = !quoted,
-            ',' if !quoted => names.push(String::new()),
-            c => names.last_mut()?.push(c),
-        }
-    }
-    (!quoted && names.iter().all(|n| !n.is_empty())).then_some(names)
-}
-
-/// `COPY ... FROM STDIN` naming the columns in the file's own order, so a
-/// reordered file cannot put values in the wrong columns.
-async fn import_statement(table: &str, path: &Path) -> Result<String, String> {
+/// `COPY ... FROM STDIN` for the file at `path`: with a header, the file's
+/// own first line names the columns.
+async fn import_statement(
+    table: &str,
+    path: &Path,
+    options: &CopyOptions,
+) -> Result<String, String> {
     let file = tokio::fs::File::open(path)
         .await
         .map_err(|e| format!("could not open {}: {e}", path.display()))?;
     let mut line = String::new();
-    BufReader::new(file)
-        .read_line(&mut line)
-        .await
-        .map_err(|e| e.to_string())?;
-    let columns = parse_header(&line).ok_or("the first line must list the column names")?;
-    let columns: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    Ok(format!(
-        "COPY {table} ({}) FROM STDIN WITH (FORMAT csv, HEADER true)",
-        columns.join(", ")
-    ))
+    if options.header {
+        BufReader::new(file)
+            .read_line(&mut line)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    copy_options::import_sql(table, options, options.header.then_some(line.as_str()))
 }
 
 impl NexqlDesktopApp {
@@ -92,16 +73,18 @@ impl NexqlDesktopApp {
     pub(super) fn choose_export_file(
         &mut self,
         object: DbObject,
+        options: CopyOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let dir = self.env.data_dir.join("exports");
         let _ = std::fs::create_dir_all(&dir);
-        let picked = cx.prompt_for_new_path(&dir, Some(&format!("{}.csv", object.name)));
+        let file_name = format!("{}.{}", object.name, options.format.extension());
+        let picked = cx.prompt_for_new_path(&dir, Some(&file_name));
         cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
             let _ = this.update_in(cx, |app, _, cx| match picked {
-                Ok(Ok(Some(path))) => app.export_table(&object, path, cx),
+                Ok(Ok(Some(path))) => app.export_table(&object, path, &options, cx),
                 Ok(Err(err)) => app.warn(format!("The file picker failed: {err}"), cx),
                 _ => {}
             });
@@ -112,6 +95,7 @@ impl NexqlDesktopApp {
     pub(super) fn choose_import_file(
         &mut self,
         object: DbObject,
+        options: CopyOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -130,7 +114,7 @@ impl NexqlDesktopApp {
             let _ = this.update_in(cx, |app, _, cx| match picked {
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
-                        app.import_table(&object, path, cx);
+                        app.import_table(&object, path, &options, cx);
                     }
                 }
                 Ok(Err(err)) => app.warn(format!("The file picker failed: {err}"), cx),
@@ -144,13 +128,20 @@ impl NexqlDesktopApp {
         &mut self,
         object: &DbObject,
         path: PathBuf,
+        options: &CopyOptions,
         cx: &mut Context<Self>,
     ) {
+        let table = object.qualified_name();
+        let sql = match copy_options::export_sql(&table, options) {
+            Ok(sql) => sql,
+            Err(why) => {
+                self.warn(why, cx);
+                return;
+            }
+        };
         let Some(session) = self.session_for_copy(cx) else {
             return;
         };
-        let table = object.qualified_name();
-        let sql = format!("COPY (SELECT * FROM {table}) TO STDOUT WITH (FORMAT csv, HEADER true)");
         let profile = self.active_profile.clone().unwrap_or_default();
         let (database, mode) = (self.database_name(), self.access_mode);
         let (events, store) = (self.events.clone(), Arc::clone(&self.env.state_store));
@@ -168,12 +159,13 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    /// Appends a CSV file to a table. `COPY` is atomic: one bad row and
-    /// nothing is added.
+    /// Appends a file to a table. `COPY` is atomic: one bad row and nothing
+    /// is added.
     pub(super) fn import_table(
         &mut self,
         object: &DbObject,
         path: PathBuf,
+        options: &CopyOptions,
         cx: &mut Context<Self>,
     ) {
         if self.access_mode == AccessMode::Read {
@@ -187,10 +179,11 @@ impl NexqlDesktopApp {
         let profile = self.active_profile.clone().unwrap_or_default();
         let (database, mode) = (self.database_name(), self.access_mode);
         let (events, store) = (self.events.clone(), Arc::clone(&self.env.state_store));
+        let options = options.clone();
         self.log(format!("Importing into {table}..."));
         self.env.runtime.spawn(async move {
             let outcome = async {
-                let sql = import_statement(&table, &path).await?;
+                let sql = import_statement(&table, &path, &options).await?;
                 let mut file = tokio::fs::File::open(&path)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -214,21 +207,5 @@ impl NexqlDesktopApp {
             let _ = events.send(UiEvent::Copied(message));
         });
         cx.notify();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::parse_header;
-
-    #[test]
-    fn csv_headers_keep_quoted_commas_and_quotes() {
-        assert_eq!(
-            parse_header("\u{feff}id,\"last, first\",\"say \"\"hi\"\"\"\r\n").unwrap(),
-            ["id", "last, first", "say \"hi\""]
-        );
-        assert_eq!(parse_header("id,,name"), None);
-        assert_eq!(parse_header("\"open"), None);
-        assert_eq!(parse_header(""), None);
     }
 }
