@@ -75,6 +75,8 @@ pub struct ColumnInfo {
     pub type_name: String,
     pub not_null: bool,
     pub default: Option<String>,
+    /// Blank when it has none.
+    pub comment: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +274,8 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
     let columns = session
         .query_rows(&format!(
             "SELECT a.attnum, a.attname, pg_catalog.format_type(a.atttypid, a.atttypmod), \
-                    a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
+                    a.attnotnull, pg_catalog.pg_get_expr(d.adbin, d.adrelid), \
+                    coalesce(pg_catalog.col_description(a.attrelid, a.attnum), '') \
              FROM pg_catalog.pg_attribute a \
              LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
              WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped \
@@ -287,6 +290,7 @@ pub async fn table_info(session: &PinnedSession, oid: u32) -> Result<TableInfo, 
                 type_name: text(row, 2),
                 not_null: text(row, 3) == "t",
                 default: row.get(4).cloned().flatten(),
+                comment: text(row, 5),
             })
         })
         .collect();
@@ -451,6 +455,21 @@ pub fn table_ddl(info: &TableInfo) -> String {
         out.push_str(&format!(
             "CREATE POLICY {} ON {qualified} {clauses};\n",
             quote_ident(name)
+        ));
+    }
+    let comments: Vec<&ColumnInfo> = info
+        .columns
+        .iter()
+        .filter(|c| !c.comment.is_empty())
+        .collect();
+    if !comments.is_empty() {
+        out.push('\n');
+    }
+    for column in comments {
+        out.push_str(&format!(
+            "COMMENT ON COLUMN {qualified}.{} IS {};\n",
+            quote_ident(&column.name),
+            quote_literal(&column.comment)
         ));
     }
     out
@@ -776,6 +795,7 @@ mod tests {
                     type_name: "bigint".into(),
                     not_null: true,
                     default: Some("nextval('orders_id_seq'::regclass)".into()),
+                    comment: String::new(),
                 },
                 ColumnInfo {
                     attnum: 2,
@@ -783,6 +803,7 @@ mod tests {
                     type_name: "numeric(10,2)".into(),
                     not_null: false,
                     default: None,
+                    comment: String::new(),
                 },
             ],
             primary_key: vec![1],

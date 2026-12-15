@@ -62,6 +62,8 @@ pub(super) enum MenuCommand {
     ServerDatabase(String, ServerDatabaseScript),
     /// Reconnects the active profile to another database.
     SwitchDatabase(String),
+    /// The alter column dialog, for a column of a table.
+    AlterColumn(DbObject, String),
     /// Reads the roles or extensions again.
     RefreshServer(ServerGroup),
     /// Something done to the editor tab at this index.
@@ -445,6 +447,16 @@ pub(super) fn child_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
         let mut menu = menu.min_w(gpui_kit::px(200.));
+        if kind == ChildKind::Column && table.kind != ObjectKind::View {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "Alter column…",
+                    Some(LucideIcon::Pencil),
+                    MenuCommand::AlterColumn(table.clone(), name.clone()),
+                ))
+                .separator();
+        }
         for (i, s) in ChildScript::for_kind(kind).iter().enumerate() {
             if s.destructive() && i > 0 && !ChildScript::for_kind(kind)[i - 1].destructive() {
                 menu = menu.separator();
@@ -772,6 +784,18 @@ impl NexqlDesktopApp {
                 );
             }
             MenuCommand::SwitchDatabase(database) => self.switch_database(&database, cx),
+            MenuCommand::AlterColumn(table, column) => {
+                let found = match self.table_tree.parts.get(&table.oid) {
+                    Some(Ok(info)) => info.columns.iter().find(|c| c.name == column).cloned(),
+                    _ => None,
+                };
+                match found {
+                    Some(info) => {
+                        self.open_alter_column_dialog(&table.schema, &table.name, &info, window, cx)
+                    }
+                    None => self.warn("Read the table's columns again, then retry.", cx),
+                }
+            }
             MenuCommand::RefreshServer(group) => self.load_server_group(group),
             MenuCommand::Tab(index, command) => self.run_tab_command(index, command, window, cx),
             MenuCommand::History(sql, command) => match command {

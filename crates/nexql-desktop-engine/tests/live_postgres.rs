@@ -140,6 +140,12 @@ async fn read_mode_cannot_change_data() {
         other => panic!("write through a function was not blocked: {other:?}"),
     }
     assert_eq!(count(&s, &format!("{schema}.items")).await, "2");
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -268,6 +274,12 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let outcome = ok(&s, &read, AccessMode::Read).await;
     assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("11"));
     assert_eq!(outcome.cell(0, 1, 0).as_deref(), Some("20"));
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -305,6 +317,12 @@ async fn catalog_lists_objects_columns_and_definitions() {
             .iter()
             .any(|c| c.schema == schema && c.name == "name")
     );
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
 }
 
 #[tokio::test]

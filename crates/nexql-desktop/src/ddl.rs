@@ -10,6 +10,7 @@
 //! hand it to the editor, where the normal access mode, policy and audit
 //! checks apply.
 
+use nexql_desktop_engine::catalog::quote_literal;
 use pg_query::NodeEnum;
 use pg_query::protobuf::{KeywordKind, SelectStmt, SetOperation, Token};
 
@@ -577,6 +578,117 @@ pub fn alter_table(spec: &AlterTable) -> Result<String, String> {
     }
     flush(&mut pending, &mut statements, &mut kinds, &table);
     verified(statements.concat(), &kinds)
+}
+
+// ---------------------------------------------------------------- columns
+
+/// What a column is, or is to become.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnState {
+    pub data_type: String,
+    pub not_null: bool,
+    /// Blank for no default.
+    pub default: String,
+    /// Blank for no comment.
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AlterColumn {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+    pub before: ColumnState,
+    pub after: ColumnState,
+    /// Blank or the same name: keep it.
+    pub rename_to: String,
+    /// How old values become the new type, e.g. `total::numeric`.
+    pub using: String,
+}
+
+/// Only what differs between `before` and `after`: type, default and NULL
+/// changes in one statement, then a rename, then the comment.
+pub fn alter_column(spec: &AlterColumn) -> Result<String, String> {
+    let column = name("Column", &spec.column)?;
+    let mut actions = Vec::new();
+    let (before, after) = (&spec.before, &spec.after);
+    let same = |a: &str, b: &str| a.trim() == b.trim();
+    if !same(&before.data_type, &after.data_type) {
+        actions.push(AlterAction::ChangeType {
+            column: spec.column.clone(),
+            data_type: after.data_type.clone(),
+            using: spec.using.clone(),
+        });
+    } else if optional(&spec.using).is_some() {
+        return Err("USING only applies when the type changes.".into());
+    }
+    if !same(&before.default, &after.default) {
+        actions.push(match optional(&after.default) {
+            Some(expr) => AlterAction::SetDefault {
+                column: spec.column.clone(),
+                expr: expr.to_string(),
+            },
+            None => AlterAction::DropDefault(spec.column.clone()),
+        });
+    }
+    if before.not_null != after.not_null {
+        actions.push(if after.not_null {
+            AlterAction::SetNotNull(spec.column.clone())
+        } else {
+            AlterAction::DropNotNull(spec.column.clone())
+        });
+    }
+    let mut final_name = column.clone();
+    if let Some(to) = optional(&spec.rename_to) {
+        let to_quoted = name("New name", to)?;
+        if to_quoted != column {
+            actions.push(AlterAction::RenameColumn {
+                column: spec.column.clone(),
+                to: to.to_string(),
+            });
+            final_name = to_quoted;
+        }
+    }
+    let mut sql = String::new();
+    let mut kinds = Vec::new();
+    if !actions.is_empty() {
+        let altered = alter_table(&AlterTable {
+            schema: spec.schema.clone(),
+            name: spec.table.clone(),
+            actions: actions.clone(),
+        })?;
+        if actions
+            .iter()
+            .any(|a| !matches!(a, AlterAction::RenameColumn { .. }))
+        {
+            kinds.push("ALTER TABLE");
+        }
+        if actions
+            .iter()
+            .any(|a| matches!(a, AlterAction::RenameColumn { .. }))
+        {
+            kinds.push("RENAME");
+        }
+        if after.not_null && !before.not_null {
+            sql.push_str("-- SET NOT NULL fails while any row holds NULL in it.\n");
+        }
+        sql.push_str(&altered);
+    }
+    if !same(&before.comment, &after.comment) {
+        let table = qualified("Table", &spec.schema, &spec.table)?;
+        let value = match optional(&after.comment) {
+            Some(text) => quote_literal(text),
+            None => "NULL".into(),
+        };
+        sql.push_str(&format!(
+            "COMMENT ON COLUMN {table}.{final_name} IS {value};\n"
+        ));
+        kinds.push("COMMENT");
+    }
+    if kinds.is_empty() {
+        return Err("Nothing changed.".into());
+    }
+    verified(sql, &kinds)
 }
 
 // --------------------------------------------------------------- indexes
@@ -1346,6 +1458,69 @@ pub fn create_function(spec: &CreateFunction) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn column_changes_write_only_what_differs() {
+        let before = ColumnState {
+            data_type: "integer".into(),
+            not_null: false,
+            default: "0".into(),
+            comment: "old".into(),
+        };
+        let base = AlterColumn {
+            schema: "sales".into(),
+            table: "orders".into(),
+            column: "total".into(),
+            before: before.clone(),
+            after: before.clone(),
+            ..Default::default()
+        };
+        assert!(alter_column(&base).is_err(), "nothing changed");
+
+        let sql = alter_column(&AlterColumn {
+            after: ColumnState {
+                data_type: "numeric(10,2)".into(),
+                not_null: true,
+                default: String::new(),
+                comment: String::new(),
+            },
+            using: "total::numeric(10,2)".into(),
+            rename_to: "Amount".into(),
+            ..base.clone()
+        })
+        .unwrap();
+        assert!(sql.starts_with("-- SET NOT NULL fails"));
+        assert!(sql.contains("ALTER COLUMN total TYPE numeric(10,2) USING total::numeric(10,2)"));
+        assert!(sql.contains("ALTER COLUMN total DROP DEFAULT"));
+        assert!(sql.contains("ALTER COLUMN total SET NOT NULL"));
+        assert!(sql.contains("RENAME COLUMN total TO \"Amount\""));
+        assert!(sql.ends_with("COMMENT ON COLUMN sales.orders.\"Amount\" IS NULL;\n"));
+
+        let comment_only = alter_column(&AlterColumn {
+            after: ColumnState {
+                comment: "it's new".into(),
+                ..before.clone()
+            },
+            ..base.clone()
+        })
+        .unwrap();
+        assert_eq!(
+            comment_only,
+            "COMMENT ON COLUMN sales.orders.total IS 'it''s new';\n"
+        );
+        assert!(
+            alter_column(&AlterColumn {
+                using: "total::text".into(),
+                after: ColumnState {
+                    comment: "x".into(),
+                    ..before
+                },
+                ..base
+            })
+            .is_err(),
+            "USING without a type change"
+        );
+    }
 
     fn col(name: &str, ty: &str) -> ColumnSpec {
         ColumnSpec {

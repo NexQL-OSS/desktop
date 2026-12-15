@@ -44,6 +44,7 @@ pub(super) enum DialogKind {
     CreatePolicy,
     CreateDatabase,
     AlterDatabase,
+    AlterColumn,
 }
 
 impl DialogKind {
@@ -64,6 +65,7 @@ impl DialogKind {
             Self::CreatePolicy => "Create row security policy",
             Self::CreateDatabase => "Create database",
             Self::AlterDatabase => "Alter database",
+            Self::AlterColumn => "Alter column",
         }
     }
 
@@ -84,6 +86,7 @@ impl DialogKind {
             Self::CreatePolicy => "create_policy.sql",
             Self::CreateDatabase => "create_database.sql",
             Self::AlterDatabase => "alter_database.sql",
+            Self::AlterColumn => "alter_column.sql",
         }
     }
 }
@@ -258,6 +261,17 @@ struct AccessFields {
     enable_rls: bool,
 }
 
+/// Fields of the alter column dialog, and what the column is now.
+struct ColumnFields {
+    before: ddl::ColumnState,
+    rename_to: Entity<InputState>,
+    data_type: Entity<InputState>,
+    using: Entity<InputState>,
+    default: Entity<InputState>,
+    comment: Entity<InputState>,
+    not_null: bool,
+}
+
 /// Fields of the create database dialog.
 struct DatabaseFields {
     template: Entity<InputState>,
@@ -295,6 +309,7 @@ pub(super) struct DdlDialog {
     function: FunctionFields,
     access: AccessFields,
     database: DatabaseFields,
+    column: ColumnFields,
 }
 
 fn text_input(
@@ -471,6 +486,20 @@ impl DdlDialog {
                 window,
                 cx,
             ),
+            column: ColumnFields {
+                before: ddl::ColumnState::default(),
+                rename_to: text_input("new name (optional)", "", window, cx),
+                data_type: text_input("type, e.g. bigint", "", window, cx),
+                using: text_input(
+                    "USING, when the type changes, e.g. total::numeric",
+                    "",
+                    window,
+                    cx,
+                ),
+                default: text_input("default (blank: none)", "", window, cx),
+                comment: text_input("comment (blank: none)", "", window, cx),
+                not_null: false,
+            },
             database: DatabaseFields {
                 template: text_input("template (default: template1)", "", window, cx),
                 encoding: text_input(
@@ -877,6 +906,23 @@ impl DdlDialog {
                     comment: value(&self.access.comment, cx),
                 })
             }
+            DialogKind::AlterColumn => {
+                let c = &self.column;
+                ddl::alter_column(&ddl::AlterColumn {
+                    schema,
+                    table: value(&self.target, cx),
+                    column: name,
+                    before: c.before.clone(),
+                    after: ddl::ColumnState {
+                        data_type: value(&c.data_type, cx),
+                        not_null: c.not_null,
+                        default: value(&c.default, cx),
+                        comment: value(&c.comment, cx),
+                    },
+                    rename_to: value(&c.rename_to, cx),
+                    using: value(&c.using, cx),
+                })
+            }
             DialogKind::AlterDatabase => ddl_access::alter_database(&ddl_access::AlterDatabase {
                 name,
                 rename_to: value(&self.target, cx),
@@ -908,6 +954,26 @@ impl DdlDialog {
         self.kind
     }
 
+    /// Sets the alter column dialog's new type and comment.
+    pub(super) fn set_column_change(
+        &self,
+        data_type: &str,
+        comment: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for (input, text) in [
+            (&self.column.data_type, data_type.to_string()),
+            (&self.column.comment, comment.to_string()),
+        ] {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+    }
+
+    pub(super) fn sql_for_test(&self, cx: &App) -> Result<String, String> {
+        self.sql(cx)
+    }
+
     pub(super) fn set_name(&self, name: &str, window: &mut Window, cx: &mut App) {
         let name = name.to_string();
         self.name
@@ -936,6 +1002,37 @@ impl NexqlDesktopApp {
         ) {
             self.ensure_roles_loaded();
         }
+        cx.notify();
+    }
+
+    /// Opens the alter column dialog, filled with what the column is now.
+    pub(super) fn open_alter_column_dialog(
+        &mut self,
+        schema: &str,
+        table: &str,
+        column: &nexql_desktop_engine::catalog::ColumnInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut dialog = DdlDialog::new(DialogKind::AlterColumn, schema, &column.name, window, cx);
+        let before = ddl::ColumnState {
+            data_type: column.type_name.clone(),
+            not_null: column.not_null,
+            default: column.default.clone().unwrap_or_default(),
+            comment: column.comment.clone(),
+        };
+        let c = &dialog.column;
+        for (input, text) in [
+            (&dialog.target, table.to_string()),
+            (&c.data_type, before.data_type.clone()),
+            (&c.default, before.default.clone()),
+            (&c.comment, before.comment.clone()),
+        ] {
+            input.update(cx, |input, cx| input.set_value(text, window, cx));
+        }
+        dialog.column.not_null = before.not_null;
+        dialog.column.before = before;
+        self.ddl_dialog = Some(dialog);
         cx.notify();
     }
 
@@ -1775,6 +1872,68 @@ impl NexqlDesktopApp {
         chips
     }
 
+    fn render_column_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = &dialog.column;
+        let type_changed = value(&c.data_type, cx).trim() != c.before.data_type.trim();
+        let mut types = h_flex().gap_1().flex_wrap();
+        for (idx, t) in [
+            "text",
+            "varchar(255)",
+            "integer",
+            "bigint",
+            "numeric(12,2)",
+            "boolean",
+            "date",
+            "timestamptz",
+            "uuid",
+            "jsonb",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let input = c.data_type.clone();
+            let on = value(&input, cx).trim().eq_ignore_ascii_case(t);
+            types = types.child(
+                self.toggle_chip(("col-type", idx), t, on)
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        input.update(cx, |input, cx| input.set_value(t, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("SCHEMA", &dialog.schema))
+                    .child(self.field("TABLE", &dialog.target))
+                    .child(self.field("COLUMN", &dialog.name))
+                    .child(self.field("RENAME TO", &c.rename_to)),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.field("TYPE", &c.data_type))
+                    .child(self.field("DEFAULT", &c.default)),
+            )
+            .child(types)
+            .when(type_changed, |el| el.child(self.field("USING", &c.using)))
+            .child(
+                h_flex().gap_1().child(self.flag_chip(
+                    "col-not-null",
+                    "NOT NULL",
+                    c.not_null,
+                    |d| d.column.not_null ^= true,
+                    cx,
+                )),
+            )
+            .child(self.field("COMMENT", &c.comment))
+            .child(self.muted(
+                "Only what you change is written. A type change rewrites the table and locks it while it runs.",
+            ))
+    }
+
     fn render_database_fields(
         &self,
         dialog: &DdlDialog,
@@ -2186,6 +2345,7 @@ impl NexqlDesktopApp {
                 .child(self.render_trigger_fields(dialog, cx)),
             DialogKind::Grant => body.child(self.render_grant_fields(dialog, cx)),
             DialogKind::CreateDatabase => body.child(self.render_database_fields(dialog, cx)),
+            DialogKind::AlterColumn => body.child(self.render_column_fields(dialog, cx)),
             DialogKind::AlterDatabase => body
                 .child(
                     h_flex()

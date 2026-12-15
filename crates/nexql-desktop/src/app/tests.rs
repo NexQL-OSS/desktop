@@ -542,6 +542,40 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert_eq!(tab.title, "name_distinct_values.sql");
         assert!(tab.sql.contains("GROUP BY name"));
     });
+    // The alter column dialog starts from the column as it is, writes only
+    // what changed, and the table reads back with the change.
+    let object = table.clone();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            super::object_menu::MenuCommand::AlterColumn(object, "name".into()),
+            window,
+            cx,
+        );
+        let dialog = app.ddl_dialog.as_ref().expect("the dialog");
+        assert_eq!(dialog.kind(), super::ddl_dialog::DialogKind::AlterColumn);
+        assert_eq!(dialog.sql_for_test(cx).unwrap_err(), "Nothing changed.");
+        dialog.set_column_change("varchar(40)", "shown in reports", window, cx);
+        let sql = dialog.sql_for_test(cx).unwrap();
+        assert!(sql.contains("ALTER COLUMN name TYPE varchar(40)"), "{sql}");
+        assert!(sql.contains("COMMENT ON COLUMN public.ui_t.name"), "{sql}");
+        app.finish_ddl_dialog(true, window, cx);
+    });
+    wait_until(&mut cx, &app, "the column change", |app, _| {
+        app.running.is_none()
+    });
+    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    let oid = table.oid;
+    app.update(&mut cx, |app, _| app.load_table_parts(oid));
+    wait_until(&mut cx, &app, "the changed column", |app, _| {
+        matches!(app.table_tree.parts.get(&oid), Some(Ok(info))
+            if info.columns[1].type_name == "character varying(40)")
+    });
+    app.read_with(&cx, |app, _| {
+        let Some(Ok(info)) = app.table_tree.parts.get(&oid) else {
+            unreachable!()
+        };
+        assert_eq!(info.columns[1].comment, "shown in reports");
+    });
     let object = table.clone();
     app.update_in(&mut cx, |app, window, cx| {
         app.run_menu_command(

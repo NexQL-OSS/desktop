@@ -281,6 +281,7 @@ mod tests {
             type_name: "integer".into(),
             not_null: false,
             default: None,
+            comment: String::new(),
         };
         TableInfo {
             oid: 42,

@@ -509,6 +509,21 @@ fn screenshots() {
         });
         s.shoot("14-create-database-dialog");
         s.update(|app, window, cx| {
+            let column = nexql_desktop_engine::catalog::ColumnInfo {
+                attnum: 4,
+                name: "status".into(),
+                type_name: "text".into(),
+                not_null: false,
+                default: Some("'pending'::text".into()),
+                comment: String::new(),
+            };
+            app.open_alter_column_dialog("public", "orders", &column, window, cx);
+            if let Some(dialog) = &app.ddl_dialog {
+                dialog.set_column_change("order_status", "Where the order is", window, cx);
+            }
+        });
+        s.shoot("14-alter-column-dialog");
+        s.update(|app, window, cx| {
             app.open_grant_dialog(
                 crate::ddl_access::GrantObject::Table,
                 "public",
