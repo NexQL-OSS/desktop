@@ -12,11 +12,14 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, builtin_themes, find_theme};
 
+use super::bot_marks::BotSurface;
 use super::connect::ConnState;
 use super::dba_view::DbaTab;
 use super::ui::{ACTIVITY_BAR_W, RADIUS, STATUS_BAR_H, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab};
-use crate::palette::{PaletteAction, PaletteCategory, build_palette_items, filter_palette_items};
+use crate::palette::{
+    PaletteAction, PaletteCategory, PanelPage, build_palette_items, filter_palette_items,
+};
 use crate::profiles::mode_label;
 
 /// A built-in or user theme by id.
@@ -82,6 +85,43 @@ impl NexqlDesktopApp {
         self.perform_action(action, window, cx);
     }
 
+    /// Runs a command by its id, as its shortcut does. Where you are decides
+    /// what Run and Save mean.
+    pub(super) fn run_command(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = crate::commands::find(id) else {
+            return;
+        };
+        let notebook = self.active_rail == RailSection::Notebooks;
+        match &command.action {
+            PaletteAction::RunQuery if notebook => self.run_notebook_from_key(window, cx),
+            PaletteAction::SaveQuery if notebook => self.save_notebook(cx),
+            PaletteAction::PressToast(index) => {
+                if !self.press_toast_key(*index, window, cx) {
+                    cx.propagate();
+                }
+            }
+            action => self.perform_action(action.clone(), window, cx),
+        }
+    }
+
+    /// Escape: closes whatever is on top.
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.escape_belongs_to_chat(window, cx) {
+            return;
+        }
+        if self.palette_open {
+            self.toggle_palette(window, cx);
+        } else if self.shortcuts.open {
+            self.close_shortcuts(window, cx);
+        } else if self.conn_form.open {
+            self.close_connection_form(cx);
+        } else if self.ddl_dialog.is_some() {
+            self.close_ddl_dialog(cx);
+        } else {
+            self.close_newest_toast(cx);
+        }
+    }
+
     /// Does what a palette entry names. The palette and the assistant both
     /// come through here, so a command behaves the same either way.
     pub(super) fn perform_action(
@@ -106,6 +146,7 @@ impl NexqlDesktopApp {
                 self.panel_open = true;
                 self.panel_maximized = !self.panel_maximized;
             }
+            PaletteAction::AlignPanel(align) => self.set_panel_align(align, cx),
             PaletteAction::ToggleAiDrawer => self.ai_drawer_open = !self.ai_drawer_open,
             PaletteAction::ToggleEditMode => self.edit_mode = !self.edit_mode,
             PaletteAction::RefreshSchema => self.load_catalog(),
@@ -139,6 +180,40 @@ impl NexqlDesktopApp {
             }
             PaletteAction::ExportCsv => self.export_results(false, cx),
             PaletteAction::ExportJson => self.export_results(true, cx),
+            PaletteAction::TogglePalette => self.toggle_palette(window, cx),
+            PaletteAction::OpenPalette(scope) => self.open_palette_with(scope, window, cx),
+            PaletteAction::OpenShortcuts => self.open_shortcuts(window, cx),
+            PaletteAction::CloseOverlay => self.close_overlay(window, cx),
+            PaletteAction::PressToast(index) => {
+                self.press_toast_key(index, window, cx);
+            }
+            PaletteAction::CloseTab => self.close_current(window, cx),
+            PaletteAction::StepTab(step) => {
+                let count = self.tabs.len() as isize;
+                if count > 0 {
+                    self.active_rail = RailSection::Sql;
+                    let next = (self.active_tab as isize + step).rem_euclid(count);
+                    self.select_tab(next as usize, window, cx);
+                }
+            }
+            PaletteAction::NewNotebook => self.new_notebook(window, cx),
+            PaletteAction::NewConnection => self.open_new_connection_form(window, cx),
+            PaletteAction::CycleAccessMode => self.cycle_access_mode(cx),
+            PaletteAction::ShowPanel(page) => {
+                if self.active_rail == RailSection::Settings {
+                    self.active_rail = RailSection::Sql;
+                }
+                self.show_result_tab(match page {
+                    PanelPage::Results => ResultTab::Results,
+                    PanelPage::Explain => ResultTab::Explain,
+                    PanelPage::Object => ResultTab::Object,
+                    PanelPage::History => ResultTab::History,
+                    PanelPage::Messages => ResultTab::Messages,
+                });
+            }
+            PaletteAction::CommitEdits if self.staging.is_empty() => {}
+            PaletteAction::CommitEdits => self.commit_staging(cx),
+            PaletteAction::DiscardEdits => self.discard_staging(cx),
             PaletteAction::SwitchTheme(id) => self.switch_theme(&id, cx),
             PaletteAction::SelectConnection(name) => self.connect_profile(&name, cx),
             PaletteAction::OpenObject(oid) => {
@@ -247,7 +322,7 @@ impl NexqlDesktopApp {
                         self.short_connection()
                     )),
             )
-            .child(self.kbd("Ctrl K"));
+            .children(self.keys_for("palette").map(|k| self.kbd(k)));
 
         let connection_pill = h_flex()
             .id("title-connection")
@@ -309,7 +384,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "toggle-sidebar-btn",
                             LucideIcon::PanelLeft,
-                            "Toggle sidebar (Ctrl+B)",
+                            self.tip("Toggle sidebar", "toggle_sidebar"),
                             self.sidebar_open,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
@@ -318,7 +393,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "toggle-panel-btn",
                             LucideIcon::PanelBottom,
-                            "Toggle results panel (Ctrl+J)",
+                            self.tip("Toggle results panel", "toggle_panel"),
                             self.panel_open,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
@@ -327,7 +402,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "toggle-ai-btn",
                             LucideIcon::PanelRight,
-                            "Toggle assistant",
+                            self.tip("Toggle NexQL Bot", "toggle_assistant"),
                             self.ai_drawer_open,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -460,7 +535,7 @@ impl NexqlDesktopApp {
             )
             .child(div().flex_1())
             .child(
-                item("rail-ai", LucideIcon::Bot, "Assistant", self.ai_drawer_open).on_click(
+                item("rail-ai", LucideIcon::Bot, "NexQL Bot", self.ai_drawer_open).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.ai_drawer_open = !this.ai_drawer_open;
                         cx.notify();
@@ -752,6 +827,11 @@ impl NexqlDesktopApp {
                             .text_small()
                             .text_color(fg_muted)
                             .child(item.detail),
+                    )
+                    .children(
+                        item.command
+                            .and_then(|id| self.keys_for(id))
+                            .map(|keys| self.kbd(keys)),
                     ),
             );
         }
@@ -764,8 +844,7 @@ impl NexqlDesktopApp {
                 .child(self.muted(what))
         };
 
-        self.kit()
-            .modal_backdrop("palette-backdrop")
+        self.dialog_backdrop("palette-backdrop", BotSurface::Palette, cx)
             .flex()
             .justify_center()
             .items_start()
@@ -776,6 +855,7 @@ impl NexqlDesktopApp {
                     .id("palette-box")
                     .key_context("CommandPalette")
                     .w(px(680.))
+                    .max_w(relative(0.96))
                     .max_h(px(520.))
                     .bg(self.c(self.palette.bg1))
                     .rounded(px(10.))
@@ -840,8 +920,10 @@ impl NexqlDesktopApp {
                             .child(hint("Enter", "run"))
                             .child(hint("Esc", "close"))
                             .child(div().flex_1())
+                            .children(self.bot_tag(BotSurface::Palette))
                             .child(self.muted("> commands   : themes   # connections   @ objects")),
-                    ),
+                    )
+                    .children(self.bot_ring(BotSurface::Palette, 9.)),
             )
     }
 }

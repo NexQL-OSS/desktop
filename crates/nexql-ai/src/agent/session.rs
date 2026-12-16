@@ -133,7 +133,11 @@ impl Completer for HttpCompleter {
         let body = AiClient
             .post_stream(&built, self.idle_timeout, |chunk| {
                 for ev in parser.push(chunk) {
-                    if let Some(delta) = acc.on_event(&ev) {
+                    let delta = acc.on_event(&ev);
+                    if let Some(thought) = acc.take_reasoning() {
+                        let _ = events.send(AgentEvent::ReasoningDelta(thought));
+                    }
+                    if let Some(delta) = delta {
                         let _ = events.send(AgentEvent::TextDelta(delta));
                     }
                 }
@@ -189,6 +193,9 @@ impl Approver for ChannelApprover {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AgentEvent {
+    /// The model thinking aloud, from providers that stream it. Not part of
+    /// the answer.
+    ReasoningDelta(String),
     TextDelta(String),
     Text(String),
     ToolStarted(ToolCall),

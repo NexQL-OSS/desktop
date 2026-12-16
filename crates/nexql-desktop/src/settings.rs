@@ -10,6 +10,8 @@ use nexql_hub::{patch_jsonc, strip_jsonc, write_atomic_keeping_mode};
 use nexql_state::PrivacyMode;
 use serde::{Deserialize, Serialize};
 
+use crate::commands::{self, Keymap};
+
 pub const DEFAULT_THEME: &str = "nexql-sentinel-prod";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,29 +143,11 @@ impl Settings {
     }
 }
 
-/// Commands that can be bound to keys, with their default keystrokes.
-pub const DEFAULT_KEYS: &[(&str, &str)] = &[
-    ("palette", "ctrl-k"),
-    ("run", "ctrl-enter"),
-    ("explain", "ctrl-shift-enter"),
-    ("save_query", "ctrl-s"),
-    ("new_tab", "ctrl-t"),
-    ("close_tab", "ctrl-w"),
-    ("close_overlay", "escape"),
-    ("toggle_sidebar", "ctrl-b"),
-    ("toggle_panel", "ctrl-j"),
-];
-
-/// Merges `keymap.json` (`{"run": "f5"}`) over the defaults. Returns the
-/// bindings and a message for every entry that was ignored.
-pub fn load_keymap(
-    path: &Path,
-    is_valid: impl Fn(&str) -> bool,
-) -> (BTreeMap<&'static str, String>, Vec<String>) {
-    let mut keys: BTreeMap<&'static str, String> = DEFAULT_KEYS
-        .iter()
-        .map(|(command, key)| (*command, (*key).to_string()))
-        .collect();
+/// Merges `keymap.json` (`{"run": "f5"}`) over the defaults. An empty value
+/// takes a command's shortcut away. Returns the bindings and a message for
+/// every entry that was ignored.
+pub fn load_keymap(path: &Path, is_valid: impl Fn(&str) -> bool) -> (Keymap, Vec<String>) {
+    let mut keys = commands::default_keymap();
     let mut problems = Vec::new();
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (keys, problems);
@@ -175,33 +159,47 @@ pub fn load_keymap(
             return (keys, problems);
         }
     };
+    let mut chosen = Vec::new();
     for (command, keystrokes) in user {
-        let Some((known, _)) = DEFAULT_KEYS.iter().find(|(c, _)| *c == command) else {
+        let Some(known) = commands::find(&command) else {
             problems.push(format!("keymap.json: unknown command \"{command}\""));
             continue;
         };
-        if keystrokes.split_whitespace().all(&is_valid) && !keystrokes.trim().is_empty() {
-            keys.insert(known, keystrokes);
+        if keystrokes.split_whitespace().all(&is_valid) {
+            let keystrokes = keystrokes.split_whitespace().collect::<Vec<_>>().join(" ");
+            keys.insert(known.id, keystrokes);
+            chosen.push(known.id);
         } else {
             problems.push(format!(
                 "keymap.json: \"{keystrokes}\" is not a key combination"
             ));
         }
     }
+    // A key someone chose wins over a default that came with a later version.
+    for id in &chosen {
+        let mine = keys[id].clone();
+        while let Some(other) =
+            commands::conflict_among(&keys, id, &mine, |c| !chosen.contains(&c.id))
+        {
+            keys.insert(other.id, String::new());
+        }
+    }
     (keys, problems)
 }
 
-/// Binds `command` to `keystrokes` in `keymap.json`, editing the file in place
+/// Writes shortcuts to `keymap.json`, all or none, editing the file in place
 /// so comments and other entries are kept. Setting a command back to its
-/// default key is how a binding is reset.
-pub fn set_keymap_entry(path: &Path, command: &str, keystrokes: &str) -> Result<(), String> {
-    if !DEFAULT_KEYS.iter().any(|(c, _)| *c == command) {
-        return Err(format!("unknown command \"{command}\""));
+/// default key is how a binding is reset; an empty one removes it.
+pub fn set_keymap_entries(path: &Path, entries: &[(&str, String)]) -> Result<(), String> {
+    if let Some((unknown, _)) = entries.iter().find(|(id, _)| commands::find(id).is_none()) {
+        return Err(format!("unknown command \"{unknown}\""));
     }
-    let keystrokes = keystrokes.split_whitespace().collect::<Vec<_>>().join(" ");
-    if keystrokes.is_empty() {
-        return Err("enter a key combination, e.g. ctrl-shift-r".into());
-    }
+    let add = |map: &mut serde_json::Map<String, serde_json::Value>| {
+        for (command, keystrokes) in entries {
+            let keystrokes = keystrokes.split_whitespace().collect::<Vec<_>>().join(" ");
+            map.insert((*command).into(), keystrokes.into());
+        }
+    };
     let existing = match std::fs::read_to_string(path) {
         Ok(raw) if !raw.trim().is_empty() => Some(raw),
         Ok(_) => None,
@@ -213,7 +211,7 @@ pub fn set_keymap_entry(path: &Path, command: &str, keystrokes: &str) -> Result<
             let mut map: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(&strip_jsonc(&raw))
                     .map_err(|e| format!("not saving over an invalid {}: {e}", path.display()))?;
-            map.insert(command.into(), keystrokes.into());
+            add(&mut map);
             patch_jsonc(&raw, &map, &serde_json::Map::new())?
         }
         None => {
@@ -221,7 +219,7 @@ pub fn set_keymap_entry(path: &Path, command: &str, keystrokes: &str) -> Result<
                 std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut map = serde_json::Map::new();
-            map.insert(command.into(), keystrokes.into());
+            add(&mut map);
             let mut text = serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?;
             text.push('\n');
             text
@@ -238,22 +236,29 @@ mod tests {
     fn keymap_entries_are_written_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keymap.json");
-        set_keymap_entry(&path, "run", "f5").unwrap();
+        set_keymap_entries(&path, &[("run", "f5".into())]).unwrap();
         let (keys, problems) = load_keymap(&path, |_| true);
         assert!(problems.is_empty());
         assert_eq!(keys["run"], "f5");
 
         std::fs::write(&path, "{\n  // mine\n  \"run\": \"f5\",\n}\n").unwrap();
-        set_keymap_entry(&path, "palette", "ctrl-p").unwrap();
-        set_keymap_entry(&path, "run", "  ctrl-r  ").unwrap();
+        set_keymap_entries(&path, &[("palette", "ctrl-p".into())]).unwrap();
+        set_keymap_entries(&path, &[("run", "  ctrl-r  ".into())]).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("// mine"));
         let (keys, _) = load_keymap(&path, |_| true);
         assert_eq!(keys["run"], "ctrl-r");
         assert_eq!(keys["palette"], "ctrl-p");
 
-        assert!(set_keymap_entry(&path, "nope", "f1").is_err());
-        assert!(set_keymap_entry(&path, "run", "   ").is_err());
+        // A default that now collides with a chosen key steps aside.
+        assert_eq!(keys["find_object"], "");
+
+        assert!(set_keymap_entries(&path, &[("nope", "f1".into())]).is_err());
+        // Blank means no shortcut, and it stays that way.
+        set_keymap_entries(&path, &[("run", "   ".into())]).unwrap();
+        let (keys, problems) = load_keymap(&path, |_| true);
+        assert_eq!(keys["run"], "");
+        assert!(problems.is_empty());
     }
 
     #[test]

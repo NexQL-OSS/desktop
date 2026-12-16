@@ -17,6 +17,9 @@ use gpui_kit::{
 };
 use nexql_policy::AccessMode;
 
+use super::bot_marks::BotSurface;
+use super::query::Origin;
+use super::toast::BlockedRun;
 use super::ui::{Btn, RADIUS, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
 use crate::copy_options::{self, CopyFormat, CopyOptions};
@@ -1380,7 +1383,8 @@ impl NexqlDesktopApp {
             return;
         };
         if import && self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         self.ddl_dialog = None;
@@ -1692,13 +1696,16 @@ impl NexqlDesktopApp {
         };
         self.ddl_dialog = None;
         self.active_rail = RailSection::Sql;
+        let blocked = Some(BlockedRun {
+            sql: sql.clone(),
+            origin: Origin::Editor,
+        });
         self.open_tab(Some(title), sql, window, cx);
         if run {
             if self.access_mode == AccessMode::Read && !reads {
-                self.warn(
-                    "The statement is in a new tab. Switch from READ to WRITE to run it.",
-                    cx,
-                );
+                self.log("The statement is in a new tab. Switch from READ to WRITE to run it.");
+                let why = "The statement is in a new tab and has not run.";
+                self.offer_mode(AccessMode::Write, why, blocked, cx);
                 return;
             }
             self.run_active_sql(cx);
@@ -3129,8 +3136,7 @@ impl NexqlDesktopApp {
         };
         let file_blocked = !ready || (dialog.kind == DialogKind::ImportData && read_only);
 
-        self.kit()
-            .modal_backdrop("ddl-backdrop")
+        self.dialog_backdrop("ddl-backdrop", BotSurface::DdlDialog, cx)
             .flex()
             .justify_center()
             .items_start()
@@ -3141,6 +3147,7 @@ impl NexqlDesktopApp {
                     .id("ddl-box")
                     .key_context("DdlDialog")
                     .w(px(820.))
+                    .max_w(relative(0.96))
                     .max_h(px(640.))
                     .bg(self.c(self.palette.bg1))
                     .rounded(px(10.))
@@ -3173,6 +3180,7 @@ impl NexqlDesktopApp {
                                 .text_color(self.c(self.palette.accent)),
                             )
                             .child(div().flex_1().text_ui().child(dialog.kind.title()))
+                            .children(self.bot_tag(BotSurface::DdlDialog))
                             .child(
                                 self.icon_button_sized(
                                     "ddl-close",
@@ -3255,7 +3263,8 @@ impl NexqlDesktopApp {
                                     )),
                                 )
                             }),
-                    ),
+                    )
+                    .children(self.bot_ring(BotSurface::DdlDialog, 9.)),
             )
             .into_any_element()
     }

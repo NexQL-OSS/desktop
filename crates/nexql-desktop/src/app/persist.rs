@@ -8,6 +8,7 @@ use nexql_state::{SavedQuery, StateStore, WorkspaceLayout};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::layout::PanelAlign;
 use super::settings_view::SettingsPage;
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::notebook::NotebookDocument;
@@ -49,6 +50,8 @@ pub(super) struct SavedUi {
     pub settings_page: usize,
     pub panel_open: bool,
     pub panel_maximized: bool,
+    /// Index into `PanelAlign::ALL`.
+    pub panel_align: usize,
     pub ai_drawer_open: bool,
     pub sidebar_w: f32,
     pub drawer_w: f32,
@@ -65,6 +68,7 @@ impl Default for SavedUi {
             settings_page: 0,
             panel_open: true,
             panel_maximized: false,
+            panel_align: 0,
             ai_drawer_open: false,
             sidebar_w: 280.,
             drawer_w: 440.,
@@ -78,6 +82,10 @@ impl Default for SavedUi {
 impl SavedUi {
     pub fn rail(&self) -> RailSection {
         RAILS.get(self.rail).copied().unwrap_or(RailSection::Sql)
+    }
+
+    pub fn panel_align(&self) -> PanelAlign {
+        PanelAlign::from_index(self.panel_align)
     }
 
     /// Tabs that need a live query or terminal come back as Results.
@@ -180,6 +188,7 @@ impl NexqlDesktopApp {
                 .unwrap_or(0),
             panel_open: self.panel_open,
             panel_maximized: self.panel_maximized,
+            panel_align: self.panel_align as usize,
             ai_drawer_open: self.ai_drawer_open,
             sidebar_w: self.sidebar_w,
             drawer_w: self.drawer_w,

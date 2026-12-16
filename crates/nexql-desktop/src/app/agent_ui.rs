@@ -625,7 +625,13 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let AppRequest { name, args, reply } = request;
+        // Closed since the last draw: not what this command reopens.
+        self.sync_bot_marks();
+        let before = self.before_bot_command();
         let outcome = self.dispatch_app_command(&name, &args, window, cx);
+        if outcome.is_ok() {
+            self.mark_bot_changes(&name, &before);
+        }
         if !QUIET.contains(&name.as_str()) {
             self.audit_app_command(&name, &args, outcome.as_ref().err());
             if outcome.is_ok() {
@@ -730,7 +736,7 @@ impl NexqlDesktopApp {
                                 .size(px(14.))
                                 .text_color(self.c(self.palette.accent)),
                         )
-                        .child(format!("Assistant {note}")),
+                        .child(format!("NexQL Bot {note}")),
                 ),
         )
     }
@@ -1168,7 +1174,7 @@ impl NexqlDesktopApp {
                         self.stop_psql();
                     }
                     self.log(format!(
-                        "The assistant lowered the access mode to {}.",
+                        "NexQL Bot lowered the access mode to {}.",
                         mode_label(wanted)
                     ));
                 }

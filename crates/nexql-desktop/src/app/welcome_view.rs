@@ -89,7 +89,7 @@ impl NexqlDesktopApp {
                 self.icon_label_button(
                     "welcome-assistant",
                     LucideIcon::Sparkles,
-                    "Ask the assistant",
+                    "Ask NexQL Bot",
                     Btn::Normal,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
@@ -187,9 +187,9 @@ impl NexqlDesktopApp {
             .gap_4()
             .justify_center()
             .flex_wrap()
-            .child(self.hint("Command palette", "Ctrl K"))
-            .child(self.hint("New query", "Ctrl T"))
-            .child(self.hint("Close tab or page", "Ctrl W"));
+            .child(self.hint("Command palette", "palette"))
+            .child(self.hint("New query", "new_tab"))
+            .child(self.hint("Keyboard shortcuts", "shortcuts"));
 
         div()
             .id("welcome-page")
@@ -211,12 +211,12 @@ impl NexqlDesktopApp {
             )
     }
 
-    fn hint(&self, label: &'static str, keys: &'static str) -> gpui_kit::Div {
+    fn hint(&self, label: &'static str, command: &'static str) -> gpui_kit::Div {
         h_flex()
             .gap_1p5()
             .items_center()
             .child(self.muted(label))
-            .child(self.kit().kbd(keys))
+            .children(self.keys_for(command).map(|keys| self.kbd(keys)))
     }
 
     /// Ctrl+W: closes the page that is open (back to the editor area), or the

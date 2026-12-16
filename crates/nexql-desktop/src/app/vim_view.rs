@@ -6,10 +6,8 @@
 use gpui_kit::component::input::{EditorState, Redo, Undo};
 use gpui_kit::{Action, App, Context, Entity, Focusable as _, Keystroke, Window};
 
-use super::{
-    CloseQueryTab, ExplainActiveQuery, NexqlDesktopApp, RailSection, RunActiveQuery,
-    SaveActiveQuery,
-};
+use super::{NexqlDesktopApp, RailSection};
+use crate::commands::RunCommand;
 use crate::vim::{Buffer, Command, Key, Vim};
 
 pub(super) const VIM_PRESET: &str = "vim";
@@ -167,13 +165,13 @@ impl NexqlDesktopApp {
             }
         };
         match command {
-            Command::Save => dispatch(Box::new(SaveActiveQuery), 1),
-            Command::Run => dispatch(Box::new(RunActiveQuery), 1),
-            Command::Explain => dispatch(Box::new(ExplainActiveQuery), 1),
+            Command::Save => dispatch(Box::new(RunCommand { id: "save_query" }), 1),
+            Command::Run => dispatch(Box::new(RunCommand { id: "run" }), 1),
+            Command::Explain => dispatch(Box::new(RunCommand { id: "explain" }), 1),
             Command::Undo(n) => dispatch(Box::new(Undo), n),
             Command::Redo(n) => dispatch(Box::new(Redo), n),
             Command::Close => match which {
-                VimEditor::Query => dispatch(Box::new(CloseQueryTab), 1),
+                VimEditor::Query => dispatch(Box::new(RunCommand { id: "close_tab" }), 1),
                 VimEditor::Notebook => {
                     self.log(":q closes query tabs; notebooks stay open.");
                 }

@@ -13,6 +13,7 @@ use nexql_state::{NewAuditEntry, NewHistoryEntry, StateStore};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::toast::BlockedRun;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
 use crate::grid::{export_csv, export_json};
 use crate::notebook::CellRunStatus;
@@ -42,6 +43,19 @@ pub(super) struct Running {
 #[derive(Debug, Clone)]
 pub(super) struct QueryFailure {
     pub message: String,
+    /// READ mode is what stopped it; the same SQL can run in WRITE.
+    pub read_only: bool,
+}
+
+/// Whether READ mode refused the statement: before it was sent, or on the
+/// server when a function in a plain `SELECT` tried to write (SQLSTATE 25006).
+fn blocked_by_read_mode(error: &EngineError, mode: AccessMode) -> bool {
+    mode == AccessMode::Read
+        && match error {
+            EngineError::ReadOnlyBlocked(_) => true,
+            EngineError::Database(info) => info.code == "25006",
+            _ => false,
+        }
 }
 
 /// Builds the `EXPLAIN` statement for the editor text. Plain `EXPLAIN` never
@@ -204,6 +218,7 @@ impl NexqlDesktopApp {
             rows: 0,
         });
         self.last_error = None;
+        self.clear_mode_offer();
 
         let generation = self.generation;
         let events = self.events.clone();
@@ -261,6 +276,7 @@ impl NexqlDesktopApp {
                 generation,
                 id,
                 result: result.map_err(|e| QueryFailure {
+                    read_only: blocked_by_read_mode(&e, mode),
                     message: e.to_string(),
                 }),
             });
@@ -403,6 +419,19 @@ impl NexqlDesktopApp {
                 self.log(format!("Query error: {}", failure.message));
                 if running.origin != Origin::Explain {
                     self.show_result_tab(ResultTab::Messages);
+                }
+                if failure.read_only
+                    && matches!(running.origin, Origin::Editor | Origin::Notebook(_))
+                {
+                    self.offer_mode(
+                        AccessMode::Write,
+                        "This statement can change data. Nothing was changed.",
+                        Some(BlockedRun {
+                            sql: running.sql,
+                            origin: running.origin,
+                        }),
+                        cx,
+                    );
                 }
             }
         }
@@ -698,7 +727,9 @@ impl NexqlDesktopApp {
     /// server confirms.
     pub(super) fn commit_staging(&mut self, cx: &mut Context<Self>) {
         if self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before committing edits.", cx);
+            self.log("Switch from READ to WRITE before committing edits.");
+            let why = "Committing edits needs WRITE mode. They stay staged.";
+            self.offer_mode(AccessMode::Write, why, None, cx);
             return;
         }
         if self.running.is_some() || self.committing {

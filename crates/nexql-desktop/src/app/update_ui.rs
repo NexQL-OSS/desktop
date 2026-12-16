@@ -395,54 +395,50 @@ impl NexqlDesktopApp {
         }
 
         Some(
-            div()
-                .absolute()
-                .bottom(px(36.))
-                .right(px(16.))
-                .w(px(380.))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(self.c(self.palette.bg2))
-                        .border_1()
-                        .border_color(self.ca(icon_color, 0.6))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::Download)
-                                        .size(px(14.))
-                                        .text_color(self.c(icon_color)),
-                                )
+            // The window stacks this with the toasts, bottom right.
+            div().w_full().child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .bg(self.c(self.palette.bg2))
+                    .border_1()
+                    .border_color(self.ca(icon_color, 0.6))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(LucideIcon::Download)
+                                    .size(px(14.))
+                                    .text_color(self.c(icon_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_ui()
+                                    .text_color(self.c(self.palette.fg0))
+                                    .child(title),
+                            ),
+                    )
+                    .child(self.muted(detail))
+                    .when_some(fraction, |el, f| {
+                        el.child(
+                            div()
+                                .h(px(4.))
+                                .w_full()
+                                .rounded(px(2.))
+                                .bg(self.ca(self.palette.fg0, 0.1))
                                 .child(
                                     div()
-                                        .text_ui()
-                                        .text_color(self.c(self.palette.fg0))
-                                        .child(title),
+                                        .h_full()
+                                        .w(gpui_kit::relative(f))
+                                        .rounded(px(2.))
+                                        .bg(self.c(self.palette.accent)),
                                 ),
                         )
-                        .child(self.muted(detail))
-                        .when_some(fraction, |el, f| {
-                            el.child(
-                                div()
-                                    .h(px(4.))
-                                    .w_full()
-                                    .rounded(px(2.))
-                                    .bg(self.ca(self.palette.fg0, 0.1))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui_kit::relative(f))
-                                            .rounded(px(2.))
-                                            .bg(self.c(self.palette.accent)),
-                                    ),
-                            )
-                        })
-                        .child(actions),
-                ),
+                    })
+                    .child(actions),
+            ),
         )
     }
 

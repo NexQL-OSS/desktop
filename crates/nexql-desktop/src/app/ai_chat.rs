@@ -6,9 +6,12 @@
 //! asks the person before anything that changes data. Everything it does
 //! comes back to the window as [`ChatEvent`]s.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
@@ -35,8 +38,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use super::chat_links::{LinkIndex, LinkKey};
 use super::query::{Origin, audit};
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
+
+/// The key of the running thought among the running steps.
+pub(super) const THOUGHT: &str = "thought";
 
 /// Files bigger than this are not attached (about 50k tokens).
 const MAX_ATTACH_BYTES: u64 = 200_000;
@@ -78,6 +85,15 @@ pub(super) enum ChatItem {
         sql: Option<String>,
         status: ToolStatus,
         output: String,
+        /// How long it took.
+        #[serde(default)]
+        ms: Option<u64>,
+    },
+    /// What the model thought before it answered or called a tool.
+    Reasoning {
+        text: String,
+        streaming: bool,
+        ms: Option<u64>,
     },
     Notice(String),
     Error {
@@ -88,6 +104,7 @@ pub(super) enum ChatItem {
 /// Which pop-up panel is open over the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
+    Mode,
     Model,
     History,
     Tools,
@@ -160,7 +177,47 @@ pub(super) struct AiDrawerState {
     pub rules: BTreeMap<String, Rule>,
     /// A short line above the composer: "attached 2 files", "too big", …
     pub note: Option<String>,
+    /// Keep the newest line in view. Scrolling up turns it off.
     pub follow_tail: bool,
+    /// Frames left to glide towards the newest line.
+    pub glide: u8,
+    /// When the turn, and each step still running, began.
+    pub turn_started: Option<Instant>,
+    step_started: HashMap<String, Instant>,
+    /// The first rows of each tool result, by call id.
+    pub previews: HashMap<String, ResultPreview>,
+    /// The person removed the editor's SQL from what is sent along.
+    pub skip_editor: bool,
+    /// Names in the schema, to link them in answers.
+    pub links: RefCell<Option<(LinkKey, Rc<LinkIndex>)>>,
+}
+
+/// Enough of a result to show in the thread.
+#[derive(Debug, Clone)]
+pub(super) struct ResultPreview {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total: usize,
+}
+
+impl ResultPreview {
+    fn of(table: &nexql_viz::Table) -> Self {
+        let cell = |v: &serde_json::Value| match v {
+            serde_json::Value::Null => "NULL".to_string(),
+            serde_json::Value::String(s) => truncate_chars(&s.replace('\n', " "), 60),
+            other => truncate_chars(&other.to_string(), 60),
+        };
+        Self {
+            columns: table.columns.clone(),
+            rows: table
+                .rows
+                .iter()
+                .take(8)
+                .map(|row| row.iter().map(cell).collect())
+                .collect(),
+            total: table.rows.len(),
+        }
+    }
 }
 
 impl AiDrawerState {
@@ -169,7 +226,7 @@ impl AiDrawerState {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
                 .submit_on_enter(true)
-                .placeholder("Ask anything. / for commands, @ to add context")
+                .placeholder("Ask NexQL Bot. / for commands, @ for context")
         });
         Self {
             items: Vec::new(),
@@ -202,6 +259,12 @@ impl AiDrawerState {
             rules: BTreeMap::new(),
             note: None,
             follow_tail: true,
+            glide: 0,
+            turn_started: None,
+            step_started: HashMap::new(),
+            previews: HashMap::new(),
+            skip_editor: false,
+            links: RefCell::new(None),
         }
     }
 }
@@ -268,9 +331,99 @@ impl NexqlDesktopApp {
     }
 
     fn scroll_chat_to_end(&mut self) {
-        if self.ai.follow_tail {
-            self.ai.scroll.scroll_to_bottom();
+        if !self.ai.follow_tail {
+            return;
         }
+        if crate::kit::reduce_motion() {
+            self.ai.scroll.scroll_to_bottom();
+        } else {
+            // The new height is known after the next layout, so a few frames
+            // run even when there is nothing to do yet.
+            self.ai.glide = 4;
+        }
+    }
+
+    /// How far the thread is from its end.
+    pub(super) fn chat_distance_to_end(&self) -> f32 {
+        f32::from(self.ai.scroll.max_offset().y + self.ai.scroll.offset().y)
+    }
+
+    /// Moves the thread a step towards its newest line. Called on each draw.
+    pub(super) fn glide_chat(&mut self, window: &mut Window) {
+        if self.ai.glide == 0 || !self.ai.follow_tail || !self.ai_drawer_open {
+            return;
+        }
+        let left = self.chat_distance_to_end();
+        if left > 1. {
+            let step = (left * 0.28).max(1.);
+            let mut offset = self.ai.scroll.offset();
+            offset.y -= gpui_kit::px(step);
+            self.ai.scroll.set_offset(offset);
+        } else {
+            self.ai.glide -= 1;
+        }
+        window.request_animation_frame();
+    }
+
+    /// The person scrolled: up stops following, the end starts it again.
+    pub(super) fn chat_scrolled(&mut self, dy: f32, cx: &mut Context<Self>) {
+        if dy > 0. && self.ai.scroll.max_offset().y > gpui_kit::px(1.) {
+            self.ai.follow_tail = false;
+            self.ai.glide = 0;
+        } else if dy < 0. && self.chat_distance_to_end() + dy < 24. {
+            self.ai.follow_tail = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.ai.follow_tail = true;
+        self.scroll_chat_to_end();
+        cx.notify();
+    }
+
+    /// Redraws twice a second while a turn runs, so its clock moves.
+    fn tick_chat(&self, cx: &mut Context<Self>) {
+        let turn = self.ai.turn;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let going = this.update(cx, |app, cx| {
+                    cx.notify();
+                    app.ai.busy && app.ai.turn == turn
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Ends the thought being streamed, if there is one.
+    fn close_reasoning(&mut self) {
+        let took = self
+            .ai
+            .step_started
+            .get(THOUGHT)
+            .map(|at| at.elapsed().as_millis() as u64);
+        if let Some(ChatItem::Reasoning { streaming, ms, .. }) = self.ai.items.last_mut()
+            && *streaming
+        {
+            *streaming = false;
+            *ms = took;
+            self.ai.step_started.remove(THOUGHT);
+        }
+    }
+
+    /// How long the step `key` has been running.
+    pub(super) fn step_elapsed(&self, key: &str) -> Option<u64> {
+        self.ai
+            .step_started
+            .get(key)
+            .map(|at| at.elapsed().as_millis() as u64)
     }
 
     /// Whether the chosen provider can be used right now.
@@ -625,7 +778,7 @@ impl NexqlDesktopApp {
         let cfg = self.env.settings.ai.clone();
         if !cfg.kind.is_local() && self.ai.budget.status() == BudgetStatus::Exceeded {
             self.ai_error(format!(
-                "Monthly AI budget used up (${:.2} of ${:.2}). Raise it in Settings, AI assistant.",
+                "Monthly AI budget used up (${:.2} of ${:.2}). Raise it in Settings, NexQL Bot.",
                 self.ai.budget.spent_usd, self.ai.budget.monthly_limit_usd
             ));
             cx.notify();
@@ -643,7 +796,10 @@ impl NexqlDesktopApp {
             }
         }
         let editor_sql = self.editor.read(cx).value().to_string();
-        if !items.iter().any(|i| i.kind == "editor") && !editor_sql.trim().is_empty() {
+        if !self.ai.skip_editor
+            && !items.iter().any(|i| i.kind == "editor")
+            && !editor_sql.trim().is_empty()
+        {
             items.push(ContextItem {
                 kind: "editor".into(),
                 label: "active editor".into(),
@@ -769,6 +925,10 @@ impl NexqlDesktopApp {
         let cancel = CancelToken::new();
         self.ai.cancel = Some(cancel.clone());
         self.ai.busy = true;
+        self.ai.turn_started = Some(Instant::now());
+        self.ai.step_started.clear();
+        self.scroll_chat_to_end();
+        self.tick_chat(cx);
         let plan = TurnPlan {
             cfg,
             user_text: text,
@@ -886,7 +1046,27 @@ impl NexqlDesktopApp {
     }
 
     fn on_agent_event(&mut self, event: AgentEvent) {
+        if !matches!(event, AgentEvent::ReasoningDelta(_) | AgentEvent::Usage(_)) {
+            self.close_reasoning();
+        }
         match event {
+            AgentEvent::ReasoningDelta(delta) => {
+                if let Some(ChatItem::Reasoning {
+                    text,
+                    streaming: true,
+                    ..
+                }) = self.ai.items.last_mut()
+                {
+                    text.push_str(&delta);
+                } else if !delta.trim().is_empty() {
+                    self.ai.step_started.insert(THOUGHT.into(), Instant::now());
+                    self.ai.items.push(ChatItem::Reasoning {
+                        text: delta,
+                        streaming: true,
+                        ms: None,
+                    });
+                }
+            }
             AgentEvent::TextDelta(delta) => {
                 if let Some(ChatItem::Assistant {
                     text,
@@ -932,6 +1112,7 @@ impl NexqlDesktopApp {
                     *streaming = false;
                 }
                 let (summary, sql) = tool_summary(&call.input);
+                self.ai.step_started.insert(call.id.clone(), Instant::now());
                 self.ai.items.push(ChatItem::Tool {
                     call_id: call.id,
                     name: call.name,
@@ -940,6 +1121,7 @@ impl NexqlDesktopApp {
                     sql,
                     status: ToolStatus::Running,
                     output: String::new(),
+                    ms: None,
                 });
             }
             AgentEvent::ToolFinished {
@@ -950,16 +1132,25 @@ impl NexqlDesktopApp {
                 ..
             } => {
                 if !is_error && let Some(table) = nexql_viz::Table::from_tool_output(&content) {
+                    self.ai
+                        .previews
+                        .insert(call_id.clone(), ResultPreview::of(&table));
                     self.ai.tables.push((name, table));
                     if self.ai.tables.len() > 12 {
                         self.ai.tables.remove(0);
                     }
                 }
+                let took = self
+                    .ai
+                    .step_started
+                    .remove(&call_id)
+                    .map(|at| at.elapsed().as_millis() as u64);
                 for item in &mut self.ai.items {
                     if let ChatItem::Tool {
                         call_id: id,
                         status,
                         output,
+                        ms,
                         ..
                     } = item
                         && *id == call_id
@@ -969,6 +1160,7 @@ impl NexqlDesktopApp {
                         } else {
                             ToolStatus::Done
                         };
+                        *ms = took;
                         *output = content.chars().take(4000).collect();
                     }
                 }
@@ -986,7 +1178,10 @@ impl NexqlDesktopApp {
     }
 
     fn on_turn_done(&mut self, done: TurnDone) {
+        self.close_reasoning();
         self.ai.busy = false;
+        self.ai.turn_started = None;
+        self.ai.step_started.clear();
         self.ai.cancel = None;
         self.ai.approvals.clear();
         self.ai.session = Some(done.session);
@@ -1007,7 +1202,9 @@ impl NexqlDesktopApp {
                 {
                     *status = ToolStatus::Failed;
                 }
-                ChatItem::Assistant { streaming, .. } => *streaming = false,
+                ChatItem::Assistant { streaming, .. } | ChatItem::Reasoning { streaming, .. } => {
+                    *streaming = false
+                }
                 _ => {}
             }
         }
@@ -1085,6 +1282,10 @@ impl NexqlDesktopApp {
             } = item
                 && id == call_id
             {
+                // The clock shows work, not how long the question waited.
+                self.ai
+                    .step_started
+                    .insert(call_id.to_string(), Instant::now());
                 *status = if decision == Decision::Deny {
                     ToolStatus::Failed
                 } else {
@@ -1132,7 +1333,7 @@ impl NexqlDesktopApp {
             CommandAction::Plan => {
                 self.ai.mode = AgentMode::Plan;
                 if args.trim().is_empty() {
-                    self.ai_notice("Plan mode: the assistant investigates and proposes a plan, and changes nothing.");
+                    self.ai_notice("Plan mode: NexQL Bot investigates and proposes a plan, and changes nothing.");
                 } else {
                     self.send_chat(args, None, cx);
                 }
@@ -1158,12 +1359,12 @@ impl NexqlDesktopApp {
                 self.active_rail = super::RailSection::Sql;
                 self.open_tab(None, text, window, cx);
                 self.ai_notice(format!(
-                    "Opened {} in a new tab. Edit and save it there; the assistant reads it on every turn.",
+                    "Opened {} in a new tab. Edit and save it there; NexQL Bot reads it on every turn.",
                     path.display()
                 ));
             }
             Err(_) => self.ai_notice(format!(
-                "No rules yet. Create {} with instructions for the assistant (naming conventions, tables to avoid, how to format SQL). It is shared with the VS Code extension.",
+                "No rules yet. Create {} with instructions for NexQL Bot (naming conventions, tables to avoid, how to format SQL). It is shared with the VS Code extension.",
                 path.display()
             )),
         }
@@ -1171,7 +1372,7 @@ impl NexqlDesktopApp {
 
     /// Drops the last question and its answer and puts the question back in
     /// the composer.
-    fn rewind_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rewind_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai.busy {
             return;
         }
@@ -1313,6 +1514,10 @@ impl NexqlDesktopApp {
         self.ai.turn += 1; // Late events from the old chat are dropped.
         self.ai.items.clear();
         self.ai.tables.clear();
+        self.ai.previews.clear();
+        self.ai.step_started.clear();
+        self.ai.turn_started = None;
+        self.ai.skip_editor = false;
         self.ai.session = None;
         self.ai.busy = false;
         self.ai.approvals.clear();
@@ -1396,12 +1601,26 @@ impl NexqlDesktopApp {
                 {
                     *status = ToolStatus::Failed;
                 }
-                ChatItem::Assistant { streaming, .. } => *streaming = false,
+                ChatItem::Assistant { streaming, .. } | ChatItem::Reasoning { streaming, .. } => {
+                    *streaming = false
+                }
                 _ => {}
             }
         }
         self.ai.chat_id = rec.id;
         self.ai.chat_created = rec.created_at;
+        // Short results were saved whole; longer ones have no preview.
+        for item in &transcript.items {
+            if let ChatItem::Tool {
+                call_id, output, ..
+            } = item
+                && let Some(table) = nexql_viz::Table::from_tool_output(output)
+            {
+                self.ai
+                    .previews
+                    .insert(call_id.clone(), ResultPreview::of(&table));
+            }
+        }
         self.ai.items = transcript.items;
         self.ai.mode = transcript.mode;
         let mut session = self.new_agent_session();
@@ -1409,7 +1628,7 @@ impl NexqlDesktopApp {
         self.ai.session = Some(session);
         self.ai.menu = None;
         self.ai.follow_tail = true;
-        self.scroll_chat_to_end();
+        self.ai.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1767,37 +1986,23 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
     let forward_events = events.clone();
     let forwarder = tokio::spawn(async move {
         while let Some(ev) = agent_rx.recv().await {
-            let ev = match ev {
-                AgentEvent::TextDelta(mut text) => {
-                    // Merge what has piled up so the window redraws less often.
-                    while let Ok(next) = agent_rx.try_recv() {
-                        match next {
-                            AgentEvent::TextDelta(more) => text.push_str(&more),
-                            other => {
-                                let _ = forward_events.send(UiEvent::Chat {
-                                    turn,
-                                    event: ChatEvent::Agent(AgentEvent::TextDelta(text)),
-                                });
-                                let _ = forward_events.send(UiEvent::Chat {
-                                    turn,
-                                    event: ChatEvent::Agent(other),
-                                });
-                                text = String::new();
-                                break;
-                            }
-                        }
+            // Merge what has piled up so the window redraws less often.
+            let mut batch = vec![ev];
+            while let Ok(next) = agent_rx.try_recv() {
+                match (batch.last_mut(), next) {
+                    (Some(AgentEvent::TextDelta(text)), AgentEvent::TextDelta(more))
+                    | (Some(AgentEvent::ReasoningDelta(text)), AgentEvent::ReasoningDelta(more)) => {
+                        text.push_str(&more)
                     }
-                    if text.is_empty() {
-                        continue;
-                    }
-                    AgentEvent::TextDelta(text)
+                    (_, next) => batch.push(next),
                 }
-                other => other,
-            };
-            let _ = forward_events.send(UiEvent::Chat {
-                turn,
-                event: ChatEvent::Agent(ev),
-            });
+            }
+            for ev in batch {
+                let _ = forward_events.send(UiEvent::Chat {
+                    turn,
+                    event: ChatEvent::Agent(ev),
+                });
+            }
         }
     });
     let ask_events = events.clone();
@@ -1908,6 +2113,7 @@ mod tests {
                     sql: None,
                     status: ToolStatus::Done,
                     output: "ok".into(),
+                    ms: Some(12),
                 },
             ],
             messages: vec![AgentMessage::User("hi".into())],

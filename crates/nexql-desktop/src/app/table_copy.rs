@@ -101,7 +101,8 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         if self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -170,7 +171,8 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         if self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         let Some(session) = self.session_for_copy(cx) else {

@@ -6,7 +6,6 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
     input::{Editor, EditorState, Input, RopeExt as _},
-    resizable::{resizable_panel, v_resizable},
     table::DataTable,
     tooltip::Tooltip,
     v_flex,
@@ -19,6 +18,7 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use uuid::Uuid;
 
+use super::bot_marks::BotSurface;
 use super::object_menu::{self, TabCommand};
 use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
@@ -198,45 +198,38 @@ impl NexqlDesktopApp {
                     div()
                         .flex_1()
                         .min_h_0()
+                        .capture_key_down(cx.listener(|this, _, _, cx| this.use_active_tab(cx)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| this.use_active_tab(cx)),
+                        )
                         .child(Editor::new(&self.editor).h(relative(1.0)).bordered(false)),
                 )
                 .into_any_element(),
         };
 
-        let results = v_flex()
-            .size_full()
-            .bg(bg0)
-            .border_t_1()
-            .border_color(self.c(self.palette.border))
-            .child(self.render_result_strip(cx))
-            .child(div().flex_1().min_h_0().child(self.render_result_body(cx)))
-            .child(self.render_result_footer(cx));
-
-        let body = if !self.panel_open {
+        let body = if !self.panel_open || self.panel_apart() {
             top_pane
         } else if self.panel_maximized {
-            results.into_any_element()
+            self.render_results_panel(cx).into_any_element()
         } else {
-            let weak = cx.weak_entity();
-            v_resizable("workspace-split")
-                .on_resize(move |state, _, cx| {
-                    let last = state.read(cx).sizes().last().copied();
-                    let _ = weak.update(cx, |app, _| {
-                        if let Some(h) = last {
-                            app.results_h = f32::from(h);
-                        }
-                    });
-                })
-                .child(resizable_panel().child(top_pane))
-                .child(
-                    resizable_panel()
-                        .size(px(self.results_h))
-                        .size_range(px(120.)..px(2000.))
-                        .child(results),
-                )
-                .into_any_element()
+            let results = self
+                .render_results_panel(cx)
+                .border_t_1()
+                .border_color(self.c(self.palette.border));
+            self.stack(top_pane, results.into_any_element(), cx)
         };
         div().size_full().bg(bg0).child(body).into_any_element()
+    }
+
+    /// The results panel: its tabs, the open one and the footer.
+    pub(super) fn render_results_panel(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        v_flex()
+            .size_full()
+            .bg(self.c(self.palette.bg0))
+            .child(self.render_result_strip(cx))
+            .child(div().flex_1().min_h_0().child(self.render_result_body(cx)))
+            .child(self.render_result_footer(cx))
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -255,6 +248,8 @@ impl NexqlDesktopApp {
         let weak = cx.entity().downgrade();
         let count = self.tabs.len();
         for (idx, tab) in self.tabs.iter().enumerate() {
+            let tab_id = tab.id;
+            let bot_tab = self.bot_marks.has(BotSurface::Tab(tab_id));
             let active = idx == self.active_tab;
             let group: SharedString = format!("tab-{idx}").into();
             tabs = tabs.child(
@@ -290,6 +285,7 @@ impl NexqlDesktopApp {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_tab(idx, window, cx);
+                        this.use_bot_surface(BotSurface::Tab(tab_id), cx);
                     }))
                     // Middle click closes the tab, as in a browser.
                     .on_mouse_up(
@@ -304,6 +300,13 @@ impl NexqlDesktopApp {
                             .text_color(if active { accent } else { fg_muted }),
                     )
                     .child(div().text_ui().whitespace_nowrap().child(tab.title.clone()))
+                    .when(bot_tab, |el| {
+                        el.child(
+                            Icon::new(LucideIcon::Bot)
+                                .size(px(13.))
+                                .text_color(self.c(self.palette.accent)),
+                        )
+                    })
                     .child(
                         div()
                             .id(("tab-close", idx))
@@ -323,6 +326,7 @@ impl NexqlDesktopApp {
                             }))
                             .child(Icon::new(LucideIcon::X).size(px(13.))),
                     )
+                    .children(self.bot_ring(BotSurface::Tab(tab_id), 6.))
                     .context_menu(object_menu::tab_menu(weak.clone(), idx, count)),
             );
         }
@@ -346,7 +350,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "new-tab-btn",
                             LucideIcon::Plus,
-                            "New query (Ctrl+T)",
+                            self.tip("New query", "new_tab"),
                             false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -357,7 +361,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "close-tab-btn",
                             LucideIcon::X,
-                            "Close query (Ctrl+W)",
+                            self.tip("Close query", "close_tab"),
                             false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -434,7 +438,7 @@ impl NexqlDesktopApp {
                 self.icon_button(
                     "explain-sql-btn",
                     LucideIcon::ListTree,
-                    "Explain (Ctrl+Shift+Enter)",
+                    self.tip("Explain", "explain"),
                     false,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(false, cx))),
@@ -443,7 +447,7 @@ impl NexqlDesktopApp {
                 self.icon_button(
                     "analyze-sql-btn",
                     LucideIcon::Activity,
-                    "Explain Analyze (runs the query)",
+                    self.tip("Explain Analyze, runs the query", "explain_analyze"),
                     false,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.explain_active_sql(true, cx))),
@@ -452,7 +456,7 @@ impl NexqlDesktopApp {
                 self.icon_button(
                     "save-query-btn",
                     LucideIcon::Save,
-                    "Save query (Ctrl+S)",
+                    self.tip("Save query", "save_query"),
                     false,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.save_active_query(cx))),
@@ -475,8 +479,9 @@ impl NexqlDesktopApp {
                     if running { "Running" } else { "Run" },
                     Btn::Primary,
                 )
-                .tooltip(|window, cx| {
-                    Tooltip::new("Run statement(s) (Ctrl+Enter)").build(window, cx)
+                .tooltip({
+                    let tip = self.tip("Run statement(s)", "run");
+                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.run_active_sql(cx))),
             )
@@ -513,8 +518,10 @@ impl NexqlDesktopApp {
             })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.active_result_tab = tab;
+                this.use_bot_surface(BotSurface::ResultTab(tab), cx);
                 cx.notify();
             }))
+            .children(self.bot_ring(BotSurface::ResultTab(tab), 13.))
             .child(crate::kit::sentence_case(label.into()))
             .when_some(badge, |el, (count, color)| {
                 el.child(self.count_badge(count, color))
@@ -604,6 +611,7 @@ impl NexqlDesktopApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.export_results(true, cx))),
                     )
+                    .child(self.render_panel_align_menu(cx))
                     .child(
                         self.icon_button(
                             "maximize-panel-btn",
@@ -612,7 +620,7 @@ impl NexqlDesktopApp {
                             } else {
                                 LucideIcon::Maximize2
                             },
-                            "Maximize / restore panel",
+                            self.tip("Maximize or restore panel", "maximize_panel"),
                             self.panel_maximized,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -624,7 +632,7 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "close-panel-btn",
                             LucideIcon::X,
-                            "Hide panel (Ctrl+J)",
+                            self.tip("Hide panel", "toggle_panel"),
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_panel(cx))),
@@ -651,7 +659,10 @@ impl NexqlDesktopApp {
                     self.empty_state(
                         LucideIcon::Table2,
                         "No results yet",
-                        "Write a query and press Ctrl+Enter to run it.",
+                        match self.keys_for("run") {
+                            Some(keys) => format!("Write a query and press {keys} to run it."),
+                            None => "Write a query and run it.".to_string(),
+                        },
                     )
                     .into_any_element()
                 }
@@ -746,7 +757,11 @@ impl NexqlDesktopApp {
                             ),
                     );
                 }
-                let error_actions = self.last_error.as_ref().map(|_| {
+                // Blocked by READ mode is not a mistake in the SQL, so it
+                // gets the ways to run it and not the ways to fix it.
+                let blocked_bar = self.render_blocked_bar(cx);
+                let failed = self.last_error.is_some() && blocked_bar.is_none();
+                let error_actions = failed.then(|| {
                     h_flex()
                         .px_3()
                         .py_1p5()
@@ -806,6 +821,7 @@ impl NexqlDesktopApp {
                 });
                 v_flex()
                     .size_full()
+                    .children(blocked_bar)
                     .children(error_actions)
                     .child(
                         div()

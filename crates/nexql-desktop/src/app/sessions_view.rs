@@ -416,7 +416,12 @@ impl NexqlDesktopApp {
         if !allowed {
             let needs = if terminate { "ADMIN" } else { "WRITE or ADMIN" };
             self.dba.log(format!("This needs {needs} mode."));
-            cx.notify();
+            let (mode, why) = if terminate {
+                (AccessMode::Admin, "Terminating a session needs ADMIN mode.")
+            } else {
+                (AccessMode::Write, "Cancelling a query needs WRITE mode.")
+            };
+            self.offer_mode(mode, why, None, cx);
             return;
         }
         if terminate && self.dba.sessions.terminate_armed != Some(pid) {

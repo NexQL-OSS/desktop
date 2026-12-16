@@ -3,15 +3,14 @@
 
 mod ai;
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, input::InputState, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyBinding, NoAction, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
 };
 use nexql_state::PrivacyMode;
 use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
@@ -19,7 +18,7 @@ use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
 use super::NexqlDesktopApp;
 use super::ui::Btn;
 use super::ui::TextScale as _;
-use crate::settings::{DEFAULT_KEYS, Settings, load_keymap, set_keymap_entry};
+use crate::settings::Settings;
 
 /// A page of the Settings screen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +83,7 @@ impl SettingsPage {
             Self::Editor => "Editor & keys",
             Self::Connections => "Connections",
             Self::Privacy => "Privacy & data",
-            Self::Ai => "AI assistant",
+            Self::Ai => "NexQL Bot",
             Self::Integrations => "Integrations",
             Self::Account => "Account",
             Self::Help => "Help",
@@ -100,7 +99,7 @@ impl SettingsPage {
             Self::Editor => "Keymap preset, autocomplete and keyboard shortcuts.",
             Self::Connections => "Add, import and open PostgreSQL connections.",
             Self::Privacy => "What is kept on disk, for how long, and how much stays in memory.",
-            Self::Ai => "The model behind the assistant, its key and its monthly budget.",
+            Self::Ai => "The model behind NexQL Bot, its key and its monthly budget.",
             Self::Integrations => {
                 "AI clients that query through this app, and pg_dump / psql tools."
             }
@@ -126,42 +125,6 @@ impl SettingsPage {
 
 /// Picks the themes shown under one heading.
 type KindFilter = fn(ThemeKind) -> bool;
-
-/// Human names for the bindable commands in `DEFAULT_KEYS`.
-fn command_label(command: &str) -> &'static str {
-    match command {
-        "palette" => "Command palette",
-        "run" => "Run query",
-        "explain" => "Explain query",
-        "save_query" => "Save query",
-        "new_tab" => "New tab",
-        "close_tab" => "Close tab",
-        "close_overlay" => "Close overlay",
-        "toggle_sidebar" => "Toggle sidebar",
-        "toggle_panel" => "Toggle results panel",
-        _ => "Command",
-    }
-}
-
-/// Shows `ctrl-shift-enter` as `Ctrl Shift Enter`.
-fn pretty_keys(keys: &str) -> String {
-    keys.split_whitespace()
-        .map(|stroke| {
-            stroke
-                .split('-')
-                .map(|part| {
-                    let mut chars = part.chars();
-                    match chars.next() {
-                        Some(first) => first.to_uppercase().chain(chars).collect(),
-                        None => String::new(),
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .collect::<Vec<_>>()
-        .join(", ")
-}
 
 /// Accepts a memory budget in MB between 32 MB and 16 GB.
 fn parse_memory_mb(raw: &str) -> Result<u32, String> {
@@ -207,13 +170,6 @@ pub(super) struct SettingsForm {
     pub(in crate::app) ai_base_url: Entity<InputState>,
     pub(in crate::app) ai_key_env: Entity<InputState>,
     pub(in crate::app) ai_budget: Entity<InputState>,
-    key_input: Entity<InputState>,
-    /// The command whose shortcut is being changed.
-    key_target: Option<&'static str>,
-    /// Bindings as `keymap.json` and the defaults give them.
-    keymap: BTreeMap<&'static str, String>,
-    /// Set when a shortcut changed this session; they apply on the next launch.
-    keys_changed: bool,
     /// Asked before HIPAA-strict privacy is turned off.
     confirm_privacy_downgrade: bool,
     /// The privacy mode the state store was opened with.
@@ -240,12 +196,7 @@ impl SettingsForm {
         ]
     }
 
-    pub(super) fn new(
-        settings: &Settings,
-        config_dir: &Path,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self {
+    pub(super) fn new(settings: &Settings, window: &mut Window, cx: &mut App) -> Self {
         let mut input = |placeholder: &'static str, value: String| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -253,7 +204,6 @@ impl SettingsForm {
                     .default_value(value)
             })
         };
-        let (keymap, _) = load_keymap(&config_dir.join("keymap.json"), |_| true);
         Self {
             theme_filter: input("Filter themes...", String::new()),
             results_mb: input("256", settings.results_memory_mb.to_string()),
@@ -265,10 +215,6 @@ impl SettingsForm {
             ai_base_url: input("https://...", settings.ai.base_url.clone()),
             ai_key_env: input("e.g. ANTHROPIC_API_KEY", settings.ai.api_key_env.clone()),
             ai_budget: input("25", format!("{}", settings.ai.monthly_budget_usd)),
-            key_input: input("e.g. ctrl-shift-r or f5", String::new()),
-            key_target: None,
-            keymap,
-            keys_changed: false,
             confirm_privacy_downgrade: false,
             privacy_at_start: settings.privacy,
             tool_report: Vec::new(),
@@ -533,7 +479,7 @@ impl NexqlDesktopApp {
             section = section.child(self.label(title)).child(grid);
         }
         let themes = section.child(self.muted(format!(
-            "Drop VS Code colour theme JSON files into {} and press Reload. Ctrl+K then : switches themes from anywhere.",
+            "Drop VS Code colour theme JSON files into {} and press Reload. The command palette switches themes from anywhere.",
             self.env.config_dir.join("themes").display()
         )));
         let motion = self
@@ -556,64 +502,6 @@ impl NexqlDesktopApp {
     }
 
     // ----- Editor & keys ----------------------------------------------------
-
-    fn start_rebind(&mut self, command: &'static str, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_form.key_target = Some(command);
-        let current = self
-            .settings_form
-            .keymap
-            .get(command)
-            .cloned()
-            .unwrap_or_default();
-        let input = self.settings_form.key_input.clone();
-        Self::set_form_value(&input, current, window, cx);
-        input.update(cx, |input, cx| input.focus(window, cx));
-        cx.notify();
-    }
-
-    fn save_rebind(&mut self, keys: Option<String>, cx: &mut Context<Self>) {
-        let Some(command) = self.settings_form.key_target else {
-            return;
-        };
-        let keys = keys.unwrap_or_else(|| self.form_value(&self.settings_form.key_input, cx));
-        let keys = keys.split_whitespace().collect::<Vec<_>>().join(" ");
-        if let Some(bad) = keys.split_whitespace().find(|stroke| {
-            KeyBinding::load(stroke, Box::new(NoAction), None, false, None, cx).is_err()
-        }) {
-            self.settings_note = format!("\"{bad}\" is not a key combination.");
-            cx.notify();
-            return;
-        }
-        if let Some((other, _)) = self
-            .settings_form
-            .keymap
-            .iter()
-            .find(|(c, k)| **c != command && **k == keys)
-        {
-            self.settings_note = format!(
-                "{} is already bound to {}.",
-                pretty_keys(&keys),
-                command_label(other)
-            );
-            cx.notify();
-            return;
-        }
-        let path = self.env.config_dir.join("keymap.json");
-        match set_keymap_entry(&path, command, &keys) {
-            Ok(()) => {
-                self.settings_form.keymap.insert(command, keys.clone());
-                self.settings_form.key_target = None;
-                self.settings_form.keys_changed = true;
-                self.settings_note = format!(
-                    "{} is now {}. Restart NexQL to use the new shortcut.",
-                    command_label(command),
-                    pretty_keys(&keys)
-                );
-            }
-            Err(why) => self.settings_note = format!("Could not save keymap.json: {why}"),
-        }
-        cx.notify();
-    }
 
     fn set_keymap_preset(&mut self, preset: &str) {
         self.env.settings.keymap_preset = preset.to_string();
@@ -654,84 +542,12 @@ impl NexqlDesktopApp {
                 ),
             ));
 
-        let mut keys = self.section(
-            "Keyboard shortcuts",
-            "Saved to keymap.json with your comments kept. Changes apply the next time NexQL starts.",
-        );
-        for (idx, (command, default)) in DEFAULT_KEYS.iter().enumerate() {
-            let command: &'static str = command;
-            let current = self
-                .settings_form
-                .keymap
-                .get(command)
-                .cloned()
-                .unwrap_or_else(|| default.to_string());
-            let editing = self.settings_form.key_target == Some(command);
-            let customised = current != *default;
-            let mut row = h_flex()
-                .gap_2()
-                .py_1()
-                .items_center()
-                .border_t_1()
-                .border_color(self.c(self.palette.border))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .child(div().text_ui().child(command_label(command)))
-                        .when(customised, |el| {
-                            el.child(self.muted(format!("Default {}", pretty_keys(default))))
-                        }),
-                );
-            if editing {
-                let reset = default.to_string();
-                row = row
-                    .child(
-                        div()
-                            .w(px(200.))
-                            .child(Input::new(&self.settings_form.key_input).small()),
-                    )
-                    .child(
-                        self.button(("key-save", idx), "Save", Btn::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| this.save_rebind(None, cx))),
-                    )
-                    .when(customised, |el| {
-                        el.child(
-                            self.button(("key-reset", idx), "Default", Btn::Normal)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.save_rebind(Some(reset.clone()), cx)
-                                })),
-                        )
-                    })
-                    .child(
-                        self.button(("key-cancel", idx), "Cancel", Btn::Normal)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings_form.key_target = None;
-                                cx.notify();
-                            })),
-                    );
-            } else {
-                row = row.child(self.kbd(pretty_keys(&current))).child(
-                    self.icon_button(
-                        ("key-edit", idx),
-                        LucideIcon::Pencil,
-                        "Change shortcut",
-                        false,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_rebind(command, window, cx)
-                    })),
-                );
-            }
-            keys = keys.child(row);
-        }
-        if self.settings_form.keys_changed {
-            keys = keys.child(
-                div()
-                    .text_ui()
-                    .text_color(self.c(self.palette.warn))
-                    .child("Restart NexQL to apply shortcut changes."),
-            );
-        }
+        let keys = self
+            .section(
+                "Keyboard shortcuts",
+                "Search, record and reset them. Saved to keymap.json with your comments kept; changes apply at once.",
+            )
+            .child(self.open_shortcuts_button("settings-open-shortcuts", cx));
         vec![behaviour.into_any_element(), keys.into_any_element()]
     }
 
@@ -1277,9 +1093,7 @@ mod tests {
     }
 
     #[test]
-    fn shortcuts_read_like_keys() {
-        assert_eq!(pretty_keys("ctrl-shift-enter"), "Ctrl Shift Enter");
-        assert_eq!(pretty_keys("ctrl-k ctrl-t"), "Ctrl K, Ctrl T");
+    fn settings_pages_have_keys_and_blurbs() {
         assert!(SettingsPage::ALL.iter().all(|p| !p.blurb().is_empty()));
         for page in SettingsPage::ALL {
             assert_eq!(SettingsPage::from_key(page.key()), Some(page));
@@ -1289,10 +1103,5 @@ mod tests {
                 assert!(SettingsPage::from_key(key).is_some(), "{key}");
             }
         }
-        assert!(
-            DEFAULT_KEYS
-                .iter()
-                .all(|(c, _)| command_label(c) != "Command")
-        );
     }
 }

@@ -19,6 +19,7 @@ use gpui_kit::{
     relative,
 };
 use nexql_hub::PgsqlCell;
+use nexql_policy::AccessMode;
 use uuid::Uuid;
 
 use super::query::Origin;
@@ -196,7 +197,21 @@ impl NexqlDesktopApp {
         else {
             return false;
         };
-        if !self.run(sql, self.access_mode, Origin::Notebook(id), cx) {
+        self.run_notebook_sql(id, sql, self.access_mode, cx)
+    }
+
+    /// Runs `sql` as cell `id` and marks the cell running.
+    pub(super) fn run_notebook_sql(
+        &mut self,
+        id: Uuid,
+        sql: String,
+        mode: AccessMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.notebook.index_of(id) else {
+            return false;
+        };
+        if !self.run(sql, mode, Origin::Notebook(id), cx) {
             return false;
         }
         self.notebook.runs += 1;
@@ -719,8 +734,13 @@ impl NexqlDesktopApp {
                 .on_click(cx.listener(|this, _, window, cx| this.pick_notebook(window, cx))),
             )
             .child(
-                self.icon_button("nb-save-btn", LucideIcon::Save, "Save (Ctrl+S)", false)
-                    .on_click(cx.listener(|this, _, _, cx| this.save_notebook(cx))),
+                self.icon_button(
+                    "nb-save-btn",
+                    LucideIcon::Save,
+                    self.tip("Save", "save_query"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.save_notebook(cx))),
             )
             .child(
                 self.icon_label_button(

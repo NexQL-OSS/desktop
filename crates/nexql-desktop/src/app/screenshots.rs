@@ -233,8 +233,49 @@ fn screenshots() {
     }
     s.shoot("01-editor");
 
+    // Every panel layout, with the assistant open.
+    s.update(|app, _, _| app.ai_drawer_open = true);
+    for align in super::PanelAlign::ALL {
+        s.update(move |app, _, cx| app.set_panel_align(align, cx));
+        s.shoot(&format!("01-panel-{align:?}").to_lowercase());
+    }
+    s.update(|app, _, cx| {
+        app.ai_drawer_open = false;
+        app.set_panel_align(super::PanelAlign::Center, cx);
+    });
+
+    if pg.is_some() {
+        // What READ mode says when it refuses a statement.
+        s.update(|app, window, cx| {
+            app.set_access_mode(nexql_policy::AccessMode::Read, cx);
+            let sql = "UPDATE orders\nSET status = 'paid'\nWHERE id = 1;\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("the refusal", |app, _| !app.toasts.is_empty());
+        s.shoot("01-read-mode-blocked");
+        s.update(|app, _, _| {
+            app.clear_mode_offer();
+            app.last_error = None;
+            app.show_result_tab(ResultTab::Results);
+        });
+    }
+
     s.update(|app, window, cx| app.open_palette_with("", window, cx));
     s.shoot("02-palette");
+    s.update(|app, window, cx| app.open_shortcuts(window, cx));
+    s.shoot("02-shortcuts");
+    s.update(|app, _, cx| {
+        app.set_shortcut("run", "f5", cx);
+        app.start_recording("explain");
+        cx.notify();
+    });
+    s.shoot("02-shortcuts-recording");
+    s.update(|app, window, cx| {
+        app.reset_all_shortcuts(cx);
+        app.close_shortcuts(window, cx);
+    });
     s.update(|app, window, cx| app.toggle_palette(window, cx));
 
     s.update(|app, _, _| app.show_result_tab(ResultTab::History));
@@ -742,12 +783,27 @@ fn screenshots() {
     });
     s.shoot("07-ai-panel");
 
+    use super::ai_chat::{ChatItem, ToolStatus};
     s.update(|app, _, _| {
-        use super::ai_chat::{ChatItem, ToolStatus};
         app.ai.items = vec![
             ChatItem::User {
                 text: "Why is the orders report slow? Use @orders".into(),
                 refs: vec!["public.orders".into()],
+            },
+            ChatItem::Reasoning {
+                text: "The report filters by customer. Check the plan first, then see whether an index on customer_id exists.".into(),
+                streaming: false,
+                ms: Some(2100),
+            },
+            ChatItem::Tool {
+                call_id: "0".into(),
+                name: "run_select".into(),
+                summary: "SELECT id, customer_id, status, total FROM orders LIMIT 20".into(),
+                input: "{}".into(),
+                sql: Some("SELECT id, customer_id, status, total FROM orders LIMIT 20".into()),
+                status: ToolStatus::Done,
+                output: "20 rows".into(),
+                ms: Some(84),
             },
             ChatItem::Tool {
                 call_id: "1".into(),
@@ -757,6 +813,7 @@ fn screenshots() {
                 sql: Some("SELECT * FROM orders WHERE customer_id = 42".into()),
                 status: ToolStatus::Done,
                 output: "Seq Scan on orders (cost=0.00..2400.00 rows=10)".into(),
+                ms: Some(640),
             },
             ChatItem::Assistant {
                 text: "The plan scans `orders` sequentially and filters **98%** of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\n- Test it with hypopg before creating it.\n- Then re-run `EXPLAIN` to confirm.".into(),
@@ -772,11 +829,108 @@ fn screenshots() {
                 sql: Some("CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into()),
                 status: ToolStatus::Waiting,
                 output: String::new(),
+                ms: None,
             },
         ];
         app.ai.mode = nexql_ai::agent::AgentMode::Agent;
+        let cells = |row: &[&str]| row.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        app.ai.previews.insert(
+            "0".into(),
+            super::ai_chat::ResultPreview {
+                columns: cells(&["id", "customer_id", "status", "total"]),
+                rows: vec![
+                    cells(&["1", "42", "paid", "120.50"]),
+                    cells(&["2", "42", "pending", "18.00"]),
+                    cells(&["3", "7", "shipped", "64.25"]),
+                ],
+                total: 20,
+            },
+        );
+        app.ai.previews.insert(
+            "1".into(),
+            super::ai_chat::ResultPreview {
+                columns: cells(&["QUERY PLAN"]),
+                rows: vec![
+                    cells(&["Seq Scan on orders  (cost=0.00..2400.00 rows=10 width=48)"]),
+                    cells(&["  Filter: (customer_id = 42)"]),
+                ],
+                total: 2,
+            },
+        );
     });
     s.shoot("08-ai-thread");
+    s.update(|app, _, cx| app.jump_to_latest(cx));
+    for _ in 0..40 {
+        s.update(|_, _, cx| cx.notify());
+        s.settle();
+    }
+    s.shoot("08-ai-approval");
+    s.update(|app, _, cx| {
+        app.ai
+            .scroll
+            .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+        app.ai.follow_tail = false;
+        app.ai.expanded.insert("open:1".into());
+        cx.notify();
+    });
+    s.shoot("08-ai-steps-open");
+    let finished = s.read(|app| app.ai.items.clone());
+    s.update(|app, _, cx| {
+        app.ai.items.truncate(2);
+        app.ai.expanded.clear();
+        app.ai.busy = true;
+        app.ai.turn_started = Some(std::time::Instant::now());
+        if let Some(ChatItem::Reasoning { streaming, .. }) = app.ai.items.last_mut() {
+            *streaming = true;
+        }
+        cx.notify();
+    });
+    s.shoot("08-ai-thinking");
+    s.update(|app, _, cx| {
+        app.ai.items.push(ChatItem::Assistant {
+            text: "The plan scans `orders` from start to".into(),
+            streaming: true,
+            meta: None,
+            candidate_index: None,
+        });
+        cx.notify();
+    });
+    s.shoot("08-ai-writing");
+
+    // What the bot opens: a dialog beside the chat, a page, and a tab.
+    s.update(|app, window, cx| {
+        use super::bot_marks::BotSurface;
+        app.ai.items = finished.clone();
+        app.ai.busy = false;
+        app.ai.turn_started = None;
+        app.ai.follow_tail = true;
+        app.open_new_connection_form(window, cx);
+        app.bot_marks.add(BotSurface::ConnectionForm);
+    });
+    s.shoot("08-bot-dialog");
+    s.update(|app, _, cx| {
+        use super::bot_marks::BotSurface;
+        app.close_connection_form(cx);
+        app.active_rail = RailSection::Settings;
+        app.bot_marks.add(BotSurface::Page(RailSection::Settings));
+    });
+    s.shoot("08-bot-page");
+    s.update(|app, _, cx| {
+        use super::bot_marks::BotSurface;
+        app.active_rail = RailSection::Sql;
+        let tab = app.tabs[app.active_tab].id;
+        app.bot_marks.add(BotSurface::Tab(tab));
+        app.show_result_tab(ResultTab::History);
+        app.bot_marks.add(BotSurface::ResultTab(ResultTab::History));
+        app.ai.menu = Some(super::ai_chat::Menu::Mode);
+        cx.notify();
+    });
+    s.shoot("08-bot-tab");
+    s.update(|app, _, cx| {
+        app.ai.menu = None;
+        app.show_result_tab(ResultTab::Results);
+        cx.notify();
+    });
 
     s.update(|app, window, cx| {
         app.ai.prompt_input.update(cx, |input, cx| {

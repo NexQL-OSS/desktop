@@ -561,7 +561,7 @@ impl NexqlDesktopApp {
                         "2. Every connection opens in READ mode. Switch to WRITE in the top bar when you mean to change data.",
                     ))
                     .child(div().text_ui().child(
-                        "3. Press Ctrl+K for commands, themes and objects.",
+                        "3. Open the command palette for commands, themes and objects; Keyboard shortcuts lists every key.",
                     ))
                     .child(
                         h_flex()
@@ -1254,6 +1254,21 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn open_shortcuts_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                self.button(id, "Open keyboard shortcuts", Btn::Normal)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx))),
+            )
+            .children(self.keys_for("shortcuts").map(|keys| self.kbd(keys)))
+    }
+
     fn render_help_section(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
         let shortcut_grid = |rows: &[(&'static str, &'static str)]| {
             let mut grid = h_flex().flex_wrap().gap_x_6().gap_y_2();
@@ -1277,19 +1292,9 @@ impl NexqlDesktopApp {
         let shortcuts = self
             .section(
                 "Shortcuts",
-                "Defaults. Change any of them under Editor & keys.",
+                "Every command has one, and you can change them all.",
             )
-            .child(shortcut_grid(&[
-                ("Ctrl K", "Command palette"),
-                ("Ctrl Enter", "Run query"),
-                ("Ctrl Shift Enter", "Explain query"),
-                ("Ctrl S", "Save query"),
-                ("Ctrl T", "New tab"),
-                ("Ctrl W", "Close tab"),
-                ("Ctrl B", "Toggle sidebar"),
-                ("Ctrl J", "Toggle results panel"),
-                ("Escape", "Close overlay"),
-            ]));
+            .child(self.open_shortcuts_button("help-open-shortcuts", cx));
         let vim = self
             .section(
                 "Vim preset",

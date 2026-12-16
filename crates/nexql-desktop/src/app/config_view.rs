@@ -108,7 +108,12 @@ impl NexqlDesktopApp {
         if self.access_mode == AccessMode::Read {
             self.dba
                 .log("Switch from READ to WRITE to reload the configuration.".into());
-            cx.notify();
+            self.offer_mode(
+                AccessMode::Write,
+                "Reloading the configuration needs WRITE mode.",
+                None,
+                cx,
+            );
             return;
         }
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {

@@ -252,7 +252,7 @@ impl NexqlDesktopApp {
         if self.access_mode == AccessMode::Read {
             self.dba
                 .log("Switch from READ to WRITE to run maintenance.".into());
-            cx.notify();
+            self.offer_mode(AccessMode::Write, "Maintenance needs WRITE mode.", None, cx);
             return;
         }
         let table = self.dba.maint_table_input.read(cx).value().to_string();

@@ -5,7 +5,10 @@ mod agent_host;
 mod agent_ui;
 mod ai_chat;
 mod ai_setup;
+mod ai_thread;
 mod ai_view;
+mod bot_marks;
+mod chat_links;
 mod config_view;
 mod connect;
 mod connection_editor;
@@ -19,6 +22,7 @@ mod explorer;
 #[cfg(feature = "test-support")]
 pub mod harness;
 mod history_view;
+mod layout;
 mod maint_view;
 mod notebook_view;
 mod object_menu;
@@ -35,10 +39,12 @@ mod sessions_view;
 mod settings_pages;
 mod settings_view;
 mod shell;
+mod shortcuts_view;
 mod table_copy;
 mod table_tree;
 #[cfg(test)]
 mod tests;
+mod toast;
 mod ui;
 mod update_ui;
 mod vim_view;
@@ -57,14 +63,13 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     h_flex,
     input::{EditorState, InputEvent, InputState},
-    resizable::{h_resizable, resizable_panel},
     table::{TableEvent, TableState},
     v_flex,
 };
 use gpui_kit::{
     Animation, AnimationExt as _, AppContext as _, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Styled as _,
-    Subscription, Window, actions, div, ease_out_quint, prelude::FluentBuilder as _, px,
+    Subscription, Window, div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
 use nexql_conn::ConfigFile;
 use nexql_desktop_engine::{
@@ -80,6 +85,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::commands::{Keymap, RunCommand};
 use crate::completion::{SchemaIndex, SqlCompletion, SyntaxProblem, syntax_problem};
 use crate::diagnostics::read_vm_rss_mb;
 use crate::grid::{ResultGridDelegate, SpillConfig};
@@ -92,22 +98,8 @@ use crate::staging::StagingBuffer;
 use connect::{ConnState, HostKeyPrompt, PassphrasePrompt};
 use dba_view::DbaState;
 use explorer::ObjectDetail;
+pub use layout::PanelAlign;
 use query::{QueryFailure, Running};
-
-actions!(
-    nexql_workspace,
-    [
-        TogglePalette,
-        RunActiveQuery,
-        ExplainActiveQuery,
-        CloseOverlay,
-        SaveActiveQuery,
-        NewQueryTab,
-        CloseQueryTab,
-        ToggleSidebar,
-        TogglePanel
-    ]
-);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RailSection {
@@ -299,6 +291,14 @@ pub struct NexqlDesktopApp {
     running: Option<Running>,
     last_exec_ms: Option<u128>,
     last_error: Option<String>,
+    /// What READ mode last refused, while it can still be run.
+    blocked_run: Option<toast::BlockedRun>,
+    toasts: Vec<toast::Toast>,
+    toast_seq: u64,
+    /// The shortcuts in force, by command id.
+    keymap: Keymap,
+    shortcuts: shortcuts_view::ShortcutsUi,
+    shortcuts_input: Entity<InputState>,
 
     tabs: Vec<QueryTab>,
     active_tab: usize,
@@ -316,6 +316,8 @@ pub struct NexqlDesktopApp {
     panel_open: bool,
     /// The results panel fills the editor area.
     panel_maximized: bool,
+    /// What the results panel spans.
+    panel_align: layout::PanelAlign,
     ai_drawer_open: bool,
     palette_open: bool,
     palette_query: String,
@@ -404,6 +406,9 @@ pub struct NexqlDesktopApp {
 
     /// What the assistant just did, shown briefly under the title bar.
     agent_note: Option<(String, Instant)>,
+    bot_marks: bot_marks::BotMarks,
+    /// Width of the window's right side that the chat takes, as last drawn.
+    chat_inset: Rc<std::cell::Cell<gpui_kit::Pixels>>,
     update: update_ui::UpdateState,
     /// Release whose notification was closed with Later.
     update_dismissed: Option<String>,
@@ -521,6 +526,7 @@ impl NexqlDesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let filter_input = input("Filter objects...", cx);
+        let shortcuts_input = input("Search commands or keys", cx);
         let result_filter_input = input("Filter rows", cx);
         let palette_input = input("Type > action, : theme, # connection, @ object", cx);
         let cell_edit_input = input("New value for the selected cell", cx);
@@ -535,8 +541,7 @@ impl NexqlDesktopApp {
                 .masked(true)
         });
         crate::kit::set_reduce_motion(env.settings.reduce_motion);
-        let settings_form =
-            settings_view::SettingsForm::new(&env.settings, &env.config_dir, window, cx);
+        let settings_form = settings_view::SettingsForm::new(&env.settings, window, cx);
         let device_id = nexql_account::load_or_create_device_id(&env.data_dir)
             .unwrap_or_else(|_| "ephemeral-device".to_string());
         let account_tier = nexql_account::AccountTier::Free;
@@ -544,6 +549,10 @@ impl NexqlDesktopApp {
         let ai = ai_chat::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
         let ai_prompt_input = ai.prompt_input.clone();
         let ai_setup = ai_setup::AiSetup::new(window, cx);
+
+        let (keymap, _) = crate::settings::load_keymap(&env.config_dir.join("keymap.json"), |k| {
+            crate::commands::is_stroke(k, cx)
+        });
 
         let spill = SpillConfig {
             dir: env.data_dir.join("spill"),
@@ -621,6 +630,12 @@ impl NexqlDesktopApp {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&shortcuts_input, |this, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.shortcuts.reselect();
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&filter_input, |this, input, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.table_filter = input.read(cx).value().trim().to_ascii_lowercase();
@@ -695,7 +710,10 @@ impl NexqlDesktopApp {
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
             let taken = popup_target
                 .update(cx, |app, cx| {
-                    app.composer_keystroke(&event.keystroke, window, cx)
+                    app.shortcuts_keystroke(&event.keystroke, window, cx)
+                        // The rest of a chord belongs to the shortcut.
+                        || (!window.has_pending_keystrokes()
+                            && app.composer_keystroke(&event.keystroke, window, cx))
                 })
                 .unwrap_or(false);
             if taken {
@@ -707,8 +725,9 @@ impl NexqlDesktopApp {
             // the editor does not take them as text.
             let consumed = vim_target
                 .update(cx, |app, cx| {
-                    app.notebook_edit_keystroke(&event.keystroke, window, cx)
-                        || app.vim_keystroke(&event.keystroke, window, cx)
+                    !window.has_pending_keystrokes()
+                        && (app.notebook_edit_keystroke(&event.keystroke, window, cx)
+                            || app.vim_keystroke(&event.keystroke, window, cx))
                 })
                 .unwrap_or(false);
             if consumed {
@@ -774,6 +793,12 @@ impl NexqlDesktopApp {
             running: None,
             last_exec_ms: None,
             last_error: None,
+            blocked_run: None,
+            toasts: Vec::new(),
+            toast_seq: 0,
+            keymap,
+            shortcuts: Default::default(),
+            shortcuts_input,
             tabs,
             active_tab,
             editor,
@@ -791,6 +816,7 @@ impl NexqlDesktopApp {
             sidebar_open,
             panel_open: ui.panel_open,
             panel_maximized: ui.panel_maximized,
+            panel_align: ui.panel_align(),
             ai_drawer_open: ui.ai_drawer_open,
             palette_open: false,
             palette_query: String::new(),
@@ -806,7 +832,7 @@ impl NexqlDesktopApp {
             selected_object: None,
             object_detail: None,
             saved_queries,
-            explain_text: "Press Explain (Ctrl+Shift+Enter) to see a query plan.".into(),
+            explain_text: "Explain a query to see its plan here.".into(),
             explain_plan: None,
             baseline_plan: None,
             explain_raw_mode: false,
@@ -857,6 +883,8 @@ impl NexqlDesktopApp {
             settings_form,
             ai_setup,
             agent_note: None,
+            bot_marks: Default::default(),
+            chat_inset: Default::default(),
             update: update_ui::UpdateState::Idle,
             update_dismissed: None,
             agent_wait: None,
@@ -1068,41 +1096,45 @@ impl Render for NexqlDesktopApp {
             });
         }
 
-        let show_sidebar = self.sidebar_open && self.active_rail != RailSection::Settings;
+        self.sync_bot_marks();
+        self.glide_chat(window);
         // Settings is a page of its own: the agent drawer steps aside and
         // comes back, at its saved width, when Settings closes.
-        let show_drawer = self.ai_drawer_open && self.active_rail != RailSection::Settings;
-        let weak = cx.weak_entity();
-        let mut split = h_resizable((
-            "desktop-main-split",
-            usize::from(show_sidebar) * 2 + usize::from(show_drawer),
-        ))
-        .on_resize(move |state, _, cx| {
-            let sizes = state.read(cx).sizes().clone();
-            let _ = weak.update(cx, |app, _| {
-                if show_sidebar && let Some(w) = sizes.first() {
-                    app.sidebar_w = f32::from(*w);
-                }
-                if show_drawer && let Some(w) = sizes.last() {
-                    app.drawer_w = f32::from(*w);
-                }
-            });
-        });
-        // Settings is a full page of its own; the explorer would only crowd it.
-        if self.sidebar_open && self.active_rail != RailSection::Settings {
-            split = split.child(
-                resizable_panel()
-                    .size(px(self.sidebar_w))
-                    .size_range(px(200.)..px(520.))
-                    .child(self.floating(self.render_sidebar(cx))),
-            );
+        let show_drawer = self.chat_visible();
+        if !show_drawer {
+            self.chat_inset.set(px(0.));
         }
         let center = match self.active_rail {
             RailSection::Settings => self.render_settings(cx).into_any_element(),
             _ => self.render_center(cx).into_any_element(),
         };
         let rail_no = self.active_rail as usize;
-        let center = self.floating(center).with_animation(
+        let page = bot_marks::BotSurface::Page(self.active_rail);
+        let center = div()
+            .size_full()
+            .relative()
+            .child(self.floating(center))
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                this.use_bot_surface(page, cx);
+            }))
+            .children(self.bot_ring(page, crate::kit::CARD_RADIUS).map(|ring| {
+                div().absolute().inset(px(3.)).child(ring).child(
+                    h_flex()
+                        .absolute()
+                        .bottom_3()
+                        .w_full()
+                        .justify_center()
+                        .children(self.bot_tag(page).map(|tag| {
+                            // Solid, since it floats over the page.
+                            div()
+                                .rounded(px(10.))
+                                .bg(self.c(self.palette.bg2))
+                                .shadow_md()
+                                .child(tag)
+                        })),
+                )
+            }));
+        let center = center.with_animation(
             ("rail-transition", rail_no),
             Animation::new(std::time::Duration::from_millis(crate::kit::TRANSITION_MS))
                 .with_easing(ease_out_quint()),
@@ -1114,63 +1146,28 @@ impl Render for NexqlDesktopApp {
                 }
             },
         );
-        split = split.child(resizable_panel().child(center));
-        if show_drawer {
+        let drawer = show_drawer.then(|| {
             let drawer = match self.ensure_agent_panel(window, cx) {
                 Some(panel) => panel.view().into_any_element(),
                 None => self.render_ai_drawer(cx).into_any_element(),
             };
-            split = split.child(
-                resizable_panel()
-                    .size(px(self.drawer_w))
-                    .size_range(px(320.)..px(760.))
-                    .child(self.floating(drawer)),
-            );
-        }
+            self.floating(drawer)
+                .child(self.measure_chat(cx))
+                .into_any_element()
+        });
+        let workspace = self.render_workspace(center.into_any_element(), drawer, cx);
+        let corner: Vec<gpui_kit::AnyElement> = self
+            .render_update_card(cx)
+            .map(|card| card.into_any_element())
+            .into_iter()
+            .chain(self.render_toasts(cx))
+            .collect();
 
         v_flex()
             .id("nexql-workspace-root")
             .key_context("NexqlWorkspace")
-            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
-                this.toggle_palette(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RunActiveQuery, window, cx| {
-                if this.active_rail == RailSection::Notebooks {
-                    this.run_notebook_from_key(window, cx);
-                } else {
-                    this.run_active_sql(cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &ExplainActiveQuery, _, cx| {
-                this.explain_active_sql(false, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseOverlay, window, cx| {
-                if this.palette_open {
-                    this.toggle_palette(window, cx);
-                } else if this.conn_form.open {
-                    this.close_connection_form(cx);
-                } else if this.ddl_dialog.is_some() {
-                    this.close_ddl_dialog(cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &SaveActiveQuery, _, cx| {
-                if this.active_rail == RailSection::Notebooks {
-                    this.save_notebook(cx);
-                } else {
-                    this.save_active_query(cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &NewQueryTab, window, cx| {
-                this.open_tab(None, String::new(), window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseQueryTab, window, cx| {
-                this.close_current(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.toggle_sidebar(cx);
-            }))
-            .on_action(cx.listener(|this, _: &TogglePanel, _, cx| {
-                this.toggle_panel(cx);
+            .on_action(cx.listener(|this, command: &RunCommand, window, cx| {
+                this.run_command(command.id, window, cx);
             }))
             .size_full()
             .relative()
@@ -1178,13 +1175,7 @@ impl Render for NexqlDesktopApp {
             .text_color(self.c(self.palette.fg0))
             .text_size(px(13.))
             .child(self.render_top_bar(cx))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_activity_rail(cx))
-                    .child(div().flex_1().min_w_0().h_full().child(split)),
-            )
+            .child(div().flex_1().min_h_0().child(workspace))
             .child(self.render_status_bar(cx))
             .when(self.ddl_dialog.is_some(), |el| {
                 el.child(self.render_ddl_dialog(cx))
@@ -1195,7 +1186,21 @@ impl Render for NexqlDesktopApp {
             .when(self.palette_open, |el| {
                 el.child(self.render_palette_overlay(cx))
             })
+            .when(self.shortcuts.open, |el| {
+                el.child(self.render_shortcuts(cx))
+            })
             .children(self.render_agent_note())
-            .children(self.render_update_card(cx))
+            .when(!corner.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .absolute()
+                        .bottom(px(36.))
+                        // Beside the chat, not over its composer.
+                        .right(self.chat_inset.get() + px(16.))
+                        .w(px(460.))
+                        .gap_2()
+                        .children(corner),
+                )
+            })
     }
 }

@@ -299,6 +299,135 @@ fn cell(cx: &VisualTestContext, app: &App, row: usize, col: usize) -> Option<Str
     })
 }
 
+/// After READ mode refused `CREATE TABLE ui_blocked`.
+fn read_mode_offers_a_way_to_run_the_statement(cx: &mut VisualTestContext, app: &App) {
+    use super::toast::ToastAction;
+    let exists = |cx: &mut VisualTestContext| {
+        run_and_wait(cx, app, "SELECT to_regclass('ui_blocked') IS NOT NULL");
+        cell(cx, app, 0, 0)
+    };
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.active_result_tab, ResultTab::Messages);
+        assert_eq!(
+            app.toasts[0].actions,
+            [
+                ToastAction::RunOnce(AccessMode::Write),
+                ToastAction::SwitchAndRun(AccessMode::Write)
+            ]
+        );
+    });
+    draw(cx);
+
+    // Editing the tab afterwards does not change what the button runs.
+    set_sql(cx, app, "SELECT 'something else'");
+    app.update_in(cx, |app, window, cx| {
+        assert!(app.press_toast_key(0, window, cx));
+    });
+    wait_until(cx, app, "run once", |app, _| app.running.is_none());
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.last_error, None);
+        assert_eq!(app.access_mode, AccessMode::Read, "the mode stays");
+        assert!(app.toasts.is_empty() && app.blocked_run.is_none());
+        let audit = app.env.state_store.list_audit(5).unwrap();
+        assert!(audit.iter().any(|a| a.access_mode == "WRITE"));
+    });
+    assert_eq!(exists(cx).as_deref(), Some("t"));
+
+    run_and_wait(cx, app, "SELECT no_such_column");
+    app.read_with(cx, |app, _| {
+        assert!(app.last_error.is_some());
+        assert!(app.toasts.is_empty(), "an ordinary error offers no mode");
+    });
+
+    run_and_wait(cx, app, "DROP TABLE ui_blocked");
+    app.update_in(cx, |app, window, cx| {
+        app.run_toast_action(ToastAction::SwitchAndRun(AccessMode::Write), window, cx);
+        assert_eq!(app.access_mode, AccessMode::Write);
+    });
+    wait_until(cx, app, "switch and run", |app, _| app.running.is_none());
+    assert_eq!(exists(cx).as_deref(), Some("f"));
+
+    // A plain SELECT whose function writes is only caught by the server.
+    run_and_wait(
+        cx,
+        app,
+        "CREATE FUNCTION ui_writes() RETURNS int LANGUAGE plpgsql AS \
+         $$ BEGIN CREATE TABLE ui_blocked (id int); RETURN 1; END $$",
+    );
+    app.update(cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
+    run_and_wait(cx, app, "SELECT ui_writes()");
+    app.read_with(cx, |app, _| {
+        let error = app.last_error.as_deref().unwrap();
+        assert!(error.contains("read-only transaction"), "{error}");
+        assert_eq!(app.toasts.len(), 1);
+    });
+    app.update_in(cx, |app, window, cx| {
+        app.run_toast_action(ToastAction::SwitchAndRun(AccessMode::Write), window, cx);
+    });
+    wait_until(cx, app, "the function", |app, _| app.running.is_none());
+    assert_eq!(exists(cx).as_deref(), Some("t"));
+    run_and_wait(cx, app, "DROP TABLE ui_blocked; DROP FUNCTION ui_writes()");
+
+    // Back to READ for the rest of the test.
+    app.update(cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
+}
+
+#[gpui_kit::test]
+fn a_read_only_profile_offers_its_settings(cx: &mut TestAppContext) {
+    use super::toast::ToastAction;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        // Offline, the ceiling is READ: switching modes cannot help.
+        app.cycle_access_mode(cx);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].actions, [ToastAction::EditConnection]);
+        assert!(!app.press_toast_key(1, window, cx), "there is one button");
+        app.set_access_mode(AccessMode::Admin, cx);
+        assert_eq!(app.access_mode, AccessMode::Read, "the ceiling holds");
+        assert!(app.toasts.is_empty());
+
+        app.access_ceiling = AccessMode::Write;
+        app.offer_mode(AccessMode::Write, "Needs WRITE.", None, cx);
+    });
+    draw(&mut cx);
+    // Escape closes a toast that nothing else covers.
+    app.update(&mut cx, |app, cx| {
+        assert_eq!(
+            app.toasts[0].actions,
+            [ToastAction::Switch(AccessMode::Write)]
+        );
+        app.close_newest_toast(cx);
+        assert!(app.toasts.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn the_panel_layout_is_remembered(cx: &mut TestAppContext) {
+    use super::PanelAlign;
+    let dir = tempfile::tempdir().unwrap();
+    let state = store();
+    let (app, mut vcx) = open_app(cx, dir.path(), "", true, Arc::clone(&state));
+    for align in PanelAlign::ALL {
+        app.update(&mut vcx, |app, cx| app.set_panel_align(align, cx));
+        for (sidebar, drawer) in [(true, true), (false, true), (true, false), (false, false)] {
+            app.update(&mut vcx, |app, cx| {
+                app.sidebar_open = sidebar;
+                app.ai_drawer_open = drawer;
+                cx.notify();
+            });
+            draw(&mut vcx);
+        }
+        visit_every_screen(&mut vcx, &app);
+    }
+    app.update(&mut vcx, |app, _| {
+        assert_eq!(app.panel_align, PanelAlign::Full);
+        app.save_workspace_now();
+    });
+    let (app, vcx) = open_app(cx, dir.path(), "", true, state);
+    app.read_with(&vcx, |app, _| assert_eq!(app.panel_align, PanelAlign::Full));
+}
+
 #[gpui_kit::test]
 fn working_against_a_live_server(cx: &mut TestAppContext) {
     let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
@@ -331,6 +460,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert_eq!(app.access_mode, AccessMode::Read);
         assert!(app.last_error.as_deref().unwrap().contains("READ mode"));
     });
+    read_mode_offers_a_way_to_run_the_statement(&mut cx, &app);
 
     app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
     run_and_wait(
@@ -2403,4 +2533,443 @@ fn a_new_notebook_keeps_a_copy_of_unsaved_changes(cx: &mut TestAppContext) {
         assert_eq!(copies(), 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
     });
+}
+
+/// Opens the app with its shortcuts bound, as `run` does.
+fn open_bound_app(cx: &mut TestAppContext, dir: &Path) -> (App, VisualTestContext) {
+    let (app, mut cx) = open_app(cx, dir, "", true, store());
+    cx.update(|window, cx| {
+        let keymap = app.read(cx).keymap.clone();
+        assert!(crate::commands::apply_keymap(&keymap, cx).is_empty());
+        app.update(cx, |app, cx| {
+            app.active_rail = RailSection::Sql;
+            app.editor.update(cx, |editor, cx| {
+                editor.set_value("", window, cx);
+                editor.focus(window, cx);
+            });
+            cx.notify();
+        });
+    });
+    draw(&mut cx);
+    (app, cx)
+}
+
+#[gpui_kit::test]
+fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (_app, mut cx) = open_bound_app(cx, dir.path());
+    let mut shadowed = Vec::new();
+    cx.update(|window, cx| {
+        let stack = window.context_stack();
+        assert!(stack.len() > 1, "the editor has focus");
+        for command in crate::commands::COMMANDS {
+            let strokes: Vec<_> = command
+                .keys
+                .split_whitespace()
+                .map(|k| gpui_kit::Keystroke::parse(k).unwrap())
+                .collect();
+            // No prefix may run something on its own either.
+            for n in 1..=strokes.len() {
+                let (found, pending) = cx
+                    .key_bindings()
+                    .borrow()
+                    .bindings_for_input(&strokes[..n], &stack);
+                // The editor hears these two first and passes them on; the
+                // tests around this one press them.
+                let passed_on = ["close_overlay", "run"].contains(&command.id);
+                let found = &found[usize::from(passed_on)..];
+                let ok = if n < strokes.len() {
+                    pending
+                } else {
+                    found.first().is_some_and(|b| {
+                        b.action()
+                            .as_any()
+                            .downcast_ref::<crate::commands::RunCommand>()
+                            .is_some_and(|run| run.id == command.id)
+                    })
+                };
+                if !ok {
+                    let by: Vec<_> = found.iter().map(|b| b.action().name()).collect();
+                    shadowed.push(format!("{} ({}): {by:?}", command.id, command.keys));
+                }
+            }
+        }
+    });
+    assert!(shadowed.is_empty(), "{shadowed:#?}");
+}
+
+#[gpui_kit::test]
+fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    for preset in ["standard", "vim"] {
+        app.update_in(&mut cx, |app, window, cx| {
+            app.env.settings.keymap_preset = preset.into();
+            app.vim.reset();
+            app.active_rail = RailSection::Sql;
+            app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+            cx.notify();
+        });
+        draw(&mut cx);
+        let tabs = app.read_with(&cx, |app, _| app.tabs.len());
+        cx.simulate_keystrokes("ctrl-t");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| {
+            assert_eq!(app.tabs.len(), tabs + 1, "{preset}")
+        });
+        let here = app.read_with(&cx, |app, _| app.active_tab);
+        cx.simulate_keystrokes("ctrl-tab");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert_ne!(app.active_tab, here, "{preset}"));
+
+        let sql = |app: &NexqlDesktopApp, cx: &gpui_kit::App| app.editor.read(cx).value();
+        let before = app.read_with(&cx, sql);
+        cx.simulate_keystrokes("ctrl-l r");
+        draw(&mut cx);
+        app.read_with(&cx, |app, cx| {
+            assert_eq!(app.panel_align, super::PanelAlign::Right, "{preset}");
+            assert_eq!(sql(app, cx), before, "{preset}: the chord typed something");
+        });
+        app.update(&mut cx, |app, _| app.messages.clear());
+        cx.simulate_keystrokes("ctrl-enter");
+        draw(&mut cx);
+        app.read_with(&cx, |app, cx| {
+            assert!(
+                app.last_error.is_some() || !app.messages.is_empty(),
+                "{preset}: Ctrl+Enter ran nothing"
+            );
+            assert_eq!(sql(app, cx), before, "{preset}: Ctrl+Enter typed something");
+        });
+        cx.simulate_keystrokes("ctrl-l c ctrl-g h");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| {
+            assert_eq!(app.panel_align, super::PanelAlign::Center, "{preset}");
+            assert_eq!(app.active_result_tab, ResultTab::History, "{preset}");
+        });
+        cx.simulate_keystrokes("ctrl-k");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert!(app.palette_open, "{preset}"));
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert!(!app.palette_open, "{preset}"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let path = dir.path().join("config/keymap.json");
+    let saved = || crate::settings::load_keymap(&path, |_| true).0;
+
+    // Find the sidebar command by name, and give it F9.
+    cx.simulate_keystrokes("ctrl-/");
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| assert!(app.shortcuts.open));
+    cx.simulate_input("toggle sidebar");
+    draw(&mut cx);
+    cx.simulate_keystrokes("enter f9 enter");
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| assert_eq!(app.keymap["toggle_sidebar"], "f9"));
+    assert_eq!(saved()["toggle_sidebar"], "f9");
+
+    // A shortcut pressed here does not act on the window behind.
+    let sidebar = app.read_with(&cx, |app, _| app.sidebar_open);
+    cx.simulate_keystrokes("f9");
+    app.read_with(&cx, |app, _| assert_eq!(app.sidebar_open, sidebar));
+
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| assert!(!app.shortcuts.open));
+    cx.simulate_keystrokes("ctrl-b");
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.sidebar_open, sidebar, "the old key is free")
+    });
+    cx.simulate_keystrokes("f9");
+    draw(&mut cx);
+    app.read_with(&cx, |app, _| assert_ne!(app.sidebar_open, sidebar));
+
+    // Editing keys still belong to the editor after a rebind.
+    cx.simulate_input("select 1");
+    cx.simulate_keystrokes("backspace");
+    draw(&mut cx);
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.editor.read(cx).value().as_str(), "select ")
+    });
+
+    // A typing key is refused; a taken one moves; everything can go back.
+    app.update(&mut cx, |app, cx| {
+        app.set_shortcut("run", "ctrl-s", cx);
+        assert_eq!(app.keymap["run"], "ctrl-s");
+        assert_eq!(app.keymap["save_query"], "");
+        assert_eq!(app.keys_for("save_query"), None);
+    });
+    assert_eq!(saved()["save_query"], "");
+    cx.simulate_keystrokes("ctrl-/");
+    draw(&mut cx);
+    cx.simulate_keystrokes("enter a enter");
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| {
+        assert!(!app.keymap.values().any(|keys| keys == "a"));
+        app.reset_all_shortcuts(cx);
+        assert_eq!(app.keymap, crate::commands::default_keymap());
+    });
+    assert_eq!(saved(), crate::commands::default_keymap());
+}
+
+#[gpui_kit::test]
+fn shortcuts_can_be_found_by_their_keys(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_shortcuts(window, cx);
+        app.search_shortcuts_by_keys(window, cx);
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("ctrl-g d");
+    draw(&mut cx);
+    app.read_with(&cx, |app, cx| {
+        let found: Vec<_> = app.shortcut_matches(cx).iter().map(|c| c.id).collect();
+        assert_eq!(found, ["dashboard"]);
+        assert_ne!(app.active_rail, RailSection::Dashboard, "only looked up");
+    });
+    // Escape leaves key search first, then the window.
+    cx.simulate_keystrokes("escape");
+    app.read_with(&cx, |app, _| assert!(app.shortcuts.open));
+    cx.simulate_keystrokes("escape");
+    app.read_with(&cx, |app, _| assert!(!app.shortcuts.open));
+}
+
+#[gpui_kit::test]
+fn a_dialog_from_the_bot_leaves_the_chat_usable(cx: &mut TestAppContext) {
+    use super::bot_marks::BotSurface;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let backdrop_right = |cx: &mut VisualTestContext, app: &App| {
+        draw(cx);
+        draw(cx);
+        app.read_with(cx, |app, _| f32::from(app.chat_inset.get()))
+    };
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.ai_drawer_open = true;
+        ask_app(
+            app,
+            window,
+            cx,
+            "open_connection_form",
+            json!({"name": "a"}),
+        );
+        assert!(app.bot_marks.has(BotSurface::ConnectionForm));
+    });
+    assert!(
+        backdrop_right(&mut cx, &app) > 300.,
+        "the chat has its width"
+    );
+
+    // Typing in the chat works, and Escape there keeps the dialog.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.ai
+            .prompt_input
+            .update(cx, |input, cx| input.focus(window, cx));
+    });
+    draw(&mut cx);
+    cx.simulate_input("which host?");
+    cx.simulate_keystrokes("escape");
+    draw(&mut cx);
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.ai.prompt_input.read(cx).value().as_str(), "which host?");
+        assert!(app.conn_form.open);
+    });
+
+    // First use rests the ring, but the dialog is still the bot's.
+    app.update(&mut cx, |app, cx| {
+        app.use_bot_surface(BotSurface::ConnectionForm, cx);
+        assert!(app.bot_tag(BotSurface::ConnectionForm).is_some());
+        app.close_connection_form(cx);
+    });
+    draw(&mut cx);
+
+    // The same dialog opened by hand is not.
+    app.update_in(&mut cx, |app, window, cx| {
+        assert!(!app.bot_marks.has(BotSurface::ConnectionForm));
+        app.open_new_connection_form(window, cx);
+    });
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| {
+        assert!(app.bot_ring(BotSurface::ConnectionForm, 8.).is_none());
+        app.close_connection_form(cx);
+    });
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn pages_and_tabs_from_the_bot_are_marked_until_used(cx: &mut TestAppContext) {
+    use super::bot_marks::BotSurface;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+
+    // Settings opened by hand hides the chat; opened by the bot it does not.
+    app.update(&mut cx, |app, _| {
+        app.ai_drawer_open = true;
+        app.active_rail = RailSection::Settings;
+        assert!(!app.chat_visible());
+        app.active_rail = RailSection::Sql;
+    });
+    let settings = BotSurface::Page(RailSection::Settings);
+    app.update_in(&mut cx, |app, window, cx| {
+        ask_app(app, window, cx, "open_settings_page", json!({"page": "ai"}));
+        assert!(app.chat_visible());
+        assert!(app.bot_ring(settings, 8.).is_some());
+        app.use_bot_surface(settings, cx);
+        assert!(app.bot_ring(settings, 8.).is_none());
+        assert!(app.chat_visible(), "the chat stays after the first click");
+        app.active_rail = RailSection::Sql;
+    });
+    draw(&mut cx);
+
+    app.update_in(&mut cx, |app, window, cx| {
+        ask_app(
+            app,
+            window,
+            cx,
+            "editor_set_sql",
+            json!({"sql": "select 1"}),
+        );
+        let id = app.tabs[app.active_tab].id;
+        assert!(app.bot_marks.has(BotSurface::Tab(id)));
+        app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("space");
+    app.read_with(&cx, |app, _| {
+        let id = app.tabs[app.active_tab].id;
+        assert!(!app.bot_marks.has(BotSurface::Tab(id)));
+    });
+}
+
+#[gpui_kit::test]
+fn a_turn_shows_its_thoughts_steps_and_results(cx: &mut TestAppContext) {
+    use super::ai_chat::{ChatEvent, ChatItem, ToolStatus};
+    use nexql_ai::agent::{AgentEvent, ToolCall};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let mut send = |event: AgentEvent| {
+        app.update(&mut cx, |app, cx| {
+            app.ai_drawer_open = true;
+            app.ai.busy = true;
+            let turn = app.ai.turn;
+            app.on_chat_event(turn, ChatEvent::Agent(event), cx);
+        });
+        draw(&mut cx);
+    };
+    send(AgentEvent::ReasoningDelta("Look at ".into()));
+    send(AgentEvent::ReasoningDelta("the table.".into()));
+    send(AgentEvent::ToolStarted(ToolCall {
+        id: "c1".into(),
+        name: "run_select".into(),
+        input: serde_json::json!({"sql": "select 1 as one"}),
+        signature: None,
+    }));
+    send(AgentEvent::ToolFinished {
+        call_id: "c1".into(),
+        name: "run_select".into(),
+        content: r#"{"columns": ["one", "note"], "rows": [[1, null], [2, "b"]]}"#.into(),
+        is_error: false,
+        redacted: 0,
+        summary: String::new(),
+    });
+    send(AgentEvent::TextDelta("There are ".into()));
+    send(AgentEvent::TextDelta("two.".into()));
+
+    app.read_with(&cx, |app, _| {
+        let [
+            ChatItem::Reasoning {
+                text,
+                streaming: false,
+                ms: Some(_),
+            },
+            ChatItem::Tool {
+                status: ToolStatus::Done,
+                ms: Some(_),
+                ..
+            },
+            ChatItem::Assistant {
+                text: answer,
+                streaming: true,
+                ..
+            },
+        ] = app.ai.items.as_slice()
+        else {
+            panic!("{:#?}", app.ai.items);
+        };
+        assert_eq!(text, "Look at the table.");
+        assert_eq!(answer, "There are two.");
+        let preview = &app.ai.previews["c1"];
+        assert_eq!(preview.total, 2);
+        assert_eq!(preview.rows[0], ["1", "NULL"]);
+    });
+}
+
+#[gpui_kit::test]
+fn the_chat_follows_new_text_until_scrolled_up(cx: &mut TestAppContext) {
+    use super::ai_chat::ChatItem;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    app.update(&mut cx, |app, cx| {
+        app.ai_drawer_open = true;
+        app.ai.items = (0..60)
+            .map(|i| ChatItem::User {
+                text: format!("question {i}"),
+                refs: vec!["plan".into()],
+            })
+            .collect();
+        app.jump_to_latest(cx);
+    });
+    let settle = |cx: &mut VisualTestContext| {
+        for _ in 0..80 {
+            draw(cx);
+        }
+        app.read_with(cx, |app, _| app.chat_distance_to_end())
+    };
+    assert!(settle(&mut cx) < 2., "it glides to the end");
+    app.update(&mut cx, |app, cx| {
+        let mut up = app.ai.scroll.offset();
+        up.y += gpui_kit::px(300.);
+        app.ai.scroll.set_offset(up);
+        app.chat_scrolled(300., cx);
+        app.ai.items.push(ChatItem::Notice("new".into()));
+    });
+    assert!(settle(&mut cx) > 200., "it stays where the person reads");
+    app.update(&mut cx, |app, cx| app.jump_to_latest(cx));
+    assert!(settle(&mut cx) < 2.);
+}
+
+#[gpui_kit::test]
+fn links_in_answers_open_objects_only(cx: &mut TestAppContext) {
+    use nexql_desktop_engine::{DbObject, catalog::ObjectKind};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.schema_index.borrow_mut().objects.push(DbObject {
+            oid: 77,
+            schema: "public".into(),
+            name: "orders".into(),
+            kind: ObjectKind::Table,
+            row_estimate: None,
+            arguments: None,
+            from_extension: false,
+        });
+        for url in ["nexql://object/5", "nexql://object/x", "file:///etc/passwd"] {
+            app.open_chat_link(url, window, cx);
+            assert!(app.selected_object.is_none(), "{url}");
+        }
+        app.open_chat_link("nexql://object/77", window, cx);
+        assert_eq!(app.selected_object.as_ref().unwrap().name, "orders");
+        assert_eq!(app.active_result_tab, ResultTab::Object);
+    });
+    assert_eq!(cx.opened_url(), None);
 }

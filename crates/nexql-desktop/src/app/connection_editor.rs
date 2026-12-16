@@ -12,6 +12,7 @@ use gpui_kit::{
 };
 
 use super::NexqlDesktopApp;
+use super::bot_marks::BotSurface;
 use super::connection_form::{ACCESS_MODES, ENVIRONMENTS, POOLER_MODES, PlatformPreset, SSL_MODES};
 use super::ui::{Btn, CARD_RADIUS, TextScale as _};
 use gpui_kit::Entity;
@@ -460,8 +461,7 @@ impl NexqlDesktopApp {
             "Save and connect"
         };
 
-        self.kit()
-            .modal_backdrop("conn-backdrop")
+        self.dialog_backdrop("conn-backdrop", BotSurface::ConnectionForm, cx)
             .flex()
             .justify_center()
             .items_center()
@@ -513,6 +513,7 @@ impl NexqlDesktopApp {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(title),
                             )
+                            .children(self.bot_tag(BotSurface::ConnectionForm))
                             .child(
                                 self.icon_button("conn-close", LucideIcon::X, "Close (Esc)", false)
                                     .on_click(
@@ -588,7 +589,8 @@ impl NexqlDesktopApp {
                                         }))
                                     }),
                             ),
-                    ),
+                    )
+                    .children(self.bot_ring(BotSurface::ConnectionForm, CARD_RADIUS + 3.)),
             )
     }
 

@@ -374,7 +374,7 @@ impl NexqlDesktopApp {
                                 self.icon_button(
                                     "hide-sidebar-btn",
                                     LucideIcon::PanelLeftClose,
-                                    "Hide sidebar (Ctrl+B)",
+                                    self.tip("Hide sidebar", "toggle_sidebar"),
                                     false,
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
@@ -988,7 +988,7 @@ impl NexqlDesktopApp {
                 schema
             };
             templates = templates.child(
-                self.icon_button_sized(("new-object-dialog", idx), *icon, tip, false, 22., 13.)
+                self.icon_button_sized(("new-object-dialog", idx), *icon, *tip, false, 22., 13.)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ddl_dialog(kind, &schema, &object, window, cx);
                     })),

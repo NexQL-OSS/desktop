@@ -78,7 +78,7 @@ impl NexqlDesktopApp {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
     ) -> Stateful<Div> {
         self.kit().icon_button(id, icon, tooltip, active)
@@ -88,7 +88,7 @@ impl NexqlDesktopApp {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
         box_size: f32,
         icon_size: f32,

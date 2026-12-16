@@ -82,6 +82,8 @@ impl Key {
         };
         if ctrl {
             return match single(key) {
+                // Vim has no Ctrl+Shift keys; the workbench does.
+                _ if shift => Key::Passthrough,
                 Some(c) => Key::Ctrl(c.to_ascii_lowercase()),
                 None => Key::Passthrough,
             };

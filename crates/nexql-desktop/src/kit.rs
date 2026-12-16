@@ -9,9 +9,10 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Animation, AnimationExt as _, Div, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, div,
-    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, Bounds, Div, ElementId, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div, ease_out_quint, fill, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use std::time::Duration;
 
@@ -147,6 +148,94 @@ impl<'a> Kit<'a> {
             ))
     }
 
+    /// Paints a ring just inside `bounds`. With a `phase` (in turns), two
+    /// bright heads chase each other around it; without one it is still.
+    pub fn paint_ring(
+        &self,
+        bounds: Bounds<Pixels>,
+        radius: f32,
+        phase: Option<f32>,
+        window: &mut Window,
+    ) {
+        const THICK: f32 = 2.;
+        let (x, y) = (f32::from(bounds.left()), f32::from(bounds.top()));
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let r = radius.min(w / 2.).min(h / 2.).max(THICK);
+        let (across, down) = (w - 2. * r, h - 2. * r);
+        let arc = std::f32::consts::FRAC_PI_2 * r;
+        let around = 2. * (across + down) + 4. * arc;
+        if around <= 0. {
+            return;
+        }
+        // Opaque steps: pieces of the corners overlap, which would show if
+        // they let the background through.
+        let mix = |a: Rgba, b: Rgba, t: f32| Rgba {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: 1.,
+        };
+        let accent = Rgba::from(self.c(self.palette.accent));
+        let rest = mix(Rgba::from(self.c(self.palette.bg1)), accent, 0.5);
+        let head = mix(accent, Rgba::from(rgba_to_hsla(RIBBON[2])), 0.35);
+        let color = |at: f32| -> Hsla {
+            let Some(phase) = phase else {
+                return rest.into();
+            };
+            let behind = ((phase - at / around) * 2.).rem_euclid(1.);
+            mix(rest, head, (1. - behind / 0.6).max(0.).powf(1.5)).into()
+        };
+        let mut at = 0.;
+        for side in 0..4 {
+            let long = if side % 2 == 0 { across } else { down };
+            let steps = (long / 32.).ceil().max(1.);
+            let step = long / steps;
+            for i in 0..steps as usize {
+                let (from, to) = (i as f32 * step, (i + 1) as f32 * step);
+                // Clockwise: top, right, bottom, left.
+                let (px0, py0, pw, ph) = match side {
+                    0 => (x + r + from, y, step, THICK),
+                    1 => (x + w - THICK, y + r + from, THICK, step),
+                    2 => (x + w - r - to, y + h - THICK, step, THICK),
+                    _ => (x, y + h - r - to, THICK, step),
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(px0), px(py0)), size(px(pw), px(ph))),
+                    linear_gradient(
+                        90. + 90. * side as f32,
+                        linear_color_stop(color(at + from), 0.),
+                        linear_color_stop(color(at + to), 1.),
+                    ),
+                ));
+            }
+            at += long;
+            let (cx, cy) = match side {
+                0 => (x + w - r, y + r),
+                1 => (x + w - r, y + h - r),
+                2 => (x + r, y + h - r),
+                _ => (x + r, y + r),
+            };
+            let dots = (arc / 0.8).ceil().max(1.);
+            for i in 0..=dots as usize {
+                let t = i as f32 / dots;
+                let angle = std::f32::consts::FRAC_PI_2 * (side as f32 - 1. + t);
+                let mid = r - THICK / 2.;
+                let (dx, dy) = (cx + mid * angle.cos(), cy + mid * angle.sin());
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(dx - THICK / 2.), px(dy - THICK / 2.)),
+                            size(px(THICK), px(THICK)),
+                        ),
+                        color(at + arc * t),
+                    )
+                    .corner_radii(px(THICK / 2.)),
+                );
+            }
+            at += arc;
+        }
+    }
+
     /// Fill for a hovered row or ghost control.
     pub fn hover_bg(&self) -> Hsla {
         self.ca(self.palette.fg0, 0.07)
@@ -243,7 +332,7 @@ impl<'a> Kit<'a> {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
     ) -> Stateful<Div> {
         self.icon_button_sized(id, icon, tooltip, active, CONTROL_H, 15.)
@@ -253,13 +342,14 @@ impl<'a> Kit<'a> {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
         box_size: f32,
         icon_size: f32,
     ) -> Stateful<Div> {
         let hover = self.hover_bg();
         let fg = self.c(self.palette.fg0);
+        let tooltip: SharedString = tooltip.into();
         let base = div()
             .id(id)
             .size(px(box_size))
@@ -281,7 +371,7 @@ impl<'a> Kit<'a> {
         };
         base.hover(move |s| s.bg(hover).text_color(fg))
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
             .child(Icon::new(icon).size(px(icon_size)))
     }

@@ -14,7 +14,9 @@ use tokio::sync::broadcast::error::RecvError;
 use super::server_tree::ServerList;
 use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
 use crate::completion::SchemaIndex;
-use crate::profiles::{self, ConnectError, ConnectRequest, Opened, mode_label, next_mode};
+use crate::profiles::{
+    self, ConnectError, ConnectRequest, Opened, limit_mode, mode_label, next_mode,
+};
 
 #[derive(Clone)]
 pub(super) struct Live {
@@ -139,6 +141,7 @@ impl NexqlDesktopApp {
             });
         }
         self.conn = ConnState::Offline;
+        self.clear_mode_offer();
         self.pending_tool = None;
         self.access_mode = AccessMode::Read;
         self.access_ceiling = AccessMode::Read;
@@ -463,12 +466,18 @@ impl NexqlDesktopApp {
     pub(super) fn cycle_access_mode(&mut self, cx: &mut Context<Self>) {
         let next = next_mode(self.access_mode, self.access_ceiling);
         if next == self.access_mode {
-            self.warn(
-                "This profile is read-only (access_mode in config.toml).",
-                cx,
-            );
+            let why = "This profile is read-only (access_mode in config.toml).";
+            self.log(why);
+            self.offer_mode(AccessMode::Write, why, None, cx);
             return;
         }
+        self.set_access_mode(next, cx);
+    }
+
+    /// Moves to `mode`, or to the profile's ceiling when that is lower.
+    pub(super) fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
+        let next = limit_mode(mode, self.access_ceiling);
+        self.clear_mode_offer();
         self.access_mode = next;
         self.remember_access_mode();
         if self.psql.is_some() {

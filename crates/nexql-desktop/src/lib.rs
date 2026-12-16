@@ -4,6 +4,7 @@
 mod access_memory;
 mod ai_keys;
 mod app;
+mod commands;
 mod completion;
 mod copy_options;
 mod dashboard;
@@ -43,15 +44,11 @@ pub use app::harness as testing;
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::{
-    Action, App, AppContext as _, KeyBinding, KeyBindingContextPredicate, NoAction, TaskExt as _,
-    WindowBounds, WindowOptions, px, size,
-};
+use gpui_kit::{App, AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
 use nexql_account::{BootGuard, BootStatus};
 use nexql_conn::ConfigFile;
 use nexql_hub::{
@@ -63,17 +60,12 @@ use nexql_state::StateStore;
 use nexql_tools::{ConnectionInfo, ToolRouter, ToolSession, policy_from_profile};
 use tokio::runtime::Runtime;
 
-use crate::app::{
-    AppEnv, CloseOverlay, CloseQueryTab, ExplainActiveQuery, NewQueryTab, NexqlDesktopApp,
-    RunActiveQuery, SaveActiveQuery, TogglePalette, TogglePanel, ToggleSidebar,
-};
+use crate::app::{AppEnv, NexqlDesktopApp};
 use crate::diagnostics::{
     nexql_config_path, nexql_data_dir, nexql_hub_socket_path, print_doctor, print_gpu_info,
     write_diagnostics_bundle,
 };
 use crate::settings::{Settings, load_keymap};
-
-const KEY_CONTEXT: &str = "NexqlWorkspace";
 
 /// Connections offered to MCP clients. They are always read-only.
 async fn build_tool_session(config: &ConfigFile) -> Option<Arc<ToolSession>> {
@@ -162,33 +154,9 @@ fn clean_old_spill(dir: &Path) {
 
 fn bind_keys(config_dir: &Path, cx: &mut App) -> Vec<String> {
     let (keys, mut problems) = load_keymap(&config_dir.join("keymap.json"), |k| {
-        KeyBinding::load(k, Box::new(NoAction), None, false, None, cx).is_ok()
+        commands::is_stroke(k, cx)
     });
-    let mut bindings = Vec::new();
-    for (command, keystrokes) in &keys {
-        let action: Box<dyn Action> = match *command {
-            "palette" => Box::new(TogglePalette),
-            "run" => Box::new(RunActiveQuery),
-            "explain" => Box::new(ExplainActiveQuery),
-            "save_query" => Box::new(SaveActiveQuery),
-            "new_tab" => Box::new(NewQueryTab),
-            "close_tab" => Box::new(CloseQueryTab),
-            "close_overlay" => Box::new(CloseOverlay),
-            "toggle_sidebar" => Box::new(ToggleSidebar),
-            "toggle_panel" => Box::new(TogglePanel),
-            _ => continue,
-        };
-        // The second binding hands these keys to psql while it has focus.
-        let none: Box<dyn Action> = Box::new(NoAction);
-        for (context, action) in [(KEY_CONTEXT, action), ("PsqlTerminal", none)] {
-            let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
-            match KeyBinding::load(keystrokes, action, predicate, false, None, cx) {
-                Ok(binding) => bindings.push(binding),
-                Err(err) => problems.push(format!("keymap.json: {keystrokes}: {err}")),
-            }
-        }
-    }
-    cx.bind_keys(bindings);
+    problems.extend(commands::apply_keymap(&keys, cx));
     problems
 }
 

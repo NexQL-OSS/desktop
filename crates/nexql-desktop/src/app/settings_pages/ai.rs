@@ -543,7 +543,7 @@ impl NexqlDesktopApp {
         let choose = self
             .section(
                 "Choose a provider",
-                "Pick where the assistant's answers come from. You can change this any time; each provider keeps its own key and model.",
+                "Pick where NexQL Bot's answers come from. You can change this any time; each provider keeps its own key and model.",
             )
             .child(self.render_provider_cards(cx));
 
@@ -651,8 +651,8 @@ impl NexqlDesktopApp {
             [("query", "Query"), ("dba", "DBA"), ("full", "Full")];
         let behavior = self
             .section(
-                "Assistant behavior",
-                "How far the assistant may go on its own. Changes to your data always wait for your approval.",
+                "Behavior",
+                "How far NexQL Bot may go on its own. Changes to your data always wait for your approval.",
             )
             .child(self.setting_row(
                 "Tools offered to the model",
@@ -676,7 +676,7 @@ impl NexqlDesktopApp {
             .child(self.divider())
             .child(self.setting_row(
                 "Steps per question",
-                "Most model calls one question may use before the assistant stops and asks.",
+                "Most model calls one question may use before NexQL Bot stops and asks.",
                 h_flex()
                     .gap_1p5()
                     .items_center()
