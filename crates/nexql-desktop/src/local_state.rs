@@ -1,13 +1,14 @@
 //! Opens the encrypted local database. Its key lives in the OS keyring (or the
 //! shared crate's encrypted-file fallback), never next to the data in the clear.
 
-use std::io::Read as _;
 use std::path::Path;
 
 use nexql_conn::{resolve_stored_profile_password, store_profile_password};
 use nexql_hub::write_private_atomic;
 use nexql_state::{PrivacyMode, StateError, StateStore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
 const KEY_ID: &str = "nexql-desktop-state-key";
 
@@ -17,12 +18,14 @@ struct KeyRef {
     password_file: Option<String>,
 }
 
-fn random_key() -> Result<String, String> {
-    let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| f.read_exact(&mut bytes))
-        .map_err(|e| format!("no random source: {e}"))?;
-    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+/// 256 bits from the system's random source on every platform (a v4 UUID
+/// carries 122 random bits, so three of them are hashed together).
+fn random_key() -> String {
+    let mut hash = Sha256::new();
+    for _ in 0..3 {
+        hash.update(Uuid::new_v4().as_bytes());
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn load_or_create_key(data_dir: &Path) -> Result<String, String> {
@@ -39,7 +42,7 @@ fn load_or_create_key(data_dir: &Path) -> Result<String, String> {
             .map_err(|e| e.to_string())
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let key = random_key()?;
+            let key = random_key();
             let stored = store_profile_password(KEY_ID, &key).map_err(|e| e.to_string())?;
             let key_ref = KeyRef {
                 provider: stored.provider,
@@ -100,6 +103,13 @@ pub fn open(data_dir: &Path, privacy: PrivacyMode) -> Result<(StateStore, Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_256_bits_and_differ() {
+        let (a, b) = (random_key(), random_key());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn the_same_key_opens_the_database_again_and_it_is_not_plaintext() {
