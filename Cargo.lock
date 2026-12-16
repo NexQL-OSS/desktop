@@ -4116,7 +4116,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -5224,8 +5224,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.7.1"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
+version = "0.7.2"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5336,8 +5336,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.7.1"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
+version = "0.7.2"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5365,8 +5365,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.7.1"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
+version = "0.7.2"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
 dependencies = [
  "pg_query",
  "serde",
@@ -5377,8 +5377,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.7.1"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
+version = "0.7.2"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
 dependencies = [
  "async-trait",
  "axum",
@@ -5428,8 +5428,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.7.1"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.1#8d69c83eed7e70edbb1bf00be432340b49e51798"
+version = "0.7.2"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6965,8 +6965,8 @@ version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be769465445e8c1474e9c5dac2018218498557af32d9ed057325ec9a41ae81bf"
 dependencies = [
- "heck 0.5.0",
- "itertools 0.14.0",
+ "heck 0.4.1",
+ "itertools 0.11.0",
  "log",
  "multimap",
  "once_cell",
@@ -6986,7 +6986,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.11.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -11438,23 +11438,3 @@ dependencies = [
  "syn 3.0.10",
  "winnow 1.0.5",
 ]
-
-[[patch.unused]]
-name = "nexql-conn"
-version = "0.6.0"
-
-[[patch.unused]]
-name = "nexql-index"
-version = "0.6.0"
-
-[[patch.unused]]
-name = "nexql-policy"
-version = "0.6.0"
-
-[[patch.unused]]
-name = "nexql-proto"
-version = "0.6.0"
-
-[[patch.unused]]
-name = "nexql-tools"
-version = "0.6.0"
