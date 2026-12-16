@@ -77,10 +77,8 @@ jobs:
       - name: Add target
         working-directory: desktop
         run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: desktop
-          key: ${{ matrix.target }}
+      # No Rust cache: one saved on a tag cannot be read by the next tag, so it
+      # only pushed CI's useful caches towards the repository's limit.
 
       - name: Build release binary
         working-directory: desktop
