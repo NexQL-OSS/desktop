@@ -12,9 +12,9 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Safety | Starts in READ mode (checked by the shared policy and by a read-only transaction on the server), per-profile access ceiling, audit log for writes |
 | Results | Paged grid that spills to an encrypted file, cell editing with SQL preview and commit, CSV and JSON export |
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
-| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema) with a SQL preview, CSV export and import of whole tables |
+| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema, sequence, function, procedure, type, role, trigger, grant, policy, database) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
+| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter, Ollama, LM Studio or any OpenAI-compatible endpoint, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
 | DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
 | psql | Built-in terminal running your `psql` |
@@ -34,8 +34,8 @@ Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
 - Screen reader support, translations.
-- Vim preset: no macros (`q` / `@`), no regular expressions in `/` and `?` (they match plain text), no uppercase (file) marks, and `.` does not repeat Visual-mode changes.
-- Guided dialogs for other objects (procedures, triggers, types, roles, ...); functions, sequences, tables, indexes, views and schemas have them.
+- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover Vim's common syntax (below) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` is not repeated by `.`.
+- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects.
 
 Known limits:
 
@@ -103,7 +103,7 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 |---|---|
 | `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `{n}G` | Motions, with counts |
 | `f{c} F{c} t{c} T{c}` | To (or just before) the next / previous `{c}` on the line; `;` repeats, `,` repeats backwards |
-| `/text` `?text` then `Enter`, `n` `N` | Search forward / backward (plain text, case-sensitive, wraps around); `n` repeats in the same direction, `N` in the other. An empty pattern repeats the last one |
+| `/pattern` `?pattern` then `Enter`, `n` `N` | Search forward / backward (case-sensitive, wraps around); `n` repeats in the same direction, `N` in the other. An empty pattern repeats the last one. The pattern is a Vim regular expression: `.` `*` `^` `$` `[a-z]` as usual, `\(` `\)` `\|` `\+` `\=` `\?` `\{n,m}` for groups, alternation and repeats (a bare `(` `+` `?` `\|` is plain text), `\<` `\>` word edges, `\d \w \s \a \l \u`, `\c` ignores case, `\v` starts very-magic syntax. Matching uses Rust's `regex` engine |
 | `*` `#` | Search forward / backward for the whole word under the cursor |
 | `m{a-z}`, `` `{a-z} ``, `'{a-z}` | Set a mark; jump to its exact position, or to the first non-blank of its line |
 | `d c y` + motion or text object | Delete, change, yank (`dd cc yy` for lines; `D C x X s S Y` shortcuts) |
@@ -111,13 +111,13 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 | `"{a-z}` before `y d c x p P` | Use a named register; `"{A-Z}` appends to it, `"_` discards |
 | `p P`, `r{c}`, `u`, `Ctrl+R` | Put, replace, undo, redo, with counts |
 | `i a I A o O` | Insert; a count types the text that many times (`3ihi<Esc>` gives `hihihi`) |
-| `.` | Repeat the last change, including the text typed with it; `{n}.` replaces its count |
+| `.` | Repeat the last change, including the text typed with it; `{n}.` replaces its count. After a Visual `d c x` the same amount of text is changed: the same number of characters, or the same number of lines (and in the last line, the same number of characters). A count does not apply to a Visual repeat |
 | `v V`, then `o` | Visual and line-visual selection; `o` swaps the ends |
 | `:w :q :wq :run :explain :{line}` | Save, close the tab, run, explain, go to a line |
 
 ## Create and alter dialogs
 
-The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`).
+The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function`, `+ Procedure`, `+ Type` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function or procedure body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`). A type is an enum (labels), a composite (attributes with checked data types) or a range (a checked subtype).
 
 ## MCP
 

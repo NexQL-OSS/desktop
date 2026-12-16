@@ -566,6 +566,18 @@ pub(super) fn schema_menu(
                 Some(LucideIcon::SquareFunction),
                 dialog(DialogKind::CreateFunction),
             ))
+            .item(entry(
+                &weak,
+                "Create procedure…",
+                Some(LucideIcon::Workflow),
+                dialog(DialogKind::CreateProcedure),
+            ))
+            .item(entry(
+                &weak,
+                "Create type…",
+                Some(LucideIcon::Braces),
+                dialog(DialogKind::CreateType),
+            ))
             .separator()
             .item(entry(
                 &weak,

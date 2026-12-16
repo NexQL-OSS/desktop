@@ -1473,6 +1473,8 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
         DialogKind::CreateSequence,
         DialogKind::AlterSequence,
         DialogKind::CreateFunction,
+        DialogKind::CreateProcedure,
+        DialogKind::CreateType,
         DialogKind::CreateRole,
         DialogKind::CreateTrigger,
         DialogKind::Grant,
@@ -1602,6 +1604,26 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
                 .value()
                 .starts_with("CREATE FUNCTION public.new_function")
         );
+    });
+    // Procedures start valid too; a type needs its labels first.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_ddl_dialog(DialogKind::CreateProcedure, "public", "", window, cx);
+        assert_eq!(
+            app.ddl_dialog.as_ref().unwrap().sql(cx).unwrap(),
+            "CREATE PROCEDURE public.new_procedure(arg integer)\nLANGUAGE sql\nAS $$\nSELECT arg + 1;\n$$;\n"
+        );
+        app.open_ddl_dialog(DialogKind::CreateType, "public", "", window, cx);
+        assert!(
+            app.ddl_dialog
+                .as_ref()
+                .unwrap()
+                .sql(cx)
+                .unwrap_err()
+                .contains("at least one label")
+        );
+        app.finish_ddl_dialog(false, window, cx);
+        assert!(app.ddl_dialog.is_some(), "an invalid type stays open");
+        app.close_ddl_dialog(cx);
     });
     app.update_in(&mut cx, |app, window, cx| {
         app.open_ddl_dialog(DialogKind::CreateSequence, "public", "", window, cx);
