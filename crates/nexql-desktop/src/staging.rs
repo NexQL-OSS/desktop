@@ -171,6 +171,72 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    /// `order_lines(customer_id, order_id, line_no, qty)` keyed on
+    /// `(order_id, line_no)`: `customer_id` comes first but is not the key.
+    fn order_lines() -> EditTarget {
+        EditTarget {
+            table_ref: "\"public\".\"order_lines\"".into(),
+            display: "public.order_lines".into(),
+            key_columns: vec![(1, "order_id".into()), (2, "line_no".into())],
+            columns: [(0, "customer_id"), (1, "order_id"), (2, "line_no"), (3, "qty")]
+                .into_iter()
+                .map(|(i, n)| (i, n.to_string()))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn composite_keys_address_a_row_by_every_key_column() {
+        let mut buf = StagingBuffer::default();
+        buf.stage_cell(0, 3, &Some("10".into()), Some("11".into()));
+        assert!(buf.toggle_delete_row(1));
+        let originals = [["7", "1", "1", "10"], ["7", "1", "2", "20"]];
+        let statements = buf
+            .statements(&order_lines(), |row, col| {
+                Some(Some(originals[row][col].to_string()))
+            })
+            .unwrap();
+        assert_eq!(
+            statements,
+            vec![
+                "UPDATE \"public\".\"order_lines\" SET \"qty\" = '11' WHERE \"order_id\" = '1' AND \"line_no\" = '1'",
+                "DELETE FROM \"public\".\"order_lines\" WHERE \"order_id\" = '1' AND \"line_no\" = '2'",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_part_of_a_composite_key_refuses_the_row() {
+        let mut buf = StagingBuffer::default();
+        buf.stage_cell(0, 3, &None, Some("5".into()));
+        // The second key column has no known value: the first alone would hit
+        // every line of the order.
+        let err = buf
+            .statements(&order_lines(), |_, col| match col {
+                1 => Some(Some("1".into())),
+                _ => Some(None),
+            })
+            .unwrap_err();
+        assert!(err.contains("line_no"), "{err}");
+        let err = buf
+            .statements(&order_lines(), |_, col| (col == 1).then(|| Some("1".into())))
+            .unwrap_err();
+        assert!(err.contains("line_no"), "{err}");
+    }
+
+    #[test]
+    fn a_table_without_a_primary_key_is_never_addressed() {
+        let mut buf = StagingBuffer::default();
+        buf.stage_cell(0, 1, &None, Some("x".into()));
+        assert!(buf.toggle_delete_row(1));
+        let mut keyless = orders();
+        keyless.key_columns.clear();
+        let err = buf
+            .statements(&keyless, |_, _| Some(Some("1".into())))
+            .unwrap_err();
+        assert!(err.contains("no primary key"), "{err}");
+    }
+
     #[test]
     fn computed_columns_and_missing_keys_are_refused() {
         let mut buf = StagingBuffer::default();
