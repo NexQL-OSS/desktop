@@ -1163,6 +1163,7 @@ impl NexqlDesktopApp {
                 }
                 if wanted != self.access_mode {
                     self.access_mode = wanted;
+                    self.remember_access_mode();
                     if self.psql.is_some() {
                         self.stop_psql();
                     }

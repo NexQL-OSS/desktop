@@ -44,6 +44,15 @@ pub fn next_mode(current: AccessMode, ceiling: AccessMode) -> AccessMode {
     }
 }
 
+/// `mode`, or the ceiling when that is lower.
+pub fn limit_mode(mode: AccessMode, ceiling: AccessMode) -> AccessMode {
+    if rank(mode) > rank(ceiling) {
+        ceiling
+    } else {
+        mode
+    }
+}
+
 pub fn mode_label(mode: AccessMode) -> &'static str {
     match mode {
         AccessMode::Read => "READ",

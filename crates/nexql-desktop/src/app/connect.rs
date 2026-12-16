@@ -295,7 +295,12 @@ impl NexqlDesktopApp {
         });
         self.conn = ConnState::Live(live);
         let name = self.active_profile.clone().unwrap_or_default();
-        self.log(format!("Connected to \"{name}\" in READ mode."));
+        self.access_mode =
+            crate::access_memory::recall(&self.env.state_store, &name, self.access_ceiling);
+        self.log(format!(
+            "Connected to \"{name}\" in {} mode.",
+            mode_label(self.access_mode)
+        ));
         self.load_catalog();
     }
 
@@ -397,6 +402,18 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// Keeps the current mode for the next time this connection opens.
+    pub(super) fn remember_access_mode(&mut self) {
+        let Some(name) = self.active_profile.clone() else {
+            return;
+        };
+        if let Err(why) =
+            crate::access_memory::remember(&self.env.state_store, &name, self.access_mode)
+        {
+            self.log(format!("Could not save the access mode: {why}"));
+        }
+    }
+
     pub(super) fn cycle_access_mode(&mut self, cx: &mut Context<Self>) {
         let next = next_mode(self.access_mode, self.access_ceiling);
         if next == self.access_mode {
@@ -407,6 +424,7 @@ impl NexqlDesktopApp {
             return;
         }
         self.access_mode = next;
+        self.remember_access_mode();
         if self.psql.is_some() {
             self.stop_psql();
             self.log("psql was stopped because the access mode changed.");
