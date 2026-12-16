@@ -14,7 +14,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
 | Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema, sequence, function, procedure, type, role, trigger, grant, policy, database) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
+| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter, Ollama, LM Studio or any OpenAI-compatible endpoint, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
 | DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
 | psql | Built-in terminal running your `psql` |
@@ -34,8 +34,8 @@ Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
 - Screen reader support, translations.
-- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover Vim's common syntax (below) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` and a Visual yank are not repeated by `.`.
-- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects; every other object kind listed above has one.
+- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover Vim's common syntax (below) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` is not repeated by `.`.
+- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects.
 
 Known limits:
 
