@@ -178,10 +178,15 @@ mod tests {
             table_ref: "\"public\".\"order_lines\"".into(),
             display: "public.order_lines".into(),
             key_columns: vec![(1, "order_id".into()), (2, "line_no".into())],
-            columns: [(0, "customer_id"), (1, "order_id"), (2, "line_no"), (3, "qty")]
-                .into_iter()
-                .map(|(i, n)| (i, n.to_string()))
-                .collect(),
+            columns: [
+                (0, "customer_id"),
+                (1, "order_id"),
+                (2, "line_no"),
+                (3, "qty"),
+            ]
+            .into_iter()
+            .map(|(i, n)| (i, n.to_string()))
+            .collect(),
         }
     }
 
@@ -219,7 +224,9 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("line_no"), "{err}");
         let err = buf
-            .statements(&order_lines(), |_, col| (col == 1).then(|| Some("1".into())))
+            .statements(&order_lines(), |_, col| {
+                (col == 1).then(|| Some("1".into()))
+            })
             .unwrap_err();
         assert!(err.contains("line_no"), "{err}");
     }
