@@ -33,6 +33,7 @@ mod staging;
 mod telemetry;
 pub mod updater;
 mod vim;
+mod win_console;
 mod window_state;
 
 #[cfg(feature = "test-support")]
@@ -193,6 +194,9 @@ fn bind_keys(config_dir: &Path, cx: &mut App) -> Vec<String> {
 /// Starts NexQL Desktop: command-line modes first, then the window.
 pub fn run(extensions: ext::Extensions) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        win_console::attach_parent();
+    }
     if args.iter().any(|a| a == "--gpu-info") {
         print_gpu_info();
         return ExitCode::SUCCESS;

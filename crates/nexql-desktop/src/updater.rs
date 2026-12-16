@@ -503,7 +503,7 @@ pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
 
     // `tar` ships with Linux, macOS and Windows 10+, and reads .zip on Windows.
-    let output = std::process::Command::new("tar")
+    let output = crate::win_console::hide_window(&mut std::process::Command::new("tar"))
         .arg("-xf")
         .arg(archive)
         .arg("-C")

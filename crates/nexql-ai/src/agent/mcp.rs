@@ -117,7 +117,11 @@ pub struct McpClient {
 
 impl McpClient {
     pub async fn connect(cfg: &McpServerConfig) -> Result<Self, AiError> {
-        let mut child = Command::new(&cfg.command)
+        let mut command = Command::new(&cfg.command);
+        // CREATE_NO_WINDOW: the server must not open a console window.
+        #[cfg(windows)]
+        command.creation_flags(0x0800_0000);
+        let mut child = command
             .args(&cfg.args)
             .envs(&cfg.env)
             .stdin(Stdio::piped())

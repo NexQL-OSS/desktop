@@ -136,7 +136,10 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn probe_version(binary: &Path) -> (Option<String>, Option<u32>) {
-    match Command::new(binary).arg("--version").output() {
+    match crate::win_console::hide_window(&mut Command::new(binary))
+        .arg("--version")
+        .output()
+    {
         Ok(out) if out.status.success() => {
             let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let major = parse_pg_major_version(&line);

@@ -375,7 +375,9 @@ impl NexqlDesktopApp {
             let outcome = async {
                 let pgpass = PgPassTempFile::create(&params)?;
                 let env = libpq_env(&params, tunneled, pgpass.as_ref().map(PgPassTempFile::path));
-                let mut child = Command::new(&binary)
+                let mut command = Command::new(&binary);
+                crate::win_console::hide_window(command.as_std_mut());
+                let mut child = command
                     .args(&args)
                     .env_remove("PGPASSWORD")
                     .envs(env)
