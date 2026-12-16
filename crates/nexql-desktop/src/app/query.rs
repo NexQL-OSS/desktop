@@ -99,7 +99,7 @@ pub(super) fn audit(
 ) -> Result<(), String> {
     store
         .record_audit(&NewAuditEntry {
-            actor: std::env::var("USER").unwrap_or_else(|_| "unknown".into()),
+            actor: nexql_hub::paths::os_user().unwrap_or_else(|| "unknown".into()),
             profile_id: profile.to_string(),
             database_name: database.to_string(),
             access_mode: mode_label(mode).to_string(),

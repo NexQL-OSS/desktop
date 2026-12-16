@@ -8,6 +8,7 @@ use nexql_desktop_engine::{
     ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, SshAuthMethod, SshHop,
     SshPassphrase, SshTunnelConfig, default_known_hosts_path, open_ssh_tunnel,
 };
+use nexql_hub::paths::expand_home;
 use nexql_hub::{DesktopProfile, SshProfile};
 use nexql_policy::AccessMode;
 
@@ -77,13 +78,6 @@ fn parse_jump(raw: &str, default_user: &str) -> Result<(String, String, u16), St
         return Err(format!("jump host \"{raw}\" has no host name"));
     }
     Ok((user, host.to_string(), port))
-}
-
-fn expand_home(path: &str, home: &Path) -> PathBuf {
-    match path.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 /// A tunnel replaces the port we dial, so a URL profile is first split into
@@ -325,8 +319,8 @@ async fn open_one(
         return Ok(PinnedSession::connect(params.clone(), pooler, registry).await?);
     };
     let params = split_url(params.clone()).map_err(ConnectError::Failed)?;
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let user = std::env::var("USER").unwrap_or_default();
+    let home = nexql_hub::paths::home_dir().unwrap_or_default();
+    let user = nexql_hub::paths::os_user().unwrap_or_default();
     let config = tunnel_config(
         ssh,
         &params,

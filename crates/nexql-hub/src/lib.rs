@@ -8,6 +8,7 @@ pub mod index_cache;
 pub mod interop;
 pub mod ipc;
 pub mod jsonc;
+pub mod paths;
 pub mod scoped;
 
 pub use attach::attach_stream;
