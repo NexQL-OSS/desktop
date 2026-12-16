@@ -34,7 +34,7 @@ Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
 - Screen reader support, translations.
-- Vim preset: no macros (`q` / `@`), no regular expressions in `/` and `?` (they match plain text), no uppercase (file) marks, and `.` does not repeat Visual-mode changes.
+- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover Vim's common syntax (below) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` and a Visual yank are not repeated by `.`.
 - Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects; every other object kind listed above has one.
 
 Known limits:
@@ -103,7 +103,7 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 |---|---|
 | `h j k l`, `w b e W B E`, `0 ^ $`, `gg G`, `{n}G` | Motions, with counts |
 | `f{c} F{c} t{c} T{c}` | To (or just before) the next / previous `{c}` on the line; `;` repeats, `,` repeats backwards |
-| `/text` `?text` then `Enter`, `n` `N` | Search forward / backward (plain text, case-sensitive, wraps around); `n` repeats in the same direction, `N` in the other. An empty pattern repeats the last one |
+| `/pattern` `?pattern` then `Enter`, `n` `N` | Search forward / backward (case-sensitive, wraps around); `n` repeats in the same direction, `N` in the other. An empty pattern repeats the last one. The pattern is a Vim regular expression: `.` `*` `^` `$` `[a-z]` as usual, `\(` `\)` `\|` `\+` `\=` `\?` `\{n,m}` for groups, alternation and repeats (a bare `(` `+` `?` `\|` is plain text), `\<` `\>` word edges, `\d \w \s \a \l \u`, `\c` ignores case, `\v` starts very-magic syntax. Matching uses Rust's `regex` engine |
 | `*` `#` | Search forward / backward for the whole word under the cursor |
 | `m{a-z}`, `` `{a-z} ``, `'{a-z}` | Set a mark; jump to its exact position, or to the first non-blank of its line |
 | `d c y` + motion or text object | Delete, change, yank (`dd cc yy` for lines; `D C x X s S Y` shortcuts) |
@@ -111,7 +111,7 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 | `"{a-z}` before `y d c x p P` | Use a named register; `"{A-Z}` appends to it, `"_` discards |
 | `p P`, `r{c}`, `u`, `Ctrl+R` | Put, replace, undo, redo, with counts |
 | `i a I A o O` | Insert; a count types the text that many times (`3ihi<Esc>` gives `hihihi`) |
-| `.` | Repeat the last change, including the text typed with it; `{n}.` replaces its count |
+| `.` | Repeat the last change, including the text typed with it; `{n}.` replaces its count. After a Visual `d c x` the same amount of text is changed: the same number of characters, or the same number of lines (and in the last line, the same number of characters). A count does not apply to a Visual repeat |
 | `v V`, then `o` | Visual and line-visual selection; `o` swaps the ends |
 | `:w :q :wq :run :explain :{line}` | Save, close the tab, run, explain, go to a line |
 

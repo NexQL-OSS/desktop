@@ -32,6 +32,7 @@ nexql-state = { workspace = true }
 nexql-theme = { workspace = true }
 nexql-tools = { workspace = true }
 pg_query = { workspace = true }
+regex = "1"
 portable-pty = "=0.9.0"
 serde = { workspace = true }
 serde_json = { workspace = true }

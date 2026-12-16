@@ -493,6 +493,9 @@ pub struct Vim {
     replaying: bool,
     /// Set by the key being handled when it was `.`.
     repeated: bool,
+    /// Set by a Visual-mode operator: the Normal-mode keys that redo it on
+    /// the same amount of text (`v3ld`), for `.`.
+    visual_change: Option<Vec<Key>>,
     anchor: usize,
     head: usize,
     /// The selection last handed to the editor in Visual mode. If the editor's
@@ -536,6 +539,8 @@ impl Vim {
             insert_line_break: None,
             replaying: false,
             repeated: false,
+            visual_change: None,
+
             anchor: 0,
             head: 0,
             shown_selection: None,
@@ -641,6 +646,7 @@ impl Vim {
         self.col_sticky = false;
         self.keep_register = false;
         self.repeated = false;
+        self.visual_change = None;
         let start_mode = self.mode;
         if !self.replaying {
             match start_mode {
@@ -666,12 +672,24 @@ impl Vim {
                 Some(edit) => splice(buf.text, &edit.range, &edit.text),
                 None => buf.text.to_string(),
             };
-            let keys = (!self.replaying && self.recording_valid).then(|| self.recording.clone());
+            let keys = match self.visual_change.take() {
+                Some(keys) if !self.replaying => Some(keys),
+                _ => (!self.replaying && self.recording_valid).then(|| self.recording.clone()),
+            };
             self.insert = Some(InsertSession {
                 before,
                 count: std::mem::replace(&mut self.insert_count, 1),
                 line_break: self.insert_line_break.take(),
                 keys,
+            });
+        } else if let Some(keys) = self.visual_change.take()
+            && !self.replaying
+            && self.mode == Mode::Normal
+            && outcome.edit.is_some()
+        {
+            self.last_change = Some(Change {
+                keys,
+                inserted: None,
             });
         } else if !self.replaying
             && !self.repeated
@@ -841,6 +859,14 @@ impl Vim {
     }
 
     fn run_search(&mut self, pattern: String, forward: bool, text: &str, cursor: usize) -> Outcome {
+        if !pattern.is_empty()
+            && let Err(why) = compile_pattern(&pattern)
+        {
+            self.clear_pending();
+            let first = why.lines().last().unwrap_or("").trim().to_string();
+            self.message = Some(format!("E486: Invalid pattern: {pattern} ({first})"));
+            return self.after_command(text, cursor);
+        }
         if !pattern.is_empty() {
             self.last_search = Some(Search {
                 pattern,
@@ -964,7 +990,13 @@ impl Vim {
         let Some(change) = self.last_change.clone() else {
             return Outcome::caret(cursor);
         };
-        let keys = with_count(&change.keys, count);
+        let keys = if matches!(change.keys.first(), Some(Key::Char('v' | 'V'))) {
+            // A Visual change repeats on the same amount of text; a count
+            // has nothing to replace.
+            change.keys.clone()
+        } else {
+            with_count(&change.keys, count)
+        };
         let mut sim = Simulated::new(text, cursor);
         self.replaying = true;
         for key in keys {
@@ -1803,6 +1835,9 @@ impl Vim {
     fn visual_operate(&mut self, op: Operator, force_lines: bool, text: &str) -> Outcome {
         let linewise = force_lines || self.mode == Mode::VisualLine;
         let (a, b) = (self.anchor.min(self.head), self.anchor.max(self.head));
+        if op != Operator::Yank {
+            self.visual_change = Some(visual_repeat_keys(text, a, b, linewise, op));
+        }
         self.leave_visual();
         if linewise {
             self.apply_lines(op, text, a, b, a)
@@ -2131,6 +2166,31 @@ fn diff_edit(before: &str, after: &str) -> Option<Edit> {
 
 /// The keys of a change with the count typed before it replaced by `count`.
 /// A register choice (`"a`) stays in front.
+/// The Normal-mode keys that select the same amount of text as the Visual
+/// selection `a..=b` from wherever the cursor is, then apply `op`: the same
+/// number of lines for line selections; for a selection inside one line the
+/// same number of characters; for several lines the same number of lines, and
+/// in the last line the same number of characters (as Vim's `.` does).
+fn visual_repeat_keys(text: &str, a: usize, b: usize, linewise: bool, op: Operator) -> Vec<Key> {
+    let lines = line_index(text, b) - line_index(text, a);
+    let mut keys = vec![Key::Char(if linewise { 'V' } else { 'v' })];
+    if linewise {
+        keys.extend(std::iter::repeat_n(Key::Char('j'), lines));
+    } else if lines == 0 {
+        let chars = text[a..next_char(text, b).min(text.len())].chars().count();
+        keys.extend(std::iter::repeat_n(Key::Char('l'), chars.saturating_sub(1)));
+    } else {
+        let last = text[line_start(text, b)..next_char(text, b).min(text.len())]
+            .chars()
+            .count();
+        keys.extend(std::iter::repeat_n(Key::Char('j'), lines));
+        keys.push(Key::Char('0'));
+        keys.extend(std::iter::repeat_n(Key::Char('l'), last.saturating_sub(1)));
+    }
+    keys.push(Key::Char(op.char()));
+    keys
+}
+
 fn with_count(keys: &[Key], count: Option<usize>) -> Vec<Key> {
     let Some(count) = count else {
         return keys.to_vec();
@@ -2262,18 +2322,25 @@ fn search_from(
     if pattern.is_empty() {
         return None;
     }
-    let matches: Vec<usize> = text
-        .match_indices(pattern)
-        .map(|(i, _)| i)
-        .filter(|&i| {
-            !whole_word
-                || (!text[..i].chars().next_back().is_some_and(is_keyword)
+    let matches: Vec<usize> = if whole_word {
+        // `*` and `#` search for the word itself, not a pattern.
+        text.match_indices(pattern)
+            .map(|(i, _)| i)
+            .filter(|&i| {
+                !text[..i].chars().next_back().is_some_and(is_keyword)
                     && !text[i + pattern.len()..]
                         .chars()
                         .next()
-                        .is_some_and(is_keyword))
-        })
-        .collect();
+                        .is_some_and(is_keyword)
+            })
+            .collect()
+    } else {
+        compile_pattern(pattern)
+            .ok()?
+            .find_iter(text)
+            .map(|m| m.start())
+            .collect()
+    };
     if forward {
         matches
             .iter()
@@ -2288,6 +2355,111 @@ fn search_from(
             .map(|&i| (i, false))
             .or_else(|| matches.last().map(|&i| (i, true)))
     }
+}
+
+/// Translates a Vim search pattern (magic mode, or `\v` very magic) to the
+/// `regex` crate's syntax and compiles it. Lines are separate for `^` and `$`;
+/// `\c` ignores case. Not supported: back-references, `\{-}`, `\zs`, `\%`
+/// atoms and look-around; those fail to compile and the search says so.
+fn compile_pattern(pattern: &str) -> Result<regex::Regex, String> {
+    let mut chars = pattern.chars().peekable();
+    let mut very_magic = false;
+    let mut ignore_case = false;
+    let mut out = String::new();
+    let mut first = true;
+    let mut in_braces = false;
+    let total = pattern.chars().count();
+    let mut index = 0usize;
+    while let Some(c) = chars.next() {
+        index += 1;
+        let last = index == total;
+        let at_start = first;
+        first = false;
+        match c {
+            '\\' => {
+                let Some(n) = chars.next() else {
+                    out.push_str("\\\\");
+                    break;
+                };
+                index += 1;
+                match n {
+                    'v' if at_start => {
+                        very_magic = true;
+                        first = true;
+                    }
+                    'c' => ignore_case = true,
+                    'C' => ignore_case = false,
+                    '<' | '>' => out.push_str("\\b"),
+                    'n' => out.push_str("\\n"),
+                    't' => out.push_str("\\t"),
+                    's' | 'S' | 'd' | 'D' | 'w' | 'W' => {
+                        out.push('\\');
+                        out.push(n);
+                    }
+                    'a' => out.push_str("[A-Za-z]"),
+                    'l' => out.push_str("[a-z]"),
+                    'u' => out.push_str("[A-Z]"),
+                    'h' => out.push_str("[A-Za-z_]"),
+                    '=' if !very_magic => out.push('?'),
+                    '(' | ')' | '|' | '+' | '?' | '{' | '}' => {
+                        if very_magic {
+                            out.push_str(&regex::escape(&n.to_string()));
+                        } else {
+                            out.push(n);
+                            if n == '{' {
+                                in_braces = true;
+                            }
+                        }
+                    }
+                    other => out.push_str(&regex::escape(&other.to_string())),
+                }
+            }
+            '{' if very_magic => {
+                in_braces = true;
+                out.push('{');
+            }
+            '}' if in_braces => {
+                in_braces = false;
+                out.push('}');
+            }
+            _ if in_braces => out.push(c),
+            '(' | ')' | '|' | '+' | '?' | '{' | '}' => {
+                if very_magic {
+                    out.push(c);
+                } else {
+                    out.push_str(&regex::escape(&c.to_string()));
+                }
+            }
+            '=' if very_magic => out.push('?'),
+            '<' | '>' if very_magic => out.push_str("\\b"),
+            '*' if at_start => out.push_str("\\*"),
+            '^' if !at_start => out.push_str("\\^"),
+            '$' if !last => out.push_str("\\$"),
+            '[' => {
+                // A bracket expression runs to its `]`; without one the `[`
+                // is a plain character.
+                let rest: String = chars.clone().collect();
+                let body_start = usize::from(rest.starts_with('^'));
+                match rest[body_start..].find(']') {
+                    Some(close) => {
+                        let upto = body_start + close + 1;
+                        out.push('[');
+                        let body: String =
+                            chars.by_ref().take(rest[..upto].chars().count()).collect();
+                        index += body.chars().count();
+                        out.push_str(&body.replace('\\', "\\\\"));
+                    }
+                    None => out.push_str("\\["),
+                }
+            }
+            _ => out.push(c),
+        }
+    }
+    let source = format!("(?m){}{out}", if ignore_case { "(?i)" } else { "" });
+    regex::RegexBuilder::new(&source)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| e.to_string())
 }
 
 // ----- Text objects --------------------------------------------------------
@@ -3221,10 +3393,56 @@ mod tests {
     }
 
     #[test]
+    fn dot_repeats_a_visual_delete_on_the_same_number_of_characters() {
+        assert_eq!(run("abcdefgh", 0, "vld.").0, "efgh");
+        assert_eq!(run("abcdefgh", 0, "vlld").0, "defgh");
+        assert_eq!(run("abcdefgh", 0, "vlld.").0, "gh");
+        // A single character.
+        assert_eq!(run("abcdef", 0, "vd.").0, "cdef");
+        // `x` and the selection made backwards count the same.
+        assert_eq!(run("abcdefgh", 3, "vhx0.").0, "efgh");
+    }
+
+    #[test]
+    fn dot_repeats_a_visual_change_with_its_text() {
+        assert_eq!(run("foo bar baz", 0, "vecX<esc>w.").0, "X X baz");
+        // From another place, and again.
+        assert_eq!(run("foo bar baz", 0, "vecX<esc>w.w.").0, "X X X");
+        // A change with nothing typed deletes and still repeats.
+        assert_eq!(run("abcdef", 0, "vlc<esc>.").0, "ef");
+    }
+
+    #[test]
+    fn dot_repeats_a_linewise_visual_change() {
+        assert_eq!(run("a\nb\nc\nd\ne", 0, "Vjd.").0, "e");
+        assert_eq!(run("a\nb\nc\nd\ne", 0, "Vd.").0, "c\nd\ne");
+        assert_eq!(run("a\nb\nc\nd", 0, "Vjcx<esc>j.").0, "x\nx");
+        // `D` on a character selection works on whole lines, so `.` does too.
+        assert_eq!(run("ab\ncd\nef\ngh", 1, "vD.").0, "ef\ngh");
+    }
+
+    #[test]
+    fn dot_repeats_a_multi_line_visual_change_by_lines_and_last_line_width() {
+        // `b` through the `f` of the second line: two lines, three characters in the last.
+        let (text, _) = run("abc\ndef\nghi\njkl", 1, "vjld");
+        assert_eq!(text, "a\nghi\njkl");
+        // Repeated from `a`: `a\nghi` goes (the last line's first three characters).
+        assert_eq!(run("abc\ndef\nghi\njkl", 1, "vjld.").0, "\njkl");
+    }
+
+    #[test]
+    fn a_visual_yank_is_not_a_change_and_a_count_does_not_apply_to_a_visual_repeat() {
+        // `vly` does not replace the `x` that `.` repeats.
+        assert_eq!(run("abcdef", 0, "xvly.").0, "cdef");
+        // A count before `.` leaves a Visual repeat as it was.
+        assert_eq!(run("abcdefgh", 0, "vld3.").0, "efgh");
+    }
+
+    #[test]
     fn dot_with_nothing_to_repeat_does_nothing() {
         assert_eq!(run("abc", 1, "."), ("abc".into(), 1));
-        // Visual-mode changes are not repeated.
-        assert_eq!(run("abc", 1, "vd."), ("ac".into(), 1));
+        // A Visual-mode change is repeated on the same amount of text.
+        assert_eq!(run("abc", 1, "vd."), ("a".into(), 0));
     }
 
     #[test]
@@ -3397,6 +3615,74 @@ mod tests {
         assert_eq!(h.selection, 0..9);
         h.keys("d");
         assert_eq!(h.text, " x");
+    }
+
+    #[test]
+    fn search_patterns_are_regular_expressions() {
+        // `.` matches any character.
+        assert_eq!(run("x bad bid", 0, "/b.d<cr>").1, 2);
+        assert_eq!(run("x bad bid", 0, "/b.d<cr>n").1, 6);
+        // `\(` `\)` and `\|` group and alternate; bare `(`, `|` and `+` are plain text.
+        assert_eq!(run("x bad bid bud", 0, r"/b\(i\|u\)d<cr>").1, 6);
+        assert_eq!(run("xx a+b a+b", 0, "/a+b<cr>").1, 3);
+        assert_eq!(run("x f(1) f(2)", 0, "/f(2)<cr>").1, 7);
+        // `\+` and `\=` are the quantifiers.
+        assert_eq!(run("x ab abbb", 2, r"/ab\+<cr>").1, 5);
+        assert_eq!(run("x ac abc", 0, r"/ab\=c<cr>").1, 2);
+        // `^` and `$` anchor lines.
+        assert_eq!(run("foo\nbar\nbaz", 0, "/^ba<cr>").1, 4);
+        assert_eq!(run("ab\ncd", 0, "/b$<cr>").1, 1);
+        // `^` and `$` in the middle are plain characters.
+        assert_eq!(run("x a^b a$b", 0, "/a$b<cr>").1, 6);
+        // Word boundaries.
+        // (`<lt>` is how the harness types `<`.)
+        assert_eq!(run("cat concat cat", 0, r"/\<lt>cat\><cr>").1, 11);
+        // Bracket expressions and character classes.
+        assert_eq!(run("zz dx bx", 0, "/[a-c]x<cr>").1, 6);
+        assert_eq!(run("a b12 c", 0, r"/\d\d<cr>").1, 3);
+        assert_eq!(run("a b12 c", 0, r"/b\d\+<cr>").1, 2);
+        // `\c` ignores case; otherwise case matters.
+        assert_eq!(run("x Foo foo", 0, r"/\cFOO<cr>").1, 2);
+        assert_eq!(run("x Foo foo", 0, "/foo<cr>").1, 6);
+        // Very magic.
+        assert_eq!(run("x ab abb", 2, r"/\vab+<cr>").1, 5);
+        assert_eq!(run("x bad bid bud", 0, r"/\vb(i|u)d<cr>").1, 6);
+        // Backward, `N` and `n`.
+        assert_eq!(run("ab1 ab2 ab3", 9, "?ab[12]<cr>").1, 4);
+        assert_eq!(run("ab1 ab2 ab3", 9, "?ab[12]<cr>n").1, 0);
+        assert_eq!(run("ab1 ab2 ab3", 9, "?ab[12]<cr>N").1, 0);
+        assert_eq!(run("ab1 ab2 ab3", 9, "?ab[1-3]<cr>N").1, 0);
+        // With an operator and a count.
+        assert_eq!(run("a1 b22 c333 d", 0, r"d/c\d\+<cr>").0, "c333 d");
+        // Plain text still works, and `*` still matches whole words only.
+        assert_eq!(run("foo foobar foo", 0, "*").1, 11);
+    }
+
+    #[test]
+    fn an_invalid_search_pattern_says_so_and_changes_nothing() {
+        let mut h = Harness::new("a (b) c", 0);
+        h.keys(r"/\(<cr>");
+        assert_eq!(h.cursor(), 0);
+        assert!(
+            h.vim.status().starts_with("E486: Invalid pattern"),
+            "{}",
+            h.vim.status()
+        );
+        assert_eq!(h.mode(), Mode::Normal);
+        // The failed pattern was not remembered, so `n` has nothing to repeat.
+        h.keys("n");
+        assert_eq!(h.cursor(), 0);
+        // A good search afterwards works.
+        h.keys("/b<cr>");
+        assert_eq!(h.cursor(), 3);
+    }
+
+    #[test]
+    fn search_patterns_in_visual_mode_extend_the_selection() {
+        let mut h = Harness::new("a b12 c", 0);
+        h.keys(r"v/\d<cr>");
+        assert_eq!(h.mode(), Mode::Visual);
+        assert_eq!(h.selection, 0..4);
     }
 
     #[test]
