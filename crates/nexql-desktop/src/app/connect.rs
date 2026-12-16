@@ -21,6 +21,13 @@ pub(super) struct Live {
     pub meta: Arc<PinnedSession>,
 }
 
+/// What the explorer can open on a database.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum DatabaseTool {
+    Notebook,
+    Psql,
+}
+
 pub(super) enum ConnState {
     Offline,
     Connecting,
@@ -131,6 +138,7 @@ impl NexqlDesktopApp {
             });
         }
         self.conn = ConnState::Offline;
+        self.pending_tool = None;
         self.access_mode = AccessMode::Read;
         self.access_ceiling = AccessMode::Read;
         self.host_key_prompt = None;
@@ -175,6 +183,43 @@ impl NexqlDesktopApp {
         self.connect_profile_to(&name, database, true, cx);
         // The new database opens; the rest of the tree stays as it was.
         self.collapsed_sections.remove("active-db");
+    }
+
+    /// Opens a tool on `database`, switching to it first when another one is
+    /// connected.
+    pub(super) fn open_database_tool(
+        &mut self,
+        database: &str,
+        tool: DatabaseTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.live().is_some() && self.database_name() == database {
+            self.show_database_tool(tool, window, cx);
+        } else {
+            self.switch_database(database, cx);
+            self.pending_tool = Some(tool);
+        }
+    }
+
+    /// Opens the tool that waited for the connection, if any.
+    pub(super) fn open_pending_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tool) = self.pending_tool.take() {
+            self.show_database_tool(tool, window, cx);
+        }
+    }
+
+    fn show_database_tool(
+        &mut self,
+        tool: DatabaseTool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match tool {
+            DatabaseTool::Notebook => self.new_notebook(window, cx),
+            DatabaseTool::Psql => self.open_psql(window, cx),
+        }
+        cx.notify();
     }
 
     /// The database the explorer shows as connected: the live one, or the one

@@ -10,6 +10,7 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClickEvent, Context, WeakEntity, Window};
 use nexql_desktop_engine::{DbObject, ObjectKind, catalog};
 
+use super::connect::DatabaseTool;
 use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
 use super::server_tree::ServerGroup;
@@ -62,6 +63,8 @@ pub(super) enum MenuCommand {
     NewType(catalog::TypeKind),
     /// A script for one database of the server.
     ServerDatabase(String, ServerDatabaseScript),
+    /// A notebook or psql on one database of the server.
+    DatabaseTool(String, DatabaseTool),
     /// Reconnects the active profile to another database.
     SwitchDatabase(String),
     /// The alter column dialog, for a column of a table.
@@ -843,6 +846,9 @@ impl NexqlDesktopApp {
                     cx,
                 );
             }
+            MenuCommand::DatabaseTool(database, tool) => {
+                self.open_database_tool(&database, tool, window, cx)
+            }
             MenuCommand::SwitchDatabase(database) => self.switch_database(&database, cx),
             MenuCommand::AlterColumn(table, column) => {
                 let found = match self.table_tree.parts.get(&table.oid) {
@@ -1494,6 +1500,22 @@ pub(super) fn server_database_menu(
                 Some(LucideIcon::Plug),
                 MenuCommand::SwitchDatabase(name.clone()),
             ));
+        }
+        if info.allow_connections {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "New SQL notebook",
+                    Some(LucideIcon::NotebookPen),
+                    MenuCommand::DatabaseTool(name.clone(), DatabaseTool::Notebook),
+                ))
+                .item(entry(
+                    &weak,
+                    "Open psql",
+                    Some(LucideIcon::Terminal),
+                    MenuCommand::DatabaseTool(name.clone(), DatabaseTool::Psql),
+                ))
+                .separator();
         }
         menu = menu.item(entry(
             &weak,

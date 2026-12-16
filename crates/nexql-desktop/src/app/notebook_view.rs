@@ -448,18 +448,29 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// Starts an empty notebook and shows it.
+    pub(super) fn new_notebook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_notebook_text(cx);
+        self.replace_notebook(NotebookDocument::new_scratch(), window, cx);
+        self.active_rail = RailSection::Notebooks;
+        cx.notify();
+    }
+
     fn replace_notebook(
         &mut self,
         notebook: NotebookDocument,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // An unsaved notebook would otherwise be lost.
+        // An unsaved notebook, or unsaved changes to a file, would otherwise
+        // be lost.
         let current = self.notebook.to_pgsql_string_sanitized().ok();
-        let untouched = NotebookDocument::new_scratch()
-            .to_pgsql_string_sanitized()
-            .ok();
-        if self.notebook.path.is_none() && current != untouched {
+        let untouched = match &self.notebook.path {
+            Some(path) => NotebookDocument::open(path).ok(),
+            None => Some(NotebookDocument::new_scratch()),
+        }
+        .and_then(|n| n.to_pgsql_string_sanitized().ok());
+        if current != untouched {
             let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
             let path = self
                 .env
@@ -695,7 +706,7 @@ impl NexqlDesktopApp {
             .child(
                 self.icon_button("nb-new-btn", LucideIcon::FilePlus, "New notebook", false)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.replace_notebook(NotebookDocument::new_scratch(), window, cx);
+                        this.new_notebook(window, cx);
                     })),
             )
             .child(

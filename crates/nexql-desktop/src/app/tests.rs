@@ -13,7 +13,7 @@ use nexql_hub::{ClientAllowlist, ImportSource};
 use nexql_policy::AccessMode;
 use nexql_state::{PrivacyMode, StateStore};
 
-use super::connect::ConnState;
+use super::connect::{ConnState, DatabaseTool};
 use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
 use super::object_menu::MenuCommand;
@@ -1074,6 +1074,18 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert_eq!(app.database_name(), "ui_db_tmp2");
         assert!(app.connection_label().starts_with("local/ui_db_tmp2"));
         assert!(app.server_tree.databases_open);
+        // The mode chosen for the connection is still on.
+        assert_eq!(app.access_mode, AccessMode::Write);
+    });
+    // A tool for the open database opens at once, one for another database
+    // after switching to it.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Sql;
+        app.open_database_tool("ui_db_tmp2", DatabaseTool::Notebook, window, cx);
+        assert_eq!(app.active_rail, RailSection::Notebooks);
+        assert_eq!(app.notebook.path, None);
+        app.open_database_tool(&home, DatabaseTool::Psql, window, cx);
+        assert!(app.live().is_none());
     });
     app.update(&mut cx, |app, cx| app.switch_database(&home, cx));
     wait_until(&mut cx, &app, "back home", |app, _| {
@@ -1082,8 +1094,12 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         assert_eq!(app.database_name(), home);
         assert_eq!(app.database_override, None);
+        assert_eq!(app.active_rail, RailSection::Sql);
+        assert_eq!(app.active_result_tab, ResultTab::Psql);
+        assert!(app.psql.is_some() || app.psql_error.is_some());
+        assert_eq!(app.access_mode, AccessMode::Write);
     });
-    app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
+    app.update(&mut cx, |app, _| app.stop_psql());
     run_and_wait(
         &mut cx,
         &app,
@@ -2353,5 +2369,35 @@ fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
         app.run_tab_command(0, TabCommand::CloseAll, window, cx);
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs[0].sql.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_notebook_keeps_a_copy_of_unsaved_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        let folder = app.env.data_dir.join("notebooks");
+        let copies = || {
+            std::fs::read_dir(&folder)
+                .map(|d| d.flatten().count())
+                .unwrap_or(0)
+        };
+        app.new_notebook(window, cx);
+        assert_eq!(app.active_rail, RailSection::Notebooks);
+        assert_eq!(copies(), 0, "an untouched notebook needs no copy");
+
+        // A saved file without changes needs none either; a changed one does.
+        let file = dir.path().join("mine.pgsql");
+        let saved = app.notebook.to_pgsql_string_sanitized().unwrap();
+        std::fs::write(&file, &saved).unwrap();
+        app.open_notebook_file(&file, window, cx);
+        app.new_notebook(window, cx);
+        assert_eq!(copies(), 0);
+        app.open_notebook_file(&file, window, cx);
+        app.notebook.cells[0].cell.value = "changed".into();
+        app.new_notebook(window, cx);
+        assert_eq!(copies(), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
     });
 }

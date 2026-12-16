@@ -282,6 +282,8 @@ pub struct NexqlDesktopApp {
     /// Another database of the active profile's server, when switched to one.
     database_override: Option<String>,
     conn: ConnState,
+    /// Opens once the database being connected to is ready.
+    pending_tool: Option<connect::DatabaseTool>,
     generation: u64,
     access_mode: AccessMode,
     access_ceiling: AccessMode,
@@ -759,6 +761,7 @@ impl NexqlDesktopApp {
             active_profile,
             database_override: None,
             conn: ConnState::Offline,
+            pending_tool: None,
             generation: 0,
             access_mode: AccessMode::Read,
             access_ceiling: AccessMode::Read,
@@ -917,6 +920,7 @@ impl NexqlDesktopApp {
         match event {
             UiEvent::Connected { generation, opened } if generation == self.generation => {
                 self.on_connected(*opened);
+                self.open_pending_tool(window, cx);
             }
             UiEvent::ConnectFailed { generation, error } if generation == self.generation => {
                 self.on_connect_failed(error);

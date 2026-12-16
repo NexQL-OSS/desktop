@@ -10,9 +10,9 @@ use gpui_kit::{
 use nexql_policy::AccessMode;
 use nexql_state::PrivacyMode;
 
-use super::NexqlDesktopApp;
 use super::ui::Btn;
 use super::ui::TextScale as _;
+use super::{NexqlDesktopApp, RailSection, ResultTab};
 use crate::psql::{PsqlOptions, PsqlTerminal, encode_key};
 
 const ROWS: u16 = 24;
@@ -52,6 +52,22 @@ impl NexqlDesktopApp {
             Err(why) => self.psql_error = Some(why),
         }
         cx.notify();
+    }
+
+    /// Shows the psql pane with a running terminal that has the keyboard.
+    pub(super) fn open_psql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The pane sits below the editor, which needs a tab to be shown.
+        self.active_rail = RailSection::Sql;
+        if self.tabs.is_empty() {
+            self.open_tab(None, String::new(), window, cx);
+        }
+        self.show_result_tab(ResultTab::Psql);
+        if self.psql.as_ref().is_some_and(PsqlTerminal::is_running) {
+            self.psql_focus.focus(window, cx);
+            cx.notify();
+        } else {
+            self.start_psql(window, cx);
+        }
     }
 
     pub(super) fn fit_psql(&mut self, window: &Window) {
