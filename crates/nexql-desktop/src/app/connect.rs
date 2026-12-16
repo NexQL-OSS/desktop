@@ -11,6 +11,7 @@ use nexql_hub::read_desktop_profile;
 use nexql_policy::AccessMode;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::server_tree::ServerList;
 use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
 use crate::completion::SchemaIndex;
 use crate::profiles::{self, ConnectError, ConnectRequest, Opened, mode_label, next_mode};
@@ -486,7 +487,19 @@ impl NexqlDesktopApp {
         let generation = self.generation;
         let events = self.events.clone();
         self.catalog_loading = true;
+        // On a new connection the databases come first: they are quick to
+        // read and give the tree its shape while the schema loads.
+        let databases_first =
+            self.server_tree.databases_open && self.server_tree.databases.is_none();
+        self.server_tree.databases_fresh = databases_first;
         self.env.runtime.spawn(async move {
+            if databases_first {
+                let infos = catalog::list_database_infos(&meta)
+                    .await
+                    .map_err(|e| e.to_string());
+                let list = ServerList::Databases(infos);
+                let _ = events.send(UiEvent::ServerList { generation, list });
+            }
             let result = async {
                 let objects = catalog::list_objects(&meta).await?;
                 let columns = catalog::list_columns(&meta).await?;

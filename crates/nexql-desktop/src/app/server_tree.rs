@@ -88,6 +88,8 @@ pub(super) struct ServerTree {
     pub extensions: Option<Result<Vec<ExtensionInfo>, String>>,
     pub types: Option<Result<Vec<TypeInfo>, String>>,
     pub databases: Option<Result<Vec<DatabaseInfo>, String>>,
+    /// The catalog load under way reads the databases itself.
+    pub databases_fresh: bool,
     /// The System schemas group is open (not remembered: it is large).
     pub system_open: bool,
     /// pg_catalog and information_schema, read when the group first opens.
@@ -115,6 +117,7 @@ impl Default for ServerTree {
             extensions: None,
             types: None,
             databases: None,
+            databases_fresh: false,
             system_open: false,
             system_objects: None,
             open: HashSet::new(),
@@ -132,6 +135,7 @@ impl ServerTree {
     /// of the same server. The server-wide lists (databases, roles,
     /// tablespaces) stay on screen and refresh in place.
     pub fn forget_database(&mut self) {
+        self.databases_fresh = false;
         self.extensions = None;
         self.types = None;
         self.system_objects = None;
@@ -285,7 +289,9 @@ impl NexqlDesktopApp {
         if self.server_tree.types_open {
             self.load_server_group(ServerGroup::Types);
         }
-        if self.server_tree.databases_open {
+        // `load_catalog` may have just read them.
+        let fresh = std::mem::take(&mut self.server_tree.databases_fresh);
+        if self.server_tree.databases_open && !fresh {
             self.load_server_group(ServerGroup::Databases);
         }
         let open: Vec<ServerGroup> = self.server_tree.open.iter().copied().collect();
@@ -450,10 +456,13 @@ impl NexqlDesktopApp {
         }
 
         // postgres, template0 and template1 are the server's own: they sit
-        // under System, below the databases people created.
+        // under System, below the databases people created. The connected one
+        // never does: System is folded, which would hide its schemas and its
+        // loading rows.
         let is_system = |name: &str, info: Option<&DatabaseInfo>| {
-            info.is_some_and(|i| i.is_template)
-                || matches!(name, "postgres" | "template0" | "template1")
+            name != current
+                && (info.is_some_and(|i| i.is_template)
+                    || matches!(name, "postgres" | "template0" | "template1"))
         };
         rows.sort_by_key(|(name, info)| is_system(name, *info));
         let system_count = rows.iter().filter(|(n, i)| is_system(n, *i)).count();
@@ -538,10 +547,7 @@ impl NexqlDesktopApp {
                     )
                     .when(is_current, |el| {
                         el.child(if busy {
-                            Icon::new(LucideIcon::LoaderCircle)
-                                .size(px(12.))
-                                .text_color(muted)
-                                .into_any_element()
+                            self.spinner("db-busy", 12.)
                         } else {
                             self.dot(self.connection_dot(), 7.).into_any_element()
                         })
@@ -562,6 +568,9 @@ impl NexqlDesktopApp {
             if let Some(children) = children {
                 *target = std::mem::replace(target, v_flex()).child(children);
             }
+        }
+        if tree.databases.is_none() {
+            list = list.child(self.loading_row("databases-loading", "Loading databases…"));
         }
         out = out.child(list);
         if system_count > 0 {

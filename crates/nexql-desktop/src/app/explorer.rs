@@ -6,7 +6,9 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::menu::ContextMenuExt as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, tooltip::Tooltip, v_flex};
+use gpui_kit::component::{
+    Icon, Sizable as _, h_flex, input::Input, spinner::Spinner, tooltip::Tooltip, v_flex,
+};
 use gpui_kit::{
     ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
@@ -899,6 +901,37 @@ impl NexqlDesktopApp {
     /// Inside the connected database: the buttons that create objects, its
     /// saved queries, its schemas with their objects, and the groups that
     /// belong to the database (extensions, types and so on).
+    /// A turning spinner the size of a tree icon.
+    pub(super) fn spinner(&self, id: &'static str, size: f32) -> gpui_kit::AnyElement {
+        let color = self.c(self.palette.fg_muted);
+        if crate::kit::reduce_motion() {
+            return Icon::new(LucideIcon::LoaderCircle)
+                .size(px(size))
+                .text_color(color)
+                .into_any_element();
+        }
+        div()
+            .id(id)
+            .child(
+                Spinner::new()
+                    .icon(LucideIcon::LoaderCircle)
+                    .with_size(px(size))
+                    .color(color),
+            )
+            .into_any_element()
+    }
+
+    /// A tree row that stands in for something still being read.
+    pub(super) fn loading_row(&self, id: &'static str, label: &str) -> impl IntoElement {
+        h_flex()
+            .pl(px(4.))
+            .h(px(24.))
+            .gap_1()
+            .items_center()
+            .child(self.spinner(id, 13.))
+            .child(self.muted(label.to_string()))
+    }
+
     pub(super) fn render_database_children(
         &self,
         filter: &str,
@@ -912,16 +945,7 @@ impl NexqlDesktopApp {
 
         let mut tree = self.nest().pb_1();
         if self.live().is_none() {
-            return tree.child(
-                h_flex()
-                    .pl(px(4.))
-                    .h(px(24.))
-                    .gap_1()
-                    .items_center()
-                    .text_color(fg_muted)
-                    .child(Icon::new(LucideIcon::LoaderCircle).size(px(13.)))
-                    .child(self.muted("Connecting…")),
-            );
+            return tree.child(self.loading_row("db-connecting", "Connecting…"));
         }
         // New objects go in the schema of the selected object, else public.
         let default_schema = self
@@ -972,16 +996,7 @@ impl NexqlDesktopApp {
         }
         tree = tree.child(templates);
         if self.catalog_loading && index.objects.is_empty() {
-            tree = tree.child(
-                h_flex()
-                    .pl(px(4.))
-                    .h(px(24.))
-                    .gap_1()
-                    .items_center()
-                    .text_color(fg_muted)
-                    .child(Icon::new(LucideIcon::LoaderCircle).size(px(13.)))
-                    .child(self.muted("Reading schema…")),
-            );
+            tree = tree.child(self.loading_row("db-reading-schema", "Reading schema…"));
         }
 
         let database = self.database_name();

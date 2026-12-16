@@ -317,7 +317,11 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.locked]\nurl = \"{url}\"\naccess_mode = \"read\"\n"
     );
     let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    // The connecting tree draws, and the databases are there before the
+    // schema is.
+    draw(&mut cx);
     wait_until(&mut cx, &app, "connection", |app, _| {
+        assert!(app.live().is_none() || app.catalog_loading || app.server_tree.databases.is_some());
         app.live().is_some() && !app.catalog_loading
     });
 
@@ -1087,7 +1091,6 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.open_database_tool(&home, DatabaseTool::Psql, window, cx);
         assert!(app.live().is_none());
     });
-    app.update(&mut cx, |app, cx| app.switch_database(&home, cx));
     wait_until(&mut cx, &app, "back home", |app, _| {
         app.live().is_some() && !app.catalog_loading
     });
