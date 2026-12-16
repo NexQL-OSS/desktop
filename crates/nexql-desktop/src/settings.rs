@@ -335,6 +335,8 @@ mod tests {
         assert_eq!(Settings::load(&path), (Settings::default(), None));
     }
 
+    // Unix modes and `std::os::unix::fs::symlink`; neither exists on Windows.
+    #[cfg(unix)]
     #[test]
     fn saving_keeps_file_permissions_and_symlinks() {
         use std::os::unix::fs::PermissionsExt as _;

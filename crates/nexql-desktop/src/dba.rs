@@ -567,8 +567,6 @@ pub fn database_name(params: &ConnectionParams) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     #[test]
@@ -643,8 +641,12 @@ mod tests {
             path_copy = pgpass.path().to_path_buf();
             let contents = fs::read_to_string(&path_copy).unwrap();
             assert_eq!(contents, "127.0.0.1:5432:app:postgres:sec\\:ret\\\\1\n");
-            let mode = fs::metadata(&path_copy).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&path_copy).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
         }
         assert!(!path_copy.exists());
     }
