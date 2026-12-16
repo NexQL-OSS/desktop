@@ -73,6 +73,12 @@ const NEW_OBJECT_DIALOGS: &[(LucideIcon, &str, DialogKind)] = &[
         "New function",
         DialogKind::CreateFunction,
     ),
+    (
+        LucideIcon::Workflow,
+        "New procedure",
+        DialogKind::CreateProcedure,
+    ),
+    (LucideIcon::Braces, "New type", DialogKind::CreateType),
     (LucideIcon::Folder, "New schema", DialogKind::CreateSchema),
 ];
 

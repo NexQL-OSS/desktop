@@ -12,7 +12,7 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Safety | Starts in READ mode (checked by the shared policy and by a read-only transaction on the server), per-profile access ceiling, audit log for writes |
 | Results | Paged grid that spills to an encrypted file, cell editing with SQL preview and commit, CSV and JSON export |
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
-| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema) with a SQL preview, CSV export and import of whole tables |
+| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema, sequence, function, procedure, type, role, trigger, grant, policy, database) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
 | Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, OpenAI/Anthropic/Gemini/OpenRouter/Ollama, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
@@ -35,7 +35,7 @@ Remaining release hardening:
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
 - Screen reader support, translations.
 - Vim preset: no macros (`q` / `@`), no regular expressions in `/` and `?` (they match plain text), no uppercase (file) marks, and `.` does not repeat Visual-mode changes.
-- Guided dialogs for other objects (procedures, triggers, types, roles, ...); functions, sequences, tables, indexes, views and schemas have them.
+- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects; every other object kind listed above has one.
 
 Known limits:
 
@@ -117,7 +117,7 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 
 ## Create and alter dialogs
 
-The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`).
+The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function`, `+ Procedure`, `+ Type` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function or procedure body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`). A type is an enum (labels), a composite (attributes with checked data types) or a range (a checked subtype).
 
 ## MCP
 

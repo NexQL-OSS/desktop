@@ -40,6 +40,8 @@ pub(super) enum DialogKind {
     CreateSequence,
     AlterSequence,
     CreateFunction,
+    CreateProcedure,
+    CreateType,
     CreateRole,
     CreateTrigger,
     Grant,
@@ -64,6 +66,8 @@ impl DialogKind {
             Self::CreateSequence => "Create sequence",
             Self::AlterSequence => "Alter sequence",
             Self::CreateFunction => "Create function",
+            Self::CreateProcedure => "Create procedure",
+            Self::CreateType => "Create type",
             Self::CreateRole => "Create role",
             Self::CreateTrigger => "Create trigger",
             Self::Grant => "Grant or revoke privileges",
@@ -88,6 +92,8 @@ impl DialogKind {
             Self::CreateSequence => "create_sequence.sql",
             Self::AlterSequence => "alter_sequence.sql",
             Self::CreateFunction => "create_function.sql",
+            Self::CreateProcedure => "create_procedure.sql",
+            Self::CreateType => "create_type.sql",
             Self::CreateRole => "create_role.sql",
             Self::CreateTrigger => "create_trigger.sql",
             Self::Grant => "grant.sql",
@@ -236,6 +242,35 @@ struct FunctionFields {
     body: Entity<EditorState>,
 }
 
+/// What a `CREATE TYPE` makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TypeShape {
+    Enum,
+    Composite,
+    Range,
+}
+
+impl TypeShape {
+    const ALL: [TypeShape; 3] = [Self::Enum, Self::Composite, Self::Range];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Enum => "ENUM",
+            Self::Composite => "COMPOSITE",
+            Self::Range => "RANGE",
+        }
+    }
+}
+
+/// Fields of the create type dialog. A composite type's attributes are the
+/// rows of `FunctionFields::args` (name and type).
+struct TypeFields {
+    shape: TypeShape,
+    /// Enum labels, separated by commas.
+    labels: Entity<InputState>,
+    subtype: Entity<InputState>,
+}
+
 /// Fields of the role, trigger, grant and policy dialogs.
 struct AccessFields {
     // Role.
@@ -313,6 +348,7 @@ struct DatabaseFields {
 
 const SQL_BODY: &str = "SELECT arg + 1;";
 const PLPGSQL_BODY: &str = "BEGIN\n    RETURN arg + 1;\nEND;";
+const PLPGSQL_PROCEDURE_BODY: &str = "BEGIN\n    PERFORM arg + 1;\nEND;";
 
 pub(super) struct DdlDialog {
     kind: DialogKind,
@@ -339,6 +375,7 @@ pub(super) struct DdlDialog {
     method: IndexMethod,
     sequence: SequenceFields,
     function: FunctionFields,
+    type_fields: TypeFields,
     access: AccessFields,
     database: DatabaseFields,
     column: ColumnFields,
@@ -429,6 +466,22 @@ impl DdlDialog {
             DialogKind::CreateFunction => (
                 if object.is_empty() {
                     "new_function"
+                } else {
+                    object
+                },
+                "",
+            ),
+            DialogKind::CreateProcedure => (
+                if object.is_empty() {
+                    "new_procedure"
+                } else {
+                    object
+                },
+                "",
+            ),
+            DialogKind::CreateType => (
+                if object.is_empty() {
+                    "new_type"
                 } else {
                     object
                 },
@@ -630,6 +683,16 @@ impl DdlDialog {
                         .default_value(SQL_BODY)
                 }),
             },
+            type_fields: TypeFields {
+                shape: TypeShape::Enum,
+                labels: text_input(
+                    "labels, separated by commas, e.g. low, medium, high",
+                    "",
+                    window,
+                    cx,
+                ),
+                subtype: text_input("subtype, e.g. numeric or timestamptz", "", window, cx),
+            },
         };
         if kind == DialogKind::CreateTrigger && !object.is_empty() {
             let name = format!("{object}_trigger");
@@ -637,7 +700,10 @@ impl DdlDialog {
                 .name
                 .update(cx, |input, cx| input.set_value(name, window, cx));
         }
-        if kind == DialogKind::CreateFunction {
+        if matches!(
+            kind,
+            DialogKind::CreateFunction | DialogKind::CreateProcedure
+        ) {
             dialog.add_arg("arg", "integer", window, cx);
         }
         if kind == DialogKind::CreateTable {
@@ -689,9 +755,12 @@ impl DdlDialog {
     fn set_language(&mut self, language: FunctionLanguage, window: &mut Window, cx: &mut App) {
         let old = self.function.language;
         self.function.language = language;
-        let starter = |l: FunctionLanguage| match l {
-            FunctionLanguage::Sql => SQL_BODY,
-            FunctionLanguage::PlPgSql => PLPGSQL_BODY,
+        // A procedure returns nothing, so its PL/pgSQL starter has no RETURN.
+        let procedure = self.kind == DialogKind::CreateProcedure;
+        let starter = |l: FunctionLanguage| match (l, procedure) {
+            (FunctionLanguage::Sql, _) => SQL_BODY,
+            (FunctionLanguage::PlPgSql, false) => PLPGSQL_BODY,
+            (FunctionLanguage::PlPgSql, true) => PLPGSQL_PROCEDURE_BODY,
         };
         if old != language && self.function.body.read(cx).value() == starter(old) {
             let body = starter(language).to_string();
@@ -915,6 +984,48 @@ impl DdlDialog {
                     strict: f.strict,
                     security_definer: f.security_definer,
                     body: f.body.read(cx).value().to_string(),
+                })
+            }
+            DialogKind::CreateProcedure => {
+                let f = &self.function;
+                ddl::create_procedure(&ddl::CreateProcedure {
+                    schema,
+                    name,
+                    or_replace: self.or_replace,
+                    args: f
+                        .args
+                        .iter()
+                        .map(|a| FunctionArg {
+                            mode: a.mode,
+                            name: value(&a.name, cx),
+                            data_type: value(&a.data_type, cx),
+                            default: value(&a.default, cx),
+                        })
+                        .collect(),
+                    language: f.language,
+                    security_definer: f.security_definer,
+                    body: f.body.read(cx).value().to_string(),
+                })
+            }
+            DialogKind::CreateType => {
+                let t = &self.type_fields;
+                ddl::create_type(&ddl::CreateType {
+                    schema,
+                    name,
+                    kind: match t.shape {
+                        TypeShape::Enum => ddl::TypeKind::Enum(parse_list(&value(&t.labels, cx))),
+                        TypeShape::Composite => ddl::TypeKind::Composite(
+                            self.function
+                                .args
+                                .iter()
+                                .map(|a| ddl::TypeAttribute {
+                                    name: value(&a.name, cx),
+                                    data_type: value(&a.data_type, cx),
+                                })
+                                .collect(),
+                        ),
+                        TypeShape::Range => ddl::TypeKind::Range(value(&t.subtype, cx)),
+                    },
                 })
             }
             DialogKind::CreateRole => {
@@ -2070,6 +2181,7 @@ impl NexqlDesktopApp {
             ),
         );
 
+        let procedure = dialog.kind == DialogKind::CreateProcedure;
         let mut returns = v_flex().gap_1().child(
             h_flex()
                 .gap_1()
@@ -2151,24 +2263,24 @@ impl NexqlDesktopApp {
             );
         }
         options = options.child(div().w(px(8.)));
-        for (idx, volatility) in Volatility::ALL.into_iter().enumerate() {
-            options = options.child(
-                self.toggle_chip(
-                    ("ddl-fn-vol", idx),
-                    volatility.sql(),
-                    f.volatility == volatility,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(d) = this.dialog_mut() {
-                        d.function.volatility = volatility;
-                    }
-                    cx.notify();
-                })),
-            );
-        }
-        options = options
-            .child(div().w(px(8.)))
-            .child(
+        // Procedures have no volatility, no STRICT and no result.
+        if !procedure {
+            for (idx, volatility) in Volatility::ALL.into_iter().enumerate() {
+                options = options.child(
+                    self.toggle_chip(
+                        ("ddl-fn-vol", idx),
+                        volatility.sql(),
+                        f.volatility == volatility,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(d) = this.dialog_mut() {
+                            d.function.volatility = volatility;
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+            options = options.child(div().w(px(8.))).child(
                 self.toggle_chip("ddl-fn-strict", "STRICT", f.strict)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(d) = this.dialog_mut() {
@@ -2176,7 +2288,9 @@ impl NexqlDesktopApp {
                         }
                         cx.notify();
                     })),
-            )
+            );
+        }
+        options = options
             .child(
                 self.toggle_chip("ddl-fn-definer", "SECURITY DEFINER", f.security_definer)
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2199,7 +2313,7 @@ impl NexqlDesktopApp {
         v_flex()
             .gap_2()
             .child(args)
-            .child(returns)
+            .when(!procedure, |el| el.child(returns))
             .child(v_flex().gap_1().child(self.label("OPTIONS")).child(options))
             .child(self.label("BODY"))
             .child(
@@ -2216,6 +2330,73 @@ impl NexqlDesktopApp {
                     "SECURITY DEFINER runs with the owner's rights: set search_path in the body or qualify every name.",
                 ))
             })
+    }
+
+    fn render_type_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &dialog.type_fields;
+        let mut shapes = h_flex().gap_1().items_center().child(self.label("KIND"));
+        for (idx, shape) in TypeShape::ALL.into_iter().enumerate() {
+            shapes = shapes.child(
+                self.toggle_chip(("ddl-type-shape", idx), shape.label(), t.shape == shape)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(d) = this.ddl_dialog.as_mut() {
+                            d.type_fields.shape = shape;
+                            if shape == TypeShape::Composite && d.function.args.is_empty() {
+                                d.add_arg("", "", window, cx);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let detail = match t.shape {
+            TypeShape::Enum => v_flex()
+                .gap_1()
+                .child(self.field("LABELS", &t.labels))
+                .child(self.muted(
+                    "Labels keep this order. Add values later with ALTER TYPE ... ADD VALUE.",
+                )),
+            TypeShape::Range => v_flex().gap_1().child(self.field("SUBTYPE", &t.subtype)),
+            TypeShape::Composite => {
+                let mut rows = v_flex().gap_1().child(self.label("ATTRIBUTES"));
+                for (idx, row) in dialog.function.args.iter().enumerate() {
+                    rows = rows.child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().w(px(180.)).child(Input::new(&row.name).small()))
+                            .child(div().flex_1().child(Input::new(&row.data_type).small()))
+                            .child(self.remove_button(("ddl-attr-remove", idx)).on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(d) = this.dialog_mut()
+                                        && idx < d.function.args.len()
+                                    {
+                                        d.function.args.remove(idx);
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                }
+                rows.child(
+                    h_flex().child(
+                        self.icon_label_button(
+                            "ddl-add-attr",
+                            LucideIcon::Plus,
+                            "Attribute",
+                            Btn::Normal,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(d) = this.ddl_dialog.as_mut() {
+                                d.add_arg("", "", window, cx);
+                            }
+                            cx.notify();
+                        })),
+                    ),
+                )
+            }
+        };
+        v_flex().gap_2().child(shapes).child(detail)
     }
 
     /// A chip that flips one boolean of the open dialog.
@@ -2839,6 +3020,22 @@ impl NexqlDesktopApp {
                         .child(self.field("FUNCTION", &dialog.name)),
                 )
                 .child(self.render_function_fields(dialog, cx)),
+            DialogKind::CreateProcedure => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("PROCEDURE", &dialog.name)),
+                )
+                .child(self.render_function_fields(dialog, cx)),
+            DialogKind::CreateType => body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(self.field("SCHEMA", &dialog.schema))
+                        .child(self.field("TYPE", &dialog.name)),
+                )
+                .child(self.render_type_fields(dialog, cx)),
             DialogKind::CreateRole => body
                 .child(
                     h_flex()

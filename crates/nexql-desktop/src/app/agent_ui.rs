@@ -232,6 +232,8 @@ const DDL_KINDS: &[(&str, DialogKind)] = &[
     ("create_sequence", DialogKind::CreateSequence),
     ("alter_sequence", DialogKind::AlterSequence),
     ("create_function", DialogKind::CreateFunction),
+    ("create_procedure", DialogKind::CreateProcedure),
+    ("create_type", DialogKind::CreateType),
 ];
 
 const PALETTE_MODES: &[(&str, &str)] = &[

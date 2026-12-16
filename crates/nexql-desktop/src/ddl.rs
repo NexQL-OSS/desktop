@@ -230,7 +230,11 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::CreateTableAsStmt(_) => "CREATE TABLE AS",
         NodeEnum::CreateSeqStmt(_) => "CREATE SEQUENCE",
         NodeEnum::AlterSeqStmt(_) => "ALTER SEQUENCE",
+        NodeEnum::CreateFunctionStmt(f) if f.is_procedure => "CREATE PROCEDURE",
         NodeEnum::CreateFunctionStmt(_) => "CREATE FUNCTION",
+        NodeEnum::CreateEnumStmt(_)
+        | NodeEnum::CompositeTypeStmt(_)
+        | NodeEnum::CreateRangeStmt(_) => "CREATE TYPE",
         NodeEnum::CreateRoleStmt(_) => "CREATE ROLE",
         NodeEnum::CreateTrigStmt(_) => "CREATE TRIGGER",
         NodeEnum::GrantStmt(_) => "GRANT",
@@ -1483,6 +1487,144 @@ pub fn create_function(spec: &CreateFunction) -> Result<String, String> {
     Ok(sql)
 }
 
+// ----------------------------------------------------------- procedures
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateProcedure {
+    pub schema: String,
+    pub name: String,
+    pub or_replace: bool,
+    /// Procedures take IN, INOUT, VARIADIC and (PostgreSQL 14+) OUT arguments.
+    pub args: Vec<FunctionArg>,
+    pub language: FunctionLanguage,
+    pub security_definer: bool,
+    pub body: String,
+}
+
+pub fn create_procedure(spec: &CreateProcedure) -> Result<String, String> {
+    let procedure = qualified("Procedure name", &spec.schema, &spec.name)?;
+    let args = function_args(&spec.args)?;
+
+    let body = spec.body.trim_end();
+    let body = body.trim_start_matches(['\n', '\r']);
+    if body.trim().is_empty() {
+        return Err("Enter the procedure body.".into());
+    }
+    if spec.language == FunctionLanguage::Sql {
+        pg_query::parse(body).map_err(|e| format!("Body: {e}"))?;
+    }
+    let content = format!("\n{body}\n");
+    let tag = dollar_tag(&content);
+
+    let mut sql = format!(
+        "CREATE {}PROCEDURE {procedure}({})\n",
+        if spec.or_replace { "OR REPLACE " } else { "" },
+        args.join(", ")
+    );
+    sql.push_str(&format!("LANGUAGE {}\n", spec.language.sql()));
+    if spec.security_definer {
+        sql.push_str("SECURITY DEFINER\n");
+    }
+    sql.push_str(&format!("AS {tag}{content}{tag};\n"));
+    let sql = verified(sql, &["CREATE PROCEDURE"])?;
+    if function_body(&sql).as_deref() != Some(content.as_str()) {
+        return Err("The body did not survive quoting; check its dollar signs.".into());
+    }
+    if spec.language == FunctionLanguage::PlPgSql {
+        pg_query::parse_plpgsql(&sql).map_err(|e| format!("Body: {e}"))?;
+    }
+    Ok(sql)
+}
+
+// ---------------------------------------------------------------- types
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TypeAttribute {
+    pub name: String,
+    pub data_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TypeKind {
+    /// Labels in sort order.
+    Enum(Vec<String>),
+    Composite(Vec<TypeAttribute>),
+    /// A range over this subtype.
+    Range(String),
+}
+
+impl Default for TypeKind {
+    fn default() -> Self {
+        Self::Enum(Vec::new())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CreateType {
+    pub schema: String,
+    pub name: String,
+    pub kind: TypeKind,
+}
+
+pub fn create_type(spec: &CreateType) -> Result<String, String> {
+    let ty = qualified("Type name", &spec.schema, &spec.name)?;
+    let sql = match &spec.kind {
+        TypeKind::Enum(labels) => {
+            let labels: Vec<&String> = labels.iter().filter(|l| !l.trim().is_empty()).collect();
+            if labels.is_empty() {
+                return Err("Add at least one label.".into());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut quoted = Vec::new();
+            for (i, label) in labels.iter().enumerate() {
+                if label.contains('\0') {
+                    return Err(format!("Label {} contains a NUL character.", i + 1));
+                }
+                if label.len() > MAX_IDENT_BYTES {
+                    return Err(format!(
+                        "Label {} is longer than {MAX_IDENT_BYTES} bytes.",
+                        i + 1
+                    ));
+                }
+                if !seen.insert(label.as_str()) {
+                    return Err(format!("Label \"{label}\" is listed twice."));
+                }
+                quoted.push(quote_literal(label));
+            }
+            format!("CREATE TYPE {ty} AS ENUM ({});\n", quoted.join(", "))
+        }
+        TypeKind::Composite(attributes) => {
+            let attributes: Vec<&TypeAttribute> = attributes
+                .iter()
+                .filter(|a| !a.name.trim().is_empty() || !a.data_type.trim().is_empty())
+                .collect();
+            if attributes.is_empty() {
+                return Err("Add at least one attribute.".into());
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            let mut defs = Vec::new();
+            for (i, attribute) in attributes.iter().enumerate() {
+                let n = i + 1;
+                let attr_name = name(&format!("Attribute {n} name"), &attribute.name)?;
+                if !seen.insert(attr_name.clone()) {
+                    return Err(format!(
+                        "Attribute \"{}\" is listed twice.",
+                        attribute.name.trim()
+                    ));
+                }
+                let attr_type = data_type(&format!("Attribute {n} type"), &attribute.data_type)?;
+                defs.push(format!("{attr_name} {attr_type}"));
+            }
+            format!("CREATE TYPE {ty} AS (\n    {}\n);\n", defs.join(",\n    "))
+        }
+        TypeKind::Range(subtype) => {
+            let subtype = data_type("Subtype", subtype)?;
+            format!("CREATE TYPE {ty} AS RANGE (SUBTYPE = {subtype});\n")
+        }
+    };
+    verified(sql, &["CREATE TYPE"])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2548,5 +2690,258 @@ mod tests {
         );
         // Unfinished argument rows are skipped.
         assert!(bad(|f| f.args.push(FunctionArg::default())).is_ok());
+    }
+
+    fn procedure(body: &str) -> CreateProcedure {
+        CreateProcedure {
+            schema: "public".into(),
+            name: "archive_orders".into(),
+            args: vec![arg(ArgMode::In, "cutoff", "date", "")],
+            body: body.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn create_sql_procedure() {
+        let sql = create_procedure(&CreateProcedure {
+            or_replace: true,
+            security_definer: true,
+            args: vec![
+                arg(ArgMode::In, "cutoff", "date", ""),
+                arg(ArgMode::InOut, "moved", "bigint", ""),
+                arg(ArgMode::In, "Label", "text", "'old'"),
+            ],
+            ..procedure("\n  DELETE FROM orders WHERE created < $1;\n\n")
+        })
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE OR REPLACE PROCEDURE public.archive_orders(cutoff date, INOUT moved bigint, \"Label\" text DEFAULT 'old')\n\
+             LANGUAGE sql\n\
+             SECURITY DEFINER\n\
+             AS $$\n  DELETE FROM orders WHERE created < $1;\n$$;\n"
+        );
+        assert_eq!(statements(&sql), 1);
+        // No arguments at all is fine.
+        let none = create_procedure(&CreateProcedure {
+            args: vec![],
+            ..procedure("SELECT 1")
+        })
+        .unwrap();
+        assert!(none.starts_with("CREATE PROCEDURE public.archive_orders()\n"));
+    }
+
+    #[test]
+    fn create_plpgsql_procedure_is_checked_by_the_plpgsql_parser() {
+        let sql = create_procedure(&CreateProcedure {
+            language: FunctionLanguage::PlPgSql,
+            ..procedure("BEGIN\n    COMMIT;\nEND;")
+        })
+        .unwrap();
+        assert!(sql.contains("LANGUAGE plpgsql\nAS $$\nBEGIN\n    COMMIT;\nEND;\n$$;\n"));
+        let broken = create_procedure(&CreateProcedure {
+            language: FunctionLanguage::PlPgSql,
+            ..procedure("BEGIN\n    COMMIT;\n")
+        });
+        assert!(broken.unwrap_err().starts_with("Body:"));
+    }
+
+    #[test]
+    fn procedure_bodies_get_a_dollar_tag_they_do_not_contain() {
+        let sql = create_procedure(&procedure("SELECT $$x$$::text, $body$y$body$;")).unwrap();
+        assert!(sql.contains("AS $body2$\nSELECT $$x$$::text, $body$y$body$;\n$body2$;\n"));
+        assert_eq!(statements(&sql), 1);
+        // A body that tries to close the quote and add a statement is refused
+        // or stays inside the string.
+        let sneaky = create_procedure(&CreateProcedure {
+            language: FunctionLanguage::PlPgSql,
+            ..procedure("BEGIN NULL; END;\n$$; DROP TABLE users; --")
+        });
+        match sneaky {
+            Ok(sql) => assert_eq!(statements(&sql), 1),
+            Err(why) => assert!(why.starts_with("Body:"), "{why}"),
+        }
+    }
+
+    #[test]
+    fn create_procedure_rejects_bad_input() {
+        let bad = |f: fn(&mut CreateProcedure)| {
+            let mut spec = procedure("SELECT 1");
+            f(&mut spec);
+            create_procedure(&spec)
+        };
+        assert!(
+            bad(|p| p.name.clear())
+                .unwrap_err()
+                .contains("Procedure name")
+        );
+        assert!(bad(|p| p.body = " \n".into()).unwrap_err().contains("body"));
+        assert!(
+            bad(|p| p.body = "SELEC 1".into())
+                .unwrap_err()
+                .starts_with("Body:")
+        );
+        assert!(bad(|p| p.args[0].data_type = "date) AS 'x'; --".into()).is_err());
+        assert!(bad(|p| p.args[0].default = "1); DROP TABLE t; --".into()).is_err());
+        assert!(
+            bad(|p| p.args.push(arg(ArgMode::In, "cutoff", "date", "")))
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(
+            bad(|p| p.schema = "a b; drop".into())
+                .unwrap()
+                .contains("\"a b; drop\".")
+        );
+        assert!(
+            bad(|p| p.name = "x".repeat(64))
+                .unwrap_err()
+                .contains("63 bytes")
+        );
+    }
+
+    #[test]
+    fn create_enum_type() {
+        let sql = create_type(&CreateType {
+            schema: "sales".into(),
+            name: "Mood".into(),
+            kind: TypeKind::Enum(vec!["low".into(), "it's high".into(), "  ".into()]),
+        })
+        .unwrap();
+        assert_eq!(
+            sql,
+            "CREATE TYPE sales.\"Mood\" AS ENUM ('low', 'it''s high');\n"
+        );
+        assert_eq!(statements(&sql), 1);
+    }
+
+    #[test]
+    fn create_composite_and_range_types() {
+        let composite = create_type(&CreateType {
+            name: "address".into(),
+            kind: TypeKind::Composite(vec![
+                TypeAttribute {
+                    name: "street".into(),
+                    data_type: "text".into(),
+                },
+                TypeAttribute::default(),
+                TypeAttribute {
+                    name: "Zip".into(),
+                    data_type: "numeric(5,0)".into(),
+                },
+            ]),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            composite,
+            "CREATE TYPE address AS (\n    street text,\n    \"Zip\" numeric(5,0)\n);\n"
+        );
+        assert_eq!(statements(&composite), 1);
+
+        let range = create_type(&CreateType {
+            schema: "public".into(),
+            name: "floatrange".into(),
+            kind: TypeKind::Range("double precision".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            range,
+            "CREATE TYPE public.floatrange AS RANGE (SUBTYPE = double precision);\n"
+        );
+        assert_eq!(statements(&range), 1);
+    }
+
+    #[test]
+    fn create_type_rejects_bad_input() {
+        let make = |kind: TypeKind| {
+            create_type(&CreateType {
+                name: "t".into(),
+                kind,
+                ..Default::default()
+            })
+        };
+        assert!(
+            create_type(&CreateType::default())
+                .unwrap_err()
+                .contains("Type name")
+        );
+        assert!(
+            make(TypeKind::Enum(vec![]))
+                .unwrap_err()
+                .contains("at least one label")
+        );
+        assert!(
+            make(TypeKind::Enum(vec!["a".into(), "a".into()]))
+                .unwrap_err()
+                .contains("twice")
+        );
+        assert!(
+            make(TypeKind::Enum(vec!["x".repeat(64)]))
+                .unwrap_err()
+                .contains("63 bytes")
+        );
+        assert!(
+            make(TypeKind::Enum(vec!["a\0b".into()]))
+                .unwrap_err()
+                .contains("NUL")
+        );
+        // A label with quotes cannot end the literal early.
+        let sneaky = make(TypeKind::Enum(vec!["a'); DROP TABLE t; --".into()])).unwrap();
+        assert_eq!(statements(&sneaky), 1);
+        assert!(
+            make(TypeKind::Composite(vec![]))
+                .unwrap_err()
+                .contains("at least one attribute")
+        );
+        assert!(
+            make(TypeKind::Composite(vec![
+                TypeAttribute {
+                    name: "a".into(),
+                    data_type: "int".into()
+                },
+                TypeAttribute {
+                    name: "A".into(),
+                    data_type: "int".into()
+                },
+            ]))
+            .is_ok()
+        );
+        assert!(
+            make(TypeKind::Composite(vec![
+                TypeAttribute {
+                    name: "a".into(),
+                    data_type: "int".into()
+                },
+                TypeAttribute {
+                    name: "a".into(),
+                    data_type: "text".into()
+                },
+            ]))
+            .unwrap_err()
+            .contains("twice")
+        );
+        assert!(
+            make(TypeKind::Composite(vec![TypeAttribute {
+                name: "a".into(),
+                data_type: "int); DROP TABLE t; --".into(),
+            }]))
+            .is_err()
+        );
+        assert!(
+            make(TypeKind::Composite(vec![TypeAttribute {
+                name: "a".into(),
+                data_type: String::new(),
+            }]))
+            .unwrap_err()
+            .contains("Attribute 1 type")
+        );
+        assert!(make(TypeKind::Range("int4) ; DROP TABLE t; --".into())).is_err());
+        assert!(
+            make(TypeKind::Range(String::new()))
+                .unwrap_err()
+                .contains("Subtype")
+        );
     }
 }
