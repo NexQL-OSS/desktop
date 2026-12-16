@@ -5182,7 +5182,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexql-account"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5201,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-ai"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5224,8 +5224,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.7.2"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
+version = "0.7.4"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5246,7 +5246,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5287,7 +5287,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop-engine"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5316,7 +5316,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-hub"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5337,8 +5337,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.7.2"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
+version = "0.7.4"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5353,7 +5353,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-planner"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "nexql-desktop-engine",
  "nexql-policy",
@@ -5366,8 +5366,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.7.2"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
+version = "0.7.4"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "pg_query",
  "serde",
@@ -5378,8 +5378,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.7.2"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
+version = "0.7.4"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "axum",
@@ -5393,7 +5393,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-spike"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "nexql-conn",
@@ -5405,7 +5405,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-state"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "chrono",
  "pg_query",
@@ -5419,7 +5419,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-theme"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "gpui-kit",
  "serde",
@@ -5429,8 +5429,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.7.2"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.2#fdbbd4a8696d2c26297c840c0326ccb03337c870"
+version = "0.7.4"
+source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5453,7 +5453,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-viz"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde_json",
 ]

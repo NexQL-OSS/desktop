@@ -27,7 +27,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.2"
 edition = "2024"
 license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/NexQL-OSS/desktop"
@@ -47,11 +47,11 @@ gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
 # Shared crates from nexql-mcp, pinned to a release tag (ADR-002). The
 # `[patch]` below swaps them for a sibling `../mcp` checkout; bump the tag
 # here and the `ref:` in .github/workflows/*.yml together.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.2", version = "0.7.2" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.2", version = "0.7.2" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.2", version = "0.7.2" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.2", version = "0.7.2" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.2", version = "0.7.2" }
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.4", version = "0.7.4" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.4", version = "0.7.4" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.4", version = "0.7.4" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.4", version = "0.7.4" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.4", version = "0.7.4" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
