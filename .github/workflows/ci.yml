@@ -161,8 +161,6 @@ jobs:
           --health-retries 10
     env:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
-      # Force lavapipe; the runner has no GPU.
-      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
     steps:
       # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
       # the mcp tag in Cargo.toml.
@@ -188,6 +186,17 @@ jobs:
             libx11-xcb-dev libxcb1-dev libdbus-1-dev \
             libfontconfig-dev libfreetype-dev \
             mesa-vulkan-drivers
+
+      # Force lavapipe; the runner has no GPU. Mesa renamed the ICD manifest
+      # (lvp_icd.x86_64.json -> lvp_icd.json), and a path to a file that does
+      # not exist leaves the loader with no adapters at all ("No usable
+      # headless GPU adapter found"). Look the manifest up instead.
+      - name: Select the lavapipe Vulkan driver
+        run: |
+          icd=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json | head -n 1)
+          test -f "$icd"
+          echo "Using $icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
         with:

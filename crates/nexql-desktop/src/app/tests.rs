@@ -633,10 +633,13 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     let csv = std::fs::read_to_string(&exported).unwrap();
     assert!(csv.starts_with("id,name\n"), "{csv}");
     assert!(csv.contains("1,changed-by-test"), "{csv}");
-    let mode = std::os::unix::fs::PermissionsExt::mode(
-        &std::fs::metadata(&exported).unwrap().permissions(),
-    );
-    assert_eq!(mode & 0o777, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = std::os::unix::fs::PermissionsExt::mode(
+            &std::fs::metadata(&exported).unwrap().permissions(),
+        );
+        assert_eq!(mode & 0o777, 0o600);
+    }
     let incoming = dir.path().join("in.csv");
     std::fs::write(&incoming, "name,id\ngamma,3\n").unwrap();
     app.update(&mut cx, |app, cx| {
