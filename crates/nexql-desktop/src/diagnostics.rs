@@ -22,23 +22,7 @@ pub fn read_vm_rss_mb() -> Option<f64> {
     None
 }
 
-pub fn nexql_config_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    let primary = PathBuf::from(&home).join(".config/nexql/config.toml");
-    if primary.exists() {
-        return primary;
-    }
-    let legacy = PathBuf::from(&home).join(".config/nexql-mcp/config.toml");
-    if legacy.exists() {
-        return legacy;
-    }
-    primary
-}
-
-pub fn nexql_data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".local/share/nexql")
-}
+pub use nexql_hub::paths::{nexql_config_path, nexql_data_dir};
 
 pub fn nexql_hub_socket_path() -> PathBuf {
     if let Ok(runtime) = std::env::var("XDG_RUNTIME_DIR") {
