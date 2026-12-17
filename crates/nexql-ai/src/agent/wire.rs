@@ -143,7 +143,7 @@ pub fn build_agent_request(
     let base = cfg.endpoint();
     let headers = auth_headers(cfg, api_key)?;
     match cfg.kind.wire() {
-        Wire::None => Err(AiError::ProviderNotConfigured(
+        Wire::None | Wire::Cli => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "the offline advisor does not call tools".into(),
         )),
@@ -407,7 +407,7 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
         .unwrap_or(kind.default_model())
         .to_string();
     match kind.wire() {
-        Wire::None => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::None | Wire::Cli => Err(AiError::UnsupportedProvider("offline".into())),
         Wire::OpenAiChat => {
             let msg = v
                 .pointer("/choices/0/message")

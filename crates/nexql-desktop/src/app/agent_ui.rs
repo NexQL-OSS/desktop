@@ -15,11 +15,12 @@
 //! - settings that widen what it can reach: the AI provider and keys, privacy
 //!   mode, telemetry, tool paths, MCP approvals, and raising the access mode.
 
+use crate::kit::zpx;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex};
-use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div, px};
+use gpui_kit::{Context, IntoElement, ParentElement as _, Styled as _, Window, div};
 use nexql_ai::agent::{APP_SERVER, AppRequest, ToolDef, ToolResult};
 use nexql_desktop_engine::ensure_read_only;
 use nexql_policy::AccessMode;
@@ -27,7 +28,9 @@ use nexql_state::PrivacyMode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::conn_workspace::WorkspaceKey;
 use super::connect::ConnState;
+use super::control::ControlClient;
 use super::ddl_dialog::DialogKind;
 use super::query::{Origin, audit};
 use super::settings_view::SettingsPage;
@@ -549,7 +552,12 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
     ]
 }
 
-fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+/// Whether `id` names an `app_action` the person is asked about.
+pub(super) fn is_asking_action(id: &str) -> bool {
+    action_specs().iter().any(|s| s.id == id && !s.safe)
+}
+
+pub(super) fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key)?
         .as_str()
         .map(str::trim)
@@ -616,6 +624,28 @@ fn note_for(name: &str, args: &Value) -> String {
     }
 }
 
+/// Commands that mean the same whatever connection is shown.
+pub(super) fn works_anywhere(name: &str) -> bool {
+    is_quiet(name)
+        || matches!(
+            name,
+            "connect_connection" | "open_settings_page" | "set_theme"
+        )
+}
+
+pub(super) fn is_quiet(name: &str) -> bool {
+    QUIET.contains(&name)
+}
+
+/// Tells an agent that the person went somewhere else.
+pub(super) fn switched(from: &WorkspaceKey, to: &WorkspaceKey) -> String {
+    format!(
+        "the person switched from {} to {}. Call app_state before going on.",
+        from.label(),
+        to.label()
+    )
+}
+
 impl NexqlDesktopApp {
     /// Performs one command from the assistant and answers it.
     pub(super) fn run_app_command(
@@ -624,19 +654,70 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.run_app_command_for(None, request, window, cx);
+    }
+
+    /// The same for an agent outside the app (`client`), which has its own
+    /// idea of where it is working.
+    pub(super) fn run_app_command_for(
+        &mut self,
+        client: Option<&ControlClient>,
+        request: AppRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let AppRequest { name, args, reply } = request;
-        let outcome = self.dispatch_app_command(&name, &args, window, cx);
+        // Closed since the last draw: not what this command reopens.
+        self.sync_bot_marks();
+        let before = self.before_bot_command();
+        // The person may have switched connection since the assistant last
+        // looked: it must not run or change anything on a server it did not
+        // mean.
+        let anywhere = works_anywhere(&name);
+        let moved = match client {
+            _ if anywhere => None,
+            Some(client) => client.moved(self.seq, &self.ws.key()),
+            None => self
+                .agent_target
+                .borrow()
+                .as_ref()
+                .filter(|target| **target != self.ws.key())
+                .map(|target| switched(target, &self.ws.key())),
+        };
+        let outcome = match moved {
+            Some(why) => Err(why),
+            None => self.dispatch_app_command(&name, &args, window, cx),
+        };
+        // What it did itself, or has now read, is where it is.
+        if outcome.is_ok()
+            && (!anywhere || matches!(name.as_str(), "app_state" | "connect_connection"))
+        {
+            match client {
+                Some(client) => client.is_at(self.seq, self.ws.key()),
+                None if self.agent_target.borrow().is_some() => {
+                    self.agent_target.replace(Some(self.ws.key()));
+                    self.sync_permission_scope();
+                }
+                None => {}
+            }
+        }
+        if outcome.is_ok() {
+            self.mark_bot_changes(&name, &before);
+        }
         if !QUIET.contains(&name.as_str()) {
-            self.audit_app_command(&name, &args, outcome.as_ref().err());
+            let by = client.map(|c| c.label.as_str());
+            let refused = outcome.is_err().then_some("refused");
+            self.audit_app_command(&name, &args, refused, by);
             if outcome.is_ok() {
-                self.show_agent_note(note_for(&name, &args), cx);
+                let who = by.unwrap_or("NexQL Bot");
+                self.show_agent_note(format!("{who} {}", note_for(&name, &args)), cx);
             }
         }
         match outcome {
             Ok(Reply::Text(text)) => {
                 let _ = reply.send(ToolResult::ok(text));
             }
-            Ok(Reply::Wait(id)) => self.agent_wait = Some((id, reply)),
+            Ok(Reply::Wait(id)) => self.agent_waits.push((id, reply)),
             Err(why) => {
                 let _ = reply.send(ToolResult::err(why));
             }
@@ -647,37 +728,66 @@ impl NexqlDesktopApp {
     /// Called when a query finishes: answers an assistant call that waited
     /// for it, with the summary and no rows.
     pub(super) fn finish_agent_wait(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.agent_wait.as_ref().is_some_and(|(wid, _)| *wid == id)
-            && let Some((_, reply)) = self.agent_wait.take()
-        {
+        if self.agent_waits.iter().any(|(waiting, _)| *waiting == id) {
             let summary = self.result_summary(cx);
-            let result = if self.last_error.is_some() {
+            let result = if self.ws.last_error.is_some() {
                 ToolResult::err(summary.to_string())
             } else {
                 ToolResult::ok(summary.to_string())
             };
-            let _ = reply.send(result);
+            self.answer_agent_waits(id, &result);
         }
     }
 
-    fn audit_app_command(&mut self, name: &str, args: &Value, failed: Option<&String>) {
+    /// Answers every call that waits for the query `id`.
+    pub(super) fn answer_agent_waits(&mut self, id: Uuid, result: &ToolResult) {
+        for (_, reply) in self
+            .agent_waits
+            .extract_if(.., |(waiting, _)| *waiting == id)
+        {
+            let _ = reply.send(result.clone());
+        }
+    }
+
+    /// `failed` says how a command that did not run ended; `by` names an
+    /// agent outside the app.
+    pub(super) fn audit_app_command(
+        &mut self,
+        name: &str,
+        args: &Value,
+        failed: Option<&str>,
+        by: Option<&str>,
+    ) {
+        // Only the arguments the command has: anything else an agent sends is
+        // not read, and could hold anything.
+        let mut shown = args.clone();
+        if let Some(fields) = shown.as_object_mut()
+            && let Some(tool) = app_command_tools().iter().find(|t| t.name == name)
+        {
+            fields.retain(|key, _| tool.input_schema["properties"].get(key).is_some());
+        }
         // SQL is logged with its literals masked: the run itself is audited
         // in full where the statement is executed.
-        let mut shown = args.clone();
         if let Some(sql) = args.get("sql").and_then(Value::as_str) {
             shown["sql"] = Value::String(nexql_ai::scrub_sql_literals(sql));
         }
-        let action = match failed {
-            Some(_) => format!("agent_ui:{name}:refused"),
+        let mut action = match by {
+            Some(_) => format!("mcp_app:{name}"),
             None => format!("agent_ui:{name}"),
         };
-        let profile = self.active_profile.clone().unwrap_or_else(|| "-".into());
+        if let Some(how) = failed {
+            action = format!("{action}:{how}");
+        }
+        if let Some(by) = by {
+            shown = json!({"client": by, "args": shown});
+        }
+        let profile = self.ws.profile.clone().unwrap_or_else(|| "-".into());
         let database = self.database_name();
         if let Err(why) = audit(
             &self.env.state_store,
             &profile,
             &database,
-            self.access_mode,
+            self.ws.access_mode,
             &action,
             &shown.to_string(),
         ) {
@@ -708,7 +818,7 @@ impl NexqlDesktopApp {
         Some(
             div()
                 .absolute()
-                .bottom(px(44.))
+                .bottom(zpx(44.))
                 .left_0()
                 .right_0()
                 .flex()
@@ -717,9 +827,9 @@ impl NexqlDesktopApp {
                     h_flex()
                         .gap_2()
                         .px_3()
-                        .h(px(32.))
+                        .h(zpx(32.))
                         .items_center()
-                        .rounded(px(16.))
+                        .rounded(zpx(16.))
                         .bg(self.c(self.palette.bg2))
                         .border_1()
                         .border_color(self.ca(self.palette.accent, 0.6))
@@ -727,20 +837,20 @@ impl NexqlDesktopApp {
                         .text_color(self.c(self.palette.fg0))
                         .child(
                             Icon::new(LucideIcon::Sparkles)
-                                .size(px(14.))
+                                .size(zpx(14.))
                                 .text_color(self.c(self.palette.accent)),
                         )
-                        .child(format!("Assistant {note}")),
+                        .child(note.clone()),
                 ),
         )
     }
 
-    fn strict_privacy(&self) -> bool {
+    pub(super) fn strict_privacy(&self) -> bool {
         self.env.settings.privacy == PrivacyMode::HipaaStrict
     }
 
     fn app_state_json(&self, cx: &Context<Self>) -> Value {
-        let conn_state = match &self.conn {
+        let conn_state = match &self.ws.conn {
             ConnState::Offline => "offline",
             ConnState::Connecting => "connecting",
             ConnState::Live(_) => "connected",
@@ -759,27 +869,27 @@ impl NexqlDesktopApp {
             "tabs": self.tabs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
             "active_tab": (!self.tabs.is_empty()).then_some(self.active_tab),
             "connection": {
-                "name": self.active_profile,
+                "name": self.ws.profile,
                 "state": conn_state,
                 "database": self.live().map(|_| self.database_name()),
             },
-            "access_mode": mode_label(self.access_mode),
-            "access_ceiling": mode_label(self.access_ceiling),
+            "access_mode": mode_label(self.ws.access_mode),
+            "access_ceiling": mode_label(self.ws.access_ceiling),
             "privacy_mode": if self.strict_privacy() { "hipaa_strict" } else { "standard" },
-            "query_running": self.running.is_some(),
+            "query_running": self.ws.running.is_some(),
             "saved_connections": self.profile_names.len(),
-            "has_result": self.table.read(cx).delegate().active().is_some(),
+            "has_result": self.ws.table.read(cx).delegate().active().is_some(),
         })
     }
 
     fn result_summary(&self, cx: &Context<Self>) -> Value {
-        let delegate = self.table.read(cx).delegate();
+        let delegate = self.ws.table.read(cx).delegate();
         let columns: Vec<Value> = delegate
             .schema()
             .iter()
             .map(|c| json!({"name": c.name, "type": c.pg_type}))
             .collect();
-        let error = self.last_error.as_ref().map(|e| {
+        let error = self.ws.last_error.as_ref().map(|e| {
             if self.strict_privacy() {
                 // Messages can quote row values.
                 "the statement failed (message withheld under HIPAA strict mode)".to_string()
@@ -788,17 +898,17 @@ impl NexqlDesktopApp {
             }
         });
         json!({
-            "running": self.running.is_some(),
+            "running": self.ws.running.is_some(),
             "columns": columns,
             "row_count": delegate.total_rows(),
             "statements": self.statement_count,
-            "elapsed_ms": self.last_exec_ms,
+            "elapsed_ms": self.ws.last_exec_ms,
             "error": error,
             "note": "Rows are shown to the person in the results panel and are not available to you.",
         })
     }
 
-    fn require_connection_name(&self, args: &Value) -> Result<String, String> {
+    pub(super) fn require_connection_name(&self, args: &Value) -> Result<String, String> {
         let name = text(args, "name").ok_or("name is required.")?;
         self.profile_names
             .iter()
@@ -831,17 +941,17 @@ impl NexqlDesktopApp {
                     .into(),
             );
         }
-        if self.running.is_some() {
+        if self.ws.running.is_some() {
             return Err("a query is already running. Wait for it or use cancel_query.".into());
         }
         self.active_rail = RailSection::Sql;
         self.open_tab(None, sql.to_string(), window, cx);
-        self.notebook_queue.clear();
+        self.ws.notebook_queue.clear();
         if !self.run(sql.to_string(), mode, Origin::Editor, cx) {
             return Err("the query did not start; see the Messages tab.".into());
         }
         self.show_result_tab(ResultTab::Results);
-        match self.running.as_ref().map(|r| r.id) {
+        match self.ws.running.as_ref().map(|r| r.id) {
             Some(id) => Ok(Reply::Wait(id)),
             None => Ok(Reply::Text("started".into())),
         }
@@ -904,13 +1014,20 @@ impl NexqlDesktopApp {
                 if runs && self.live().is_none() {
                     return Err("not connected. Use connect_connection first.".into());
                 }
-                self.perform_action(spec.action, window, cx);
+                if runs && self.ws.running.is_some() {
+                    return Err(
+                        "a query is already running. Wait for it or use cancel_query.".into(),
+                    );
+                }
                 if runs {
-                    return match self.running.as_ref() {
+                    // The person approved the whole editor text.
+                    self.run_whole_tab(cx);
+                    return match self.ws.running.as_ref() {
                         Some(run) => Ok(Reply::Wait(run.id)),
                         None => Err("the query did not start; see the Messages tab.".into()),
                     };
                 }
+                self.perform_action(spec.action, window, cx);
                 Ok(Reply::Text(format!("done: {}", spec.about)))
             }
             "open_settings_page" => {
@@ -998,6 +1115,7 @@ impl NexqlDesktopApp {
                 let wanted = text(args, "name").ok_or("name is required.")?;
                 let schema = text(args, "schema");
                 let found: Vec<_> = self
+                    .ws
                     .schema_index
                     .borrow()
                     .objects
@@ -1008,13 +1126,22 @@ impl NexqlDesktopApp {
                     })
                     .cloned()
                     .collect();
+                let named = self.ws.names.iter().find(|n| {
+                    n.name.eq_ignore_ascii_case(wanted)
+                        && schema.is_none_or(|s| n.schema.eq_ignore_ascii_case(s))
+                });
                 match found.as_slice() {
+                    [] if named.is_some() => {
+                        let named = named.cloned().expect("just checked");
+                        self.show_named(named, true, window, cx);
+                        done("opened")
+                    }
                     [] => Err(format!(
                         "no object named \"{wanted}\" in the loaded schema. Is a connection open?"
                     )),
                     [one] => {
                         self.active_rail = RailSection::Sql;
-                        self.select_object(one.clone(), window, cx);
+                        self.show_in_explorer(one.clone(), None, true, window, cx);
                         done("opened")
                     }
                     many => Err(format!(
@@ -1049,7 +1176,7 @@ impl NexqlDesktopApp {
                             "database": profile.and_then(|p| p.dbname.clone()),
                             "access_mode": profile.and_then(|p| p.access_mode.clone()),
                             "default": self.config.default_profile.as_deref() == Some(name.as_str()),
-                            "active": self.active_profile.as_deref() == Some(name.as_str()),
+                            "active": self.ws.profile.as_deref() == Some(name.as_str()),
                             "last_test": test,
                         })
                     })
@@ -1121,16 +1248,20 @@ impl NexqlDesktopApp {
             "connect_connection" => {
                 let name = self.require_connection_name(args)?;
                 self.sidebar_open = true;
-                self.connect_profile(&name, cx);
+                self.connect_profile(&name, window, cx);
                 done("connecting; check app_state for the result")
             }
             "disconnect" => {
-                self.disconnect(cx);
+                if !self.disconnect(cx) {
+                    return Err("there is unfinished work on it; see the Messages tab.".into());
+                }
                 done("disconnected")
             }
             "delete_connection" => {
                 let name = self.require_connection_name(args)?;
-                self.delete_connection_profile(&name, cx);
+                if !self.delete_connection_profile(&name, cx) {
+                    return Err("there is unfinished work on it; see the Messages tab.".into());
+                }
                 done("deleted")
             }
             "set_default_connection" => {
@@ -1155,26 +1286,26 @@ impl NexqlDesktopApp {
                     .ok_or("mode is required.")?
                     .parse()
                     .map_err(|_| "mode must be read or write.".to_string())?;
-                if rank(wanted) > rank(self.access_mode) {
+                if rank(wanted) > rank(self.ws.access_mode) {
                     return Err(format!(
                         "the access mode is {} and cannot be raised from here. Ask the person to switch it in the title bar.",
-                        mode_label(self.access_mode)
+                        mode_label(self.ws.access_mode)
                     ));
                 }
-                if wanted != self.access_mode {
-                    self.access_mode = wanted;
+                if wanted != self.ws.access_mode {
+                    self.ws.access_mode = wanted;
                     self.remember_access_mode();
-                    if self.psql.is_some() {
+                    if self.ws.psql.is_some() {
                         self.stop_psql();
                     }
                     self.log(format!(
-                        "The assistant lowered the access mode to {}.",
+                        "NexQL Bot lowered the access mode to {}.",
                         mode_label(wanted)
                     ));
                 }
                 Ok(Reply::Text(format!(
                     "access mode is {}",
-                    mode_label(self.access_mode)
+                    mode_label(self.ws.access_mode)
                 )))
             }
             "set_setting" => {
@@ -1215,7 +1346,7 @@ impl NexqlDesktopApp {
                     .get("sql")
                     .and_then(Value::as_str)
                     .ok_or("sql is required.")?;
-                let mode = self.access_mode;
+                let mode = self.ws.access_mode;
                 self.start_sql(sql, mode, window, cx)
             }
             "run_notebook_cell" => {
@@ -1226,12 +1357,29 @@ impl NexqlDesktopApp {
                         self.notebook.cells.len()
                     ));
                 }
+                if let Some(why) = self.notebook_elsewhere() {
+                    return Err(why);
+                }
                 self.active_rail = RailSection::Notebooks;
+                // Its connection comes with it; the cell runs there only.
+                self.on_rail_changed(window, cx);
                 self.run_notebook_cell(i, cx);
                 done("cell started")
             }
             other => Err(format!("unknown command \"{other}\".")),
         }
+    }
+
+    /// A cell run must not move to another connection than the one the
+    /// person was asked about.
+    pub(super) fn notebook_elsewhere(&self) -> Option<String> {
+        let conn = self.notebook_conn.as_ref()?;
+        (*conn != self.ws.key() && !self.notebook_is_blank()).then(|| {
+            format!(
+                "the notebook runs on {}, not the connection on screen. Open it with app_navigate open_notebooks first.",
+                conn.label()
+            )
+        })
     }
 
     /// After a form action: a validation problem is an error for the model,

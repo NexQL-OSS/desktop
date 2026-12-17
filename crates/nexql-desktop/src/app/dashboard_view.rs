@@ -2,6 +2,7 @@
 //! their own while the tab is open, headline tiles coloured by health, and
 //! detail panels. The data and SQL live in `crate::dashboard`.
 
+use crate::kit::zpx;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +12,7 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
     Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 
 use super::dba_view::{DbaReply, DbaTab};
@@ -96,7 +97,7 @@ impl DashState {
 impl NexqlDesktopApp {
     fn dashboard_visible(&self) -> bool {
         self.active_rail == RailSection::Dashboard
-            && self.dba.tab == DbaTab::Dashboard
+            && self.ws.dba.tab == DbaTab::Dashboard
             && self.live().is_some()
     }
 
@@ -115,7 +116,7 @@ impl NexqlDesktopApp {
     }
 
     fn dashboard_tick(&mut self) {
-        let every = self.dba.dash.refresh_secs;
+        let every = self.ws.dba.dash.refresh_secs;
         // Activity and Locks refresh at the same rate.
         self.sessions_tick(every);
         self.maintenance_tick(every);
@@ -128,11 +129,11 @@ impl NexqlDesktopApp {
                 t.elapsed() + Duration::from_millis(300) >= Duration::from_secs(secs)
             })
         };
-        if due(self.dba.dash.last_pulse, every) {
+        if due(self.ws.dba.dash.last_pulse, every) {
             self.fetch_dashboard_pulse();
         }
         if due(
-            self.dba.dash.last_panels,
+            self.ws.dba.dash.last_panels,
             every.max(PANEL_MIN_INTERVAL_SECS),
         ) {
             self.fetch_dashboard_panels();
@@ -146,16 +147,16 @@ impl NexqlDesktopApp {
     }
 
     fn fetch_dashboard_pulse(&mut self) {
-        if self.dba.dash.pulse_in_flight {
+        if self.ws.dba.dash.pulse_in_flight {
             return;
         }
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        self.dba.dash.pulse_in_flight = true;
-        self.dba.dash.last_pulse = Some(Instant::now());
-        let scope = self.dba.dash.scope;
-        let (events, generation) = (self.events.clone(), self.generation);
+        self.ws.dba.dash.pulse_in_flight = true;
+        self.ws.dba.dash.last_pulse = Some(Instant::now());
+        let scope = self.ws.dba.dash.scope;
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let sample = meta
                 .query_rows(scope.sample_sql())
@@ -168,7 +169,7 @@ impl NexqlDesktopApp {
                 .map_err(|e| e.to_string())
                 .and_then(|rows| Kpis::parse(&rows));
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: DbaReply::Pulse {
                     scope,
                     sample,
@@ -179,15 +180,15 @@ impl NexqlDesktopApp {
     }
 
     fn fetch_dashboard_panels(&mut self) {
-        if self.dba.dash.panels_in_flight {
+        if self.ws.dba.dash.panels_in_flight {
             return;
         }
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        self.dba.dash.panels_in_flight = true;
-        self.dba.dash.last_panels = Some(Instant::now());
-        let (events, generation) = (self.events.clone(), self.generation);
+        self.ws.dba.dash.panels_in_flight = true;
+        self.ws.dba.dash.last_panels = Some(Instant::now());
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let mut out = Vec::with_capacity(PANELS.len());
             for panel in PANELS {
@@ -222,7 +223,7 @@ impl NexqlDesktopApp {
                 });
             }
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: DbaReply::Panels(out),
             });
         });
@@ -234,7 +235,7 @@ impl NexqlDesktopApp {
         sample: Result<Sample, String>,
         kpis: Box<Result<Kpis, String>>,
     ) {
-        let dash = &mut self.dba.dash;
+        let dash = &mut self.ws.dba.dash;
         dash.pulse_in_flight = false;
         let mut errors = Vec::new();
         match sample {
@@ -258,7 +259,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn on_dashboard_panels(&mut self, replies: Vec<PanelReply>) {
-        let dash = &mut self.dba.dash;
+        let dash = &mut self.ws.dba.dash;
         dash.panels_in_flight = false;
         for r in replies {
             dash.panels.insert(r.key, r.data);
@@ -266,16 +267,16 @@ impl NexqlDesktopApp {
     }
 
     fn set_dashboard_scope(&mut self, scope: Scope) {
-        if self.dba.dash.scope == scope {
+        if self.ws.dba.dash.scope == scope {
             return;
         }
-        self.dba.dash.scope = scope;
-        self.dba.dash.history.clear();
+        self.ws.dba.dash.scope = scope;
+        self.ws.dba.dash.history.clear();
         self.fetch_dashboard_pulse();
     }
 
     fn set_dashboard_refresh(&mut self, secs: u64) {
-        self.dba.dash.refresh_secs = secs;
+        self.ws.dba.dash.refresh_secs = secs;
         self.dashboard_tick();
     }
 
@@ -303,7 +304,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_dashboard(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dash = &self.dba.dash;
+        let dash = &self.ws.dba.dash;
         let mut body = v_flex()
             .p_3()
             .gap_3()
@@ -315,7 +316,7 @@ impl NexqlDesktopApp {
             body = body.child(
                 div()
                     .p_2()
-                    .rounded(px(6.))
+                    .rounded(zpx(6.))
                     .text_ui()
                     .bg(self.ca(self.palette.err, 0.10))
                     .border_1()
@@ -333,7 +334,7 @@ impl NexqlDesktopApp {
     }
 
     fn render_dashboard_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dash = &self.dba.dash;
+        let dash = &self.ws.dba.dash;
         let mut scope = h_flex().gap_1().items_center().child(self.hint_icon(
             "graphs-scope-icon",
             LucideIcon::ChartLine,
@@ -382,7 +383,7 @@ impl NexqlDesktopApp {
     /// The auto-refresh choices, shared by the Dashboard, Activity and
     /// Locks tabs.
     pub(super) fn render_refresh_rate(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dash = &self.dba.dash;
+        let dash = &self.ws.dba.dash;
         let mut refresh = h_flex().gap_1().items_center().child(self.hint_icon(
             "auto-refresh-icon",
             LucideIcon::Timer,
@@ -418,11 +419,11 @@ impl NexqlDesktopApp {
             };
             grid = grid.child(
                 v_flex()
-                    .w(px(200.))
+                    .w(zpx(200.))
                     .gap_0p5()
                     .px_3()
                     .py_2()
-                    .rounded(px(6.))
+                    .rounded(zpx(6.))
                     .bg(self.c(self.palette.bg1))
                     .border_1()
                     .border_l_4()
@@ -451,7 +452,7 @@ impl NexqlDesktopApp {
     }
 
     fn render_graphs(&self) -> impl IntoElement {
-        let history = &self.dba.dash.history;
+        let history = &self.ws.dba.dash.history;
         let mut grid = h_flex().flex_wrap().gap_2();
         for graph in GRAPHS {
             let latest = history.latest();
@@ -465,7 +466,7 @@ impl NexqlDesktopApp {
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(div().size(px(8.)).rounded(px(4.)).bg(color))
+                        .child(div().size(zpx(8.)).rounded(zpx(4.)).bg(color))
                         .child(
                             div()
                                 .text_xs()
@@ -476,11 +477,11 @@ impl NexqlDesktopApp {
             }
             let plot = if history.len() < 2 {
                 div()
-                    .h(px(140.))
+                    .h(zpx(140.))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(self.muted(if self.dba.dash.refresh_secs == 0 {
+                    .child(self.muted(if self.ws.dba.dash.refresh_secs == 0 {
                         "Auto-refresh is off. Turn it on to draw this graph."
                     } else {
                         "Collecting samples…"
@@ -506,15 +507,15 @@ impl NexqlDesktopApp {
                         .fill(color.opacity(0.10))
                         .name(s.name);
                 }
-                div().h(px(140.)).child(chart).into_any_element()
+                div().h(zpx(140.)).child(chart).into_any_element()
             };
             grid = grid.child(
                 v_flex()
                     .flex_1()
-                    .min_w(px(360.))
+                    .min_w(zpx(360.))
                     .gap_1()
                     .p_3()
-                    .rounded(px(6.))
+                    .rounded(zpx(6.))
                     .bg(self.c(self.palette.bg1))
                     .border_1()
                     .border_color(self.c(self.palette.border))
@@ -534,7 +535,7 @@ impl NexqlDesktopApp {
     fn render_panels(&self) -> impl IntoElement {
         let mut grid = h_flex().flex_wrap().gap_2().items_start();
         for (idx, panel) in PANELS.iter().enumerate() {
-            let body = match self.dba.dash.panels.get(panel.key) {
+            let body = match self.ws.dba.dash.panels.get(panel.key) {
                 None => self.muted("Loading…").into_any_element(),
                 Some(PanelData::Unavailable(why)) => self.muted(*why).into_any_element(),
                 Some(PanelData::Error(e)) => div()
@@ -552,10 +553,10 @@ impl NexqlDesktopApp {
             grid = grid.child(
                 v_flex()
                     .flex_1()
-                    .min_w(px(420.))
+                    .min_w(zpx(420.))
                     .gap_1p5()
                     .p_3()
-                    .rounded(px(6.))
+                    .rounded(zpx(6.))
                     .bg(self.c(self.palette.bg1))
                     .border_1()
                     .border_color(self.c(self.palette.border))
@@ -583,7 +584,7 @@ impl NexqlDesktopApp {
             let el = if i == 0 {
                 el.flex_1()
             } else {
-                el.w(px(96.)).flex_shrink_0()
+                el.w(zpx(96.)).flex_shrink_0()
             };
             match align {
                 Align::Right => el.text_right(),

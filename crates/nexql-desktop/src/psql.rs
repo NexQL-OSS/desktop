@@ -113,6 +113,12 @@ impl PsqlTerminal {
         Self::spawn_program("psql", &["--no-psqlrc"], &env, rows, cols, pgpass)
     }
 
+    /// A terminal that stays running without a server.
+    #[cfg(all(test, unix))]
+    pub(crate) fn idle_for_test() -> Self {
+        Self::spawn_program("cat", &[], &[], 24, 80, None).expect("spawn cat")
+    }
+
     fn spawn_program(
         program: &str,
         args: &[&str],

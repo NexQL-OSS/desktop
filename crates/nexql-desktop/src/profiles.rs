@@ -198,6 +198,7 @@ pub struct Opened {
     pub meta: PinnedSession,
 }
 
+#[derive(Clone)]
 pub struct ConnectRequest {
     pub name: String,
     pub profile: ProfileConfig,

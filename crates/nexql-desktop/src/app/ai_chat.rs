@@ -6,19 +6,24 @@
 //! asks the person before anything that changes data. Everything it does
 //! comes back to the window as [`ChatEvent`]s.
 
+use crate::kit::zpx;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
 use nexql_ai::agent::{
-    AgentConfig, AgentEvent, AgentMessage, AgentMode, AgentSession, ApprovalRequest, CancelToken,
-    ChannelApprover, CommandAction, CommandKind, ContextItem, Decision, HttpCompleter, McpHub,
-    McpServerConfig, NexqlToolsBackend, PermissionPolicy, Rule, SlashCommand, StopReason,
-    ToolBackend, ToolRouter, TriggerKind, TurnConnection, TurnContext, Usage, active_trigger,
-    all_commands, apply_completion, expand_template, filter_commands, load_mcp_servers_merged,
-    parse_slash, prepare_item, read_project_rules, referenced, render_turn_context, system_prompt,
+    APP_SERVER, AgentConfig, AgentEvent, AgentMessage, AgentMode, AgentSession, ApprovalRequest,
+    CancelToken, ChannelApprover, CliRequest, CommandAction, CommandKind, ContextItem, Decision,
+    HttpCompleter, McpHub, McpLaunch, McpServerConfig, NexqlToolsBackend, PermissionPolicy, Rule,
+    SlashCommand, StopReason, ToolBackend, ToolRouter, TriggerKind, TurnConnection, TurnContext,
+    Usage, active_trigger, all_commands, apply_completion, build_invocation, expand_template,
+    filter_commands, load_mcp_servers_merged, parse_slash, prepare_item, read_project_rules,
+    referenced, render_prompt, render_turn_context, resolve_mcp, run_cli, system_prompt,
 };
 use nexql_ai::{
     AiClient, AiMessage, AiProviderKind, BudgetStatus, BudgetTracker, OutboundPayload,
@@ -35,8 +40,14 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+use super::chat_links::{LinkIndex, LinkKey};
+use super::conn_workspace::WorkspaceKey;
+use super::control::{ControlBackend, ControlClient};
 use super::query::{Origin, audit};
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
+
+/// The key of the running thought among the running steps.
+pub(super) const THOUGHT: &str = "thought";
 
 /// Files bigger than this are not attached (about 50k tokens).
 const MAX_ATTACH_BYTES: u64 = 200_000;
@@ -59,6 +70,9 @@ pub(super) enum ChatItem {
         text: String,
         /// `@` references and files that went with it.
         refs: Vec<String>,
+        /// The connection it was asked on.
+        #[serde(default)]
+        conn: Option<WorkspaceKey>,
     },
     Assistant {
         text: String,
@@ -66,6 +80,12 @@ pub(super) enum ChatItem {
         meta: Option<String>,
         /// A `CREATE INDEX` found in the answer, for the hypopg button.
         candidate_index: Option<String>,
+        /// The connection it came from: its links open there and nowhere else.
+        #[serde(default)]
+        conn: Option<WorkspaceKey>,
+        /// The names in it that are objects, with their links.
+        #[serde(default)]
+        links: Vec<(String, String)>,
     },
     Tool {
         call_id: String,
@@ -78,6 +98,15 @@ pub(super) enum ChatItem {
         sql: Option<String>,
         status: ToolStatus,
         output: String,
+        /// How long it took.
+        #[serde(default)]
+        ms: Option<u64>,
+    },
+    /// What the model thought before it answered or called a tool.
+    Reasoning {
+        text: String,
+        streaming: bool,
+        ms: Option<u64>,
     },
     Notice(String),
     Error {
@@ -88,6 +117,7 @@ pub(super) enum ChatItem {
 /// Which pop-up panel is open over the composer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Menu {
+    Mode,
     Model,
     History,
     Tools,
@@ -123,8 +153,17 @@ pub(super) struct AiDrawerState {
     pub items: Vec<ChatItem>,
     pub prompt_input: Entity<TextareaState>,
     pub busy: bool,
+    /// The turn during which an index test made the idle assistant busy, so
+    /// its end frees only what it took.
+    test_holds: Option<u64>,
     /// An index or fix proposed outside the tool loop (offline advisor, hypopg).
     pub pending_approval: Option<ApprovalCard>,
+    /// The connection that card was proposed for.
+    pub(super) approval_target: Option<WorkspaceKey>,
+    /// The connection the running turn's database tools work on.
+    pub(super) turn_target: Option<WorkspaceKey>,
+    /// Shared with the running answer's permission policy.
+    permission_scope: Arc<std::sync::Mutex<String>>,
     pub what_if: Option<WhatIfResult>,
     pub budget: BudgetTracker,
     pub mode: AgentMode,
@@ -133,8 +172,12 @@ pub(super) struct AiDrawerState {
     pub turn: u64,
     cancel: Option<CancelToken>,
     /// Waiting tool approvals, by tool call id.
-    approvals: HashMap<String, oneshot::Sender<Decision>>,
-    tools: Option<ChatTools>,
+    /// With the connection each call would run on; `None` for calls on the
+    /// window, which have their own check.
+    /// The running group of steps, kept at its newest one.
+    pub(super) steps_scroll: gpui_kit::ScrollHandle,
+    pub(super) approvals: HashMap<String, (oneshot::Sender<Decision>, Option<WorkspaceKey>)>,
+    pub(super) tools: Option<ChatTools>,
     mcp: Option<Arc<McpHub>>,
     /// Files the person attached.
     pub files: Vec<ContextItem>,
@@ -160,7 +203,47 @@ pub(super) struct AiDrawerState {
     pub rules: BTreeMap<String, Rule>,
     /// A short line above the composer: "attached 2 files", "too big", …
     pub note: Option<String>,
+    /// Keep the newest line in view. Scrolling up turns it off.
     pub follow_tail: bool,
+    /// Frames left to glide towards the newest line.
+    pub glide: u8,
+    /// When the turn, and each step still running, began.
+    pub turn_started: Option<Instant>,
+    step_started: HashMap<String, Instant>,
+    /// The first rows of each tool result, by call id.
+    pub previews: HashMap<String, ResultPreview>,
+    /// The person removed the editor's SQL from what is sent along.
+    pub skip_editor: bool,
+    /// Names in the schema, to link them in answers.
+    pub links: RefCell<HashMap<WorkspaceKey, (LinkKey, Rc<LinkIndex>)>>,
+}
+
+/// Enough of a result to show in the thread.
+#[derive(Debug, Clone)]
+pub(super) struct ResultPreview {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+    pub total: usize,
+}
+
+impl ResultPreview {
+    fn of(table: &nexql_viz::Table) -> Self {
+        let cell = |v: &serde_json::Value| match v {
+            serde_json::Value::Null => "NULL".to_string(),
+            serde_json::Value::String(s) => truncate_chars(&s.replace('\n', " "), 60),
+            other => truncate_chars(&other.to_string(), 60),
+        };
+        Self {
+            columns: table.columns.clone(),
+            rows: table
+                .rows
+                .iter()
+                .take(8)
+                .map(|row| row.iter().map(cell).collect())
+                .collect(),
+            total: table.rows.len(),
+        }
+    }
 }
 
 impl AiDrawerState {
@@ -169,19 +252,24 @@ impl AiDrawerState {
             TextareaState::new(window, cx)
                 .auto_grow(2, 10)
                 .submit_on_enter(true)
-                .placeholder("Ask anything. / for commands, @ to add context")
+                .placeholder("Ask NexQL Bot. / for commands, @ for context")
         });
         Self {
             items: Vec::new(),
             prompt_input,
             busy: false,
+            test_holds: None,
             pending_approval: None,
+            approval_target: None,
+            turn_target: None,
+            permission_scope: Default::default(),
             what_if: None,
             budget: BudgetTracker::new(budget_usd),
             mode: AgentMode::Ask,
             session: None,
             turn: 0,
             cancel: None,
+            steps_scroll: Default::default(),
             approvals: HashMap::new(),
             tools: None,
             mcp: None,
@@ -202,6 +290,12 @@ impl AiDrawerState {
             rules: BTreeMap::new(),
             note: None,
             follow_tail: true,
+            glide: 0,
+            turn_started: None,
+            step_started: HashMap::new(),
+            previews: HashMap::new(),
+            skip_editor: false,
+            links: Default::default(),
         }
     }
 }
@@ -252,6 +346,7 @@ struct TurnPlan {
     rules: Option<String>,
     cancel: CancelToken,
     turn: u64,
+    here: (u64, WorkspaceKey),
 }
 
 impl NexqlDesktopApp {
@@ -268,9 +363,99 @@ impl NexqlDesktopApp {
     }
 
     fn scroll_chat_to_end(&mut self) {
-        if self.ai.follow_tail {
-            self.ai.scroll.scroll_to_bottom();
+        if !self.ai.follow_tail {
+            return;
         }
+        if crate::kit::reduce_motion() {
+            self.ai.scroll.scroll_to_bottom();
+        } else {
+            // The new height is known after the next layout, so a few frames
+            // run even when there is nothing to do yet.
+            self.ai.glide = 4;
+        }
+    }
+
+    /// How far the thread is from its end.
+    pub(super) fn chat_distance_to_end(&self) -> f32 {
+        f32::from(self.ai.scroll.max_offset().y + self.ai.scroll.offset().y)
+    }
+
+    /// Moves the thread a step towards its newest line. Called on each draw.
+    pub(super) fn glide_chat(&mut self, window: &mut Window) {
+        if self.ai.glide == 0 || !self.ai.follow_tail || !self.ai_drawer_open {
+            return;
+        }
+        let left = self.chat_distance_to_end();
+        if left > 1. {
+            let step = (left * 0.28).max(1.);
+            let mut offset = self.ai.scroll.offset();
+            offset.y -= gpui_kit::px(step);
+            self.ai.scroll.set_offset(offset);
+        } else {
+            self.ai.glide -= 1;
+        }
+        window.request_animation_frame();
+    }
+
+    /// The person scrolled: up stops following, the end starts it again.
+    pub(super) fn chat_scrolled(&mut self, dy: f32, cx: &mut Context<Self>) {
+        if dy > 0. && self.ai.scroll.max_offset().y > zpx(1.) {
+            self.ai.follow_tail = false;
+            self.ai.glide = 0;
+        } else if dy < 0. && self.chat_distance_to_end() + dy < 24. {
+            self.ai.follow_tail = true;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.ai.follow_tail = true;
+        self.scroll_chat_to_end();
+        cx.notify();
+    }
+
+    /// Redraws twice a second while a turn runs, so its clock moves.
+    fn tick_chat(&self, cx: &mut Context<Self>) {
+        let turn = self.ai.turn;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let going = this.update(cx, |app, cx| {
+                    cx.notify();
+                    app.ai.busy && app.ai.turn == turn
+                });
+                if !matches!(going, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Ends the thought being streamed, if there is one.
+    fn close_reasoning(&mut self) {
+        let took = self
+            .ai
+            .step_started
+            .get(THOUGHT)
+            .map(|at| at.elapsed().as_millis() as u64);
+        if let Some(ChatItem::Reasoning { streaming, ms, .. }) = self.ai.items.last_mut()
+            && *streaming
+        {
+            *streaming = false;
+            *ms = took;
+            self.ai.step_started.remove(THOUGHT);
+        }
+    }
+
+    /// How long the step `key` has been running.
+    pub(super) fn step_elapsed(&self, key: &str) -> Option<u64> {
+        self.ai
+            .step_started
+            .get(key)
+            .map(|at| at.elapsed().as_millis() as u64)
     }
 
     /// Whether the chosen provider can be used right now.
@@ -364,7 +549,7 @@ impl NexqlDesktopApp {
                 }),
             );
         }
-        if !self.explain_text.trim().is_empty() {
+        if !self.ws.explain_text.trim().is_empty() {
             push(
                 "plan".into(),
                 "The latest EXPLAIN plan".into(),
@@ -372,11 +557,11 @@ impl NexqlDesktopApp {
                 PopupAction::Reference(ContextItem {
                     kind: "plan".into(),
                     label: "plan".into(),
-                    content: self.explain_text.clone(),
+                    content: self.ws.explain_text.clone(),
                 }),
             );
         }
-        if let Some(error) = &self.last_error {
+        if let Some(error) = &self.ws.last_error {
             push(
                 "error".into(),
                 "The last statement error".into(),
@@ -395,7 +580,7 @@ impl NexqlDesktopApp {
             PopupAction::AttachFile,
         );
         {
-            let idx = self.schema_index.borrow();
+            let idx = self.ws.schema_index.borrow();
             for obj in idx.objects.iter() {
                 let label = format!("{}.{}", obj.schema, obj.name);
                 if !(q.is_empty() || label.to_lowercase().contains(&q)) {
@@ -623,9 +808,12 @@ impl NexqlDesktopApp {
             return;
         }
         let cfg = self.env.settings.ai.clone();
-        if !cfg.kind.is_local() && self.ai.budget.status() == BudgetStatus::Exceeded {
+        if !cfg.kind.is_local()
+            && !cfg.kind.is_cli()
+            && self.ai.budget.status() == BudgetStatus::Exceeded
+        {
             self.ai_error(format!(
-                "Monthly AI budget used up (${:.2} of ${:.2}). Raise it in Settings, AI assistant.",
+                "Monthly AI budget used up (${:.2} of ${:.2}). Raise it in Settings, NexQL Bot.",
                 self.ai.budget.spent_usd, self.ai.budget.monthly_limit_usd
             ));
             cx.notify();
@@ -643,7 +831,10 @@ impl NexqlDesktopApp {
             }
         }
         let editor_sql = self.editor.read(cx).value().to_string();
-        if !items.iter().any(|i| i.kind == "editor") && !editor_sql.trim().is_empty() {
+        if !self.ai.skip_editor
+            && !items.iter().any(|i| i.kind == "editor")
+            && !editor_sql.trim().is_empty()
+        {
             items.push(ContextItem {
                 kind: "editor".into(),
                 label: "active editor".into(),
@@ -668,6 +859,7 @@ impl NexqlDesktopApp {
         self.ai.items.push(ChatItem::User {
             text: shown,
             refs: ref_labels,
+            conn: Some(self.ws.key()),
         });
         self.ai.files.clear();
         self.ai.mentions.clear();
@@ -698,7 +890,20 @@ impl NexqlDesktopApp {
             return;
         }
 
-        let connection = self.active_profile.clone().and_then(|name| {
+        // An agent CLI calls the database tools itself, so results never pass
+        // this app's row masking.
+        if cfg.kind.is_cli() && self.env.settings.privacy == nexql_state::PrivacyMode::HipaaStrict {
+            self.ai_error(format!(
+                "{} is not available in HIPAA strict mode: its tool results cannot be masked.",
+                cfg.kind.label()
+            ));
+            cx.notify();
+            return;
+        }
+
+        self.agent_target.replace(Some(self.ws.key()));
+        self.ai.turn_target = Some(self.ws.key());
+        let connection = self.ws.profile.clone().and_then(|name| {
             self.live().map(|_| TurnConnection {
                 environment: name
                     .to_lowercase()
@@ -706,7 +911,7 @@ impl NexqlDesktopApp {
                     .then(|| "production".to_string()),
                 name,
                 database: self.database_name(),
-                read_only: self.access_mode == AccessMode::Read,
+                read_only: self.ws.access_mode == AccessMode::Read,
             })
         });
         let context = TurnContext {
@@ -723,6 +928,9 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|| self.new_agent_session());
         session.mode = self.ai.mode;
         session.policy.rules = self.ai.rules.clone();
+        session.policy.scope = self.permission_scope();
+        self.sync_permission_scope();
+        session.policy.app_scope = Arc::clone(&self.ai.permission_scope);
         session.config.max_steps = cfg.agentic_max_steps.max(1);
         session.config.provider = cfg.kind;
         session.config.boundary = boundary;
@@ -737,11 +945,14 @@ impl NexqlDesktopApp {
             "dba" => ToolProfile::Dba,
             _ => ToolProfile::Full,
         };
+        // The connection attempt is part of it: a reconnect may have a new
+        // tunnel port.
         let cache_key = format!(
-            "{}|{}|{:?}|{}",
-            self.active_profile.clone().unwrap_or_default(),
+            "{:?}|{}|{}|{:?}|{}",
+            self.ws.id,
+            self.ws.profile.clone().unwrap_or_default(),
             self.database_name(),
-            self.access_mode,
+            self.ws.access_mode,
             cfg.tool_profile
         );
         let cached = self
@@ -769,13 +980,17 @@ impl NexqlDesktopApp {
         let cancel = CancelToken::new();
         self.ai.cancel = Some(cancel.clone());
         self.ai.busy = true;
+        self.ai.turn_started = Some(Instant::now());
+        self.ai.step_started.clear();
+        self.scroll_chat_to_end();
+        self.tick_chat(cx);
         let plan = TurnPlan {
             cfg,
             user_text: text,
             context,
             session,
             scope,
-            access: self.access_mode,
+            access: self.ws.access_mode,
             tool_profile,
             cache_key,
             cached,
@@ -784,10 +999,27 @@ impl NexqlDesktopApp {
             rules: read_project_rules(&workspace),
             cancel,
             turn: self.ai.turn,
+            here: (self.seq, self.ws.key()),
         };
         let events = self.events.clone();
         self.env.runtime.spawn(run_turn(plan, events));
         cx.notify();
+    }
+
+    /// Names the connection on screen, and its settings, for the approvals
+    /// that hold for a session.
+    fn permission_scope(&self) -> String {
+        format!("{:?}|{:?}", self.ws.key(), self.ws.settings)
+    }
+
+    /// The assistant's app commands now act on the connection on screen.
+    pub(super) fn sync_permission_scope(&self) {
+        let scope = self.permission_scope();
+        *self
+            .ai
+            .permission_scope
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = scope;
     }
 
     fn new_agent_session(&self) -> AgentSession {
@@ -813,18 +1045,21 @@ impl NexqlDesktopApp {
         let advice = analyze_offline(
             text,
             (!sql.trim().is_empty()).then_some(sql),
-            self.explain_plan.as_ref(),
+            self.ws.explain_plan.as_ref(),
         );
         let candidate_index = advice
             .approval_card
             .as_ref()
             .and_then(|c| extract_candidate_index_ddl(&c.sql));
+        self.ai.approval_target = Some(self.ws.key());
         self.ai.pending_approval = advice.approval_card;
         self.ai.items.push(ChatItem::Assistant {
             text: advice.summary,
             streaming: false,
             meta: Some("Offline rule engine".into()),
             candidate_index,
+            conn: Some(self.ws.key()),
+            links: Vec::new(),
         });
     }
 
@@ -856,7 +1091,10 @@ impl NexqlDesktopApp {
                         *status = ToolStatus::Waiting;
                     }
                 }
-                self.ai.approvals.insert(call_id, req.reply);
+                let target = (req.def.server != APP_SERVER)
+                    .then(|| self.ai.turn_target.clone())
+                    .flatten();
+                self.ai.approvals.insert(call_id, (req.reply, target));
             }
             ChatEvent::Done(done) => self.on_turn_done(*done),
             ChatEvent::Compacted(result) => {
@@ -886,7 +1124,27 @@ impl NexqlDesktopApp {
     }
 
     fn on_agent_event(&mut self, event: AgentEvent) {
+        if !matches!(event, AgentEvent::ReasoningDelta(_) | AgentEvent::Usage(_)) {
+            self.close_reasoning();
+        }
         match event {
+            AgentEvent::ReasoningDelta(delta) => {
+                if let Some(ChatItem::Reasoning {
+                    text,
+                    streaming: true,
+                    ..
+                }) = self.ai.items.last_mut()
+                {
+                    text.push_str(&delta);
+                } else if !delta.trim().is_empty() {
+                    self.ai.step_started.insert(THOUGHT.into(), Instant::now());
+                    self.ai.items.push(ChatItem::Reasoning {
+                        text: delta,
+                        streaming: true,
+                        ms: None,
+                    });
+                }
+            }
             AgentEvent::TextDelta(delta) => {
                 if let Some(ChatItem::Assistant {
                     text,
@@ -901,6 +1159,8 @@ impl NexqlDesktopApp {
                         streaming: true,
                         meta: None,
                         candidate_index: None,
+                        conn: self.ai.turn_target.clone(),
+                        links: Vec::new(),
                     });
                 }
             }
@@ -923,6 +1183,8 @@ impl NexqlDesktopApp {
                         streaming: false,
                         meta: None,
                         candidate_index,
+                        conn: self.ai.turn_target.clone(),
+                        links: Vec::new(),
                     });
                 }
             }
@@ -932,14 +1194,23 @@ impl NexqlDesktopApp {
                     *streaming = false;
                 }
                 let (summary, sql) = tool_summary(&call.input);
+                // Approvals and agent events come over separate channels, so
+                // the question can get here first.
+                let status = if self.ai.approvals.contains_key(&call.id) {
+                    ToolStatus::Waiting
+                } else {
+                    ToolStatus::Running
+                };
+                self.ai.step_started.insert(call.id.clone(), Instant::now());
                 self.ai.items.push(ChatItem::Tool {
                     call_id: call.id,
                     name: call.name,
                     summary,
                     input: serde_json::to_string_pretty(&call.input).unwrap_or_default(),
                     sql,
-                    status: ToolStatus::Running,
+                    status,
                     output: String::new(),
+                    ms: None,
                 });
             }
             AgentEvent::ToolFinished {
@@ -950,16 +1221,25 @@ impl NexqlDesktopApp {
                 ..
             } => {
                 if !is_error && let Some(table) = nexql_viz::Table::from_tool_output(&content) {
+                    self.ai
+                        .previews
+                        .insert(call_id.clone(), ResultPreview::of(&table));
                     self.ai.tables.push((name, table));
                     if self.ai.tables.len() > 12 {
                         self.ai.tables.remove(0);
                     }
                 }
+                let took = self
+                    .ai
+                    .step_started
+                    .remove(&call_id)
+                    .map(|at| at.elapsed().as_millis() as u64);
                 for item in &mut self.ai.items {
                     if let ChatItem::Tool {
                         call_id: id,
                         status,
                         output,
+                        ms,
                         ..
                     } = item
                         && *id == call_id
@@ -969,6 +1249,7 @@ impl NexqlDesktopApp {
                         } else {
                             ToolStatus::Done
                         };
+                        *ms = took;
                         *output = content.chars().take(4000).collect();
                     }
                 }
@@ -980,13 +1261,17 @@ impl NexqlDesktopApp {
                         .budget
                         .record_usage(usage.input_tokens, usage.output_tokens, kind);
                 self.ai.spent_usd += cost;
+                self.publish(super::windows::Change::AiSpent(cost));
                 self.ai.usage.add(usage);
             }
         }
     }
 
     fn on_turn_done(&mut self, done: TurnDone) {
+        self.close_reasoning();
         self.ai.busy = false;
+        self.ai.turn_started = None;
+        self.ai.step_started.clear();
         self.ai.cancel = None;
         self.ai.approvals.clear();
         self.ai.session = Some(done.session);
@@ -1007,7 +1292,9 @@ impl NexqlDesktopApp {
                 {
                     *status = ToolStatus::Failed;
                 }
-                ChatItem::Assistant { streaming, .. } => *streaming = false,
+                ChatItem::Assistant { streaming, .. } | ChatItem::Reasoning { streaming, .. } => {
+                    *streaming = false
+                }
                 _ => {}
             }
         }
@@ -1051,6 +1338,7 @@ impl NexqlDesktopApp {
         }) = self.ai.items.last()
             && self.ai.pending_approval.is_none()
         {
+            self.ai.approval_target = self.agent_target.borrow().clone();
             self.ai.pending_approval = Some(ApprovalCard {
                 id: Uuid::new_v4(),
                 title: "Proposed index migration".into(),
@@ -1071,7 +1359,15 @@ impl NexqlDesktopApp {
         decision: Decision,
         cx: &mut Context<Self>,
     ) {
-        let Some(reply) = self.ai.approvals.remove(call_id) else {
+        if decision != Decision::Deny
+            && let Some((_, Some(target))) = self.ai.approvals.get(call_id)
+            && *target != self.ws.key()
+        {
+            let why = format!("This runs on {}. Switch to it to allow.", target.label());
+            self.warn(why, cx);
+            return;
+        }
+        let Some((reply, _)) = self.ai.approvals.remove(call_id) else {
             return;
         };
         let mut logged: Option<(String, String)> = None;
@@ -1085,6 +1381,10 @@ impl NexqlDesktopApp {
             } = item
                 && id == call_id
             {
+                // The clock shows work, not how long the question waited.
+                self.ai
+                    .step_started
+                    .insert(call_id.to_string(), Instant::now());
                 *status = if decision == Decision::Deny {
                     ToolStatus::Failed
                 } else {
@@ -1094,10 +1394,7 @@ impl NexqlDesktopApp {
             }
         }
         if let Some((name, input)) = logged {
-            let profile = self
-                .active_profile
-                .clone()
-                .unwrap_or_else(|| "default".into());
+            let profile = self.ws.profile.clone().unwrap_or_else(|| "default".into());
             let action = if decision == Decision::Deny {
                 "ai_tool_denied"
             } else {
@@ -1108,7 +1405,7 @@ impl NexqlDesktopApp {
                 &self.env.state_store,
                 &profile,
                 &self.database_name(),
-                self.access_mode,
+                self.ws.access_mode,
                 action,
                 &record,
             ) {
@@ -1132,7 +1429,7 @@ impl NexqlDesktopApp {
             CommandAction::Plan => {
                 self.ai.mode = AgentMode::Plan;
                 if args.trim().is_empty() {
-                    self.ai_notice("Plan mode: the assistant investigates and proposes a plan, and changes nothing.");
+                    self.ai_notice("Plan mode: NexQL Bot investigates and proposes a plan, and changes nothing.");
                 } else {
                     self.send_chat(args, None, cx);
                 }
@@ -1158,12 +1455,12 @@ impl NexqlDesktopApp {
                 self.active_rail = super::RailSection::Sql;
                 self.open_tab(None, text, window, cx);
                 self.ai_notice(format!(
-                    "Opened {} in a new tab. Edit and save it there; the assistant reads it on every turn.",
+                    "Opened {} in a new tab. Edit and save it there; NexQL Bot reads it on every turn.",
                     path.display()
                 ));
             }
             Err(_) => self.ai_notice(format!(
-                "No rules yet. Create {} with instructions for the assistant (naming conventions, tables to avoid, how to format SQL). It is shared with the VS Code extension.",
+                "No rules yet. Create {} with instructions for NexQL Bot (naming conventions, tables to avoid, how to format SQL). It is shared with the VS Code extension.",
                 path.display()
             )),
         }
@@ -1171,7 +1468,7 @@ impl NexqlDesktopApp {
 
     /// Drops the last question and its answer and puts the question back in
     /// the composer.
-    fn rewind_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn rewind_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ai.busy {
             return;
         }
@@ -1313,6 +1610,10 @@ impl NexqlDesktopApp {
         self.ai.turn += 1; // Late events from the old chat are dropped.
         self.ai.items.clear();
         self.ai.tables.clear();
+        self.ai.previews.clear();
+        self.ai.step_started.clear();
+        self.ai.turn_started = None;
+        self.ai.skip_editor = false;
         self.ai.session = None;
         self.ai.busy = false;
         self.ai.approvals.clear();
@@ -1339,6 +1640,7 @@ impl NexqlDesktopApp {
         }) else {
             return;
         };
+        self.note_chat_links();
         let transcript = Transcript {
             items: self.ai.items.clone(),
             messages: self
@@ -1355,7 +1657,7 @@ impl NexqlDesktopApp {
         let rec = AiSessionRecord {
             id: self.ai.chat_id.clone(),
             title: chat_title(&first_user),
-            profile_id: self.active_profile.clone(),
+            profile_id: self.ws.profile.clone(),
             model: self.env.settings.ai.effective_model(),
             transcript_json: json,
             created_at: self.ai.chat_created,
@@ -1377,6 +1679,9 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn load_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.chat_open_elsewhere(id, cx) {
+            return;
+        }
         let rec = match self.env.state_store.load_ai_session(id) {
             Ok(Some(rec)) => rec,
             _ => {
@@ -1396,12 +1701,26 @@ impl NexqlDesktopApp {
                 {
                     *status = ToolStatus::Failed;
                 }
-                ChatItem::Assistant { streaming, .. } => *streaming = false,
+                ChatItem::Assistant { streaming, .. } | ChatItem::Reasoning { streaming, .. } => {
+                    *streaming = false
+                }
                 _ => {}
             }
         }
         self.ai.chat_id = rec.id;
         self.ai.chat_created = rec.created_at;
+        // Short results were saved whole; longer ones have no preview.
+        for item in &transcript.items {
+            if let ChatItem::Tool {
+                call_id, output, ..
+            } = item
+                && let Some(table) = nexql_viz::Table::from_tool_output(output)
+            {
+                self.ai
+                    .previews
+                    .insert(call_id.clone(), ResultPreview::of(&table));
+            }
+        }
         self.ai.items = transcript.items;
         self.ai.mode = transcript.mode;
         let mut session = self.new_agent_session();
@@ -1409,11 +1728,14 @@ impl NexqlDesktopApp {
         self.ai.session = Some(session);
         self.ai.menu = None;
         self.ai.follow_tail = true;
-        self.scroll_chat_to_end();
+        self.ai.scroll.scroll_to_bottom();
         cx.notify();
     }
 
     pub(super) fn delete_chat(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.chat_open_elsewhere(id, cx) {
+            return;
+        }
         if let Err(err) = self.env.state_store.delete_ai_session(id) {
             self.warn(format!("Could not delete the chat: {err}"), cx);
             return;
@@ -1429,6 +1751,25 @@ impl NexqlDesktopApp {
     // ----- hypopg and approval of a proposed change -----------------------------
 
     pub(super) fn run_hypopg_what_if(&mut self, index_ddl: String, cx: &mut Context<Self>) {
+        // The index under test may have been proposed somewhere else.
+        let elsewhere = self
+            .ai
+            .pending_approval
+            .as_ref()
+            .filter(|card| card.sql == index_ddl)
+            .and(self.ai.approval_target.clone())
+            .filter(|target| *target != self.ws.key());
+        if let Some(target) = elsewhere {
+            let why = format!(
+                "This was proposed for {}. Switch to it to test.",
+                target.label()
+            );
+            self.warn(why, cx);
+            return;
+        }
+        if !self.tab_matches(cx) {
+            return;
+        }
         let Some(live) = self.live() else {
             self.ai_error("Connect to PostgreSQL first to run hypopg what-if evaluation.");
             cx.notify();
@@ -1443,19 +1784,63 @@ impl NexqlDesktopApp {
             cx.notify();
             return;
         }
-        self.ai.busy = true;
+        self.hold_for_index_test();
         let events = self.events.clone();
-        let generation = self.generation;
+        let workspace = self.ws.id;
         self.env.runtime.spawn(async move {
             let result = evaluate_what_if(&session, &query_sql, &index_ddl)
                 .await
                 .map_err(|e| e.to_string());
             let _ = events.send(UiEvent::WhatIfDone {
-                generation,
+                workspace,
                 result: Box::new(result),
             });
         });
         cx.notify();
+    }
+
+    /// Shows the assistant as busy while an index is tested, unless it is
+    /// busy already.
+    pub(super) fn hold_for_index_test(&mut self) {
+        if !self.ai.busy {
+            self.ai.busy = true;
+            self.ai.test_holds = Some(self.ai.turn);
+        }
+    }
+
+    /// An answer or a compaction started before or since the test keeps the
+    /// assistant busy until it ends itself.
+    fn release_index_test(&mut self) {
+        if self.ai.test_holds.take() == Some(self.ai.turn) {
+            self.ai.busy = false;
+        }
+    }
+
+    /// The connection under an index test was closed or replaced, so its
+    /// result has nowhere to go.
+    pub(super) fn on_what_if_dropped(&mut self) {
+        self.release_index_test();
+        self.push_beside_reply(ChatItem::Error {
+            text: "The index test was dropped: its connection was closed or replaced.".into(),
+        });
+    }
+
+    /// Adds something that did not come from the answer being written. It
+    /// goes above it: the next piece of the answer is added to the last item.
+    fn push_beside_reply(&mut self, item: ChatItem) {
+        let at = match self.ai.items.last() {
+            Some(
+                ChatItem::Assistant {
+                    streaming: true, ..
+                }
+                | ChatItem::Reasoning {
+                    streaming: true, ..
+                },
+            ) => self.ai.items.len() - 1,
+            _ => self.ai.items.len(),
+        };
+        self.ai.items.insert(at, item);
+        self.ai.follow_tail = true;
     }
 
     pub(super) fn on_what_if_done(
@@ -1463,7 +1848,7 @@ impl NexqlDesktopApp {
         result: Result<WhatIfResult, String>,
         cx: &mut Context<Self>,
     ) {
-        self.ai.busy = false;
+        self.release_index_test();
         match result {
             Ok(what_if) => {
                 let summary = format!(
@@ -1475,6 +1860,8 @@ impl NexqlDesktopApp {
                     what_if.diff.buffers_read_before,
                     what_if.diff.buffers_read_after
                 );
+                // Runs in the workspace that was tested.
+                self.ai.approval_target = Some(self.ws.key());
                 self.ai.pending_approval = Some(ApprovalCard {
                     id: Uuid::new_v4(),
                     title: if what_if.diff.improved {
@@ -1488,14 +1875,18 @@ impl NexqlDesktopApp {
                     requires_mode: AccessMode::Write,
                 });
                 self.ai.what_if = Some(what_if);
-                self.ai.items.push(ChatItem::Assistant {
+                self.push_beside_reply(ChatItem::Assistant {
                     text: summary,
                     streaming: false,
                     meta: Some("hypopg sandbox reset".into()),
                     candidate_index: None,
+                    conn: Some(self.ws.key()),
+                    links: Vec::new(),
                 });
             }
-            Err(err) => self.ai_error(format!("hypopg: {err}")),
+            Err(err) => self.push_beside_reply(ChatItem::Error {
+                text: format!("hypopg: {err}"),
+            }),
         }
         self.scroll_chat_to_end();
         cx.notify();
@@ -1505,27 +1896,34 @@ impl NexqlDesktopApp {
         let Some(card) = self.ai.pending_approval.clone() else {
             return;
         };
-        if let Err(err) = validate_approval_gate(&card, true, self.access_mode) {
+        if let Some(target) = &self.ai.approval_target
+            && *target != self.ws.key()
+        {
+            let why = format!(
+                "This was proposed for {}. Switch to it to approve.",
+                target.label()
+            );
+            self.warn(why, cx);
+            return;
+        }
+        if let Err(err) = validate_approval_gate(&card, true, self.ws.access_mode) {
             self.warn(err.to_string(), cx);
             return;
         }
-        let profile = self
-            .active_profile
-            .clone()
-            .unwrap_or_else(|| "default".into());
+        let profile = self.ws.profile.clone().unwrap_or_else(|| "default".into());
         let db = self.database_name();
         if let Err(err) = audit(
             &self.env.state_store,
             &profile,
             &db,
-            self.access_mode,
+            self.ws.access_mode,
             "ai_planner_approved",
             &card.sql,
         ) {
             self.log(format!("Audit log warning: {err}"));
         }
         self.ai.pending_approval = None;
-        if self.run(card.sql, self.access_mode, Origin::Maintenance, cx) {
+        if self.run(card.sql, self.ws.access_mode, Origin::Maintenance, cx) {
             self.show_result_tab(ResultTab::Messages);
         }
     }
@@ -1644,6 +2042,236 @@ fn transcript_text(messages: &[AgentMessage]) -> String {
 }
 
 /// The turn itself. Runs on the Tokio runtime.
+/// Sends an agent's events to the window, merging what has piled up so it
+/// redraws less often. Ends when the returned sender is dropped.
+fn forward_agent_events(
+    forward_events: mpsc::UnboundedSender<UiEvent>,
+    turn: u64,
+) -> (
+    mpsc::UnboundedSender<AgentEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let forwarder = tokio::spawn(async move {
+        while let Some(ev) = agent_rx.recv().await {
+            let mut batch = vec![ev];
+            while let Ok(next) = agent_rx.try_recv() {
+                match (batch.last_mut(), next) {
+                    (Some(AgentEvent::TextDelta(text)), AgentEvent::TextDelta(more))
+                    | (Some(AgentEvent::ReasoningDelta(text)), AgentEvent::ReasoningDelta(more)) => {
+                        text.push_str(&more)
+                    }
+                    (_, next) => batch.push(next),
+                }
+            }
+            for ev in batch {
+                let _ = forward_events.send(UiEvent::Chat {
+                    turn,
+                    event: ChatEvent::Agent(ev),
+                });
+            }
+        }
+    });
+    (agent_tx, forwarder)
+}
+
+struct ExternalTurn<'a> {
+    cfg: &'a nexql_ai::AiProviderConfig,
+    user_text: &'a str,
+    context: TurnContext,
+    session: &'a mut AgentSession,
+    scope: Option<crate::ext::ToolScope>,
+    tool_profile: ToolProfile,
+    /// The window and connection the question was asked in.
+    here: (u64, WorkspaceKey),
+    window: &'a mpsc::UnboundedSender<UiEvent>,
+    rules: Option<&'a str>,
+    events: &'a mpsc::UnboundedSender<AgentEvent>,
+    cancel: &'a CancelToken,
+    notes: &'a mut Vec<String>,
+}
+
+/// search_schema and describe_object read a local index of the catalog. Builds
+/// it the first time this database is used so the assistant does not start
+/// with nothing.
+async fn ensure_index(
+    session: &nexql_tools::ToolSession,
+    backend: &NexqlToolsBackend,
+    notes: &mut Vec<String>,
+) {
+    let Some(store) = session.index_store.clone() else {
+        return;
+    };
+    let (id, database) = session.active_context().await;
+    let base = store.base_dir(&id, &database);
+    if matches!(store.read_manifest(&base), Ok(Some(_))) {
+        return;
+    }
+    let built = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        backend.call("rebuild_index", serde_json::json!({})),
+    )
+    .await;
+    notes.push(match built {
+        Ok(r) if !r.is_error => format!("Indexed the schema of {database}."),
+        Ok(r) => format!(
+            "Could not index the schema: {}",
+            r.content.chars().take(200).collect::<String>()
+        ),
+        Err(_) => "Indexing the schema is taking long; it continues without it.".into(),
+    });
+}
+
+/// Serves this answer's tools on a socket in `dir` and says how the CLI
+/// reaches it: this program's own `attach` bridge.
+async fn serve_turn(
+    turn: &mut ExternalTurn<'_>,
+    dir: &Path,
+) -> Result<(nexql_hub::ChildServer, McpLaunch), String> {
+    let program = std::env::current_exe().map_err(|e| e.to_string())?;
+    if !program.is_file() {
+        return Err("the program was replaced by an update".into());
+    }
+    let database = match turn.scope.clone() {
+        Some(scope) => {
+            let session = crate::ext::tool_session(scope, AccessMode::Read).await?;
+            let router = || {
+                nexql_tools::ToolRouter::new(session.clone())
+                    .with_profile(turn.tool_profile)
+                    .with_access_ceiling(AccessMode::Read)
+                    .with_managed_extension(true)
+            };
+            let indexer = NexqlToolsBackend::new(Arc::new(router()));
+            ensure_index(&session, &indexer, turn.notes).await;
+            let router = router();
+            let (profile, database) = session.active_context().await;
+            let context = nexql_hub::McpSessionContext::new("chat", Some(profile), Some(database));
+            Some(Arc::new(nexql_hub::ScopedToolBackend::new(session, router, context)) as Arc<_>)
+        }
+        None => None,
+    };
+    let cancel = turn.cancel.clone();
+    let window = turn.window.clone();
+    let (seq, key) = turn.here.clone();
+    let mut backend = ControlBackend::new(
+        ControlClient::new(turn.cfg.kind.label(), move || !cancel.is_cancelled()),
+        database,
+        move |call| window.send(UiEvent::Control(call)).is_ok(),
+    )
+    .at(seq, key);
+    // Ask and Plan change nothing.
+    if turn.session.mode != AgentMode::Agent {
+        backend = backend.free_only();
+    }
+    let socket = dir.join("app.sock");
+    let server =
+        nexql_hub::ChildServer::bind(&socket, Arc::new(backend)).map_err(|e| e.to_string())?;
+    Ok((
+        server,
+        McpLaunch {
+            command: program.to_string_lossy().into_owned(),
+            args: vec![
+                "attach".into(),
+                "--socket".into(),
+                socket.to_string_lossy().into_owned(),
+            ],
+        },
+    ))
+}
+
+/// One question answered by an agent CLI, with this app or `nexql-mcp` as its
+/// tools.
+async fn run_external(mut turn: ExternalTurn<'_>) -> Result<StopReason, String> {
+    let cfg = turn.cfg;
+    // Holds the MCP config and password file; removed when this returns.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("nexql-agent-");
+    // For this user alone: it holds the window's socket.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+    let dir = builder.tempdir().map_err(|e| e.to_string())?;
+    let has_database = turn.scope.is_some();
+    // The window's commands and the database tools, served by this app for as
+    // long as the answer takes.
+    let (_server, mut mcp) = match serve_turn(&mut turn, dir.path()).await {
+        Ok((server, launch)) => (Some(server), Some(launch)),
+        Err(why) => {
+            tracing::info!("agent CLI uses nexql-mcp instead of this app: {why}");
+            (None, None)
+        }
+    };
+    let drives_app = mcp.is_some();
+    if mcp.is_none()
+        && let Some(scope) = &turn.scope
+    {
+        let path = scope
+            .write_mcp_config(dir.path())
+            .map_err(|e| format!("Could not prepare the database tools: {e}"))?;
+        mcp = resolve_mcp(vec![
+            "--config".into(),
+            path.to_string_lossy().into_owned(),
+            "--profile".into(),
+            scope.profile.clone(),
+            "--access-mode".into(),
+            "read".into(),
+            "--tools".into(),
+            cfg.tool_profile.clone(),
+            "--stdio".into(),
+        ]);
+        if mcp.is_none() {
+            turn.notes.push(
+                "Answering without database tools: install nexql-mcp or Node.js (npx).".into(),
+            );
+        }
+    }
+
+    let mut context = turn.context;
+    let has_tools = has_database && mcp.is_some();
+    context.tools = has_tools;
+    let message = format!("{}\n\n{}", render_turn_context(&context), turn.user_text);
+    let mut system = String::from(
+        "You are NexQL Bot, the PostgreSQL assistant inside NexQL Desktop. Answer in Markdown \
+         and put SQL in ```sql blocks.",
+    );
+    if drives_app {
+        system.push_str(
+            " The tools whose names start with `app_` drive the NexQL window the person is \
+             looking at: open pages and objects, write SQL into the editor, run it. Use them when \
+             the person asks for something to be done in the app. The ones that change something \
+             ask the person first, and app_run_sql is the way to run a change.",
+        );
+    }
+    if let Some(rules) = turn.rules {
+        system.push_str("\n\n## Project rules\n\n");
+        system.push_str(rules);
+    }
+    let prompt = render_prompt(&system, &turn.session.messages, &message, has_tools);
+    let invocation = build_invocation(&CliRequest {
+        kind: cfg.kind,
+        program: cfg.program(),
+        model: &cfg.effective_model(),
+        prompt: &prompt,
+        mcp: mcp.as_ref(),
+        dir: dir.path(),
+    })
+    .map_err(|e| e.to_string())?;
+    let outcome = run_cli(
+        cfg.kind,
+        invocation,
+        turn.events,
+        turn.cancel,
+        cfg.agentic_max_steps.max(1),
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    turn.session.messages.push(AgentMessage::User(message));
+    turn.session.messages.push(AgentMessage::Assistant {
+        text: outcome.text,
+        tool_calls: Vec::new(),
+    });
+    Ok(outcome.stop)
+}
+
 async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
     let TurnPlan {
         cfg,
@@ -1660,8 +2288,42 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
         rules,
         cancel,
         turn,
+        here,
     } = plan;
     let mut notes: Vec<String> = Vec::new();
+
+    if cfg.kind.is_cli() {
+        let (agent_tx, forwarder) = forward_agent_events(events.clone(), turn);
+        let result = run_external(ExternalTurn {
+            cfg: &cfg,
+            user_text: &user_text,
+            context,
+            session: &mut session,
+            scope,
+            tool_profile,
+            here,
+            window: &events,
+            rules: rules.as_deref(),
+            events: &agent_tx,
+            cancel: &cancel,
+            notes: &mut notes,
+        })
+        .await;
+        drop(agent_tx);
+        let _ = forwarder.await;
+        let _ = events.send(UiEvent::Chat {
+            turn,
+            event: ChatEvent::Done(Box::new(TurnDone {
+                session,
+                result,
+                tools: None,
+                mcp: None,
+                notes,
+                model: cfg.effective_model(),
+            })),
+        });
+        return;
+    }
 
     let mcp = match mcp {
         Some(hub) => Some(hub),
@@ -1690,33 +2352,7 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
                             .with_access_ceiling(access)
                             .with_managed_extension(true);
                         let backend = Arc::new(NexqlToolsBackend::new(Arc::new(router)));
-                        // search_schema and describe_object read a local index of
-                        // the catalog. Build it the first time this database is
-                        // used so the assistant does not start with nothing.
-                        if let Some(store) = tool_session.index_store.clone() {
-                            let (id, database) = tool_session.active_context().await;
-                            let base = store.base_dir(&id, &database);
-                            if !matches!(store.read_manifest(&base), Ok(Some(_))) {
-                                let built = tokio::time::timeout(
-                                    std::time::Duration::from_secs(60),
-                                    backend.call("rebuild_index", serde_json::json!({})),
-                                )
-                                .await;
-                                match built {
-                                    Ok(r) if !r.is_error => {
-                                        notes.push(format!("Indexed the schema of {database}."))
-                                    }
-                                    Ok(r) => notes.push(format!(
-                                        "Could not index the schema: {}",
-                                        r.content.chars().take(200).collect::<String>()
-                                    )),
-                                    Err(_) => notes.push(
-                                        "Indexing the schema is taking long; it continues without it."
-                                            .into(),
-                                    ),
-                                }
-                            }
-                        }
+                        ensure_index(&tool_session, &backend, &mut notes).await;
                         backends.push(backend);
                     }
                     Err(why) => notes.push(format!(
@@ -1762,44 +2398,8 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
         explicit_api_key: key,
     };
 
-    let (agent_tx, mut agent_rx) = mpsc::unbounded_channel::<AgentEvent>();
+    let (agent_tx, forwarder) = forward_agent_events(events.clone(), turn);
     let (ask_tx, mut ask_rx) = mpsc::unbounded_channel::<ApprovalRequest>();
-    let forward_events = events.clone();
-    let forwarder = tokio::spawn(async move {
-        while let Some(ev) = agent_rx.recv().await {
-            let ev = match ev {
-                AgentEvent::TextDelta(mut text) => {
-                    // Merge what has piled up so the window redraws less often.
-                    while let Ok(next) = agent_rx.try_recv() {
-                        match next {
-                            AgentEvent::TextDelta(more) => text.push_str(&more),
-                            other => {
-                                let _ = forward_events.send(UiEvent::Chat {
-                                    turn,
-                                    event: ChatEvent::Agent(AgentEvent::TextDelta(text)),
-                                });
-                                let _ = forward_events.send(UiEvent::Chat {
-                                    turn,
-                                    event: ChatEvent::Agent(other),
-                                });
-                                text = String::new();
-                                break;
-                            }
-                        }
-                    }
-                    if text.is_empty() {
-                        continue;
-                    }
-                    AgentEvent::TextDelta(text)
-                }
-                other => other,
-            };
-            let _ = forward_events.send(UiEvent::Chat {
-                turn,
-                event: ChatEvent::Agent(ev),
-            });
-        }
-    });
     let ask_events = events.clone();
     let asker = tokio::spawn(async move {
         while let Some(req) = ask_rx.recv().await {
@@ -1899,6 +2499,7 @@ mod tests {
                 ChatItem::User {
                     text: "hi".into(),
                     refs: vec![],
+                    conn: None,
                 },
                 ChatItem::Tool {
                     call_id: "1".into(),
@@ -1908,6 +2509,7 @@ mod tests {
                     sql: None,
                     status: ToolStatus::Done,
                     output: "ok".into(),
+                    ms: Some(12),
                 },
             ],
             messages: vec![AgentMessage::User("hi".into())],

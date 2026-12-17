@@ -1,13 +1,14 @@
 //! The Maintenance and Backup / Restore tabs of the DBA panel, in the
 //! dashboard's card style with icon controls.
 
+use crate::kit::zpx;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
     Context, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, relative,
 };
 use nexql_policy::AccessMode;
 
@@ -109,11 +110,11 @@ impl NexqlDesktopApp {
 
     /// Reads VACUUM progress, unless a read is already running.
     pub(super) fn refresh_vacuum_progress(&mut self) {
-        if self.dba.progress_in_flight || self.live().is_none() {
+        if self.ws.dba.progress_in_flight || self.live().is_none() {
             return;
         }
-        self.dba.progress_in_flight = true;
-        self.dba.progress_last = Some(Instant::now());
+        self.ws.dba.progress_in_flight = true;
+        self.ws.dba.progress_last = Some(Instant::now());
         self.read_on_meta(PROGRESS_VACUUM_SQL, DbaReply::Progress);
     }
 
@@ -122,15 +123,15 @@ impl NexqlDesktopApp {
     pub(super) fn maintenance_tick(&mut self, every: u64) {
         if every == 0
             || self.active_rail != RailSection::Dashboard
-            || self.dba.tab != DbaTab::Maintenance
+            || self.ws.dba.tab != DbaTab::Maintenance
             || self.live().is_none()
         {
             return;
         }
-        let due = self
-            .dba
-            .progress_last
-            .is_none_or(|t| t.elapsed() + Duration::from_millis(300) >= Duration::from_secs(every));
+        let due =
+            self.ws.dba.progress_last.is_none_or(|t| {
+                t.elapsed() + Duration::from_millis(300) >= Duration::from_secs(every)
+            });
         if due {
             self.refresh_vacuum_progress();
         }
@@ -140,12 +141,13 @@ impl NexqlDesktopApp {
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
         let mono = cx.theme().mono_font_family.clone();
-        let table = self.dba.maint_table_input.read(cx).value().to_string();
-        let preview = build_maintenance_sql(self.dba.maint_op, &table, self.dba.maint_verbose);
+        let table = self.ws.dba.maint_table_input.read(cx).value().to_string();
+        let preview =
+            build_maintenance_sql(self.ws.dba.maint_op, &table, self.ws.dba.maint_verbose);
 
         let mut ops = h_flex().gap_1().flex_wrap();
         for (idx, op) in OPS.into_iter().enumerate() {
-            let kind = if self.dba.maint_op == op {
+            let kind = if self.ws.dba.maint_op == op {
                 Btn::Active
             } else {
                 Btn::Ghost
@@ -156,13 +158,14 @@ impl NexqlDesktopApp {
                         gpui_kit::component::tooltip::Tooltip::new(op_tip(op)).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dba.maint_op = op;
+                        this.ws.dba.maint_op = op;
                         cx.notify();
                     })),
             );
         }
 
         let selected_table = self
+            .ws
             .selected_object
             .as_ref()
             .filter(|o| o.kind.is_relation())
@@ -170,11 +173,15 @@ impl NexqlDesktopApp {
         let target = h_flex()
             .gap_1()
             .items_center()
-            .child(Icon::new(LucideIcon::Table).size(px(14.)).text_color(muted))
+            .child(
+                Icon::new(LucideIcon::Table)
+                    .size(zpx(14.))
+                    .text_color(muted),
+            )
             .child(
                 div()
-                    .w(px(300.))
-                    .child(Input::new(&self.dba.maint_table_input).small()),
+                    .w(zpx(300.))
+                    .child(Input::new(&self.ws.dba.maint_table_input).small()),
             )
             .when_some(selected_table, |el, name| {
                 el.child(
@@ -186,7 +193,8 @@ impl NexqlDesktopApp {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let name = name.clone();
-                        this.dba
+                        this.ws
+                            .dba
                             .maint_table_input
                             .update(cx, |input, cx| input.set_value(name, window, cx));
                         cx.notify();
@@ -194,7 +202,7 @@ impl NexqlDesktopApp {
                 )
             });
 
-        let read_only = self.access_mode == AccessMode::Read;
+        let read_only = self.ws.access_mode == AccessMode::Read;
         let run = h_flex()
             .gap_2()
             .items_center()
@@ -219,10 +227,10 @@ impl NexqlDesktopApp {
                     "maint-verbose-btn",
                     LucideIcon::ScrollText,
                     "VERBOSE: report progress in Messages",
-                    self.dba.maint_verbose,
+                    self.ws.dba.maint_verbose,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.dba.maint_verbose = !this.dba.maint_verbose;
+                    this.ws.dba.maint_verbose = !this.ws.dba.maint_verbose;
                     cx.notify();
                 })),
             )
@@ -238,7 +246,7 @@ impl NexqlDesktopApp {
         let preview_el = match &preview {
             Ok(sql) => div()
                 .p_2()
-                .rounded(px(4.))
+                .rounded(zpx(4.))
                 .bg(self.c(p.bg0))
                 .border_1()
                 .border_color(self.c(p.border))
@@ -249,7 +257,7 @@ impl NexqlDesktopApp {
                 .items_center()
                 .text_small()
                 .text_color(muted)
-                .child(Icon::new(LucideIcon::Info).size(px(13.)))
+                .child(Icon::new(LucideIcon::Info).size(zpx(13.)))
                 .child(why.clone())
                 .into_any_element(),
         };
@@ -302,14 +310,14 @@ impl NexqlDesktopApp {
                     cx.notify();
                 })),
             );
-        let body = match &self.dba.progress {
+        let body = match &self.ws.dba.progress {
             None => self.muted("Loading…").into_any_element(),
             Some(rows) if rows.is_empty() => h_flex()
                 .gap_2()
                 .items_center()
                 .child(
                     Icon::new(LucideIcon::CircleCheck)
-                        .size(px(13.))
+                        .size(zpx(13.))
                         .text_color(muted),
                 )
                 .child(self.muted("No vacuum is running."))
@@ -318,7 +326,7 @@ impl NexqlDesktopApp {
                 let head = |t: &'static str, w: Option<f32>| {
                     let el = div().px_1().text_xs().text_color(muted).child(t);
                     match w {
-                        Some(w) => el.w(px(w)).flex_shrink_0(),
+                        Some(w) => el.w(zpx(w)).flex_shrink_0(),
                         None => el.flex_1(),
                     }
                 };
@@ -341,11 +349,11 @@ impl NexqlDesktopApp {
                             .py_1()
                             .items_center()
                             .text_ui()
-                            .child(div().w(px(64.)).px_1().child(v.pid.to_string()))
-                            .child(div().w(px(220.)).px_1().truncate().child(v.table.clone()))
+                            .child(div().w(zpx(64.)).px_1().child(v.pid.to_string()))
+                            .child(div().w(zpx(220.)).px_1().truncate().child(v.table.clone()))
                             .child(
                                 div()
-                                    .w(px(200.))
+                                    .w(zpx(200.))
                                     .px_1()
                                     .truncate()
                                     .text_color(self.c(p.accent))
@@ -360,20 +368,20 @@ impl NexqlDesktopApp {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .h(px(6.))
-                                            .rounded(px(3.))
+                                            .h(zpx(6.))
+                                            .rounded(zpx(3.))
                                             .bg(self.c(p.bg2))
                                             .child(
                                                 div()
                                                     .h_full()
                                                     .w(relative(frac as f32))
-                                                    .rounded(px(3.))
+                                                    .rounded(zpx(3.))
                                                     .bg(self.c(p.accent)),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .w(px(44.))
+                                            .w(zpx(44.))
                                             .text_right()
                                             .text_small()
                                             .child(format!("{:.0}%", frac * 100.)),
@@ -381,14 +389,14 @@ impl NexqlDesktopApp {
                             )
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(zpx(96.))
                                     .px_1()
                                     .text_right()
                                     .child(v.index_passes.to_string()),
                             )
                             .child(
                                 div()
-                                    .w(px(96.))
+                                    .w(zpx(96.))
                                     .px_1()
                                     .text_right()
                                     .child(crate::dashboard::fmt_count(v.dead_items as f64)),
@@ -401,7 +409,7 @@ impl NexqlDesktopApp {
         v_flex()
             .gap_1p5()
             .p_3()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.c(p.bg1))
             .border_1()
             .border_color(self.c(p.border))
@@ -414,7 +422,7 @@ impl NexqlDesktopApp {
         let muted = self.c(p.fg_muted);
         let mut formats = h_flex().gap_1().flex_wrap();
         for (idx, format) in FORMATS.into_iter().enumerate() {
-            let kind = if self.dba.backup_format == format {
+            let kind = if self.ws.dba.backup_format == format {
                 Btn::Active
             } else {
                 Btn::Ghost
@@ -427,13 +435,13 @@ impl NexqlDesktopApp {
                             .build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dba.backup_format = format;
+                        this.ws.dba.backup_format = format;
                         cx.notify();
                     })),
             );
         }
-        let admin = self.access_mode == AccessMode::Admin;
-        let running = self.dba.tool_running;
+        let admin = self.ws.access_mode == AccessMode::Admin;
+        let running = self.ws.dba.tool_running;
         let actions = h_flex()
             .gap_2()
             .items_center()
@@ -458,7 +466,7 @@ impl NexqlDesktopApp {
                 self.icon_label_button(
                     "bak-restore-btn",
                     LucideIcon::Upload,
-                    if self.dba.restore_armed {
+                    if self.ws.dba.restore_armed {
                         "Confirm restore"
                     } else {
                         "Restore"
@@ -493,19 +501,20 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         Icon::new(LucideIcon::FolderOpen)
-                            .size(px(14.))
+                            .size(zpx(14.))
                             .text_color(muted),
                     )
                     .child(
                         div()
-                            .w(px(520.))
-                            .child(Input::new(&self.dba.backup_path_input).small()),
+                            .w(zpx(520.))
+                            .child(Input::new(&self.ws.dba.backup_path_input).small()),
                     ),
             )
             .child(actions);
 
         let mono = cx.theme().mono_font_family.clone();
         let tool_lines: Vec<&String> = self
+            .ws
             .dba
             .log
             .iter()
@@ -520,10 +529,10 @@ impl NexqlDesktopApp {
             .collect();
         let mut output = v_flex()
             .id("bak-output")
-            .max_h(px(280.))
+            .max_h(zpx(280.))
             .overflow_y_scroll()
             .p_2()
-            .rounded(px(4.))
+            .rounded(zpx(4.))
             .bg(self.c(p.bg0))
             .border_1()
             .border_color(self.c(p.border))
@@ -540,8 +549,8 @@ impl NexqlDesktopApp {
                     .items_start()
                     .child(
                         div()
-                            .pt(px(2.))
-                            .child(Icon::new(icon).size(px(12.)).text_color(self.tone(tone))),
+                            .pt(zpx(2.))
+                            .child(Icon::new(icon).size(zpx(12.)).text_color(self.tone(tone))),
                     )
                     .child(div().flex_1().min_w_0().child((*line).clone())),
             );

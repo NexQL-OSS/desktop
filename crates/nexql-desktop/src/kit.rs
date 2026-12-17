@@ -9,9 +9,10 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
-    Animation, AnimationExt as _, Div, ElementId, Hsla, InteractiveElement as _, IntoElement as _,
-    ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _, Styled, div,
-    ease_out_quint, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
+    Animation, AnimationExt as _, Bounds, Div, ElementId, Hsla, InteractiveElement as _,
+    IntoElement as _, ParentElement as _, Pixels, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Window, div, ease_out_quint, fill, linear_color_stop,
+    linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use std::time::Duration;
 
@@ -35,19 +36,47 @@ pub const RIBBON: [u32; 6] = [
     0x3D6FE0FF, 0x6C4CD6FF, 0xA23BC9FF, 0xE0388FFF, 0xF26B3AFF, 0xF5B23AFF,
 ];
 
+thread_local! {
+    /// The window's zoom and interface text factors. Per thread, which is the
+    /// UI thread in the app and keeps tests apart.
+    static SCALE: std::cell::Cell<(f32, f32)> = const { std::cell::Cell::new((1., 1.)) };
+}
+
+/// Sets the zoom (`1.0` is 100%) and the interface text factor on top of it.
+pub fn set_scale(zoom: f32, text: f32) {
+    SCALE.set((zoom, text));
+}
+
+/// The app zoom factor.
+pub fn zoom() -> f32 {
+    SCALE.get().0
+}
+
+/// A design length in pixels, scaled by the app zoom. Use `gpui`'s `px` only
+/// for lengths that were measured on screen.
+pub fn zpx(value: f32) -> Pixels {
+    px(value * zoom())
+}
+
+/// A design text size in pixels, scaled by the zoom and the interface font size.
+pub fn tpx(value: f32) -> Pixels {
+    let (zoom, text) = SCALE.get();
+    px(value * zoom * text)
+}
+
 /// Text sizes on the window's scale.
 pub trait TextScale: Styled + Sized {
     /// Body text: labels, tree rows, tabs.
     fn text_ui(self) -> Self {
-        self.text_size(px(13.))
+        self.text_size(tpx(13.))
     }
     /// Secondary text: details, counts, hints.
     fn text_small(self) -> Self {
-        self.text_size(px(12.))
+        self.text_size(tpx(12.))
     }
     /// Uppercase section labels.
     fn text_label(self) -> Self {
-        self.text_size(px(11.))
+        self.text_size(tpx(11.))
     }
 }
 
@@ -103,7 +132,7 @@ pub fn enter<E: Styled + gpui_kit::IntoElement + 'static>(
                 return el;
             }
             let t = ((t - delay) / (1. - delay)).clamp(0., 1.);
-            el.opacity(t).top(px(10. * (1. - t)))
+            el.opacity(t).top(zpx(10. * (1. - t)))
         },
     )
 }
@@ -147,6 +176,94 @@ impl<'a> Kit<'a> {
             ))
     }
 
+    /// Paints a ring just inside `bounds`. With a `phase` (in turns), two
+    /// bright heads chase each other around it; without one it is still.
+    pub fn paint_ring(
+        &self,
+        bounds: Bounds<Pixels>,
+        radius: f32,
+        phase: Option<f32>,
+        window: &mut Window,
+    ) {
+        const THICK: f32 = 2.;
+        let (x, y) = (f32::from(bounds.left()), f32::from(bounds.top()));
+        let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let r = radius.min(w / 2.).min(h / 2.).max(THICK);
+        let (across, down) = (w - 2. * r, h - 2. * r);
+        let arc = std::f32::consts::FRAC_PI_2 * r;
+        let around = 2. * (across + down) + 4. * arc;
+        if around <= 0. {
+            return;
+        }
+        // Opaque steps: pieces of the corners overlap, which would show if
+        // they let the background through.
+        let mix = |a: Rgba, b: Rgba, t: f32| Rgba {
+            r: a.r + (b.r - a.r) * t,
+            g: a.g + (b.g - a.g) * t,
+            b: a.b + (b.b - a.b) * t,
+            a: 1.,
+        };
+        let accent = Rgba::from(self.c(self.palette.accent));
+        let rest = mix(Rgba::from(self.c(self.palette.bg1)), accent, 0.5);
+        let head = mix(accent, Rgba::from(rgba_to_hsla(RIBBON[2])), 0.35);
+        let color = |at: f32| -> Hsla {
+            let Some(phase) = phase else {
+                return rest.into();
+            };
+            let behind = ((phase - at / around) * 2.).rem_euclid(1.);
+            mix(rest, head, (1. - behind / 0.6).max(0.).powf(1.5)).into()
+        };
+        let mut at = 0.;
+        for side in 0..4 {
+            let long = if side % 2 == 0 { across } else { down };
+            let steps = (long / 32.).ceil().max(1.);
+            let step = long / steps;
+            for i in 0..steps as usize {
+                let (from, to) = (i as f32 * step, (i + 1) as f32 * step);
+                // Clockwise: top, right, bottom, left.
+                let (px0, py0, pw, ph) = match side {
+                    0 => (x + r + from, y, step, THICK),
+                    1 => (x + w - THICK, y + r + from, THICK, step),
+                    2 => (x + w - r - to, y + h - THICK, step, THICK),
+                    _ => (x, y + h - r - to, THICK, step),
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(px0), px(py0)), size(px(pw), px(ph))),
+                    linear_gradient(
+                        90. + 90. * side as f32,
+                        linear_color_stop(color(at + from), 0.),
+                        linear_color_stop(color(at + to), 1.),
+                    ),
+                ));
+            }
+            at += long;
+            let (cx, cy) = match side {
+                0 => (x + w - r, y + r),
+                1 => (x + w - r, y + h - r),
+                2 => (x + r, y + h - r),
+                _ => (x + r, y + r),
+            };
+            let dots = (arc / 0.8).ceil().max(1.);
+            for i in 0..=dots as usize {
+                let t = i as f32 / dots;
+                let angle = std::f32::consts::FRAC_PI_2 * (side as f32 - 1. + t);
+                let mid = r - THICK / 2.;
+                let (dx, dy) = (cx + mid * angle.cos(), cy + mid * angle.sin());
+                window.paint_quad(
+                    fill(
+                        Bounds::new(
+                            point(px(dx - THICK / 2.), px(dy - THICK / 2.)),
+                            size(px(THICK), px(THICK)),
+                        ),
+                        color(at + arc * t),
+                    )
+                    .corner_radii(px(THICK / 2.)),
+                );
+            }
+            at += arc;
+        }
+    }
+
     /// Fill for a hovered row or ghost control.
     pub fn hover_bg(&self) -> Hsla {
         self.ca(self.palette.fg0, 0.07)
@@ -177,19 +294,19 @@ impl<'a> Kit<'a> {
     ) -> Stateful<Div> {
         self.button_base(id, kind)
             .gap_1p5()
-            .child(Icon::new(icon).size(px(14.)))
+            .child(Icon::new(icon).size(zpx(14.)))
             .child(label.into())
     }
 
     fn button_base(&self, id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
         let base = div()
             .id(id)
-            .h(px(CONTROL_H))
+            .h(zpx(CONTROL_H))
             .px_2p5()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS))
+            .rounded(zpx(RADIUS))
             .cursor_pointer()
             .border_1()
             .text_ui()
@@ -243,7 +360,7 @@ impl<'a> Kit<'a> {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
     ) -> Stateful<Div> {
         self.icon_button_sized(id, icon, tooltip, active, CONTROL_H, 15.)
@@ -253,21 +370,22 @@ impl<'a> Kit<'a> {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
         box_size: f32,
         icon_size: f32,
     ) -> Stateful<Div> {
         let hover = self.hover_bg();
         let fg = self.c(self.palette.fg0);
+        let tooltip: SharedString = tooltip.into();
         let base = div()
             .id(id)
-            .size(px(box_size))
+            .size(zpx(box_size))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS))
+            .rounded(zpx(RADIUS))
             .cursor_pointer()
             .text_color(if active {
                 self.c(self.palette.accent)
@@ -281,9 +399,9 @@ impl<'a> Kit<'a> {
         };
         base.hover(move |s| s.bg(hover).text_color(fg))
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(tooltip).build(window, cx)
+                gpui_kit::component::tooltip::Tooltip::new(tooltip.clone()).build(window, cx)
             })
-            .child(Icon::new(icon).size(px(icon_size)))
+            .child(Icon::new(icon).size(zpx(icon_size)))
     }
 
     /// The brand ribbon: a thin bar running through the six ribbon colours.
@@ -293,8 +411,8 @@ impl<'a> Kit<'a> {
         let bar = div()
             .flex()
             .w_full()
-            .h(px(height))
-            .rounded(px(height))
+            .h(zpx(height))
+            .rounded(zpx(height))
             .overflow_hidden();
         if self.palette.kind.is_high_contrast() {
             return bar.bg(self.c(self.palette.border_strong));
@@ -330,10 +448,10 @@ impl<'a> Kit<'a> {
         div()
             .id(id.clone())
             .relative()
-            .w(px(36.))
-            .h(px(20.))
+            .w(zpx(36.))
+            .h(zpx(20.))
             .flex_shrink_0()
-            .rounded(px(10.))
+            .rounded(zpx(10.))
             .border_1()
             .border_color(border)
             .bg(track)
@@ -341,9 +459,9 @@ impl<'a> Kit<'a> {
             .child({
                 let knob = div()
                     .absolute()
-                    .top(px(3.))
-                    .size(px(12.))
-                    .rounded(px(6.))
+                    .top(zpx(3.))
+                    .size(zpx(12.))
+                    .rounded(zpx(6.))
                     .bg(knob)
                     .shadow_sm();
                 if animate && !reduce_motion() {
@@ -353,11 +471,11 @@ impl<'a> Kit<'a> {
                             if on { "on" } else { "off" }.into(),
                         ),
                         Animation::new(Duration::from_millis(180)).with_easing(ease_out_quint()),
-                        move |knob, t| knob.left(px(from + (to - from) * t)),
+                        move |knob, t| knob.left(zpx(from + (to - from) * t)),
                     )
                     .into_any_element()
                 } else {
-                    knob.left(px(to)).into_any_element()
+                    knob.left(zpx(to)).into_any_element()
                 }
             })
     }
@@ -373,14 +491,14 @@ impl<'a> Kit<'a> {
     ) -> Stateful<Div> {
         let button = self
             .button_base(id, kind)
-            .h(px(32.))
+            .h(zpx(32.))
             .px_4()
             .gap_1p5()
-            .rounded(px(RADIUS + 2.))
+            .rounded(zpx(RADIUS + 2.))
             .font_weight(gpui_kit::FontWeight::MEDIUM);
         match icon {
             Some(icon) => button
-                .child(Icon::new(icon).size(px(14.)))
+                .child(Icon::new(icon).size(zpx(14.)))
                 .child(label.into()),
             None => button.child(label.into()),
         }
@@ -392,9 +510,9 @@ impl<'a> Kit<'a> {
             .flex()
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
-            .p(px(3.))
-            .rounded(px(CONTROL_H))
+            .gap(zpx(2.))
+            .p(zpx(3.))
+            .rounded(zpx(CONTROL_H))
             .bg(self.ca(self.palette.fg0, 0.06))
     }
 
@@ -409,11 +527,11 @@ impl<'a> Kit<'a> {
         let fg = self.c(self.palette.fg0);
         let base = div()
             .id(id)
-            .h(px(CONTROL_H - 6.))
+            .h(zpx(CONTROL_H - 6.))
             .px_3()
             .flex()
             .items_center()
-            .rounded(px(CONTROL_H))
+            .rounded(zpx(CONTROL_H))
             .text_small()
             .whitespace_nowrap()
             .cursor_pointer()
@@ -444,7 +562,7 @@ impl<'a> Kit<'a> {
             .flex()
             .flex_col()
             .gap_0p5()
-            .mx(px(-20.))
+            .mx(zpx(-20.))
             .mb_1()
             .px_5()
             .pt_4()
@@ -471,7 +589,7 @@ impl<'a> Kit<'a> {
             .px_5()
             .pb_5()
             .gap_3()
-            .rounded(px(CARD_RADIUS))
+            .rounded(zpx(CARD_RADIUS))
             .overflow_hidden()
             .bg(self.c(self.palette.bg1))
             .border_1()
@@ -500,10 +618,10 @@ impl<'a> Kit<'a> {
     pub fn kbd(&self, keys: impl Into<SharedString>) -> Div {
         div()
             .px_1p5()
-            .h(px(18.))
+            .h(zpx(18.))
             .flex()
             .items_center()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.ca(self.palette.fg0, 0.07))
             .text_label()
             .text_color(self.c(self.palette.fg_muted))
@@ -514,13 +632,13 @@ impl<'a> Kit<'a> {
     /// A small count pill, e.g. the number of messages on a panel tab.
     pub fn count_badge(&self, count: usize, color: u32) -> Div {
         div()
-            .min_w(px(18.))
-            .h(px(16.))
+            .min_w(zpx(18.))
+            .h(zpx(16.))
             .px_1()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(9.))
+            .rounded(zpx(9.))
             .bg(self.ca(color, 0.18))
             .text_color(self.c(color))
             .text_label()
@@ -530,12 +648,12 @@ impl<'a> Kit<'a> {
     /// A rounded tag such as `READ` or a provider name, tinted with `color`.
     pub fn chip(&self, text: impl Into<SharedString>, color: u32) -> Div {
         div()
-            .h(px(18.))
+            .h(zpx(18.))
             .px_1p5()
             .flex()
             .flex_shrink_0()
             .items_center()
-            .rounded(px(9.))
+            .rounded(zpx(9.))
             .bg(self.ca(color, 0.14))
             .text_color(self.c(color))
             .text_label()
@@ -547,8 +665,8 @@ impl<'a> Kit<'a> {
     /// A coloured status dot.
     pub fn dot(&self, color: Hsla, size: f32) -> Div {
         div()
-            .size(px(size))
-            .rounded(px(size))
+            .size(zpx(size))
+            .rounded(zpx(size))
             .bg(color)
             .flex_shrink_0()
     }
@@ -556,7 +674,7 @@ impl<'a> Kit<'a> {
     /// The header row every side panel starts with: an icon, a title, and the caller's controls on the right.
     pub fn panel_header(&self, icon: LucideIcon, title: impl Into<SharedString>) -> Div {
         div()
-            .h(px(PANEL_HEADER_H))
+            .h(zpx(PANEL_HEADER_H))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -565,7 +683,7 @@ impl<'a> Kit<'a> {
             .pr_1p5()
             .child(
                 Icon::new(icon)
-                    .size(px(15.))
+                    .size(zpx(15.))
                     .text_color(self.c(self.palette.accent)),
             )
             .child(
@@ -594,7 +712,7 @@ impl<'a> Kit<'a> {
             .p_6()
             .child(
                 Icon::new(icon)
-                    .size(px(28.))
+                    .size(zpx(28.))
                     .text_color(self.ca(self.palette.fg_muted, 0.6)),
             )
             .child(

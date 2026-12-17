@@ -11,6 +11,7 @@
 //! agent proposes runs only after the person approves it, in a mode that
 //! allows it, with an audit log entry.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -175,6 +176,54 @@ impl ToolScope {
         format!("{:?}", self.profile_config).hash(&mut h);
         h.finish()
     }
+
+    /// Writes a `nexql-mcp` config for this target into `dir`, for an agent
+    /// that runs its own tools. The profile is read-only whatever the window
+    /// allows, because nothing could ask for approval there. The password
+    /// goes in its own file; both are private to this user and are removed
+    /// with `dir`.
+    pub(crate) fn write_mcp_config(&self, dir: &std::path::Path) -> std::io::Result<PathBuf> {
+        let p = &self.params;
+        let mut profile = self.profile_config.clone().unwrap_or_default();
+        profile.url = None;
+        profile.host = p.host.clone();
+        profile.port = p.port;
+        profile.dbname = Some(self.database.clone());
+        profile.user = p.user.clone();
+        profile.sslmode = p.sslmode.clone();
+        profile.sslcert = p.sslcert.clone();
+        profile.sslkey = p.sslkey.clone();
+        profile.sslrootcert = p.sslrootcert.clone();
+        profile.password = None;
+        profile.password_command = None;
+        profile.password_file = None;
+        profile.credential_provider = None;
+        profile.access_mode = Some("read".into());
+        if let Some(password) = &p.password {
+            let file = dir.join("pgpass");
+            write_private(&file, password)?;
+            profile.password_file = Some(file.to_string_lossy().into_owned());
+        }
+        let config = nexql_conn::ConfigFile {
+            default_profile: Some(self.profile.clone()),
+            update_check: Some(false),
+            profiles: [(self.profile.clone(), profile)].into_iter().collect(),
+        };
+        let path = dir.join("config.toml");
+        let text = toml::to_string(&config).map_err(std::io::Error::other)?;
+        write_private(&path, &text)?;
+        Ok(path)
+    }
+}
+
+/// Creates `path` readable by this user only.
+fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(text.as_bytes())
 }
 
 /// The policy for agent tool sessions: read-only, and statements capped at
@@ -287,7 +336,7 @@ impl AgentHost {
     /// window is not connected.
     pub fn tool_scope(&self, cx: &App) -> Option<ToolScope> {
         let app = self.app.upgrade()?;
-        let (profile, database, params, profile_config) = app.read(cx).host_tool_scope()?;
+        let (profile, database, params, profile_config) = app.read(cx).host_panel_scope()?;
         Some(ToolScope {
             profile,
             database,
@@ -315,9 +364,29 @@ impl AgentHost {
     /// and the normal run path, so READ mode, the access ceiling and the
     /// policy all apply. Call it only from the person's click on an approval
     /// control, never on the agent's behalf.
+    ///
+    /// A [`ProposedSql`] does not say where it was made, so this refuses once
+    /// [`Self::tool_scope`] has been given out for another connection than the
+    /// one on screen. Use [`Self::run_approved_on`] to avoid that.
     pub fn run_approved(&self, proposal: ProposedSql, cx: &mut App) -> Result<(), String> {
         let app = self.app.upgrade().ok_or("The window is closed.")?;
-        app.update(cx, |app, cx| app.host_run_approved(proposal, cx))
+        app.update(cx, |app, cx| app.host_run_approved(proposal, None, cx))
+    }
+
+    /// [`Self::run_approved`] for a proposal made with the tools of the scope
+    /// whose [`ToolScope::profile`] and [`ToolScope::database`] these are. It
+    /// runs only while that connection is on screen.
+    pub fn run_approved_on(
+        &self,
+        profile: &str,
+        database: &str,
+        proposal: ProposedSql,
+        cx: &mut App,
+    ) -> Result<(), String> {
+        let app = self.app.upgrade().ok_or("The window is closed.")?;
+        app.update(cx, |app, cx| {
+            app.host_run_approved(proposal, Some((profile, database)), cx)
+        })
     }
 
     /// Tests a candidate `CREATE INDEX` with hypopg against the editor's

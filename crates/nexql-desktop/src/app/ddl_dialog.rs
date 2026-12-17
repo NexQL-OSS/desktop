@@ -3,6 +3,7 @@
 //! Running it is the editor's ordinary Run, so the access mode, the shared
 //! policy and the audit log apply exactly as for typed SQL.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
 use gpui_kit::component::{
@@ -13,10 +14,13 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, Context, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 use nexql_policy::AccessMode;
 
+use super::bot_marks::BotSurface;
+use super::query::Origin;
+use super::toast::BlockedRun;
 use super::ui::{Btn, RADIUS, TITLE_BAR_H, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
 use crate::copy_options::{self, CopyFormat, CopyOptions};
@@ -1353,6 +1357,7 @@ impl NexqlDesktopApp {
     ) {
         let mut dialog = DdlDialog::new(kind, &object.schema, &object.name, window, cx);
         dialog.copy.columns = self
+            .ws
             .schema_index
             .borrow()
             .columns
@@ -1379,8 +1384,9 @@ impl NexqlDesktopApp {
         let Some(object) = dialog.copy.object.clone() else {
             return;
         };
-        if import && self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+        if import && self.ws.access_mode == AccessMode::Read {
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         self.ddl_dialog = None;
@@ -1599,7 +1605,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_2()
                     .items_end()
-                    .child(div().w(px(200.)).child(self.field("LIMIT", &c.limit)))
+                    .child(div().w(zpx(200.)).child(self.field("LIMIT", &c.limit)))
                     .child(limits),
             )
             .child(self.muted(
@@ -1692,16 +1698,19 @@ impl NexqlDesktopApp {
         };
         self.ddl_dialog = None;
         self.active_rail = RailSection::Sql;
+        let blocked = Some(BlockedRun {
+            sql: sql.clone(),
+            origin: Origin::Editor,
+        });
         self.open_tab(Some(title), sql, window, cx);
         if run {
-            if self.access_mode == AccessMode::Read && !reads {
-                self.warn(
-                    "The statement is in a new tab. Switch from READ to WRITE to run it.",
-                    cx,
-                );
+            if self.ws.access_mode == AccessMode::Read && !reads {
+                self.log("The statement is in a new tab. Switch from READ to WRITE to run it.");
+                let why = "The statement is in a new tab and has not run.";
+                self.offer_mode(AccessMode::Write, why, blocked, cx);
                 return;
             }
-            self.run_active_sql(cx);
+            self.run_whole_tab(cx);
         }
     }
 
@@ -1719,12 +1728,12 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         h_flex()
             .id(id)
-            .h(px(22.))
+            .h(zpx(22.))
             .px_1p5()
             .gap_1()
             .items_center()
             .flex_shrink_0()
-            .rounded(px(4.))
+            .rounded(zpx(4.))
             .border_1()
             .cursor_pointer()
             .text_small()
@@ -1762,8 +1771,8 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(px(150.)).child(Input::new(&row.name).small()))
-                    .child(div().w(px(150.)).child(Input::new(&row.data_type).small()))
+                    .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
+                    .child(div().w(zpx(150.)).child(Input::new(&row.data_type).small()))
                     .child(div().flex_1().child(Input::new(&row.default).small()))
                     .child(
                         self.toggle_chip(("ddl-col-null", idx), "NULL", row.nullable)
@@ -1832,9 +1841,9 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(px(140.)).child(Input::new(&row.columns).small()))
+                    .child(div().w(zpx(140.)).child(Input::new(&row.columns).small()))
                     .child(self.muted("→"))
-                    .child(div().w(px(170.)).child(Input::new(&row.ref_table).small()))
+                    .child(div().w(zpx(170.)).child(Input::new(&row.ref_table).small()))
                     .child(div().flex_1().child(Input::new(&row.ref_columns).small()))
                     .child(
                         self.toggle_chip(
@@ -1900,7 +1909,7 @@ impl NexqlDesktopApp {
         for (idx, row) in dialog.changes.iter().enumerate() {
             let mut line = h_flex().gap_1().items_center().child(
                 div()
-                    .w(px(110.))
+                    .w(zpx(110.))
                     .flex_shrink_0()
                     .text_small()
                     .child(row.kind.label()),
@@ -1959,6 +1968,7 @@ impl NexqlDesktopApp {
         let schema = value(&dialog.schema, cx);
         let table = value(&dialog.target, cx);
         let known: Vec<String> = self
+            .ws
             .schema_index
             .borrow()
             .columns
@@ -2135,7 +2145,7 @@ impl NexqlDesktopApp {
                     .gap_1()
                     .items_center()
                     .child(
-                        div().w(px(78.)).flex_shrink_0().child(
+                        div().w(zpx(78.)).flex_shrink_0().child(
                             self.toggle_chip(
                                 ("ddl-arg-mode", idx),
                                 row.mode.sql(),
@@ -2153,8 +2163,8 @@ impl NexqlDesktopApp {
                             )),
                         ),
                     )
-                    .child(div().w(px(150.)).child(Input::new(&row.name).small()))
-                    .child(div().w(px(170.)).child(Input::new(&row.data_type).small()))
+                    .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
+                    .child(div().w(zpx(170.)).child(Input::new(&row.data_type).small()))
                     .child(div().flex_1().child(Input::new(&row.default).small()))
                     .child(
                         self.remove_button(("ddl-arg-remove", idx))
@@ -2215,7 +2225,7 @@ impl NexqlDesktopApp {
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(div().w(px(150.)).child(Input::new(&row.name).small()))
+                        .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
                         .child(div().flex_1().child(Input::new(&row.data_type).small()))
                         .child(
                             self.remove_button(("ddl-ret-remove", idx))
@@ -2262,7 +2272,7 @@ impl NexqlDesktopApp {
                     })),
             );
         }
-        options = options.child(div().w(px(8.)));
+        options = options.child(div().w(zpx(8.)));
         // Procedures have no volatility, no STRICT and no result.
         if !procedure {
             for (idx, volatility) in Volatility::ALL.into_iter().enumerate() {
@@ -2280,7 +2290,7 @@ impl NexqlDesktopApp {
                     })),
                 );
             }
-            options = options.child(div().w(px(8.))).child(
+            options = options.child(div().w(zpx(8.))).child(
                 self.toggle_chip("ddl-fn-strict", "STRICT", f.strict)
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(d) = this.dialog_mut() {
@@ -2318,8 +2328,8 @@ impl NexqlDesktopApp {
             .child(self.label("BODY"))
             .child(
                 div()
-                    .h(px(140.))
-                    .rounded(px(RADIUS))
+                    .h(zpx(140.))
+                    .rounded(zpx(RADIUS))
                     .border_1()
                     .border_color(border)
                     .overflow_hidden()
@@ -2364,7 +2374,7 @@ impl NexqlDesktopApp {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(div().w(px(180.)).child(Input::new(&row.name).small()))
+                            .child(div().w(zpx(180.)).child(Input::new(&row.name).small()))
                             .child(div().flex_1().child(Input::new(&row.data_type).small()))
                             .child(self.remove_button(("ddl-attr-remove", idx)).on_click(
                                 cx.listener(move |this, _, _, cx| {
@@ -2425,7 +2435,7 @@ impl NexqlDesktopApp {
         public: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut names: Vec<String> = match &self.server_tree.roles {
+        let mut names: Vec<String> = match &self.ws.server_tree.roles {
             Some(Ok(roles)) => roles.iter().map(|r| r.name.clone()).collect(),
             _ => Vec::new(),
         };
@@ -2529,7 +2539,7 @@ impl NexqlDesktopApp {
         input: &Entity<InputState>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let names: Vec<String> = match &self.server_tree.roles {
+        let names: Vec<String> = match &self.ws.server_tree.roles {
             Some(Ok(roles)) => roles.iter().map(|r| r.name.clone()).collect(),
             _ => Vec::new(),
         };
@@ -2974,8 +2984,8 @@ impl NexqlDesktopApp {
                 .child(self.label("QUERY"))
                 .child(
                     div()
-                        .h(px(140.))
-                        .rounded(px(RADIUS))
+                        .h(zpx(140.))
+                        .rounded(zpx(RADIUS))
                         .border_1()
                         .border_color(border)
                         .overflow_hidden()
@@ -3111,7 +3121,7 @@ impl NexqlDesktopApp {
         }
         let ready = preview.is_ok();
         let read_only =
-            self.access_mode == AccessMode::Read && dialog.kind != DialogKind::FilterRows;
+            self.ws.access_mode == AccessMode::Read && dialog.kind != DialogKind::FilterRows;
         let copying = matches!(dialog.kind, DialogKind::ExportData | DialogKind::ImportData);
         let footer_note = match dialog.kind {
             DialogKind::ExportData => "Pick where to save the file next.".to_string(),
@@ -3124,26 +3134,26 @@ impl NexqlDesktopApp {
             }
             _ => format!(
                 "Runs in a new tab in {} mode, with the usual checks and audit log.",
-                mode_label(self.access_mode)
+                mode_label(self.ws.access_mode)
             ),
         };
         let file_blocked = !ready || (dialog.kind == DialogKind::ImportData && read_only);
 
-        self.kit()
-            .modal_backdrop("ddl-backdrop")
+        self.dialog_backdrop("ddl-backdrop", BotSurface::DdlDialog, cx)
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(TITLE_BAR_H + 8.))
+            .pt(zpx(TITLE_BAR_H + 8.))
             .on_click(cx.listener(|this, _, _, cx| this.close_ddl_dialog(cx)))
             .child(
                 v_flex()
                     .id("ddl-box")
                     .key_context("DdlDialog")
-                    .w(px(820.))
-                    .max_h(px(640.))
+                    .w(zpx(820.))
+                    .max_w(relative(0.96))
+                    .max_h(zpx(640.))
                     .bg(self.c(self.palette.bg1))
-                    .rounded(px(10.))
+                    .rounded(zpx(10.))
                     .border_1()
                     .border_color(self.c(self.palette.border_strong))
                     .shadow_lg()
@@ -3156,7 +3166,7 @@ impl NexqlDesktopApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
-                            .h(px(36.))
+                            .h(zpx(36.))
                             .flex_shrink_0()
                             .px_3()
                             .gap_2()
@@ -3169,10 +3179,11 @@ impl NexqlDesktopApp {
                                 } else {
                                     LucideIcon::Plus
                                 })
-                                .size(px(14.))
+                                .size(zpx(14.))
                                 .text_color(self.c(self.palette.accent)),
                             )
                             .child(div().flex_1().text_ui().child(dialog.kind.title()))
+                            .children(self.bot_tag(BotSurface::DdlDialog))
                             .child(
                                 self.icon_button_sized(
                                     "ddl-close",
@@ -3255,7 +3266,8 @@ impl NexqlDesktopApp {
                                     )),
                                 )
                             }),
-                    ),
+                    )
+                    .children(self.bot_ring(BotSurface::DdlDialog, 9.)),
             )
             .into_any_element()
     }

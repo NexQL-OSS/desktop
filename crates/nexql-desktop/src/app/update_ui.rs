@@ -2,22 +2,21 @@
 //! found, with Download and install, then Restart. The work itself is in
 //! [`crate::updater`]; this file holds the state, the events and the card.
 
+use crate::kit::zpx;
 use std::path::PathBuf;
-use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+    Context, IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window,
+    div,
 };
+use tokio::sync::mpsc::UnboundedSender;
 
+use super::NexqlDesktopApp;
 use super::ui::{Btn, TextScale as _};
-use super::{NexqlDesktopApp, UiEvent};
+use super::windows::{Change, Message};
 use crate::updater::{self, InstallSupport, UpdateInfo};
-
-/// First check after start, so it never competes with opening the window.
-const FIRST_CHECK_AFTER: Duration = Duration::from_secs(12);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Default)]
 pub(super) enum UpdateState {
@@ -47,7 +46,7 @@ pub(super) enum UpdateState {
         error: String,
     },
 }
-
+#[derive(Clone)]
 pub(super) enum UpdateEvent {
     Checked {
         manual: bool,
@@ -62,27 +61,6 @@ pub(super) enum UpdateEvent {
 }
 
 impl NexqlDesktopApp {
-    /// Looks for a release shortly after start and then every few hours, for
-    /// as long as "Check for updates automatically" stays on.
-    pub(super) fn start_update_checks(&mut self, cx: &mut Context<Self>) {
-        updater::cleanup_after_update();
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FIRST_CHECK_AFTER).await;
-            loop {
-                let alive = this.update(cx, |app, cx| {
-                    if app.env.settings.auto_update_check {
-                        app.check_for_updates(false, cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
-                cx.background_executor().timer(CHECK_EVERY).await;
-            }
-        })
-        .detach();
-    }
-
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         if manual {
             self.update_dismissed = None;
@@ -98,10 +76,11 @@ impl NexqlDesktopApp {
         }
         self.update = UpdateState::Checking;
         let channel = self.env.settings.update_channel;
-        let events = self.events.clone();
+        self.share_update();
+        let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn(async move {
             let result = updater::check(channel).await;
-            let _ = events.send(UiEvent::Update(UpdateEvent::Checked { manual, result }));
+            report(&bus, from, UpdateEvent::Checked { manual, result });
         });
         cx.notify();
     }
@@ -178,7 +157,16 @@ impl NexqlDesktopApp {
                 }
             }
         }
+        self.share_update();
         cx.notify();
+    }
+
+    /// The other windows show the same card.
+    fn share_update(&self) {
+        self.publish(Change::UpdateState(
+            self.update.clone(),
+            self.update_dismissed.clone(),
+        ));
     }
 
     fn fail_update(&mut self, info: UpdateInfo, error: String) {
@@ -208,43 +196,50 @@ impl NexqlDesktopApp {
             total: info.asset.as_ref().map(|a| a.size).filter(|s| *s > 0),
         };
         let dir = self.env.data_dir.join("updates");
-        let events = self.events.clone();
+        self.share_update();
+        let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn(async move {
             let mut last_percent = u64::MAX;
-            let progress_events = events.clone();
+            let progress = bus.clone();
             let result = updater::download(&info, &dir, move |received, total| {
                 // About a hundred repaints for the whole download.
                 let percent = total.map_or(received >> 20, |t| received * 100 / t.max(1));
                 if percent != last_percent {
                     last_percent = percent;
-                    let _ = progress_events
-                        .send(UiEvent::Update(UpdateEvent::Progress { received, total }));
+                    report(&progress, from, UpdateEvent::Progress { received, total });
                 }
             })
             .await;
-            let _ = events.send(UiEvent::Update(UpdateEvent::Downloaded(result)));
+            report(&bus, from, UpdateEvent::Downloaded(result));
         });
         cx.notify();
     }
 
     fn install_downloaded(&mut self, archive: PathBuf, _info: UpdateInfo) {
-        let events = self.events.clone();
+        let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn_blocking(move || {
             // The path to restart is read before the swap: afterwards Linux
             // reports the replaced file as "(deleted)".
             let result = std::env::current_exe()
                 .map_err(|e| format!("cannot find the running program: {e}"))
                 .and_then(|exe| updater::install(&archive, &exe).map(|()| exe));
-            let _ = events.send(UiEvent::Update(UpdateEvent::Installed(result)));
+            report(&bus, from, UpdateEvent::Installed(result));
         });
     }
 
-    pub(super) fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restart_into_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.may_quit(super::quit_guard::QuitKind::RestartForUpdate, cx) {
+            self.relaunch_into_update(window, cx);
+        }
+    }
+
+    /// Ends every window and starts the new release.
+    pub(super) fn relaunch_into_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let UpdateState::Ready { exe, .. } = self.update.clone() else {
             return;
         };
         // Tabs are saved on a timer; write them now so nothing is lost.
-        self.save_workspace_now();
+        self.save_every_window(window, cx);
         match updater::relaunch(&exe) {
             Ok(()) => cx.quit(),
             Err(e) => self.warn(e, cx),
@@ -367,7 +362,9 @@ impl NexqlDesktopApp {
                         "Restart now",
                         Btn::Primary,
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.restart_into_update(cx))),
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.restart_into_update(window, cx)),
+                    ),
                 );
             }
             UpdateState::Failed { .. } => {
@@ -389,60 +386,57 @@ impl NexqlDesktopApp {
             actions = actions.child(self.button("update-later", "Later", Btn::Ghost).on_click(
                 cx.listener(move |this, _, _, cx| {
                     this.update_dismissed = Some(dismissed.clone());
+                    this.share_update();
                     cx.notify();
                 }),
             ));
         }
 
         Some(
-            div()
-                .absolute()
-                .bottom(px(36.))
-                .right(px(16.))
-                .w(px(380.))
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(10.))
-                        .bg(self.c(self.palette.bg2))
-                        .border_1()
-                        .border_color(self.ca(icon_color, 0.6))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(
-                                    Icon::new(LucideIcon::Download)
-                                        .size(px(14.))
-                                        .text_color(self.c(icon_color)),
-                                )
+            // The window stacks this with the toasts, bottom right.
+            div().w_full().child(
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(zpx(10.))
+                    .bg(self.c(self.palette.bg2))
+                    .border_1()
+                    .border_color(self.ca(icon_color, 0.6))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                Icon::new(LucideIcon::Download)
+                                    .size(zpx(14.))
+                                    .text_color(self.c(icon_color)),
+                            )
+                            .child(
+                                div()
+                                    .text_ui()
+                                    .text_color(self.c(self.palette.fg0))
+                                    .child(title),
+                            ),
+                    )
+                    .child(self.muted(detail))
+                    .when_some(fraction, |el, f| {
+                        el.child(
+                            div()
+                                .h(zpx(4.))
+                                .w_full()
+                                .rounded(zpx(2.))
+                                .bg(self.ca(self.palette.fg0, 0.1))
                                 .child(
                                     div()
-                                        .text_ui()
-                                        .text_color(self.c(self.palette.fg0))
-                                        .child(title),
+                                        .h_full()
+                                        .w(gpui_kit::relative(f))
+                                        .rounded(zpx(2.))
+                                        .bg(self.c(self.palette.accent)),
                                 ),
                         )
-                        .child(self.muted(detail))
-                        .when_some(fraction, |el, f| {
-                            el.child(
-                                div()
-                                    .h(px(4.))
-                                    .w_full()
-                                    .rounded(px(2.))
-                                    .bg(self.ca(self.palette.fg0, 0.1))
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(gpui_kit::relative(f))
-                                            .rounded(px(2.))
-                                            .bg(self.c(self.palette.accent)),
-                                    ),
-                            )
-                        })
-                        .child(actions),
-                ),
+                    })
+                    .child(actions),
+            ),
         )
     }
 
@@ -456,6 +450,13 @@ impl NexqlDesktopApp {
         };
         self.start_update_install(cx);
     }
+}
+
+fn report(bus: &UnboundedSender<Message>, from: u64, event: UpdateEvent) {
+    let _ = bus.send(Message {
+        from,
+        change: Change::Update(event),
+    });
 }
 
 use gpui_kit::prelude::FluentBuilder as _;

@@ -1,3 +1,4 @@
+use crate::kit::{tpx, zpx};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -10,7 +11,7 @@ use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::{
     App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, Styled as _, Window, div, px,
+    SharedString, Stateful, Styled as _, Window, div,
 };
 use nexql_desktop_engine::{ColumnSchema, EngineError, ResultPage, SpillStore};
 use nexql_theme::{ThemePalette, rgba_to_hsla};
@@ -280,10 +281,10 @@ impl TableDelegate for ResultGridDelegate {
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let key = format!("col-{col_ix}");
         let Some(col) = self.schema().get(col_ix) else {
-            return Column::new(key, "").width(px(140.));
+            return Column::new(key, "").width(zpx(140.));
         };
         let label = format!("{}  {}", col.name, col.pg_type);
-        let mut c = Column::new(key, label).width(px(170.));
+        let mut c = Column::new(key, label).width(zpx(170.));
         if matches!(
             col.pg_type.as_str(),
             "int2" | "int4" | "int8" | "float4" | "float8" | "numeric"
@@ -291,6 +292,18 @@ impl TableDelegate for ResultGridDelegate {
             c = c.text_right();
         }
         c
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .size_full()
+            .text_size(tpx(13.))
+            .child(self.column(col_ix, cx).name)
     }
 
     fn render_tr(
@@ -314,7 +327,12 @@ impl TableDelegate for ResultGridDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        let cell = self.cell(row_ix, col_ix);
+        // The table sets its own text size, which ignores zoom and the font
+        // setting, so each cell sets the scaled one.
+        let cell = div()
+            .text_size(tpx(13.))
+            .child(self.cell(row_ix, col_ix))
+            .into_any_element();
         match self.cell_menu.clone() {
             // The table claims right-clicks on selectable cells, so the menu
             // sits on the cell's content, which sees the click first.

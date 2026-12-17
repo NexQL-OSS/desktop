@@ -1,11 +1,12 @@
 //! The History tab of the results panel: past queries as rows that open to
 //! show the query laid out and coloured, with icon actions and keys.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_state::HistoryEntry;
 
@@ -95,7 +96,7 @@ impl NexqlDesktopApp {
         self.active_rail = RailSection::Sql;
         self.open_tab(None, sql, window, cx);
         if run {
-            self.run_active_sql(cx);
+            self.run_whole_tab(cx);
         }
         cx.notify();
     }
@@ -241,7 +242,7 @@ impl NexqlDesktopApp {
                 .id(row_id.clone())
                 .debug_selector(move || row_id.to_string())
                 .px_3()
-                .h(px(30.))
+                .h(zpx(30.))
                 .gap_2()
                 .items_center()
                 .cursor_pointer()
@@ -274,10 +275,10 @@ impl NexqlDesktopApp {
                     } else {
                         LucideIcon::ChevronRight
                     })
-                    .size(px(12.))
+                    .size(zpx(12.))
                     .text_color(muted),
                 )
-                .child(Icon::new(icon).size(px(13.)).text_color(self.c(color)))
+                .child(Icon::new(icon).size(zpx(13.)).text_color(self.c(color)))
                 .child(
                     div()
                         .flex_1()
@@ -294,7 +295,7 @@ impl NexqlDesktopApp {
                             .items_center()
                             .text_small()
                             .text_color(muted)
-                            .child(Icon::new(LucideIcon::Rows3).size(px(12.)))
+                            .child(Icon::new(LucideIcon::Rows3).size(zpx(12.)))
                             .child(n.to_string()),
                     )
                 })
@@ -308,20 +309,23 @@ impl NexqlDesktopApp {
                 })
                 .child(
                     h_flex()
-                        .w(px(72.))
+                        .w(zpx(72.))
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .justify_end()
                         .gap_1()
                         .items_center()
                         .text_small()
                         .text_color(muted)
-                        .child(Icon::new(LucideIcon::Timer).size(px(12.)))
+                        .child(Icon::new(LucideIcon::Timer).size(zpx(12.)))
                         .child(duration),
                 )
                 .child(
                     div()
-                        .w(px(72.))
+                        // Wide enough for "59m 59s ago" on its one line.
+                        .w(zpx(96.))
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_right()
                         .text_small()
                         .text_color(muted)
@@ -476,11 +480,11 @@ impl NexqlDesktopApp {
         }
         v_flex()
             .mx_3()
-            .ml(px(36.))
+            .ml(zpx(36.))
             .my_1()
             .p_2()
             .gap_2()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.c(p.bg1))
             .border_1()
             .border_color(self.c(p.border))

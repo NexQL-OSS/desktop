@@ -16,6 +16,8 @@ pub(super) type Note = (bool, String);
 pub(super) struct AiSetup {
     /// Where the person types a new key. Cleared once it is saved.
     pub key_input: Entity<InputState>,
+    /// The search box of the model picker in the chat.
+    pub model_search: Entity<InputState>,
     pub saved_keys: BTreeMap<AiProviderKind, KeyHome>,
     pub keys_scanned: bool,
     pub models: BTreeMap<AiProviderKind, Vec<String>>,
@@ -35,8 +37,11 @@ impl AiSetup {
                 .placeholder("Paste your API key")
                 .masked(true)
         });
+        let model_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search models and providers"));
         Self {
             key_input,
+            model_search,
             saved_keys: BTreeMap::new(),
             keys_scanned: false,
             models: BTreeMap::new(),
@@ -66,6 +71,18 @@ pub(super) fn key_status(
 ) -> (&'static str, bool) {
     match kind {
         AiProviderKind::Offline => ("No network", true),
+        k if k.is_cli() => {
+            let program = if cfg.kind == k {
+                cfg.program()
+            } else {
+                k.default_base_url()
+            };
+            if nexql_ai::agent::find_program(program).is_some() {
+                ("Installed", true)
+            } else {
+                ("Not installed", false)
+            }
+        }
         AiProviderKind::LocalOllama | AiProviderKind::LmStudio => ("On this machine", true),
         _ if setup.saved_keys.contains_key(&kind) => ("Key saved", true),
         _ => {
@@ -213,6 +230,9 @@ impl NexqlDesktopApp {
         match result {
             Ok(home) => {
                 self.ai_setup.saved_keys.insert(kind, home);
+                self.publish(super::windows::Change::AiKeys(
+                    self.ai_setup.saved_keys.clone(),
+                ));
                 self.ai_setup.key_note = Some((true, format!("Key saved in {}.", home.label())));
                 self.ai_setup
                     .key_input

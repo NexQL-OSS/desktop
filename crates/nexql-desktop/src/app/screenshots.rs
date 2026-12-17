@@ -219,23 +219,98 @@ fn screenshots() {
 
     if pg.is_some() {
         s.wait("the catalog", |app, _| {
-            app.live().is_some() && !app.schema_index.borrow().objects.is_empty()
+            app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
         });
         s.update(|app, window, cx| {
-            app.expanded_schemas.insert("billing".into());
+            app.ws.expanded_schemas.insert("billing".into());
             let sql = "SELECT c.country,\n       count(*)          AS orders,\n       round(avg(o.total), 2) AS avg_total\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nGROUP BY c.country\nORDER BY orders DESC;\n";
             app.editor.update(cx, |editor, cx| editor.set_value(sql, window, cx));
             app.run_active_sql(cx);
         });
         s.wait("query results", |app, cx| {
-            app.running.is_none() && app.table.read(cx).delegate().total_rows() > 0
+            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
         });
     }
     s.shoot("01-editor");
 
+    if pg.is_some() {
+        // A second connection opens beside the first, each with its tab.
+        s.update(|app, window, cx| {
+            app.tabs[app.active_tab].sql = app.editor.read(cx).value().to_string();
+            app.connect_profile("staging", window, cx);
+        });
+        s.wait("the second connection", |app, _| app.live().is_some());
+        s.update(|app, window, cx| {
+            let sql = "SELECT id, total, status\nFROM orders\nORDER BY id DESC\nLIMIT 20;\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.tabs[app.active_tab].sql = sql.into();
+            app.run_active_sql(cx);
+        });
+        s.wait("its results", |app, cx| {
+            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+        });
+        s.shoot("01-two-connections");
+        // Back to the first, as it was left, and close the second.
+        s.update(|app, window, cx| {
+            app.select_tab(0, window, cx);
+            let other = super::conn_workspace::WorkspaceKey {
+                profile: Some("staging".into()),
+                database: None,
+            };
+            app.close_connection(other, window, cx);
+            app.close_tab(1, window, cx);
+        });
+        s.shoot("01-two-connections-back");
+    }
+
+    // Every panel layout, with the assistant open.
+    s.update(|app, _, _| app.ai_drawer_open = true);
+    for align in super::PanelAlign::ALL {
+        s.update(move |app, _, cx| app.set_panel_align(align, cx));
+        s.shoot(&format!("01-panel-{align:?}").to_lowercase());
+    }
+    s.update(|app, _, cx| {
+        app.ai_drawer_open = false;
+        app.set_panel_align(super::PanelAlign::Center, cx);
+    });
+
+    if pg.is_some() {
+        // What READ mode says when it refuses a statement.
+        s.update(|app, window, cx| {
+            app.set_access_mode(nexql_policy::AccessMode::Read, cx);
+            let sql = "UPDATE orders\nSET status = 'paid'\nWHERE id = 1;\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("the refusal", |app, _| !app.toasts.is_empty());
+        s.shoot("01-read-mode-blocked");
+        s.update(|app, _, _| {
+            app.clear_mode_offer();
+            app.ws.last_error = None;
+            app.show_result_tab(ResultTab::Results);
+        });
+    }
+
     s.update(|app, window, cx| app.open_palette_with("", window, cx));
     s.shoot("02-palette");
-    s.update(|app, window, cx| app.toggle_palette(window, cx));
+    s.update(|app, window, cx| app.open_shortcuts(window, cx));
+    s.shoot("02-shortcuts");
+    s.update(|app, _, cx| {
+        app.set_shortcut("run", "f5", cx);
+        app.start_recording("explain");
+        cx.notify();
+    });
+    s.shoot("02-shortcuts-recording");
+    s.update(|app, window, cx| {
+        app.reset_all_shortcuts(cx);
+        app.close_shortcuts(window, cx);
+    });
+    s.update(|app, _, cx| {
+        app.palette_open = false;
+        cx.notify();
+    });
 
     s.update(|app, _, _| app.show_result_tab(ResultTab::History));
     s.shoot("03-history");
@@ -251,7 +326,8 @@ fn screenshots() {
     if app_is_live(&mut s) {
         // The Object panel for a table with keys and indexes.
         let orders = s.read(|app| {
-            app.schema_index
+            app.ws
+                .schema_index
                 .borrow()
                 .objects
                 .iter()
@@ -260,7 +336,7 @@ fn screenshots() {
         });
         if let Some(orders) = orders {
             s.update(move |app, window, cx| app.select_object(orders, window, cx));
-            s.wait("object detail", |app, _| app.object_detail.is_some());
+            s.wait("object detail", |app, _| app.ws.object_detail.is_some());
             s.shoot("03-object");
             // Maximized, the panel shows the dependency lists too.
             s.update(|app, _, cx| {
@@ -280,7 +356,7 @@ fn screenshots() {
             app.explain_active_sql(true, cx);
         });
         s.wait("the plan", |app, _| {
-            app.running.is_none() && app.explain_plan.is_some()
+            app.ws.running.is_none() && app.ws.explain_plan.is_some()
         });
         s.update(|app, _, _| app.show_result_tab(ResultTab::Explain));
         s.shoot("03-explain");
@@ -297,11 +373,11 @@ fn screenshots() {
             std::thread::sleep(Duration::from_millis(400));
             s.update(|app, _, _| app.refresh_dashboard());
             s.wait("a dashboard sample", move |app, _| {
-                app.dba.dash.history.len() >= n
+                app.ws.dba.dash.history.len() >= n
             });
         }
         s.wait("dashboard panels", |app, _| {
-            app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+            app.ws.dba.dash.panels.len() == crate::dashboard::PANELS.len()
         });
     }
     s.shoot("04-dba");
@@ -310,8 +386,8 @@ fn screenshots() {
     // The other DBA tabs, with the results pane closed so they get the room.
     let live = app_is_live(&mut s);
     // ADMIN shows the per-row Cancel and Terminate buttons.
-    let mode = s.read(|app| app.access_mode);
-    s.update(|app, _, _| app.access_mode = nexql_policy::AccessMode::Admin);
+    let mode = s.read(|app| app.ws.access_mode);
+    s.update(|app, _, _| app.ws.access_mode = nexql_policy::AccessMode::Admin);
     for (tab, name) in [
         (DbaTab::Activity, "04-dba-activity"),
         (DbaTab::Locks, "04-dba-locks"),
@@ -324,7 +400,7 @@ fn screenshots() {
         if live {
             match tab {
                 DbaTab::Activity => s.wait("activity rows", |app, _| {
-                    !app.dba.sessions.activity.is_empty()
+                    !app.ws.dba.sessions.activity.is_empty()
                 }),
                 // Locks only has rows when something is blocked.
                 DbaTab::Locks => {
@@ -332,7 +408,7 @@ fn screenshots() {
                         s.update(|app, _, _| app.refresh_sessions());
                         std::thread::sleep(Duration::from_millis(100));
                         s.settle();
-                        if s.read(|app| !app.dba.sessions.locks.is_empty()) {
+                        if s.read(|app| !app.ws.dba.sessions.locks.is_empty()) {
                             break;
                         }
                     }
@@ -342,18 +418,18 @@ fn screenshots() {
                 // error instead.
                 DbaTab::SchemaDiff => {
                     s.update(|app, window, cx| {
-                        let d = &mut app.dba.diff;
+                        let d = &mut app.ws.dba.diff;
                         d.source_profile = Some("staging".into());
                         d.target_schema
                             .update(cx, |i, cx| i.set_value("shop_v1", window, cx));
                         app.run_schema_diff(cx);
                     });
-                    s.wait("schema diff", |app, _| !app.dba.diff.running);
+                    s.wait("schema diff", |app, _| !app.ws.dba.diff.running);
                 }
                 DbaTab::Config => {
-                    s.wait("settings", |app, _| app.dba.config.data.loaded);
+                    s.wait("settings", |app, _| app.ws.dba.config.data.loaded);
                     s.update(|app, _, _| {
-                        app.dba.config.expanded = Some("work_mem".into());
+                        app.ws.dba.config.expanded = Some("work_mem".into());
                     });
                 }
                 _ => {}
@@ -363,24 +439,24 @@ fn screenshots() {
         if live && tab == DbaTab::Activity {
             // One row opened, showing its whole query and details.
             s.update(|app, _, _| {
-                let sessions = &app.dba.sessions.activity;
+                let sessions = &app.ws.dba.sessions.activity;
                 // The longest running query shows the layout best.
-                app.dba.sessions.expanded = sessions
+                app.ws.dba.sessions.expanded = sessions
                     .iter()
                     .filter(|r| !r.is_idle())
                     .max_by_key(|r| r.query.len())
                     .map(|r| r.pid);
-                app.dba.sessions.selected = app.dba.sessions.expanded;
+                app.ws.dba.sessions.selected = app.ws.dba.sessions.expanded;
             });
             s.shoot("04-dba-activity-details");
             s.update(|app, _, _| {
-                app.dba.sessions.expanded = None;
-                app.dba.sessions.selected = None;
+                app.ws.dba.sessions.expanded = None;
+                app.ws.dba.sessions.selected = None;
             });
         }
     }
     s.update(move |app, _, cx| {
-        app.access_mode = mode;
+        app.ws.access_mode = mode;
         app.open_dba_tab(DbaTab::Dashboard, cx);
         app.panel_open = true;
     });
@@ -396,7 +472,7 @@ fn screenshots() {
             app.run_all_notebook_cells(cx);
         });
         s.wait("the notebook run", |app, _| {
-            app.running.is_none() && app.notebook_queue.is_empty()
+            app.ws.running.is_none() && app.ws.notebook_queue.is_empty()
         });
         // Outputs show under each cell, so the results panel can go.
         s.update(|app, window, cx| {
@@ -425,7 +501,7 @@ fn screenshots() {
             app.select_notebook_cell(last, window, cx);
             app.run_notebook_cell(last, cx);
         });
-        s.wait("the grouped cell", |app, _| app.running.is_none());
+        s.wait("the grouped cell", |app, _| app.ws.running.is_none());
         for (mode, name) in [
             (ResultMode::Chart, "09-notebook-chart"),
             (ResultMode::Stats, "09-notebook-stats"),
@@ -435,7 +511,7 @@ fn screenshots() {
             s.update(move |app, window, cx| {
                 let last = app.notebook.cells.len() - 1;
                 let id = app.notebook.cells[last].id;
-                app.result_views.entry(Some(id)).or_default().mode = mode;
+                app.ws.result_views.entry(Some(id)).or_default().mode = mode;
                 app.select_notebook_cell(last, window, cx);
                 app.leave_notebook_cell(window, cx);
             });
@@ -447,21 +523,21 @@ fn screenshots() {
             app.panel_open = true;
             app.panel_maximized = true;
             app.show_result_tab(ResultTab::Results);
-            app.result_views.entry(None).or_default().mode = ResultMode::Chart;
+            app.ws.result_views.entry(None).or_default().mode = ResultMode::Chart;
         });
         s.shoot("02-results-chart");
         s.update(|app, _, _| {
-            app.result_views.entry(None).or_default().mode = ResultMode::Stats;
+            app.ws.result_views.entry(None).or_default().mode = ResultMode::Stats;
         });
         s.shoot("02-results-stats");
         s.update(|app, _, _| {
-            app.result_views.entry(None).or_default().mode = ResultMode::Table;
+            app.ws.result_views.entry(None).or_default().mode = ResultMode::Table;
             app.panel_maximized = false;
             app.active_rail = RailSection::Notebooks;
         });
         s.update(|app, _, _| {
             app.active_rail = RailSection::Erd;
-            app.erd_selected = Some("public.orders".into());
+            app.ws.erd_selected = Some("public.orders".into());
         });
         s.shoot("10-erd");
         // Right-click menus in the explorer, pgAdmin style.
@@ -477,6 +553,7 @@ fn screenshots() {
         // A table opened in the tree, with its parts.
         s.update(|app, _, cx| {
             let orders = app
+                .ws
                 .schema_index
                 .borrow()
                 .objects
@@ -489,25 +566,26 @@ fn screenshots() {
                     crate::scripts::ChildKind::Index,
                     crate::scripts::ChildKind::Constraint,
                 ] {
-                    app.table_tree.toggled.insert((orders.oid, kind));
+                    app.ws.table_tree.toggled.insert((orders.oid, kind));
                 }
             }
         });
         s.wait("the table parts", |app, _| {
-            !app.table_tree.parts.is_empty() && app.table_tree.parts.values().all(|p| p.is_ok())
+            !app.ws.table_tree.parts.is_empty()
+                && app.ws.table_tree.parts.values().all(|p| p.is_ok())
         });
         s.shoot("11-table-parts");
         // Roles and extensions, and the dialogs they lead to.
         s.update(|app, _, cx| {
-            app.table_tree.clear();
-            app.expanded_schemas.clear();
+            app.ws.table_tree.clear();
+            app.ws.expanded_schemas.clear();
             use super::server_tree::ServerGroup;
             app.toggle_server_group(ServerGroup::Roles, cx);
             app.toggle_server_group(ServerGroup::Extensions, cx);
         });
         s.wait("roles and extensions", |app, _| {
-            matches!(app.server_tree.roles, Some(Ok(_)))
-                && matches!(app.server_tree.extensions, Some(Ok(_)))
+            matches!(app.ws.server_tree.roles, Some(Ok(_)))
+                && matches!(app.ws.server_tree.extensions, Some(Ok(_)))
         });
         s.shoot("12-roles-extensions");
         s.update(|app, _, cx| {
@@ -517,7 +595,7 @@ fn screenshots() {
             app.toggle_server_group(ServerGroup::Types, cx);
         });
         s.wait("the types", |app, _| {
-            matches!(app.server_tree.types, Some(Ok(_)))
+            matches!(app.ws.server_tree.types, Some(Ok(_)))
         });
         s.shoot("12-types");
         s.update(|app, _, cx| {
@@ -526,7 +604,7 @@ fn screenshots() {
             app.toggle_server_group(ServerGroup::Databases, cx);
         });
         s.wait("the databases", |app, _| {
-            matches!(app.server_tree.databases, Some(Ok(_)))
+            matches!(app.ws.server_tree.databases, Some(Ok(_)))
         });
         s.shoot("14-databases");
         {
@@ -548,7 +626,7 @@ fn screenshots() {
                 GROUPS.iter().all(|g| {
                     g.object_kinds()
                         .iter()
-                        .all(|k| app.server_tree.objects.contains_key(k))
+                        .all(|k| app.ws.server_tree.objects.contains_key(k))
                 })
             });
             s.shoot("14-server-objects");
@@ -562,12 +640,13 @@ fn screenshots() {
                 ServerGroup::SchemaObjects
                     .object_kinds()
                     .iter()
-                    .all(|k| app.server_tree.objects.contains_key(k))
+                    .all(|k| app.ws.server_tree.objects.contains_key(k))
             });
             s.update(|app, window, cx| {
                 use super::object_menu::MenuCommand;
                 use nexql_desktop_engine::catalog::ServerObjectKind;
                 let product = app
+                    .ws
                     .server_tree
                     .objects
                     .get(&ServerObjectKind::Aggregate)
@@ -635,6 +714,7 @@ fn screenshots() {
         s.shoot("14-alter-column-dialog");
         s.update(|app, window, cx| {
             let orders = app
+                .ws
                 .schema_index
                 .borrow()
                 .objects
@@ -648,6 +728,7 @@ fn screenshots() {
         s.shoot("14-export-dialog");
         s.update(|app, window, cx| {
             let orders = app
+                .ws
                 .schema_index
                 .borrow()
                 .objects
@@ -701,7 +782,7 @@ fn screenshots() {
         s.shoot("12-role-dialog");
         s.update(|app, _, cx| {
             app.close_ddl_dialog(cx);
-            app.server_tree.clear();
+            app.ws.server_tree.clear();
             app.panel_open = true;
         });
         // The editor tab menu and the result cell menu.
@@ -727,6 +808,21 @@ fn screenshots() {
         cx.notify();
     });
     s.shoot("05-settings-ai-unsaved");
+    s.update(|app, window, cx| {
+        app.settings_page = super::settings_view::SettingsPage::Appearance;
+        app.settings_form.font_picker = Some(true);
+        app.palette_open = false;
+        app.zoom_app(Some(true), window, cx);
+        app.zoom_app(Some(true), window, cx);
+    });
+    s.shoot("05-settings-zoomed-fonts");
+    s.update(|app, _, _| app.active_rail = RailSection::Sql);
+    s.shoot("05-zoomed-editor");
+    s.update(|app, window, cx| {
+        app.settings_form.font_picker = None;
+        app.zoom_app(None, window, cx);
+        app.active_rail = RailSection::Settings;
+    });
     s.update(|app, _, _| app.settings_page = super::settings_view::SettingsPage::General);
 
     s.update(|app, _, _| {
@@ -742,12 +838,28 @@ fn screenshots() {
     });
     s.shoot("07-ai-panel");
 
+    use super::ai_chat::{ChatItem, ToolStatus};
     s.update(|app, _, _| {
-        use super::ai_chat::{ChatItem, ToolStatus};
         app.ai.items = vec![
             ChatItem::User {
                 text: "Why is the orders report slow? Use @orders".into(),
                 refs: vec!["public.orders".into()],
+                conn: None,
+            },
+            ChatItem::Reasoning {
+                text: "The report filters by customer. Check the plan first, then see whether an index on customer_id exists.".into(),
+                streaming: false,
+                ms: Some(2100),
+            },
+            ChatItem::Tool {
+                call_id: "0".into(),
+                name: "run_select".into(),
+                summary: "SELECT id, customer_id, status, total FROM orders LIMIT 20".into(),
+                input: "{}".into(),
+                sql: Some("SELECT id, customer_id, status, total FROM orders LIMIT 20".into()),
+                status: ToolStatus::Done,
+                output: "20 rows".into(),
+                ms: Some(84),
             },
             ChatItem::Tool {
                 call_id: "1".into(),
@@ -757,12 +869,15 @@ fn screenshots() {
                 sql: Some("SELECT * FROM orders WHERE customer_id = 42".into()),
                 status: ToolStatus::Done,
                 output: "Seq Scan on orders (cost=0.00..2400.00 rows=10)".into(),
+                ms: Some(640),
             },
             ChatItem::Assistant {
                 text: "The plan scans `orders` sequentially and filters **98%** of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\n- Test it with hypopg before creating it.\n- Then re-run `EXPLAIN` to confirm.".into(),
                 streaming: false,
                 meta: Some("claude-sonnet · 1.2k in / 310 out tok · $0.0081".into()),
                 candidate_index: Some("CREATE INDEX orders_customer_id_idx ON orders (customer_id)".into()),
+                conn: None,
+                links: Vec::new(),
             },
             ChatItem::Tool {
                 call_id: "2".into(),
@@ -772,11 +887,110 @@ fn screenshots() {
                 sql: Some("CREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);".into()),
                 status: ToolStatus::Waiting,
                 output: String::new(),
+                ms: None,
             },
         ];
         app.ai.mode = nexql_ai::agent::AgentMode::Agent;
+        let cells = |row: &[&str]| row.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        app.ai.previews.insert(
+            "0".into(),
+            super::ai_chat::ResultPreview {
+                columns: cells(&["id", "customer_id", "status", "total"]),
+                rows: vec![
+                    cells(&["1", "42", "paid", "120.50"]),
+                    cells(&["2", "42", "pending", "18.00"]),
+                    cells(&["3", "7", "shipped", "64.25"]),
+                ],
+                total: 20,
+            },
+        );
+        app.ai.previews.insert(
+            "1".into(),
+            super::ai_chat::ResultPreview {
+                columns: cells(&["QUERY PLAN"]),
+                rows: vec![
+                    cells(&["Seq Scan on orders  (cost=0.00..2400.00 rows=10 width=48)"]),
+                    cells(&["  Filter: (customer_id = 42)"]),
+                ],
+                total: 2,
+            },
+        );
     });
     s.shoot("08-ai-thread");
+    s.update(|app, _, cx| app.jump_to_latest(cx));
+    for _ in 0..40 {
+        s.update(|_, _, cx| cx.notify());
+        s.settle();
+    }
+    s.shoot("08-ai-approval");
+    s.update(|app, _, cx| {
+        app.ai
+            .scroll
+            .set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(0.)));
+        app.ai.follow_tail = false;
+        app.ai.expanded.insert("open:1".into());
+        cx.notify();
+    });
+    s.shoot("08-ai-steps-open");
+    let finished = s.read(|app| app.ai.items.clone());
+    s.update(|app, _, cx| {
+        app.ai.items.truncate(2);
+        app.ai.expanded.clear();
+        app.ai.busy = true;
+        app.ai.turn_started = Some(std::time::Instant::now());
+        if let Some(ChatItem::Reasoning { streaming, .. }) = app.ai.items.last_mut() {
+            *streaming = true;
+        }
+        cx.notify();
+    });
+    s.shoot("08-ai-thinking");
+    s.update(|app, _, cx| {
+        app.ai.items.push(ChatItem::Assistant {
+            text: "The plan scans `orders` from start to finish:\n\n```sql\nSELECT o.id, o.total -- newest first\nFROM orders o\nWHERE o.status = 'paid' AND o.total > 100\nORDER BY o.id".into(),
+            streaming: true,
+            meta: None,
+            candidate_index: None,
+            conn: None,
+            links: Vec::new(),
+        });
+        cx.notify();
+    });
+    s.shoot("08-ai-writing");
+
+    // What the bot opens: a dialog beside the chat, a page, and a tab.
+    s.update(|app, window, cx| {
+        use super::bot_marks::BotSurface;
+        app.ai.items = finished.clone();
+        app.ai.busy = false;
+        app.ai.turn_started = None;
+        app.ai.follow_tail = true;
+        app.open_new_connection_form(window, cx);
+        app.bot_marks.add(BotSurface::ConnectionForm);
+    });
+    s.shoot("08-bot-dialog");
+    s.update(|app, _, cx| {
+        use super::bot_marks::BotSurface;
+        app.close_connection_form(cx);
+        app.active_rail = RailSection::Settings;
+        app.bot_marks.add(BotSurface::Page(RailSection::Settings));
+    });
+    s.shoot("08-bot-page");
+    s.update(|app, _, cx| {
+        use super::bot_marks::BotSurface;
+        app.active_rail = RailSection::Sql;
+        let tab = app.tabs[app.active_tab].id;
+        app.bot_marks.add(BotSurface::Tab(tab));
+        app.show_result_tab(ResultTab::History);
+        app.bot_marks.add(BotSurface::ResultTab(ResultTab::History));
+        app.ai.menu = Some(super::ai_chat::Menu::Mode);
+        cx.notify();
+    });
+    s.shoot("08-bot-tab");
+    s.update(|app, _, cx| {
+        app.ai.menu = None;
+        app.show_result_tab(ResultTab::Results);
+        cx.notify();
+    });
 
     s.update(|app, window, cx| {
         app.ai.prompt_input.update(cx, |input, cx| {
@@ -883,13 +1097,29 @@ fn screenshots() {
     s.update(|app, window, cx| {
         app.open_tab(None, "SELECT now();".into(), window, cx);
         app.agent_note = Some((
-            "opened Settings › Connections".into(),
+            "NexQL Bot opened Settings › Connections".into(),
             std::time::Instant::now(),
         ));
         cx.notify();
     });
     s.shoot("18-assistant-note");
     s.update(|app, _, _| app.agent_note = None);
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    s.update(|app, window, cx| {
+        let call = super::control::ControlCall {
+            client: Arc::new(super::control::ControlClient::new("claude", || true)),
+            name: "run_sql".into(),
+            args: serde_json::json!({
+                "sql": "UPDATE orders\nSET status = 'shipped'\nWHERE id = 42;"
+            }),
+            asks: true,
+            refused: None,
+            reply,
+        };
+        app.on_control_call(call, window, cx);
+    });
+    s.shoot("18b-agent-control");
+    s.update(|app, window, cx| app.answer_control(false, window, cx));
 
     // Charts in answers, from the shared examples.
     let example = |name: &str| {
@@ -904,6 +1134,8 @@ fn screenshots() {
         streaming: false,
         meta: None,
         candidate_index: None,
+        conn: None,
+        links: Vec::new(),
     };
     s.update(|app, _, _| {
         app.ai_drawer_open = true;
@@ -950,4 +1182,189 @@ fn screenshots() {
 fn app_is_live(s: &mut Shooter) -> bool {
     let app = s.app.clone();
     s.cx.update(|cx| app.read(cx).live().is_some())
+}
+
+/// The explorer, search, saved queries, model picker and bot settings.
+///
+/// Needs its own `shop` database (schema `sales`) and `auth` (schema
+/// `identity`) beside `postgres`, so it only runs when asked for with
+/// `NEXQL_EXPLORER_SHOTS=1`: the CI screenshot job seeds a different one.
+#[test]
+#[ignore = "needs a GPU adapter and NEXQL_TEST_PG_URL for the test databases"]
+fn explorer_screenshots() {
+    if std::env::var_os("NEXQL_EXPLORER_SHOTS").is_none() {
+        eprintln!("skipped: NEXQL_EXPLORER_SHOTS is not set");
+        return;
+    }
+    let out = PathBuf::from(std::env::var("NEXQL_SCREENSHOT_DIR").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let url = std::env::var("NEXQL_TEST_PG_URL").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let shop = url.replace("/postgres?", "/shop?");
+    let config = format!(
+        "default_profile = \"Local\"\n\n[profiles.Local]\nurl = \"{shop}\"\naccess_mode = \"write\"\n\n[profiles.Other]\nurl = \"{url}\"\n"
+    );
+    let env = env_for(dir.path(), &config);
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_wgpu::CosmicTextSystem::new("IBM Plex Sans")),
+        Arc::new(AllAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(gpui_kit::init);
+    let mut app = None;
+    let handle: WindowHandle<Root> = cx
+        .open_window(size(px(1400.), px(900.)), |window, cx| {
+            let view = cx.new(|cx| NexqlDesktopApp::new(window, cx, env));
+            app = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    let mut s = Shooter {
+        cx,
+        window: handle.into(),
+        app: app.unwrap(),
+        out,
+    };
+    let loaded = |s: &mut Shooter| {
+        s.wait("the catalog", |app, _| {
+            app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
+        });
+    };
+    loaded(&mut s);
+    s.update(|app, window, cx| app.switch_database("auth", window, cx));
+    loaded(&mut s);
+    s.update(|app, _, cx| {
+        app.ws.expanded_schemas.insert("identity".into());
+        app.editor.update(cx, |_, _| {});
+    });
+    s.update(|app, window, cx| {
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value("SELECT * FROM identity.active_sessions;", window, cx)
+        });
+        app.tabs[app.active_tab].sql = "SELECT * FROM identity.active_sessions;".into();
+        app.save_active_query(cx);
+    });
+    s.shoot("10-two-databases");
+    s.update(|app, window, cx| app.switch_database("shop", window, cx));
+    loaded(&mut s);
+    s.update(|app, _, _| {
+        app.ws.expanded_schemas.insert("sales".into());
+        app.ws
+            .table_tree
+            .open_groups
+            .insert(("sales".into(), "Tables"));
+    });
+    s.shoot("11-explorer");
+    // A link from the bot's chat to a column and to a constraint.
+    for (span, shot) in [
+        ("sales.order_items.order_id", "11-bot-column"),
+        ("order_items_order_id_fkey", "11-bot-constraint"),
+    ] {
+        s.update(move |app, window, cx| {
+            let key = app.ws.key();
+            let url = app.link_index(&key).unwrap().target(span).unwrap();
+            app.open_chat_link(Some(&key), &url, window, cx);
+        });
+        s.wait("the table's parts", |app, _| {
+            app.ws.table_tree.parts.values().any(|p| p.is_ok()) && app.ws.object_detail.is_some()
+        });
+        std::thread::sleep(Duration::from_secs(1));
+        s.shoot(shot);
+    }
+    // And to things that are not relations.
+    s.wait("the names", |app, _| !app.ws.names.is_empty());
+    for (span, shot) in [
+        ("sales.order_status", "11-bot-type"),
+        ("plpgsql", "11-bot-extension"),
+        ("postgres", "11-bot-database"),
+        ("pg_catalog.pg_class", "11-bot-system"),
+    ] {
+        s.update(move |app, window, cx| {
+            let key = app.ws.key();
+            let url = app.link_index(&key).unwrap().target(span).unwrap();
+            app.open_chat_link(Some(&key), &url, window, cx);
+        });
+        std::thread::sleep(Duration::from_secs(2));
+        s.cx.run_until_parked();
+        s.shoot(shot);
+    }
+    s.update(|app, _, _| {
+        let at = app.sidebar_scroll.offset();
+        app.sidebar_scroll
+            .set_offset(gpui_kit::point(at.x, at.y - px(500.)));
+    });
+    s.shoot("12-pinned");
+    s.shoot("12-pinned-settled");
+    s.update(|app, window, cx| {
+        app.sidebar_scroll
+            .set_offset(gpui_kit::point(px(0.), px(0.)));
+        app.filter_input
+            .update(cx, |input, cx| input.set_value("order", window, cx));
+        app.table_filter = "order".into();
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    s.shoot("13-filter-search");
+    s.update(|app, window, cx| {
+        app.filter_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        app.table_filter.clear();
+        app.open_palette_with("@", window, cx);
+        app.palette_input
+            .update(cx, |input, cx| input.set_value("@grand_sum", window, cx));
+        app.palette_query = "@grand_sum".into();
+    });
+    s.shoot("14-palette-search");
+    s.update(|app, window, cx| {
+        app.toggle_palette(window, cx);
+        app.ai_drawer_open = true;
+        app.ai.menu = Some(super::ai_chat::Menu::Model);
+    });
+    s.shoot("15-model-picker");
+    s.update(|app, window, cx| {
+        app.ai.menu = None;
+        app.ai_drawer_open = false;
+        app.host_open_ai_settings(cx);
+        let _ = window;
+    });
+    s.shoot("16-bot-settings");
+
+    // Results at a larger zoom.
+    s.update(|app, window, cx| {
+        app.active_rail = RailSection::Sql;
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value("SELECT * FROM pg_tables LIMIT 20;", window, cx)
+        });
+        app.run_active_sql(cx);
+    });
+    s.wait("results", |app, cx| {
+        app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+    });
+    s.update(|app, _, _| app.show_result_tab(ResultTab::Results));
+    s.shoot("17-results");
+    for _ in 0..4 {
+        s.update(|app, window, cx| app.zoom_app(Some(true), window, cx));
+    }
+    s.shoot("18-results-zoomed");
+    s.update(|app, window, cx| app.zoom_app(None, window, cx));
+
+    // Many steps under one title.
+    s.update(|app, _, cx| {
+        use super::ai_chat::ChatEvent;
+        use nexql_ai::agent::{AgentEvent, ToolCall};
+        app.ai_drawer_open = true;
+        app.ai.busy = true;
+        let turn = app.ai.turn;
+        for i in 0..20 {
+            let call = ToolCall {
+                id: format!("c{i}"),
+                name: "run_select".into(),
+                input: serde_json::json!({"sql": format!("select {i}")}),
+                signature: None,
+            };
+            app.on_chat_event(turn, ChatEvent::Agent(AgentEvent::ToolStarted(call)), cx);
+        }
+    });
+    s.shoot("19-bot-steps");
+    s.shoot("19-bot-steps-settled");
 }

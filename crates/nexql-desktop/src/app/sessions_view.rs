@@ -3,6 +3,7 @@
 //! and act on a session from its own row or from the keyboard. The SQL and
 //! parsing live in `crate::dba`; the query layout in `crate::sql_pretty`.
 
+use crate::kit::zpx;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -12,7 +13,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_fl
 use gpui_kit::{
     AnyElement, Context, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_policy::AccessMode;
 
@@ -211,7 +212,7 @@ impl SessionKey {
 impl NexqlDesktopApp {
     fn sessions_visible(&self) -> bool {
         self.active_rail == RailSection::Dashboard
-            && matches!(self.dba.tab, DbaTab::Activity | DbaTab::Locks)
+            && matches!(self.ws.dba.tab, DbaTab::Activity | DbaTab::Locks)
             && self.live().is_some()
     }
 
@@ -221,7 +222,7 @@ impl NexqlDesktopApp {
             return;
         }
         let due =
-            self.dba.sessions.last_read.is_none_or(|t| {
+            self.ws.dba.sessions.last_read.is_none_or(|t| {
                 t.elapsed() + Duration::from_millis(300) >= Duration::from_secs(every)
             });
         if due {
@@ -231,21 +232,21 @@ impl NexqlDesktopApp {
 
     /// Reads the open tab's sessions, unless a read is already running.
     pub(super) fn refresh_sessions(&mut self) {
-        let sql = match self.dba.tab {
+        let sql = match self.ws.dba.tab {
             DbaTab::Activity => ACTIVITY_QUERY_SQL,
             DbaTab::Locks => LOCKS_SQL,
             _ => return,
         };
-        let tab = self.dba.tab;
-        if self.dba.sessions.in_flight {
+        let tab = self.ws.dba.tab;
+        if self.ws.dba.sessions.in_flight {
             return;
         }
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        self.dba.sessions.in_flight = true;
-        self.dba.sessions.last_read = Some(Instant::now());
-        let (events, generation) = (self.events.clone(), self.generation);
+        self.ws.dba.sessions.in_flight = true;
+        self.ws.dba.sessions.last_read = Some(Instant::now());
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let result = meta.query_rows(sql).await.map_err(|e| e.to_string());
             let reply = if tab == DbaTab::Locks {
@@ -253,12 +254,12 @@ impl NexqlDesktopApp {
             } else {
                 DbaReply::Activity(result)
             };
-            let _ = events.send(UiEvent::Dba { generation, reply });
+            let _ = events.send(UiEvent::Dba { workspace, reply });
         });
     }
 
     pub(super) fn on_sessions_reply(&mut self, locks: bool, result: Result<Rows, String>) {
-        let s = &mut self.dba.sessions;
+        let s = &mut self.ws.dba.sessions;
         s.in_flight = false;
         match result {
             Ok(rows) => {
@@ -277,8 +278,8 @@ impl NexqlDesktopApp {
 
     /// The rows the open tab shows, in order.
     pub(super) fn shown_sessions(&self) -> Vec<(usize, &SessionRow)> {
-        let s = &self.dba.sessions;
-        match self.dba.tab {
+        let s = &self.ws.dba.sessions;
+        match self.ws.dba.tab {
             DbaTab::Activity => s
                 .activity
                 .iter()
@@ -291,7 +292,7 @@ impl NexqlDesktopApp {
     }
 
     fn selected_session(&self) -> Option<&SessionRow> {
-        let pid = self.dba.sessions.selected?;
+        let pid = self.ws.dba.sessions.selected?;
         self.shown_sessions()
             .into_iter()
             .map(|(_, r)| r)
@@ -307,12 +308,13 @@ impl NexqlDesktopApp {
     ) -> bool {
         let pids: Vec<i32> = self.shown_sessions().iter().map(|(_, r)| r.pid).collect();
         let at = self
+            .ws
             .dba
             .sessions
             .selected
             .and_then(|p| pids.iter().position(|q| *q == p));
         let selected = at.map(|i| pids[i]);
-        let s = &mut self.dba.sessions;
+        let s = &mut self.ws.dba.sessions;
         match key {
             SessionKey::Up | SessionKey::Down => {
                 if pids.is_empty() {
@@ -369,7 +371,7 @@ impl NexqlDesktopApp {
                 self.refresh_sessions();
             }
             SessionKey::HideIdle => {
-                if self.dba.tab != DbaTab::Activity {
+                if self.ws.dba.tab != DbaTab::Activity {
                     return false;
                 }
                 s.hide_idle = !s.hide_idle;
@@ -381,7 +383,7 @@ impl NexqlDesktopApp {
 
     pub(super) fn copy_query(&mut self, query: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(query));
-        self.dba.log("Query copied.".into());
+        self.ws.dba.log("Query copied.".into());
         cx.notify();
     }
 
@@ -394,7 +396,7 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         if query.trim().is_empty() {
-            self.dba.log(format!("Process {pid} has no query."));
+            self.ws.dba.log(format!("Process {pid} has no query."));
             cx.notify();
             return;
         }
@@ -408,25 +410,31 @@ impl NexqlDesktopApp {
 
     /// Cancels the statement of, or terminates, session `pid`.
     pub(super) fn signal_pid(&mut self, pid: i32, terminate: bool, cx: &mut Context<Self>) {
-        let allowed = match self.access_mode {
+        let allowed = match self.ws.access_mode {
             AccessMode::Admin => true,
             AccessMode::Write => !terminate,
             AccessMode::Read => false,
         };
         if !allowed {
             let needs = if terminate { "ADMIN" } else { "WRITE or ADMIN" };
-            self.dba.log(format!("This needs {needs} mode."));
-            cx.notify();
+            self.ws.dba.log(format!("This needs {needs} mode."));
+            let (mode, why) = if terminate {
+                (AccessMode::Admin, "Terminating a session needs ADMIN mode.")
+            } else {
+                (AccessMode::Write, "Cancelling a query needs WRITE mode.")
+            };
+            self.offer_mode(mode, why, None, cx);
             return;
         }
-        if terminate && self.dba.sessions.terminate_armed != Some(pid) {
-            self.dba.sessions.terminate_armed = Some(pid);
-            self.dba
+        if terminate && self.ws.dba.sessions.terminate_armed != Some(pid) {
+            self.ws.dba.sessions.terminate_armed = Some(pid);
+            self.ws
+                .dba
                 .log(format!("Press again to disconnect process {pid}."));
             cx.notify();
             return;
         }
-        self.dba.sessions.terminate_armed = None;
+        self.ws.dba.sessions.terminate_armed = None;
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
@@ -435,8 +443,8 @@ impl NexqlDesktopApp {
         } else {
             cancel_backend_sql(pid)
         };
-        let mode = self.access_mode;
-        let profile = self.active_profile.clone().unwrap_or_default();
+        let mode = self.ws.access_mode;
+        let profile = self.ws.profile.clone().unwrap_or_default();
         let database = self.database_name();
         if let Err(why) = audit(
             &self.env.state_store,
@@ -446,13 +454,13 @@ impl NexqlDesktopApp {
             "backend_signal",
             &sql,
         ) {
-            self.dba.log(format!("Audit log failed: {why}"));
+            self.ws.dba.log(format!("Audit log failed: {why}"));
         }
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let result = execute(&meta, &sql, mode).await;
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: DbaReply::Signal { sql, result },
             });
         });
@@ -467,7 +475,7 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sessions = &self.dba.sessions;
+        let sessions = &self.ws.dba.sessions;
         let row = sessions
             .activity
             .iter()
@@ -484,11 +492,11 @@ impl NexqlDesktopApp {
             }
             SessionCommand::CopyPid => {
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(pid.to_string()));
-                self.dba.log(format!("Copied process id {pid}."));
+                self.ws.dba.log(format!("Copied process id {pid}."));
             }
             SessionCommand::GoToBlocker => {
                 if let Some(blocker) = row.and_then(|s| s.blocked_by.first().copied()) {
-                    let s = &mut self.dba.sessions;
+                    let s = &mut self.ws.dba.sessions;
                     s.selected = Some(blocker);
                     s.expanded = Some(blocker);
                 }
@@ -517,7 +525,7 @@ impl NexqlDesktopApp {
     }
 
     fn sessions_toolbar(&self, summary: AnyElement, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = &self.dba.sessions;
+        let s = &self.ws.dba.sessions;
         let muted = self.c(self.palette.fg_muted);
         let mut bar = h_flex()
             .gap_3()
@@ -532,13 +540,13 @@ impl NexqlDesktopApp {
                 )
                 .debug_selector(|| "sessions-refresh".into())
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.dba.sessions.last_read = None;
+                    this.ws.dba.sessions.last_read = None;
                     this.refresh_sessions();
                     cx.notify();
                 })),
             )
             .child(self.render_refresh_rate(cx));
-        if self.dba.tab == DbaTab::Activity {
+        if self.ws.dba.tab == DbaTab::Activity {
             bar = bar.child(
                 self.icon_button(
                     "activity-hide-idle",
@@ -555,13 +563,13 @@ impl NexqlDesktopApp {
                     s.hide_idle,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.dba.sessions.hide_idle = !this.dba.sessions.hide_idle;
+                    this.ws.dba.sessions.hide_idle = !this.ws.dba.sessions.hide_idle;
                     cx.notify();
                 })),
             );
         }
         if let Some(t) = &s.updated {
-            let tip = if self.dba.dash.refresh_secs == 0 {
+            let tip = if self.ws.dba.dash.refresh_secs == 0 {
                 "Last updated; auto-refresh is off"
             } else {
                 "Last updated"
@@ -573,12 +581,12 @@ impl NexqlDesktopApp {
                     .items_center()
                     .text_color(muted)
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                    .child(Icon::new(LucideIcon::Clock).size(px(13.)))
+                    .child(Icon::new(LucideIcon::Clock).size(zpx(13.)))
                     .child(div().text_small().child(t.clone())),
             );
         }
         let mut right = h_flex().gap_2().items_center();
-        match self.access_mode {
+        match self.ws.access_mode {
             AccessMode::Read => {
                 right = right.child(self.hint_icon(
                     "sessions-read-only",
@@ -614,19 +622,19 @@ impl NexqlDesktopApp {
     }
 
     fn error_banner(&self) -> Option<impl IntoElement> {
-        let err = self.dba.sessions.error.as_ref()?;
+        let err = self.ws.dba.sessions.error.as_ref()?;
         Some(
             h_flex()
                 .gap_2()
                 .p_2()
-                .rounded(px(6.))
+                .rounded(zpx(6.))
                 .text_ui()
                 .bg(self.ca(self.palette.err, 0.10))
                 .border_1()
                 .border_color(self.ca(self.palette.err, 0.4))
                 .child(
                     Icon::new(LucideIcon::CircleAlert)
-                        .size(px(14.))
+                        .size(zpx(14.))
                         .text_color(self.c(self.palette.err)),
                 )
                 .child(format!("Could not refresh: {err}")),
@@ -634,7 +642,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_activity(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = &self.dba.sessions;
+        let s = &self.ws.dba.sessions;
         let n = count_sessions(&s.activity);
         let p = &self.palette;
         let summary = h_flex()
@@ -710,7 +718,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_locks(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let s = &self.dba.sessions;
+        let s = &self.ws.dba.sessions;
         let waiting = s
             .locks
             .iter()
@@ -771,7 +779,7 @@ impl NexqlDesktopApp {
                 .items_center()
                 .child(
                     Icon::new(LucideIcon::Check)
-                        .size(px(14.))
+                        .size(zpx(14.))
                         .text_color(self.c(p.ok)),
                 )
                 .child(self.muted("No sessions are blocking each other."))
@@ -802,7 +810,7 @@ impl NexqlDesktopApp {
         let cell = |col: Col| {
             let el = div().min_w_0().px_1().truncate();
             let el = match col.width(is_tree) {
-                Some(w) => el.w(px(w)).flex_shrink_0(),
+                Some(w) => el.w(zpx(w)).flex_shrink_0(),
                 None => el.flex_1(),
             };
             if col.right() { el.text_right() } else { el }
@@ -813,15 +821,15 @@ impl NexqlDesktopApp {
         for col in cols {
             header = header.child(cell(*col).text_xs().text_color(fg_muted).child(col.title()));
         }
-        let mut table = v_flex().min_w(px(TABLE_MIN_W)).child(header);
+        let mut table = v_flex().min_w(zpx(TABLE_MIN_W)).child(header);
         let hover = self.hover_bg();
         let mono = cx.theme().mono_font_family.clone();
-        let focus = self.dba.sessions_focus.clone();
+        let focus = self.ws.dba.sessions_focus.clone();
         let weak = cx.entity().downgrade();
         for (r, (depth, s)) in rows.iter().enumerate() {
             let pid = s.pid;
-            let open = self.dba.sessions.expanded == Some(pid);
-            let selected = self.dba.sessions.selected == Some(pid);
+            let open = self.ws.dba.sessions.expanded == Some(pid);
+            let selected = self.ws.dba.sessions.selected == Some(pid);
             let focus = focus.clone();
             let mut line = h_flex()
                 .id(SharedString::from(format!("{id}-row-{pid}")))
@@ -834,7 +842,7 @@ impl NexqlDesktopApp {
                 .hover(move |st| st.bg(hover))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     focus.focus(window, cx);
-                    let s = &mut this.dba.sessions;
+                    let s = &mut this.ws.dba.sessions;
                     s.selected = Some(pid);
                     s.expanded = if s.expanded == Some(pid) {
                         None
@@ -869,7 +877,7 @@ impl NexqlDesktopApp {
                         .when(*depth > 0, |el| {
                             el.child(
                                 div()
-                                    .pl(px((*depth - 1) as f32 * 14.))
+                                    .pl(zpx((*depth - 1) as f32 * 14.))
                                     .text_color(fg_muted)
                                     .child("└"),
                             )
@@ -880,7 +888,7 @@ impl NexqlDesktopApp {
                             } else {
                                 LucideIcon::ChevronRight
                             })
-                            .size(px(12.))
+                            .size(zpx(12.))
                             .text_color(fg_muted),
                         )
                         .child(pid.to_string())
@@ -897,7 +905,7 @@ impl NexqlDesktopApp {
                         el.child(
                             div()
                                 .px_1p5()
-                                .rounded(px(4.))
+                                .rounded(zpx(4.))
                                 .text_xs()
                                 .bg(self.ca(color, 0.15))
                                 .text_color(self.c(color))
@@ -946,7 +954,7 @@ impl NexqlDesktopApp {
         }
         div()
             .id(SharedString::from(format!("{id}-table")))
-            .track_focus(&self.dba.sessions_focus)
+            .track_focus(&self.ws.dba.sessions_focus)
             .key_context("SessionTable")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
@@ -972,7 +980,7 @@ impl NexqlDesktopApp {
     ) -> impl IntoElement {
         let pid = s.pid;
         let mut actions = h_flex().gap_0p5().justify_end();
-        if self.access_mode == AccessMode::Read {
+        if self.ws.access_mode == AccessMode::Read {
             return actions;
         }
         if s.state == "active" {
@@ -988,13 +996,13 @@ impl NexqlDesktopApp {
                 .debug_selector(|| format!("{id}-cancel-{pid}"))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.dba.sessions.selected = Some(pid);
+                    this.ws.dba.sessions.selected = Some(pid);
                     this.signal_pid(pid, false, cx);
                 })),
             );
         }
-        if self.access_mode == AccessMode::Admin {
-            let armed = self.dba.sessions.terminate_armed == Some(pid);
+        if self.ws.access_mode == AccessMode::Admin {
+            let armed = self.ws.dba.sessions.terminate_armed == Some(pid);
             let mut button = self
                 .icon_button_sized(
                     SharedString::from(format!("{id}-terminate-{pid}")),
@@ -1016,7 +1024,7 @@ impl NexqlDesktopApp {
             }
             actions = actions.child(button.on_click(cx.listener(move |this, _, _, cx| {
                 cx.stop_propagation();
-                this.dba.sessions.selected = Some(pid);
+                this.ws.dba.sessions.selected = Some(pid);
                 this.signal_pid(pid, true, cx);
             })));
         }
@@ -1149,12 +1157,12 @@ impl NexqlDesktopApp {
             );
 
         v_flex()
-            .ml(px(22.))
+            .ml(zpx(22.))
             .mr_1()
             .my_1()
             .p_2()
             .gap_2()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.c(p.bg1))
             .border_1()
             .border_color(self.c(p.border))

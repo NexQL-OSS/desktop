@@ -1,0 +1,52 @@
+# Changelog
+
+## [0.2.0] - 2026-12-17
+
+### Connections, databases and windows
+
+- Keep several connections and databases open at once. Each keeps its own access mode, results, running query, explorer state and psql session.
+- Each SQL tab and notebook belongs to a connection, shown by its colour. Choosing a tab switches to that connection, so a query does not run against another server by mistake.
+- Connections left in the background close after being idle (30 minutes by default).
+- **New window** (`Ctrl+Shift+W`) opens another window with its own tabs and connections. Text left in a window you close is kept under Saved queries.
+- NexQL asks before closing a window or quitting would lose staged edits, a commit or an open transaction, a running backup or restore, or a psql session.
+
+### Explorer
+
+- The explorer filter also searches the other connections read so far.
+- The rows you are inside stay pinned at the top while you scroll, and a click folds them.
+- Long names end in an ellipsis and show in full on hover.
+
+### NexQL Bot
+
+- The assistant is now called NexQL Bot, with a new chat: grouped tool steps, folding reasoning, result, plan and approval cards, highlighted SQL and "Jump to latest".
+- Tables, columns and other objects named in an answer are links. A link reveals the object in the explorer, on the connection the answer came from.
+- Use an agent CLI you have installed as the model: Claude Code, Codex, OpenCode, Copilot, Cursor or Gemini CLI.
+- Dialogs, pages and tabs the bot opens are marked, and the chat stays usable beside them.
+
+### Agents outside the app
+
+- You can let an approved MCP program drive the window: open pages and objects, read and write the editor, run SQL. It is off until you press `Allow control` in Settings > Integrations, and ends when the app closes.
+- Every change an agent asks for shows the full SQL and waits for `Allow once`.
+- Not available in HIPAA strict mode.
+- On Linux and macOS, an agent CLI used as NexQL Bot's model has the same window commands. macOS is untested; on Windows the CLI keeps using `nexql-mcp`.
+- The MCP server now works on macOS, where it turned every program away (untested on a Mac).
+- MCP programs can no longer save, import or export connection profiles through NexQL, and revoking a program also cuts its open connections.
+
+### Editor and shortcuts
+
+- **Run** and **Explain** work on the selection, or on the statement at the cursor, instead of the whole tab. Right-click the tab and choose **Run all** for everything in it.
+- The Results tab says what a statement without rows did, such as "3 rows updated".
+- **Format SQL** (`Ctrl+Shift+F`) for the selection or the whole tab, with an optional format on save.
+- **Toggle comment** (`Ctrl+/`).
+- Press `F1` to search, record and reset shortcuts. Every command can have one, and changes apply without a restart.
+
+### Appearance and layout
+
+- Choose the interface and editor fonts and sizes, indentation and word wrap.
+- Zoom the app with `Ctrl+=`, `Ctrl+-` and `Ctrl+0`.
+- Lay out the bottom panel Center, Left, Right, Justify or Full.
+
+### Running queries
+
+- When READ mode blocks a statement, run it once in WRITE mode or switch and run, from the notification or the Messages tab.
+- A system notification tells you when a long query, notebook run, backup or restore ends while NexQL is not focused (over 10 seconds by default; it can be turned off). It never contains SQL or data.

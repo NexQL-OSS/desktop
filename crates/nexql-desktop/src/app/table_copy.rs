@@ -60,7 +60,7 @@ async fn import_statement(
 
 impl NexqlDesktopApp {
     fn session_for_copy(&mut self, cx: &mut Context<Self>) -> Option<Arc<PinnedSession>> {
-        if self.running.is_some() || self.committing {
+        if self.ws.running.is_some() || self.ws.committing {
             self.warn("Wait for the running query to finish.", cx);
             return None;
         }
@@ -82,9 +82,15 @@ impl NexqlDesktopApp {
         let _ = std::fs::create_dir_all(&dir);
         let file_name = format!("{}.{}", object.name, options.format.extension());
         let picked = cx.prompt_for_new_path(&dir, Some(&file_name));
+        // The file must go to the connection the dialog was about.
+        let asked_on = self.ws.id;
         cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
             let _ = this.update_in(cx, |app, _, cx| match picked {
+                _ if app.ws.id != asked_on => app.warn(
+                    "The connection changed while you chose a file. Nothing was done.",
+                    cx,
+                ),
                 Ok(Ok(Some(path))) => app.export_table(&object, path, &options, cx),
                 Ok(Err(err)) => app.warn(format!("The file picker failed: {err}"), cx),
                 _ => {}
@@ -100,8 +106,9 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+        if self.ws.access_mode == AccessMode::Read {
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         let picked = cx.prompt_for_paths(PathPromptOptions {
@@ -110,9 +117,15 @@ impl NexqlDesktopApp {
             multiple: false,
             prompt: None,
         });
+        // The file must go to the connection the dialog was about.
+        let asked_on = self.ws.id;
         cx.spawn_in(window, async move |this, cx| {
             let picked = picked.await;
             let _ = this.update_in(cx, |app, _, cx| match picked {
+                _ if app.ws.id != asked_on => app.warn(
+                    "The connection changed while you chose a file. Nothing was done.",
+                    cx,
+                ),
                 Ok(Ok(Some(paths))) => {
                     if let Some(path) = paths.into_iter().next() {
                         app.import_table(&object, path, &options, cx);
@@ -143,8 +156,8 @@ impl NexqlDesktopApp {
         let Some(session) = self.session_for_copy(cx) else {
             return;
         };
-        let profile = self.active_profile.clone().unwrap_or_default();
-        let (database, mode) = (self.database_name(), self.access_mode);
+        let profile = self.ws.profile.clone().unwrap_or_default();
+        let (database, mode) = (self.database_name(), self.ws.access_mode);
         let (events, store) = (self.events.clone(), Arc::clone(&self.env.state_store));
         self.log(format!("Exporting {table}..."));
         self.env.runtime.spawn(async move {
@@ -169,16 +182,17 @@ impl NexqlDesktopApp {
         options: &CopyOptions,
         cx: &mut Context<Self>,
     ) {
-        if self.access_mode == AccessMode::Read {
-            self.warn("Switch from READ to WRITE before importing.", cx);
+        if self.ws.access_mode == AccessMode::Read {
+            self.log("Switch from READ to WRITE before importing.");
+            self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
         let Some(session) = self.session_for_copy(cx) else {
             return;
         };
         let table = object.qualified_name();
-        let profile = self.active_profile.clone().unwrap_or_default();
-        let (database, mode) = (self.database_name(), self.access_mode);
+        let profile = self.ws.profile.clone().unwrap_or_default();
+        let (database, mode) = (self.database_name(), self.ws.access_mode);
         let (events, store) = (self.events.clone(), Arc::clone(&self.env.state_store));
         let options = options.clone();
         self.log(format!("Importing into {table}..."));

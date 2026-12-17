@@ -15,6 +15,13 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut stream = UnixStream::connect(socket_path.as_ref()).await?;
+    // Without a runtime directory the socket sits in a shared one, where
+    // another user could be listening in the app's place.
+    if stream.peer_cred()?.uid() != crate::ipc::current_uid() {
+        return Err(HubError::Config(
+            "the socket belongs to another user".into(),
+        ));
+    }
     let _ = copy_bidirectional(&mut stdio, &mut stream).await?;
     Ok(())
 }
@@ -94,8 +101,12 @@ mod tests {
 
         let allowlist = ClientAllowlist::new();
         let session = test_session().await;
-        let factory: BackendFactory = Arc::new(move |client_id| {
-            let ctx = McpSessionContext::new(client_id, Some("prod".into()), Some("claims".into()));
+        let factory: BackendFactory = Arc::new(move |client| {
+            let ctx = McpSessionContext::new(
+                client.id.clone(),
+                Some("prod".into()),
+                Some("claims".into()),
+            );
             let router = ToolRouter::new(Arc::clone(&session));
             Arc::new(ScopedToolBackend::new(Arc::clone(&session), router, ctx))
         });
@@ -184,6 +195,30 @@ mod tests {
         let tool_list = tools2["result"]["tools"].as_array().unwrap();
         assert!(tool_list.iter().any(|t| t["name"] == "search_schema"));
         assert!(json!(tool_list).to_string().contains("run_select"));
+        let listed = |name: &str| tool_list.iter().any(|t| t["name"] == name);
+        for name in ["save_profile", "import_profile", "export_profile"] {
+            assert!(!listed(name), "{name}");
+        }
+        // Not listed is not enough: the router runs what it is asked for.
+        w2.write_all(
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"import_profile","arguments":{"content":""}}}
+"#,
+        )
+        .await
+        .unwrap();
+        let refused = lines2.next_line().await.unwrap().unwrap();
+        assert!(refused.contains("not offered here"), "{refused}");
+
+        // Revoking ends what is already connected.
+        allowlist.revoke(&me.to_string_lossy());
+        w2.write_all(
+            br#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_connections","arguments":{}}}
+"#,
+        )
+        .await
+        .unwrap();
+        let revoked = lines2.next_line().await.unwrap().unwrap();
+        assert!(revoked.contains("revoked"), "{revoked}");
 
         drop(lines1);
         drop(lines2);

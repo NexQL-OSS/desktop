@@ -14,15 +14,15 @@ Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, d
 | Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
 | Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema, sequence, function, procedure, type, role, trigger, grant, policy, database) with a SQL preview, CSV export and import of whole tables |
 | Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| Assistant | Side panel with suggestions, code blocks you can copy or open in a tab, and approval cards; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter, Ollama, LM Studio or any OpenAI-compatible endpoint, `hypopg` what-if + approval gate |
+| NexQL Bot | Side panel with streamed answers, steps that fold, cards for results, plans and approvals, and links from names to their tables; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter, Ollama, LM Studio or any OpenAI-compatible endpoint, `hypopg` what-if + approval gate |
 | Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
 | DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
 | psql | Built-in terminal running your `psql` |
 | Connections | Add by URL, import from pgAdmin, `pg_service.conf`, DBeaver, `.pgpass` or VS Code settings, SSH tunnels with a jump host, sidebar connection groups (`[profiles.<name>.desktop].group`) |
-| MCP | Local socket server for AI tools, read-only, each client program approved by you |
+| MCP | Local socket server for AI tools: read-only database access for programs you approve, and control of the app for those you allow (Linux; macOS untested) |
 | Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
 | Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
-| Settings | Nine pages, each also in the palette (`Settings: ...`): General (update channel, telemetry, diagnostics, every config path), Appearance (theme gallery, custom theme reload), Editor & keys (Vim / Standard, autocomplete, shortcut editor writing `keymap.json`), Connections (add, import, open), Privacy & data (HIPAA strict / Standard with confirmation, result memory), AI assistant (provider, model, base URL, key variable name with set / not-set status, budget, cloud-under-HIPAA consent), Integrations (MCP clients, `pg_tools_dir` with a tool check), Account, Help |
+| Settings | Nine pages, each also in the palette (`Settings: ...`): General (update channel, telemetry, diagnostics, every config path), Appearance (interface and editor font and size, zoom, theme gallery, custom theme reload), Editor & keys (Vim / Standard, autocomplete, indentation, word wrap, format on save, a searchable shortcuts window that records keys and writes `keymap.json`), Connections (add, import, open), Privacy & data (HIPAA strict / Standard with confirmation, result memory), NexQL Bot (provider, model, base URL, key variable name with set / not-set status, budget, cloud-under-HIPAA consent), Integrations (MCP clients, `pg_tools_dir` with a tool check), Account, Help |
 | Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G f F t T ; ,` with counts, `d c y` with motions and text objects, `dd yy cc D C x X s S r p P`, `i a I A o O` (with counts), `.`, `/ ? n N * #`, marks, named registers, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>`. See [Vim preset](#vim-preset) |
 
 Documentation:
@@ -63,8 +63,8 @@ cargo run --release -p nexql-desktop
 | Path | Contents |
 |---|---|
 | `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
-| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
-| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place; changes apply on the next launch |
+| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, notifications for long queries (on, over 10 s), `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
+| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place, and changes made there apply at once; edits made to the file by hand apply on the next launch |
 | `~/.config/nexql/themes/` | Custom themes |
 | `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
 | `~/.local/share/nexql/` | Encrypted state database (history, saved queries, open tabs, audit log) |
@@ -89,10 +89,13 @@ jump = "user@jump.example.com:22"     # optional
 | Key | Action |
 |---|---|
 | `Ctrl+K` | Command palette |
-| `Ctrl+Enter` | Run |
+| `Ctrl+Enter` | Run the selection, or the statement at the cursor |
 | `Ctrl+Shift+Enter` | Explain |
 | `Ctrl+S` | Save query |
+| `Ctrl+Shift+F` | Format SQL (selection or tab) |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
+| `Ctrl+Shift+W` | New window |
 | `Esc` | Close overlay |
 
 ### Vim preset
@@ -123,9 +126,11 @@ The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function`, `+ Procedure`, `
 
 Point your AI tool at the command `nexql-desktop` with the argument `attach` while the app is running. The first connection from a new program is refused until you approve it in Settings.
 
-## Assistant
+Approval gives read-only access to your databases. `Allow control`, next to an approved program, also lets it drive the window: open pages and objects, read and write the editor, run SQL. Those tools start with `app_`; reconnect the program to see them. Anything that changes something shows a card with the full SQL and waits for `Allow once`. Control ends when the app closes and is not available in HIPAA strict mode (ADR-012).
 
-The assistant panel opens from the title bar, the activity bar or the command palette. `Explain error` and `Fix query` appear in the Messages tab when a statement fails, and the Explain tab has `Ask AI` and `Test hypopg`. Prompts leave the machine only through the privacy boundary, and SQL the assistant proposes runs only after you approve it, through the normal run path (READ mode, access ceiling, policy and audit log all apply).
+## NexQL Bot
+
+The chat panel opens from the title bar, the activity bar or the command palette. `Explain error` and `Fix query` appear in the Messages tab when a statement fails, and the Explain tab has `Ask AI` and `Test hypopg`. Prompts leave the machine only through the privacy boundary, and SQL the bot proposes runs only after you approve it, through the normal run path (READ mode, access ceiling, policy and audit log all apply).
 
 Other builds can replace the panel through `nexql_desktop::ext` (ADR-001): the app is also a library, `nexql_desktop::run(Extensions)` starts it, and an `AgentExtension` gets an `AgentHost` with the window's state, a read-only tool session, and `run_approved` for SQL the person approves. Panels draw with `nexql_desktop::kit` so they match the window. The `test-support` feature adds an offscreen window (`nexql_desktop::testing`) for their screenshot tests.
 

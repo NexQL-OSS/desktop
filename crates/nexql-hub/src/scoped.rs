@@ -2,7 +2,7 @@ use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
 use nexql_proto::{ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
-use nexql_tools::{ToolRouter, ToolSession};
+use nexql_tools::{ToolName, ToolRouter, ToolSession};
 use serde_json::{Value, json};
 
 /// Per-client session context ensuring concurrent MCP clients never hijack
@@ -26,6 +26,24 @@ impl McpSessionContext {
             active_database,
         }
     }
+}
+
+/// Tools that save, read or move connection profiles. The app manages those
+/// itself: an agent given read-only database tools must not get a profile (and
+/// its `password_command` or access mode) written. The router only hides such
+/// tools from the list, so they are refused here too.
+fn manages_profiles(name: &str) -> bool {
+    matches!(
+        ToolName::parse(name),
+        Some(
+            ToolName::AddDatabase
+                | ToolName::SetupConnection
+                | ToolName::SaveProfile
+                | ToolName::TestProfile
+                | ToolName::ExportProfile
+                | ToolName::ImportProfile
+        )
+    )
 }
 
 /// Bridges `nexql_tools::ToolRouter` into `nexql_proto::ToolBackend` with
@@ -133,6 +151,7 @@ impl ToolBackend for ScopedToolBackend {
         self.router
             .specs()
             .iter()
+            .filter(|spec| !manages_profiles(spec.name.as_str()))
             .map(|spec| {
                 let hints = spec.name.hints();
                 ToolDescriptor {
@@ -153,6 +172,15 @@ impl ToolBackend for ScopedToolBackend {
     async fn call_tool(&self, name: &str, arguments: Value) -> ToolCallResult {
         if name == "switch_connection" {
             return self.handle_scoped_switch(&arguments);
+        }
+        if manages_profiles(name) {
+            return ToolCallResult {
+                text: format!(
+                    "`{name}` is not offered here: connections are added and changed in NexQL Desktop."
+                ),
+                structured: None,
+                is_error: true,
+            };
         }
         let scoped_args = self.apply_scope_defaults(arguments);
         let outcome = self.router.call(name, scoped_args).await;

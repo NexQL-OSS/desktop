@@ -1,5 +1,5 @@
 pkgname=nexql-desktop
-pkgver=0.1.3
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')

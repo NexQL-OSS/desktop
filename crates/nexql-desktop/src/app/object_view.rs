@@ -2,18 +2,21 @@
 //! or function, with its actions as icons and keys, its columns as a table,
 //! and its definition coloured.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::ObjectKind;
 
+use super::chat_links::Part;
 use super::ddl_dialog::DialogKind;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
+use crate::scripts::ChildKind;
 
 /// Something the Object tab can do with the selected object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +110,7 @@ impl ObjectAction {
 
 impl NexqlDesktopApp {
     fn object_definition(&self) -> Option<String> {
-        self.object_detail.as_ref()?.definition.clone()
+        self.ws.object_detail.as_ref()?.definition.clone()
     }
 
     /// Does `action` for the selected object; false if it does not apply.
@@ -117,7 +120,7 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(object) = self.selected_object.clone() else {
+        let Some(object) = self.ws.selected_object.clone() else {
             return false;
         };
         let definition = self.object_definition();
@@ -161,7 +164,12 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_object_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(object) = &self.selected_object else {
+        let Some(object) = &self.ws.selected_object else {
+            if let Some(focus) = &self.ws.named_focus {
+                return v_flex()
+                    .size_full()
+                    .child(self.render_named_card(focus, cx));
+            }
             return v_flex().size_full().child(self.empty_state(
                 LucideIcon::Table,
                 "Nothing selected",
@@ -172,7 +180,7 @@ impl NexqlDesktopApp {
         let muted = self.c(p.fg_muted);
         let mono = cx.theme().mono_font_family.clone();
         let definition = self.object_definition();
-        let info = self.object_detail.as_ref().and_then(|d| d.info.as_ref());
+        let info = self.ws.object_detail.as_ref().and_then(|d| d.info.as_ref());
         let (kind_icon, kind_color) = self.kind_icon(object.kind);
 
         // Name, kind and counts.
@@ -180,7 +188,7 @@ impl NexqlDesktopApp {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(Icon::new(kind_icon).size(px(16.)).text_color(kind_color))
+            .child(Icon::new(kind_icon).size(zpx(16.)).text_color(kind_color))
             .child(
                 div()
                     .text_sm()
@@ -238,7 +246,7 @@ impl NexqlDesktopApp {
                 .child(tools),
         );
 
-        match &self.object_detail {
+        match &self.ws.object_detail {
             None => panel = panel.child(self.muted("Loading…")),
             Some(detail) => {
                 if let Some(error) = &detail.error {
@@ -248,11 +256,15 @@ impl NexqlDesktopApp {
                             .items_center()
                             .text_ui()
                             .text_color(self.c(p.err))
-                            .child(Icon::new(LucideIcon::CircleAlert).size(px(14.)))
+                            .child(Icon::new(LucideIcon::CircleAlert).size(zpx(14.)))
                             .child(error.clone()),
                     );
                 }
             }
+        }
+
+        if let Some(focus) = self.ws.focus.as_ref().filter(|f| f.oid == object.oid) {
+            panel = panel.child(self.focus_card(focus, info, mono.clone()));
         }
 
         if let Some(info) = info {
@@ -277,7 +289,7 @@ impl NexqlDesktopApp {
                             .when(r % 2 == 1, |el| el.bg(self.ca(p.bg2, 0.5)))
                             .child(
                                 div()
-                                    .w(px(220.))
+                                    .w(zpx(220.))
                                     .flex_shrink_0()
                                     .px_1()
                                     .truncate()
@@ -295,7 +307,7 @@ impl NexqlDesktopApp {
                 panel = panel.child(self.card(title, list.into_any_element()));
             }
         }
-        if let Some(detail) = &self.object_detail
+        if let Some(detail) = &self.ws.object_detail
             && !detail.dependencies.is_empty()
         {
             panel = panel.child(
@@ -364,7 +376,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ArrowDownLeft
                         })
-                        .size(px(12.)),
+                        .size(zpx(12.)),
                     )
                     .child(
                         div()
@@ -385,11 +397,11 @@ impl NexqlDesktopApp {
                     .py_0p5()
                     .gap_2()
                     .items_center()
-                    .rounded(px(4.))
+                    .rounded(zpx(4.))
                     .text_ui()
                     .child(
                         div()
-                            .w(px(110.))
+                            .w(zpx(110.))
                             .flex_shrink_0()
                             .truncate()
                             .text_color(muted)
@@ -438,12 +450,52 @@ impl NexqlDesktopApp {
             .child(column("Used by", "these break if it is dropped", false, cx))
     }
 
+    /// The column, index, constraint or trigger a link or a click picked,
+    /// with its own details, ahead of the whole object's.
+    fn focus_card(
+        &self,
+        focus: &super::reveal::Focus,
+        info: Option<&nexql_desktop_engine::TableInfo>,
+        mono: SharedString,
+    ) -> gpui_kit::Div {
+        let p = &self.palette;
+        let mut card = v_flex().gap_1().p_3().rounded(zpx(6.)).bg(self.c(p.bg1));
+        card = card
+            .border_1()
+            .border_color(self.c(if focus.by_bot { p.accent } else { p.border }));
+        let title = match &focus.part {
+            Some(part) => format!("{} {}", part_noun(part.kind), part.name),
+            None => "Opened from the chat".into(),
+        };
+        card = card.child(
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div()
+                        .text_ui()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .child(title),
+                )
+                .when(focus.by_bot, |el| el.child(self.bot_chip())),
+        );
+        let Some(part) = &focus.part else {
+            return card;
+        };
+        let detail = match info {
+            None => "Loading…".to_string(),
+            Some(info) => part_detail(info, part)
+                .unwrap_or_else(|| "It is no longer on this table.".to_string()),
+        };
+        card.child(div().text_ui().font_family(mono).child(detail))
+    }
+
     /// A titled card, as on the dashboard.
     pub(super) fn card(&self, title: &'static str, body: gpui_kit::AnyElement) -> impl IntoElement {
         v_flex()
             .gap_1p5()
             .p_3()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.c(self.palette.bg1))
             .border_1()
             .border_color(self.c(self.palette.border))
@@ -466,7 +518,7 @@ impl NexqlDesktopApp {
         let head = |text: &'static str, w: Option<f32>| {
             let el = div().px_1().text_xs().text_color(muted).child(text);
             match w {
-                Some(w) => el.w(px(w)).flex_shrink_0(),
+                Some(w) => el.w(zpx(w)).flex_shrink_0(),
                 None => el.flex_1(),
             }
         };
@@ -494,7 +546,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .id(key_id)
-                            .w(px(22.))
+                            .w(zpx(22.))
                             .flex_shrink_0()
                             .flex()
                             .justify_center()
@@ -504,14 +556,14 @@ impl NexqlDesktopApp {
                                 })
                                 .child(
                                     Icon::new(LucideIcon::KeyRound)
-                                        .size(px(12.))
+                                        .size(zpx(12.))
                                         .text_color(self.c(p.warn)),
                                 )
                             }),
                     )
                     .child(
                         div()
-                            .w(px(220.))
+                            .w(zpx(220.))
                             .flex_shrink_0()
                             .px_1()
                             .truncate()
@@ -520,7 +572,7 @@ impl NexqlDesktopApp {
                     )
                     .child(
                         div()
-                            .w(px(180.))
+                            .w(zpx(180.))
                             .flex_shrink_0()
                             .px_1()
                             .truncate()
@@ -529,13 +581,13 @@ impl NexqlDesktopApp {
                             .text_color(self.c(p.accent))
                             .child(column.type_name.clone()),
                     )
-                    .child(div().id(null_id).w(px(48.)).flex_shrink_0().px_1().when(
+                    .child(div().id(null_id).w(zpx(48.)).flex_shrink_0().px_1().when(
                         column.not_null,
                         |el| {
                             el.tooltip(|window, cx| Tooltip::new("NOT NULL").build(window, cx))
                                 .child(
                                     Icon::new(LucideIcon::Asterisk)
-                                        .size(px(12.))
+                                        .size(zpx(12.))
                                         .text_color(self.c(p.err)),
                                 )
                         },
@@ -553,6 +605,50 @@ impl NexqlDesktopApp {
             );
         }
         table
+    }
+}
+
+fn part_noun(kind: ChildKind) -> &'static str {
+    match kind {
+        ChildKind::Column => "Column",
+        ChildKind::Index => "Index",
+        ChildKind::Constraint => "Constraint",
+        ChildKind::Trigger => "Trigger",
+        ChildKind::Policy => "Policy",
+        ChildKind::Partition => "Partition",
+    }
+}
+
+/// A column's type, nullability and default; else the part's definition.
+fn part_detail(info: &nexql_desktop_engine::TableInfo, part: &Part) -> Option<String> {
+    let definition = |list: &[(String, String)]| {
+        list.iter()
+            .find(|(name, _)| *name == part.name)
+            .map(|(_, definition)| definition.clone())
+    };
+    match part.kind {
+        ChildKind::Column => info.columns.iter().find(|c| c.name == part.name).map(|c| {
+            let mut out = c.type_name.clone();
+            if c.not_null {
+                out.push_str(" NOT NULL");
+            }
+            if let Some(default) = &c.default {
+                out.push_str(&format!(" DEFAULT {default}"));
+            }
+            if info.primary_key.contains(&c.attnum) {
+                out.push_str(" · primary key");
+            }
+            out
+        }),
+        ChildKind::Index => definition(&info.indexes),
+        ChildKind::Constraint => definition(&info.constraints),
+        ChildKind::Trigger => info
+            .triggers
+            .iter()
+            .find(|(name, ..)| *name == part.name)
+            .map(|(_, definition, _)| definition.clone()),
+        ChildKind::Policy => definition(&info.policies),
+        ChildKind::Partition => definition(&info.partitions),
     }
 }
 

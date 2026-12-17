@@ -11,10 +11,13 @@ use nexql_hub::read_desktop_profile;
 use nexql_policy::AccessMode;
 use tokio::sync::broadcast::error::RecvError;
 
+use super::conn_workspace::WorkspaceKey;
 use super::server_tree::ServerList;
 use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
 use crate::completion::SchemaIndex;
-use crate::profiles::{self, ConnectError, ConnectRequest, Opened, mode_label, next_mode};
+use crate::profiles::{
+    self, ConnectError, ConnectRequest, Opened, limit_mode, mode_label, next_mode,
+};
 
 #[derive(Clone)]
 pub(super) struct Live {
@@ -37,7 +40,6 @@ pub(super) enum ConnState {
 }
 
 pub(super) struct HostKeyPrompt {
-    pub profile: String,
     pub host: String,
     pub port: u16,
     pub fingerprint: String,
@@ -88,21 +90,32 @@ pub(super) fn load_profile_groups(
     groups
 }
 
+/// Each profile's `environment`, where it names one.
+pub(super) fn load_profile_envs(path: &Path, names: &[String]) -> BTreeMap<String, String> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let env = read_desktop_profile(path, name).ok()?.environment?;
+            Some((name.clone(), env))
+        })
+        .collect()
+}
+
 impl NexqlDesktopApp {
     pub(super) fn live(&self) -> Option<&Live> {
-        match &self.conn {
+        match &self.ws.conn {
             ConnState::Live(live) => Some(live),
             _ => None,
         }
     }
 
     pub(super) fn connection_label(&self) -> String {
-        let name = match (&self.active_profile, &self.database_override) {
+        let name = match (&self.ws.profile, &self.ws.database_override) {
             (Some(name), Some(db)) => format!("{name}/{db}"),
             (Some(name), None) => name.clone(),
             (None, _) => "no profile".into(),
         };
-        match &self.conn {
+        match &self.ws.conn {
             ConnState::Offline if self.profile_names.is_empty() => "No connections yet".into(),
             ConnState::Offline => format!("{name} · not connected"),
             ConnState::Connecting => format!("{name} · connecting..."),
@@ -121,69 +134,138 @@ impl NexqlDesktopApp {
         }
     }
 
-    /// Drops the connection and everything that came from it, so nothing from
-    /// one server can be shown or edited against another.
-    pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) {
+    /// Closes every open database of `name`, because it was edited or
+    /// deleted.
+    pub(super) fn close_profile(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.close_parked(|ws| ws.profile.as_deref() == Some(name));
+        if self.ws.profile.as_deref() == Some(name) {
+            self.drop_connection(false, cx);
+        }
+        self.ai.tools = None;
+    }
+
+    /// Closes every open database of the profile on screen.
+    /// False when one of them holds work that would be lost.
+    pub(super) fn disconnect(&mut self, cx: &mut Context<Self>) -> bool {
+        let profile = self.ws.profile.clone();
+        if self.refuse_close(|ws| ws.profile == profile, cx) {
+            return false;
+        }
+        self.close_parked(|ws| ws.profile == profile);
+        self.pending_reveal = None;
         self.drop_connection(false, cx);
+        true
     }
 
     /// `same_server` keeps the server-wide lists of the explorer (databases,
     /// roles, tablespaces) on screen, for a switch between the databases of
     /// one server.
-    fn drop_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
-        self.generation += 1;
-        if let Some(running) = self.running.take() {
+    pub(super) fn drop_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
+        if self.notebook_conn.as_ref() == Some(&self.ws.key()) {
+            for cell in &mut self.notebook.cells {
+                cell.status = crate::notebook::CellRunStatus::Idle;
+            }
+        }
+        // Whatever the old connection still sends is now stale.
+        self.ws.id = self.new_workspace_id();
+        if let Some(running) = self.ws.running.take() {
+            self.answer_agent_waits(
+                running.id,
+                &nexql_ai::agent::ToolResult::err(
+                    "the connection was closed and the query cancelled.",
+                ),
+            );
             let registry = self.registry.clone();
             self.env.runtime.spawn(async move {
                 let _ = registry.cancel(running.id).await;
             });
         }
-        self.conn = ConnState::Offline;
-        self.pending_tool = None;
-        self.access_mode = AccessMode::Read;
-        self.access_ceiling = AccessMode::Read;
-        self.host_key_prompt = None;
-        self.passphrase_prompt = None;
-        self.last_exec_ms = None;
-        self.last_error = None;
-        self.notebook_queue.clear();
-        for cell in &mut self.notebook.cells {
-            cell.status = crate::notebook::CellRunStatus::Idle;
-        }
+        self.ws.conn = ConnState::Offline;
+        self.ws.settings = None;
+        self.ws.stale = false;
+        self.clear_mode_offer();
+        self.ws.pending_tool = None;
+        self.ws.access_mode = AccessMode::Read;
+        self.ws.access_ceiling = AccessMode::Read;
+        self.ws.host_key_prompt = None;
+        self.ws.passphrase_prompt = None;
+        self.ws.last_exec_ms = None;
+        self.ws.last_error = None;
+        self.ws.notebook_queue.clear();
         self.reset_results(cx);
-        self.explain_text.clear();
-        self.explain_plan = None;
-        self.baseline_plan = None;
+        self.ws.explain_text.clear();
+        self.ws.explain_plan = None;
+        self.ws.baseline_plan = None;
         self.stop_psql();
-        self.dba.forget_server();
-        *self.schema_index.borrow_mut() = SchemaIndex::default();
-        self.table_tree.clear();
+        self.ws.dba.forget_server();
+        *self.ws.schema_index.borrow_mut() = SchemaIndex::default();
+        self.ws.table_tree.clear();
         if same_server {
-            self.server_tree.forget_database();
+            self.ws.server_tree.forget_database();
         } else {
-            self.server_tree.clear();
+            self.ws.server_tree.clear();
         }
-        self.erd_selected = None;
-        self.erd_schema = None;
-        self.catalog_loading = false;
-        self.selected_object = None;
-        self.object_detail = None;
+        self.ws.erd_selected = None;
+        self.ws.erd_schema = None;
+        self.ws.catalog_loading = false;
+        self.ws.selected_object = None;
+        self.ws.object_detail = None;
+        self.ws.focus = None;
+        self.ws.parts.clear();
+        self.ws.names.clear();
+        self.ws.named_focus = None;
         cx.notify();
     }
 
-    pub(super) fn connect_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        self.connect_profile_to(name, None, false, cx);
+    /// Opens `name` on its own database, or switches to it when it is open.
+    pub(super) fn connect_profile(
+        &mut self,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = WorkspaceKey {
+            profile: Some(name.to_string()),
+            database: None,
+        };
+        self.open_connection(key, window, cx);
     }
 
-    /// Opens another database on the server of the active profile.
-    pub(super) fn switch_database(&mut self, database: &str, cx: &mut Context<Self>) {
-        let Some(name) = self.active_profile.clone() else {
+    /// Opens another database on the server of the active profile. The one
+    /// on screen stays open.
+    pub(super) fn switch_database(
+        &mut self,
+        database: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(name) = self.ws.profile.clone() else {
             return;
         };
         let database = (database != self.profile_database(&name)).then(|| database.to_string());
-        self.connect_profile_to(&name, database, true, cx);
-        // The new database opens; the rest of the tree stays as it was.
-        self.collapsed_sections.remove("active-db");
+        let key = WorkspaceKey {
+            profile: Some(name),
+            database,
+        };
+        self.open_connection(key.clone(), window, cx);
+        self.unfold_database(&key);
+    }
+
+    /// Shows `key`'s workspace, connecting it unless it is already live or on
+    /// its way: a failed one tries again.
+    pub(super) fn open_connection(
+        &mut self,
+        key: WorkspaceKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sibling = self.show_workspace(key, window, cx);
+        if !self.ws.connecting_or_live() {
+            self.connect_current(sibling.unwrap_or(false), cx);
+        }
+        // A tab may have been waiting for a connection to belong to.
+        self.follow_workspace(window, cx);
+        cx.notify();
     }
 
     /// Opens a tool on `database`, switching to it first when another one is
@@ -198,14 +280,17 @@ impl NexqlDesktopApp {
         if self.live().is_some() && self.database_name() == database {
             self.show_database_tool(tool, window, cx);
         } else {
-            self.switch_database(database, cx);
-            self.pending_tool = Some(tool);
+            self.switch_database(database, window, cx);
+            self.ws.pending_tool = Some(tool);
+            if self.live().is_some() {
+                self.open_pending_tool(window, cx);
+            }
         }
     }
 
     /// Opens the tool that waited for the connection, if any.
     pub(super) fn open_pending_tool(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tool) = self.pending_tool.take() {
+        if let Some(tool) = self.ws.pending_tool.take() {
             self.show_database_tool(tool, window, cx);
         }
     }
@@ -229,9 +314,10 @@ impl NexqlDesktopApp {
         if self.live().is_some() {
             return Some(self.database_name());
         }
-        let name = self.active_profile.as_deref()?;
+        let name = self.ws.profile.as_deref()?;
         Some(
-            self.database_override
+            self.ws
+                .database_override
                 .clone()
                 .unwrap_or_else(|| self.profile_database(name)),
         )
@@ -255,32 +341,31 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|| "postgres".into())
     }
 
-    fn connect_profile_to(
-        &mut self,
-        name: &str,
-        database: Option<String>,
-        same_server: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let same_server = same_server && self.active_profile.as_deref() == Some(name);
+    /// Connects the workspace on screen. `same_server` keeps the explorer's
+    /// server-wide lists.
+    pub(super) fn connect_current(&mut self, same_server: bool, cx: &mut Context<Self>) {
+        let Some(name) = self.ws.profile.clone() else {
+            return;
+        };
+        let database = self.ws.database_override.clone();
         self.drop_connection(same_server, cx);
         if !same_server {
             // A new connection opens unfolded.
             self.collapsed_sections.remove("active-connection");
-            self.collapsed_sections.remove("active-db");
+            let key = self.ws.key();
+            self.unfold_database(&key);
         }
-        self.active_profile = Some(name.to_string());
-        self.database_override = database.clone();
         self.workspace_dirty = true;
-        let Some(profile) = self.config.profiles.get(name).cloned() else {
-            self.conn = ConnState::Failed(format!("Profile \"{name}\" was not found"));
+        let Some(profile) = self.config.profiles.get(&name).cloned() else {
+            self.ws.conn = ConnState::Failed(format!("Profile \"{name}\" was not found"));
             return;
         };
-        self.access_ceiling = profiles::access_ceiling(profile.access_mode.as_deref());
-        self.conn = ConnState::Connecting;
+        self.ws.access_ceiling = profiles::access_ceiling(profile.access_mode.as_deref());
+        self.ws.conn = ConnState::Connecting;
+        self.ws.settings = Some(self.settings_fingerprint(&name));
 
         // Never connect without the tunnel the profile asks for.
-        let desktop = match read_desktop_profile(&self.env.config_path, name) {
+        let desktop = match read_desktop_profile(&self.env.config_path, &name) {
             Ok(desktop) => desktop,
             Err(err) => {
                 self.on_connect_failed(ConnectError::Failed(format!(
@@ -291,23 +376,23 @@ impl NexqlDesktopApp {
         };
 
         let request = ConnectRequest {
-            name: name.to_string(),
+            name: name.clone(),
             profile,
             desktop,
             confirmed_fingerprints: self.confirmed_fingerprints.clone(),
-            ssh_passphrase: self.ssh_passphrases.get(name).cloned(),
+            ssh_passphrase: self.ssh_passphrases.get(&name).cloned(),
             database,
         };
-        let generation = self.generation;
+        let workspace = self.ws.id;
         let registry = self.registry.clone();
         let events = self.events.clone();
         self.env.runtime.spawn(async move {
             let event = match profiles::open(request, registry).await {
                 Ok(opened) => UiEvent::Connected {
-                    generation,
+                    workspace,
                     opened: Box::new(opened),
                 },
-                Err(error) => UiEvent::ConnectFailed { generation, error },
+                Err(error) => UiEvent::ConnectFailed { workspace, error },
             };
             let _ = events.send(event);
         });
@@ -323,14 +408,14 @@ impl NexqlDesktopApp {
             session: Arc::new(opened.session),
             meta: Arc::new(opened.meta),
         };
-        let generation = self.generation;
+        let workspace = self.ws.id;
         let events = self.events.clone();
         let mut server_events = live.session.subscribe_events();
         self.env.runtime.spawn(async move {
             loop {
                 match server_events.recv().await {
                     Ok(event) => {
-                        if events.send(UiEvent::Server { generation, event }).is_err() {
+                        if events.send(UiEvent::Server { workspace, event }).is_err() {
                             break;
                         }
                     }
@@ -339,13 +424,13 @@ impl NexqlDesktopApp {
                 }
             }
         });
-        self.conn = ConnState::Live(live);
-        let name = self.active_profile.clone().unwrap_or_default();
-        self.access_mode =
-            crate::access_memory::recall(&self.env.state_store, &name, self.access_ceiling);
+        self.ws.conn = ConnState::Live(live);
+        let name = self.ws.profile.clone().unwrap_or_default();
+        self.ws.access_mode =
+            crate::access_memory::recall(&self.env.state_store, &name, self.ws.access_ceiling);
         self.log(format!(
             "Connected to \"{name}\" in {} mode.",
-            mode_label(self.access_mode)
+            mode_label(self.ws.access_mode)
         ));
         self.load_catalog();
     }
@@ -361,17 +446,16 @@ impl NexqlDesktopApp {
                 port,
                 fingerprint,
             } => {
-                self.host_key_prompt = Some(HostKeyPrompt {
-                    profile: self.active_profile.clone().unwrap_or_default(),
+                self.ws.host_key_prompt = Some(HostKeyPrompt {
                     host,
                     port,
                     fingerprint,
                 });
-                self.sidebar_open = true;
-                self.conn = ConnState::Failed("Confirm the SSH host key to continue".into());
+                self.sidebar_open |= !self.background;
+                self.ws.conn = ConnState::Failed("Confirm the SSH host key to continue".into());
             }
             ConnectError::KeyPassphrase { key_path, wrong } => {
-                let profile = self.active_profile.clone().unwrap_or_default();
+                let profile = self.ws.profile.clone().unwrap_or_default();
                 // A passphrase that did not work is not kept.
                 self.ssh_passphrases.remove(&profile);
                 let key_path = key_path.display().to_string();
@@ -380,49 +464,52 @@ impl NexqlDesktopApp {
                 } else {
                     format!("SSH key {key_path} needs its passphrase.")
                 });
-                self.passphrase_prompt = Some(PassphrasePrompt {
+                self.ws.passphrase_prompt = Some(PassphrasePrompt {
                     profile,
                     key_path,
                     wrong,
                 });
-                self.sidebar_open = true;
-                self.conn = ConnState::Failed("Enter the SSH key passphrase to continue".into());
+                self.sidebar_open |= !self.background;
+                self.ws.conn = ConnState::Failed("Enter the SSH key passphrase to continue".into());
             }
             ConnectError::Failed(message) => {
+                if !self.background {
+                    self.pending_reveal = None;
+                }
                 self.log(format!("Connect error: {message}"));
-                self.conn = ConnState::Failed(message);
+                self.ws.conn = ConnState::Failed(message);
             }
         }
     }
 
     pub(super) fn trust_host_key(&mut self, cx: &mut Context<Self>) {
-        if let Some(prompt) = self.host_key_prompt.take() {
+        if let Some(prompt) = self.ws.host_key_prompt.take() {
             self.confirmed_fingerprints.push(prompt.fingerprint);
-            self.connect_profile(&prompt.profile, cx);
+            self.connect_current(false, cx);
         }
     }
 
     /// Uses the typed passphrase for this connection attempt and keeps it in
     /// memory (never on disk) until the app quits, like `ssh-agent` would.
     pub(super) fn submit_ssh_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(prompt) = self.passphrase_prompt.take() else {
+        let Some(prompt) = self.ws.passphrase_prompt.take() else {
             return;
         };
         let typed = self.ssh_passphrase_input.read(cx).value().to_string();
         self.ssh_passphrase_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         if typed.is_empty() {
-            self.passphrase_prompt = Some(prompt);
+            self.ws.passphrase_prompt = Some(prompt);
             cx.notify();
             return;
         }
         self.ssh_passphrases
             .insert(prompt.profile.clone(), SshPassphrase::new(typed));
-        self.connect_profile(&prompt.profile, cx);
+        self.connect_current(false, cx);
     }
 
     pub(super) fn cancel_ssh_passphrase(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.passphrase_prompt = None;
+        self.ws.passphrase_prompt = None;
         self.ssh_passphrase_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -440,9 +527,9 @@ impl NexqlDesktopApp {
             } => self.log(format!("NOTIFY {channel} (pid {process_id}): {payload}")),
             ServerEvent::Disconnected(reason) => {
                 self.log(format!("Disconnected: {reason}"));
-                self.conn = ConnState::Failed(format!("Disconnected: {reason}"));
-                self.running = None;
-                self.access_mode = AccessMode::Read;
+                self.ws.conn = ConnState::Failed(format!("Disconnected: {reason}"));
+                self.ws.running = None;
+                self.ws.access_mode = AccessMode::Read;
                 self.stop_psql();
             }
         }
@@ -450,28 +537,34 @@ impl NexqlDesktopApp {
 
     /// Keeps the current mode for the next time this connection opens.
     pub(super) fn remember_access_mode(&mut self) {
-        let Some(name) = self.active_profile.clone() else {
+        let Some(name) = self.ws.profile.clone() else {
             return;
         };
         if let Err(why) =
-            crate::access_memory::remember(&self.env.state_store, &name, self.access_mode)
+            crate::access_memory::remember(&self.env.state_store, &name, self.ws.access_mode)
         {
             self.log(format!("Could not save the access mode: {why}"));
         }
     }
 
     pub(super) fn cycle_access_mode(&mut self, cx: &mut Context<Self>) {
-        let next = next_mode(self.access_mode, self.access_ceiling);
-        if next == self.access_mode {
-            self.warn(
-                "This profile is read-only (access_mode in config.toml).",
-                cx,
-            );
+        let next = next_mode(self.ws.access_mode, self.ws.access_ceiling);
+        if next == self.ws.access_mode {
+            let why = "This profile is read-only (access_mode in config.toml).";
+            self.log(why);
+            self.offer_mode(AccessMode::Write, why, None, cx);
             return;
         }
-        self.access_mode = next;
+        self.set_access_mode(next, cx);
+    }
+
+    /// Moves to `mode`, or to the profile's ceiling when that is lower.
+    pub(super) fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
+        let next = limit_mode(mode, self.ws.access_ceiling);
+        self.clear_mode_offer();
+        self.ws.access_mode = next;
         self.remember_access_mode();
-        if self.psql.is_some() {
+        if self.ws.psql.is_some() {
             self.stop_psql();
             self.log("psql was stopped because the access mode changed.");
         }
@@ -484,39 +577,55 @@ impl NexqlDesktopApp {
             return;
         };
         let meta = Arc::clone(&live.meta);
-        let generation = self.generation;
+        let workspace = self.ws.id;
         let events = self.events.clone();
-        self.catalog_loading = true;
+        self.ws.catalog_loading = true;
         // On a new connection the databases come first: they are quick to
         // read and give the tree its shape while the schema loads.
         let databases_first =
-            self.server_tree.databases_open && self.server_tree.databases.is_none();
-        self.server_tree.databases_fresh = databases_first;
+            self.ws.server_tree.databases_open && self.ws.server_tree.databases.is_none();
+        self.ws.server_tree.databases_fresh = databases_first;
+        let search_dir = self.env.data_dir.join("search");
+        let profile = self.ws.profile.clone();
+        let database = self.database_name();
         self.env.runtime.spawn(async move {
             if databases_first {
                 let infos = catalog::list_database_infos(&meta)
                     .await
                     .map_err(|e| e.to_string());
                 let list = ServerList::Databases(infos);
-                let _ = events.send(UiEvent::ServerList { generation, list });
+                let _ = events.send(UiEvent::ServerList { workspace, list });
             }
             let result = async {
                 let objects = catalog::list_objects(&meta).await?;
                 let columns = catalog::list_columns(&meta).await?;
                 let foreign_keys = catalog::list_foreign_keys(&meta).await?;
+                // Only links use these, so failing to read them is not an error.
+                let parts = catalog::list_parts(&meta).await.unwrap_or_default();
+                let _ = events.send(UiEvent::CatalogParts { workspace, parts });
                 Ok::<_, nexql_desktop_engine::EngineError>((objects, columns, foreign_keys))
             }
             .await
             .map_err(|e| e.to_string());
-            let _ = events.send(UiEvent::Catalog { generation, result });
+            let found = result.as_ref().ok().map(|(o, c, _)| (o.clone(), c.clone()));
+            let _ = events.send(UiEvent::Catalog { workspace, result });
+            // Many queries, so it does not hold the schema back.
+            let names = catalog::list_names(&meta).await;
+            let _ = events.send(UiEvent::CatalogNames { workspace, names });
+            // Kept for searching this database once it is closed.
+            if let Some(((objects, columns), profile)) = found.zip(profile) {
+                crate::search::keep(&meta, &search_dir, profile, database, &objects, &columns)
+                    .await;
+            }
         });
     }
 
     pub(super) fn on_catalog(&mut self, result: Result<CatalogSnapshot, String>) {
-        self.catalog_loading = false;
+        self.ws.catalog_loading = false;
+        self.forget_search_cache();
         // Objects may have changed; opened tables read their parts again,
         // and keep showing the old ones until the new ones arrive.
-        let open: Vec<u32> = self.table_tree.open.iter().copied().collect();
+        let open: Vec<u32> = self.ws.table_tree.open.iter().copied().collect();
         for oid in open {
             self.load_table_parts(oid);
         }
@@ -527,9 +636,9 @@ impl NexqlDesktopApp {
                 if let Some(first) = schemas.next()
                     && schemas.all(|s| s == first)
                 {
-                    self.expanded_schemas.insert(first);
+                    self.ws.expanded_schemas.insert(first);
                 }
-                *self.schema_index.borrow_mut() = SchemaIndex {
+                *self.ws.schema_index.borrow_mut() = SchemaIndex {
                     objects,
                     columns,
                     foreign_keys,

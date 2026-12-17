@@ -4,6 +4,7 @@
 //! triggers. Each opens on demand and every row has a right-click menu of
 //! scripts.
 
+use crate::kit::zpx;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -12,15 +13,18 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::catalog::{
     self, DatabaseInfo, ExtensionInfo, RoleInfo, ServerObject, ServerObjectKind, TypeInfo, TypeKind,
 };
 
+use super::conn_workspace::WorkspaceKey;
 use super::connect::ConnState;
+use super::explorer::{gives_way, row_name};
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
+use nexql_desktop_engine::NamedKind;
 
 /// A server-wide group in the explorer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -134,6 +138,22 @@ impl ServerTree {
     /// Drops what belongs to one database, for a switch to another database
     /// of the same server. The server-wide lists (databases, roles,
     /// tablespaces) stay on screen and refresh in place.
+    /// A tree for another database of the same server, with the server-wide
+    /// lists already in it.
+    pub fn sibling(&self) -> Self {
+        let mut tree = Self {
+            roles_open: self.roles_open,
+            databases_open: self.databases_open,
+            roles: self.roles.clone(),
+            databases: self.databases.clone(),
+            objects: self.objects.clone(),
+            open: self.open.clone(),
+            ..Self::default()
+        };
+        tree.forget_database();
+        tree
+    }
+
     pub fn forget_database(&mut self) {
         self.databases_fresh = false;
         self.extensions = None;
@@ -146,7 +166,7 @@ impl ServerTree {
 
 impl NexqlDesktopApp {
     pub(super) fn toggle_server_group(&mut self, group: ServerGroup, cx: &mut Context<Self>) {
-        let tree = &mut self.server_tree;
+        let tree = &mut self.ws.server_tree;
         match group {
             ServerGroup::Roles => {
                 tree.roles_open ^= true;
@@ -191,19 +211,19 @@ impl NexqlDesktopApp {
 
     /// Opens or closes the System schemas group, reading it the first time.
     pub(super) fn toggle_system_schemas(&mut self, cx: &mut Context<Self>) {
-        let tree = &mut self.server_tree;
+        let tree = &mut self.ws.server_tree;
         tree.system_open ^= true;
         if tree.system_open && !matches!(tree.system_objects, Some(Ok(_))) {
             tree.system_objects = None;
             if let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) {
-                let (events, generation) = (self.events.clone(), self.generation);
+                let (events, workspace) = (self.events.clone(), self.ws.id);
                 self.env.runtime.spawn(async move {
                     let list = ServerList::SystemObjects(
                         catalog::list_system_objects(&meta)
                             .await
                             .map_err(|e| e.to_string()),
                     );
-                    let _ = events.send(UiEvent::ServerList { generation, list });
+                    let _ = events.send(UiEvent::ServerList { workspace, list });
                 });
             }
         }
@@ -220,23 +240,23 @@ impl NexqlDesktopApp {
             // The old rows stay until the new ones arrive, so a refresh does
             // not flash the tree; only a failed read is retried from blank.
             for kind in kinds {
-                if matches!(self.server_tree.objects.get(kind), Some(Err(_))) {
-                    self.server_tree.objects.remove(kind);
+                if matches!(self.ws.server_tree.objects.get(kind), Some(Err(_))) {
+                    self.ws.server_tree.objects.remove(kind);
                 }
             }
-            let (events, generation) = (self.events.clone(), self.generation);
+            let (events, workspace) = (self.events.clone(), self.ws.id);
             self.env.runtime.spawn(async move {
                 for kind in kinds {
                     let result = catalog::list_server_objects(&meta, *kind)
                         .await
                         .map_err(|e| e.to_string());
                     let list = ServerList::Objects(*kind, result);
-                    let _ = events.send(UiEvent::ServerList { generation, list });
+                    let _ = events.send(UiEvent::ServerList { workspace, list });
                 }
             });
             return;
         }
-        let tree = &mut self.server_tree;
+        let tree = &mut self.ws.server_tree;
         match group {
             ServerGroup::Roles if stale_error(&tree.roles) => tree.roles = None,
             ServerGroup::Types if stale_error(&tree.types) => tree.types = None,
@@ -246,7 +266,7 @@ impl NexqlDesktopApp {
             }
             _ => {}
         }
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let list = match group {
                 ServerGroup::Roles => {
@@ -267,34 +287,34 @@ impl NexqlDesktopApp {
                 ),
                 _ => return,
             };
-            let _ = events.send(UiEvent::ServerList { generation, list });
+            let _ = events.send(UiEvent::ServerList { workspace, list });
         });
     }
 
     /// Reads the roles once, for dialogs that offer them as choices.
     pub(super) fn ensure_roles_loaded(&mut self) {
-        if !matches!(self.server_tree.roles, Some(Ok(_))) {
+        if !matches!(self.ws.server_tree.roles, Some(Ok(_))) {
             self.load_server_group(ServerGroup::Roles);
         }
     }
 
     /// Reads the open groups again, after the schema changed.
     pub(super) fn reload_server_groups(&mut self) {
-        if self.server_tree.roles_open {
+        if self.ws.server_tree.roles_open {
             self.load_server_group(ServerGroup::Roles);
         }
-        if self.server_tree.extensions_open {
+        if self.ws.server_tree.extensions_open {
             self.load_server_group(ServerGroup::Extensions);
         }
-        if self.server_tree.types_open {
+        if self.ws.server_tree.types_open {
             self.load_server_group(ServerGroup::Types);
         }
         // `load_catalog` may have just read them.
-        let fresh = std::mem::take(&mut self.server_tree.databases_fresh);
-        if self.server_tree.databases_open && !fresh {
+        let fresh = std::mem::take(&mut self.ws.server_tree.databases_fresh);
+        if self.ws.server_tree.databases_open && !fresh {
             self.load_server_group(ServerGroup::Databases);
         }
-        let open: Vec<ServerGroup> = self.server_tree.open.iter().copied().collect();
+        let open: Vec<ServerGroup> = self.ws.server_tree.open.iter().copied().collect();
         for group in open {
             self.load_server_group(group);
         }
@@ -302,13 +322,13 @@ impl NexqlDesktopApp {
 
     pub(super) fn on_server_list(&mut self, list: ServerList) {
         match list {
-            ServerList::Roles(r) => self.server_tree.roles = Some(r),
-            ServerList::Extensions(e) => self.server_tree.extensions = Some(e),
-            ServerList::Types(t) => self.server_tree.types = Some(t),
-            ServerList::Databases(d) => self.server_tree.databases = Some(d),
-            ServerList::SystemObjects(o) => self.server_tree.system_objects = Some(o),
+            ServerList::Roles(r) => self.ws.server_tree.roles = Some(r),
+            ServerList::Extensions(e) => self.ws.server_tree.extensions = Some(e),
+            ServerList::Types(t) => self.ws.server_tree.types = Some(t),
+            ServerList::Databases(d) => self.ws.server_tree.databases = Some(d),
+            ServerList::SystemObjects(o) => self.ws.server_tree.system_objects = Some(o),
             ServerList::Objects(kind, list) => {
-                self.server_tree.objects.insert(kind, list);
+                self.ws.server_tree.objects.insert(kind, list);
             }
         }
     }
@@ -326,8 +346,8 @@ impl NexqlDesktopApp {
         let muted = self.c(self.palette.fg_muted);
         h_flex()
             .id(("server-group", group as usize))
-            .h(px(24.))
-            .pl(px(4.))
+            .h(zpx(24.))
+            .pl(zpx(4.))
             .pr_2()
             .gap_1()
             .items_center()
@@ -340,30 +360,32 @@ impl NexqlDesktopApp {
                 } else {
                     LucideIcon::ChevronRight
                 })
-                .size(px(14.))
+                .size(zpx(14.))
                 .text_color(muted),
             )
             .child(
                 Icon::new(icon)
-                    .size(px(14.))
+                    .size(zpx(14.))
                     .text_color(self.c(self.palette.accent)),
             )
-            .child(div().flex_1().text_ui().child(label))
-            .when_some(count, |el, n| el.child(self.muted(n.to_string())))
+            .child(row_name(label).text_ui())
+            .when_some(count, |el, n| {
+                el.child(self.muted(n.to_string()).flex_shrink_0())
+            })
     }
 
     fn server_note(&self, state: Option<&Result<impl Sized, String>>) -> Option<AnyElement> {
         match state {
             None => Some(
                 div()
-                    .pl(px(22.))
-                    .h(px(22.))
+                    .pl(zpx(22.))
+                    .h(zpx(22.))
                     .child(self.muted("Reading…"))
                     .into_any_element(),
             ),
             Some(Err(err)) => Some(
                 div()
-                    .pl(px(22.))
+                    .pl(zpx(22.))
                     .text_ui()
                     .text_color(self.c(self.palette.err))
                     .child(err.clone())
@@ -386,31 +408,16 @@ impl NexqlDesktopApp {
         let muted = self.c(self.palette.fg_muted);
         h_flex()
             .id(id)
-            .h(px(22.))
-            .pl(px(22.))
+            .h(zpx(22.))
+            .pl(zpx(22.))
             .pr_2()
             .gap_1()
             .items_center()
             .hover(move |s| s.bg(hover))
             .when(dim, |el| el.opacity(0.6))
-            .child(Icon::new(icon).size(px(14.)).text_color(muted))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(110.))
-                    .truncate()
-                    .text_ui()
-                    .child(name.to_string()),
-            )
-            // The detail gives way before the name does.
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_small()
-                    .text_color(muted)
-                    .child(detail),
-            )
+            .child(Icon::new(icon).size(zpx(14.)).text_color(muted))
+            .child(row_name(name.to_string()).text_ui())
+            .child(gives_way(detail).text_small().text_color(muted))
     }
 
     /// The databases of the connected server. The connected one opens into
@@ -418,7 +425,7 @@ impl NexqlDesktopApp {
     /// the tree never needs a double-click or a menu to move around.
     pub(super) fn render_databases(&self, filter: &str, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
-        let tree = &self.server_tree;
+        let tree = &self.ws.server_tree;
         let hover = self.hover_bg();
         let muted = self.c(self.palette.fg_muted);
         let current = self.active_database().unwrap_or_default();
@@ -466,8 +473,10 @@ impl NexqlDesktopApp {
         };
         rows.sort_by_key(|(name, info)| is_system(name, *info));
         let system_count = rows.iter().filter(|(n, i)| is_system(n, *i)).count();
-        let open = self.section_open("active-db");
-        let busy = matches!(self.conn, ConnState::Connecting) || self.catalog_loading;
+        let rows_hold_focus = rows
+            .iter()
+            .any(|(n, i)| is_system(n, *i) && self.is_named(NamedKind::Database, "", n));
+        let busy = matches!(self.ws.conn, ConnState::Connecting) || self.ws.catalog_loading;
         let mut list = self.nest();
         let mut system_list = self.nest();
         if let Some(Err(_)) = &tree.databases
@@ -489,11 +498,31 @@ impl NexqlDesktopApp {
                 }
             }
             let target = name.clone();
+            let key = self.ws.profile.as_ref().map(|profile| WorkspaceKey {
+                database: (name != self.profile_database(profile)).then(|| name.clone()),
+                profile: Some(profile.clone()),
+            });
+            // Connected: the one on screen, or one kept open behind it.
+            let connected = key.filter(|key| {
+                is_current || self.open_connections().iter().any(|ws| ws.key() == *key)
+            });
+            let dot = connected.as_ref().map(|key| self.connection_color(key));
+            let close = connected
+                .clone()
+                .filter(|_| self.open_connections().len() > 1);
+            let open = connected
+                .as_ref()
+                .is_some_and(|key| !self.folded_dbs.contains(&key.label()));
+            let fold = connected.clone();
+            let pinned = connected.clone();
+            let clicked = connected.clone();
+            let group: gpui_kit::SharedString = format!("db-row-{ix}").into();
             let row =
                 h_flex()
                     .id(("server-db", ix))
-                    .h(px(24.))
-                    .pl(px(4.))
+                    .group(group.clone())
+                    .h(zpx(24.))
+                    .pl(zpx(4.))
                     .pr_2()
                     .gap_1()
                     .items_center()
@@ -502,26 +531,37 @@ impl NexqlDesktopApp {
                     .when(!is_current, |el| el.hover(move |s| s.bg(hover)))
                     .when(allowed, |el| {
                         el.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_current {
-                                    this.toggle_section("active-db", cx);
-                                } else {
-                                    this.switch_database(&target, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                match clicked.as_ref().filter(|_| is_current) {
+                                    Some(key) => this.toggle_database(key, cx),
+                                    None => this.switch_database(&target, window, cx),
                                 }
                             }))
                     })
-                    .child(div().w(px(14.)).flex_shrink_0().when(is_current, |el| {
-                        el.child(
-                            Icon::new(if open {
-                                LucideIcon::ChevronDown
-                            } else {
-                                LucideIcon::ChevronRight
+                    .child(
+                        div()
+                            .id(("db-unfold", ix))
+                            .w(zpx(14.))
+                            .flex_shrink_0()
+                            .when_some(fold, |el, key| {
+                                el.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_database(&key, cx);
+                                }))
                             })
-                            .size(px(14.))
-                            .text_color(muted),
-                        )
-                    }))
-                    .child(Icon::new(LucideIcon::Database).size(px(14.)).text_color(
+                            .when(dot.is_some(), |el| {
+                                el.child(
+                                    Icon::new(if open {
+                                        LucideIcon::ChevronDown
+                                    } else {
+                                        LucideIcon::ChevronRight
+                                    })
+                                    .size(zpx(14.))
+                                    .text_color(muted),
+                                )
+                            }),
+                    )
+                    .child(Icon::new(LucideIcon::Database).size(zpx(14.)).text_color(
                         if is_current {
                             self.c(self.palette.accent)
                         } else {
@@ -529,29 +569,47 @@ impl NexqlDesktopApp {
                         },
                     ))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(80.))
-                            .truncate()
+                        row_name(name.clone())
                             .text_ui()
-                            .when(is_current, |el| el.text_color(self.c(self.palette.accent)))
-                            .child(name.clone()),
+                            .when(is_current, |el| el.text_color(self.c(self.palette.accent))),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_small()
-                            .text_color(muted)
-                            .child(tags.join(" · ")),
-                    )
-                    .when(is_current, |el| {
-                        el.child(if busy {
+                    .child(gives_way(tags.join(" · ")).text_small().text_color(muted))
+                    .when_some(close, |el, key| {
+                        el.child(
+                            div()
+                                .opacity(0.)
+                                .group_hover(group, |s| s.opacity(1.))
+                                .child(
+                                    self.icon_button_sized(
+                                        ("db-disconnect", ix),
+                                        LucideIcon::X,
+                                        "Close connection",
+                                        false,
+                                        20.,
+                                        12.,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_connection(key.clone(), window, cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                    })
+                    .when_some(dot, |el, color| {
+                        el.child(if is_current && busy {
                             self.spinner("db-busy", 12.)
                         } else {
-                            self.dot(self.connection_dot(), 7.).into_any_element()
+                            div()
+                                .size(zpx(8.))
+                                .flex_shrink_0()
+                                .rounded(zpx(4.))
+                                .bg(color)
+                                .into_any_element()
                         })
                     });
+            let row = self.named_row(row, NamedKind::Database, "", &name, cx);
             let row = match info {
                 Some(info) => row
                     .context_menu(object_menu::server_database_menu(
@@ -562,11 +620,36 @@ impl NexqlDesktopApp {
                     .into_any_element(),
                 None => row.into_any_element(),
             };
-            let children = (is_current && open).then(|| self.render_database_children(filter, cx));
-            let target = if system { &mut system_list } else { &mut list };
-            *target = std::mem::replace(target, v_flex()).child(row);
-            if let Some(children) = children {
-                *target = std::mem::replace(target, v_flex()).child(children);
+            let children = pinned.as_ref().filter(|_| open).and_then(|key| {
+                if is_current {
+                    Some(self.render_database_children(filter, cx).into_any_element())
+                } else {
+                    self.other_trees.borrow_mut().remove(&key.label())
+                }
+            });
+            let into = if system { &mut system_list } else { &mut list };
+            *into = std::mem::replace(into, v_flex()).child(row);
+            if let Some((children, key)) = children.zip(pinned) {
+                let target = name.clone();
+                // Ids are kept apart per database, and stay the same when it
+                // moves on screen, so the click that moved it still lands.
+                let body = div()
+                    .id(gpui_kit::SharedString::from(format!("db-tree-{name}")))
+                    .when(!is_current, |el| {
+                        // Its rows and menus work on the database on screen.
+                        el.capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                            this.switch_database(&target, window, cx)
+                        }))
+                    })
+                    .child(children);
+                let branch = self.pin_branch(
+                    2,
+                    name.clone(),
+                    LucideIcon::Database,
+                    body.into_any_element(),
+                    move |this, cx| this.toggle_database(&key, cx),
+                );
+                *into = std::mem::replace(into, v_flex()).child(branch);
             }
         }
         if tree.databases.is_none() {
@@ -574,7 +657,7 @@ impl NexqlDesktopApp {
         }
         out = out.child(list);
         if system_count > 0 {
-            let show = self.section_open("db-system");
+            let show = self.section_open("db-system") || rows_hold_focus;
             out = out.child(self.group_fold_row(
                 "db-system",
                 LucideIcon::Settings,
@@ -597,7 +680,7 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let weak = cx.entity().downgrade();
-        let tree = &self.server_tree;
+        let tree = &self.ws.server_tree;
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
         let mut out = v_flex();
 
@@ -630,19 +713,20 @@ impl NexqlDesktopApp {
                 if !role.login {
                     tags.push("group");
                 }
+                let row = self.server_item(
+                    ("server-role", ix),
+                    if role.login {
+                        LucideIcon::UserRound
+                    } else {
+                        LucideIcon::Users
+                    },
+                    &role.name,
+                    tags.join(" · "),
+                    false,
+                );
                 list = list.child(
-                    self.server_item(
-                        ("server-role", ix),
-                        if role.login {
-                            LucideIcon::UserRound
-                        } else {
-                            LucideIcon::Users
-                        },
-                        &role.name,
-                        tags.join(" · "),
-                        false,
-                    )
-                    .context_menu(object_menu::role_menu(weak.clone(), role.name.clone())),
+                    self.named_row(row, NamedKind::Role, "", &role.name, cx)
+                        .context_menu(object_menu::role_menu(weak.clone(), role.name.clone())),
                 );
             }
             out = out.child(list);
@@ -661,7 +745,7 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let weak = cx.entity().downgrade();
-        let tree = &self.server_tree;
+        let tree = &self.ws.server_tree;
         let matches = |name: &str| filter.is_empty() || name.to_ascii_lowercase().contains(filter);
         let mut out = v_flex();
 
@@ -696,22 +780,23 @@ impl NexqlDesktopApp {
                     (Some(next), true) => format!("{version} → {next}"),
                     _ => version,
                 };
+                let row = self.server_item(
+                    ("server-ext", ix),
+                    LucideIcon::Puzzle,
+                    &ext.name,
+                    detail,
+                    false,
+                );
                 list = list.child(
-                    self.server_item(
-                        ("server-ext", ix),
-                        LucideIcon::Puzzle,
-                        &ext.name,
-                        detail,
-                        false,
-                    )
-                    .when(ext.update_available(), |el| {
-                        el.text_color(self.c(self.palette.warn))
-                    })
-                    .context_menu(object_menu::extension_menu(
-                        weak.clone(),
-                        ext.name.clone(),
-                        true,
-                    )),
+                    self.named_row(row, NamedKind::Extension, "", &ext.name, cx)
+                        .when(ext.update_available(), |el| {
+                            el.text_color(self.c(self.palette.warn))
+                        })
+                        .context_menu(object_menu::extension_menu(
+                            weak.clone(),
+                            ext.name.clone(),
+                            true,
+                        )),
                 );
             }
             if !available.is_empty() {
@@ -723,22 +808,26 @@ impl NexqlDesktopApp {
                     tree.available_open,
                     cx,
                 ));
-                if tree.available_open {
+                let wanted = available
+                    .iter()
+                    .any(|e| self.is_named(NamedKind::Extension, "", &e.name));
+                if tree.available_open || wanted {
                     let mut more = self.nest();
                     for (ix, ext) in available.into_iter().enumerate() {
+                        let row = self.server_item(
+                            ("server-avail", ix),
+                            LucideIcon::Package,
+                            &ext.name,
+                            ext.default_version.clone().unwrap_or_default(),
+                            true,
+                        );
                         more = more.child(
-                            self.server_item(
-                                ("server-avail", ix),
-                                LucideIcon::Package,
-                                &ext.name,
-                                ext.default_version.clone().unwrap_or_default(),
-                                true,
-                            )
-                            .context_menu(object_menu::extension_menu(
-                                weak.clone(),
-                                ext.name.clone(),
-                                false,
-                            )),
+                            self.named_row(row, NamedKind::Extension, "", &ext.name, cx)
+                                .context_menu(object_menu::extension_menu(
+                                    weak.clone(),
+                                    ext.name.clone(),
+                                    false,
+                                )),
                         );
                     }
                     list = list.child(more);
@@ -774,8 +863,8 @@ impl NexqlDesktopApp {
             if types.is_empty() && matches!(tree.types, Some(Ok(_))) {
                 list = list.child(
                     div()
-                        .pl(px(22.))
-                        .h(px(22.))
+                        .pl(zpx(22.))
+                        .h(zpx(22.))
                         .child(self.muted("No user types")),
                 );
             }
@@ -795,8 +884,9 @@ impl NexqlDesktopApp {
                     TypeKind::Enum => format!("enum · {}", info.labels.len()),
                     kind => kind.label().to_string(),
                 };
+                let row = self.server_item(("server-type", ix), icon, &name, detail, false);
                 list = list.child(
-                    self.server_item(("server-type", ix), icon, &name, detail, false)
+                    self.named_row(row, NamedKind::Type, &info.schema, &info.name, cx)
                         .context_menu(object_menu::type_menu(weak.clone(), info.clone())),
                 );
             }
@@ -817,7 +907,7 @@ impl NexqlDesktopApp {
     /// A group of server objects: its header and, when open, its rows.
     fn object_group(&self, group: ServerGroup, filter: &str, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
-        let tree = &self.server_tree;
+        let tree = &self.ws.server_tree;
         let open = tree.open.contains(&group);
         let kinds = group.object_kinds();
         let (icon, label) = group_look(group);
@@ -857,39 +947,40 @@ impl NexqlDesktopApp {
         if count == Some(0) {
             list = list.child(
                 div()
-                    .pl(px(22.))
-                    .h(px(22.))
+                    .pl(zpx(22.))
+                    .h(zpx(22.))
                     .child(self.muted(format!("No {}s", counted[0].label()))),
             );
         }
         let mut ix = 0usize;
-        let mut row = |this: &Self, o: &ServerObject, depth: f32| {
+        let mut row = |this: &Self, o: &ServerObject, depth: f32, cx: &mut Context<Self>| {
             ix += 1;
             let name = if o.schema.is_empty() || o.schema == "public" {
                 o.name.clone()
             } else {
                 format!("{}.{}", o.schema, o.name)
             };
-            div().pl(px(depth * 14.)).child(
-                this.server_item(
-                    ("server-object", ix),
-                    kind_icon(o.kind),
-                    &name,
-                    object_detail(o),
-                    o.built_in || !o.enabled,
-                )
-                .context_menu(object_menu::server_object_menu(weak.clone(), o.clone())),
+            let item = this.server_item(
+                ("server-object", ix),
+                kind_icon(o.kind),
+                &name,
+                object_detail(o),
+                o.built_in || !o.enabled,
+            );
+            div().pl(zpx(depth * 14.)).child(
+                this.named_row(item, NamedKind::Server(o.kind), &o.schema, &o.name, cx)
+                    .context_menu(object_menu::server_object_menu(weak.clone(), o.clone())),
             )
         };
         if group == ServerGroup::ForeignData {
             let servers = listed(&ServerObjectKind::ForeignServer);
             let mappings = listed(&ServerObjectKind::UserMapping);
             for o in listed(&ServerObjectKind::ForeignDataWrapper) {
-                list = list.child(row(self, o, 0.));
+                list = list.child(row(self, o, 0., cx));
                 for server in servers.iter().filter(|s| s.parent == o.name) {
-                    list = list.child(row(self, server, 1.));
+                    list = list.child(row(self, server, 1., cx));
                     for mapping in mappings.iter().filter(|m| m.parent == server.name) {
-                        list = list.child(row(self, mapping, 2.));
+                        list = list.child(row(self, mapping, 2., cx));
                     }
                 }
             }
@@ -901,16 +992,21 @@ impl NexqlDesktopApp {
                         continue;
                     }
                     list = list.child(
-                        div()
-                            .pl(px(4.))
+                        h_flex()
+                            .id(("kind-head", *kind as usize))
+                            .pl(zpx(4.))
                             .pt_1()
                             .text_small()
                             .text_color(self.c(self.palette.fg_muted))
-                            .child(format!("{} · {}", kind_heading(*kind), objects.len())),
+                            .child(row_name(format!(
+                                "{} · {}",
+                                kind_heading(*kind),
+                                objects.len()
+                            ))),
                     );
                 }
                 for o in objects {
-                    list = list.child(row(self, o, 0.));
+                    list = list.child(row(self, o, 0., cx));
                 }
             }
         }

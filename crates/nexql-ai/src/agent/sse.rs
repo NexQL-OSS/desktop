@@ -90,6 +90,8 @@ pub struct StreamAccumulator {
     pending_calls: Vec<PendingCall>,
     /// An error the provider reported inside the stream.
     error: Option<String>,
+    /// Thinking the provider streamed since it was last taken.
+    reasoning: String,
 }
 
 impl StreamAccumulator {
@@ -101,7 +103,14 @@ impl StreamAccumulator {
             usage: Usage::default(),
             pending_calls: Vec::new(),
             error: None,
+            reasoning: String::new(),
         }
+    }
+
+    /// Thinking that arrived since the last call. It is shown to the person,
+    /// never part of the answer or of what is sent back to the model.
+    pub fn take_reasoning(&mut self) -> Option<String> {
+        (!self.reasoning.is_empty()).then(|| std::mem::take(&mut self.reasoning))
     }
 
     fn slot(&mut self, idx: usize) -> &mut PendingCall {
@@ -137,7 +146,7 @@ impl StreamAccumulator {
             return None;
         }
         match self.kind.wire() {
-            Wire::None => None,
+            Wire::None | Wire::Cli => None,
             Wire::OpenAiChat => {
                 if let Some(m) = v["model"].as_str() {
                     self.model = m.to_string();
@@ -170,6 +179,14 @@ impl StreamAccumulator {
                             _ => {}
                         }
                     }
+                }
+                // DeepSeek, Moonshot and LM Studio use the first name, OpenRouter
+                // and Ollama the second.
+                if let Some(thought) = delta["reasoning_content"]
+                    .as_str()
+                    .or_else(|| delta["reasoning"].as_str())
+                {
+                    self.reasoning.push_str(thought);
                 }
                 let text = delta["content"].as_str().unwrap_or_default().to_string();
                 self.take_text(&text)
@@ -204,6 +221,11 @@ impl StreamAccumulator {
                         Some("text_delta") => {
                             let text = delta["text"].as_str().unwrap_or_default().to_string();
                             self.take_text(&text)
+                        }
+                        Some("thinking_delta") => {
+                            self.reasoning
+                                .push_str(delta["thinking"].as_str().unwrap_or_default());
+                            None
                         }
                         Some("input_json_delta") => {
                             if let Some(part) = delta["partial_json"].as_str()
@@ -241,7 +263,11 @@ impl StreamAccumulator {
                     .unwrap_or_default()
                 {
                     if let Some(t) = p["text"].as_str() {
-                        delta_text.push_str(t);
+                        if p["thought"].as_bool() == Some(true) {
+                            self.reasoning.push_str(t);
+                        } else {
+                            delta_text.push_str(t);
+                        }
                     }
                     if let Some(call) = gemini_call(p, self.pending_calls.len()) {
                         self.pending_calls.push(PendingCall {
@@ -305,6 +331,38 @@ mod tests {
         assert_eq!(evs[0].event.as_deref(), Some("content_block_delta"));
         assert_eq!(evs[0].data, r#"{"type":"text"}"#);
         assert_eq!(evs[1].data, "[DONE]");
+    }
+
+    #[test]
+    fn reasoning_is_kept_apart_from_the_answer() {
+        for (kind, data) in [
+            (
+                AiProviderKind::DeepSeek,
+                r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            ),
+            (
+                AiProviderKind::OpenRouter,
+                r#"{"choices":[{"delta":{"reasoning":"hmm","content":""}}]}"#,
+            ),
+            (
+                AiProviderKind::Anthropic,
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hmm"}}"#,
+            ),
+            (
+                AiProviderKind::Gemini,
+                r#"{"candidates":[{"content":{"parts":[{"text":"hmm","thought":true}]}}]}"#,
+            ),
+        ] {
+            let mut acc = StreamAccumulator::new(kind);
+            let text = acc.on_event(&SseEvent {
+                event: None,
+                data: data.into(),
+            });
+            assert_eq!(text, None, "{kind:?}");
+            assert_eq!(acc.take_reasoning().as_deref(), Some("hmm"), "{kind:?}");
+            assert_eq!(acc.take_reasoning(), None);
+            assert_eq!(acc.into_turn().unwrap().text, "");
+        }
     }
 
     #[test]

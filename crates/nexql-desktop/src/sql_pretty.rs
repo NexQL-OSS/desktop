@@ -283,41 +283,123 @@ const INDENT: &str = "  ";
 
 /// Lays `sql` out one clause per line, with subqueries indented and AND/OR
 /// conditions on lines of their own. Literals and comments are kept as they
-/// are; runs of whitespace elsewhere become one space.
+/// are; runs of whitespace elsewhere become one space. For display; use
+/// [`crate::sql_format`] to rewrite what someone typed.
 pub fn format(sql: &str) -> String {
+    layout(sql, INDENT, false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Paren {
+    Call,
+    Subquery,
+    /// A long `CREATE TABLE` column list, one item per line.
+    Block,
+}
+
+/// Lists longer than this are written one item per line.
+const LIST_WIDTH: usize = 80;
+
+/// Width of the comma list around `at`: up to the parentheses, clause words or
+/// semicolons that bound it.
+fn list_width(tokens: &[Token<'_>], at: usize) -> usize {
+    let side = |range: &mut dyn Iterator<Item = &Token<'_>>, open: &str, close: &str| {
+        let (mut depth, mut width) = (0usize, 0usize);
+        for t in range {
+            if depth == 0
+                && (t.text == open
+                    || t.text == ";"
+                    || (t.kind == Kind::Keyword
+                        && CLAUSES.iter().any(|c| c.eq_ignore_ascii_case(t.text))))
+            {
+                break;
+            }
+            if t.text == close {
+                depth += 1;
+            } else if t.text == open {
+                depth = depth.saturating_sub(1);
+            }
+            width += if t.kind == Kind::Space {
+                1
+            } else {
+                t.text.len()
+            };
+        }
+        width
+    };
+    side(&mut tokens[..at].iter().rev(), "(", ")") + side(&mut tokens[at..].iter(), ")", "(")
+}
+
+/// Whether nothing but indentation follows the last line break.
+fn at_line_start(out: &str) -> bool {
+    let trimmed = out.trim_end_matches([' ', '\t']);
+    trimmed.is_empty() || trimmed.ends_with('\n')
+}
+
+/// [`format`] with `unit` as one level of indentation. `tidy` is for source
+/// text people keep: it also keeps comments on their own or the same line and
+/// blank lines around them, leaves names after a dot alone and breaks long
+/// lists.
+pub(crate) fn layout(sql: &str, unit: &str, tidy: bool) -> String {
     let tokens = tokenize(sql.trim());
     let mut out = String::with_capacity(sql.len() + 32);
-    // One entry per open parenthesis: does it hold a subquery?
-    let mut parens: Vec<bool> = Vec::new();
+    // One entry per open parenthesis.
+    let mut parens: Vec<Paren> = Vec::new();
     let mut prev_word = String::new();
     let mut between = false;
     let mut space = false;
     // A line comment ends at the line break, which must be kept.
     let mut line_comment = false;
-    let depth = |parens: &[bool]| parens.iter().filter(|s| **s).count();
+    // The statement's first word and whether it has said TABLE.
+    let mut first_word = String::new();
+    let mut table = false;
+    // The last token that was neither space nor comment was a comma.
+    let mut after_comma = false;
+    let depth = |parens: &[Paren]| parens.iter().filter(|p| **p != Paren::Call).count();
     let newline = |out: &mut String, depth: usize| {
-        while out.ends_with(' ') {
+        while out.ends_with([' ', '\t']) {
             out.pop();
         }
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
         for _ in 0..depth {
-            out.push_str(INDENT);
+            out.push_str(unit);
         }
     };
+    let breaks = |t: &Token<'_>| t.text.matches('\n').count();
     for (n, t) in tokens.iter().enumerate() {
         let next_word = tokens[n + 1..]
             .iter()
             .find(|t| t.kind != Kind::Space)
             .map(|t| t.text.to_ascii_uppercase())
             .unwrap_or_default();
-        match t.kind {
+        // A name beside a dot is not a keyword to upper-case, and neither is
+        // one glued to a colon: psql's `:limit` must stay as it is.
+        let kind = if tidy
+            && t.kind == Kind::Keyword
+            && (next_word == "."
+                || n.checked_sub(1)
+                    .is_some_and(|p| matches!(tokens[p].text, "." | ":")))
+        {
+            Kind::Ident
+        } else {
+            t.kind
+        };
+        let listed = usize::from(tidy && after_comma && parens.last() != Some(&Paren::Block));
+        match kind {
             Kind::Space => {
+                let after_comment = tidy && n > 0 && tokens[n - 1].kind == Kind::Comment;
                 // Keep the line break that ends a line comment.
-                if out.ends_with('\n') || line_comment {
-                    newline(&mut out, depth(&parens));
-                } else {
+                if out.ends_with('\n') || line_comment || (after_comment && breaks(t) > 0) {
+                    if after_comment && breaks(t) > 1 && !out.ends_with("\n\n") {
+                        while out.ends_with([' ', '\t', '\n']) {
+                            out.pop();
+                        }
+                        out.push_str("\n\n");
+                    }
+                    newline(&mut out, depth(&parens) + listed);
+                } else if !(tidy && at_line_start(&out)) {
                     space = true;
                 }
                 continue;
@@ -325,7 +407,13 @@ pub fn format(sql: &str) -> String {
             Kind::Keyword => {
                 let word = t.text.to_ascii_uppercase();
                 let joins = ["LEFT", "RIGHT", "INNER", "FULL", "CROSS"];
-                let clause = CLAUSES.contains(&word.as_str())
+                let fixed = tidy
+                    && (matches!(first_word.as_str(), "GRANT" | "REVOKE")
+                        || (word == "FROM" && prev_word == "DISTINCT")
+                        || (matches!(word.as_str(), "DELETE" | "UPDATE") && prev_word == "ON")
+                        || (word == "SET" && matches!(prev_word.as_str(), "DELETE" | "UPDATE")));
+                let clause = !fixed
+                    && CLAUSES.contains(&word.as_str())
                     // `LEFT JOIN` breaks at LEFT, not again at JOIN.
                     && !(word == "JOIN" && joins.contains(&prev_word.as_str()))
                     && !(joins.contains(&word.as_str())
@@ -335,17 +423,27 @@ pub fn format(sql: &str) -> String {
                     && !(word == "FOR"
                         && !matches!(next_word.as_str(), "UPDATE" | "SHARE" | "NO" | "KEY"))
                     && !(word == "ORDER" && prev_word == "WITHIN");
-                let in_call = parens.last().is_some_and(|sub| !sub);
-                if word == "SELECT" && out.ends_with('(') {
+                let in_call = parens.last().is_some_and(|p| *p != Paren::Subquery);
+                if first_word.is_empty() {
+                    first_word = word.clone();
+                }
+                table |= word == "TABLE";
+                if word == "SELECT" && out.trim_end_matches([' ', '\t', '\n']).ends_with('(') {
                     if let Some(last) = parens.last_mut() {
-                        *last = true;
+                        *last = Paren::Subquery;
                     }
                     newline(&mut out, depth(&parens));
                 } else if clause && !in_call {
                     newline(&mut out, depth(&parens));
-                } else if matches!(word.as_str(), "AND" | "OR") && !in_call && !between {
+                } else if matches!(word.as_str(), "AND" | "OR")
+                    && !in_call
+                    && !between
+                    // A selection may start with one; indenting it would grow
+                    // with every run.
+                    && !out.is_empty()
+                {
                     newline(&mut out, depth(&parens) + 1);
-                } else if space && !out.ends_with('(') {
+                } else if space && !out.ends_with('(') && !(tidy && at_line_start(&out)) {
                     out.push(' ');
                 }
                 if word == "AND" {
@@ -358,14 +456,25 @@ pub fn format(sql: &str) -> String {
                 prev_word = word;
             }
             Kind::Punct if t.text == "(" => {
-                if space && !out.is_empty() && !out.ends_with('\n') {
+                if space && !out.is_empty() && !at_line_start(&out) {
                     out.push(' ');
                 }
                 out.push('(');
-                parens.push(false);
+                let block = tidy
+                    && parens.is_empty()
+                    && first_word == "CREATE"
+                    && table
+                    && list_width(&tokens, n + 1) > LIST_WIDTH / 2;
+                if block {
+                    parens.push(Paren::Block);
+                    table = false;
+                    newline(&mut out, depth(&parens));
+                } else {
+                    parens.push(Paren::Call);
+                }
             }
             Kind::Punct if t.text == ")" => {
-                if parens.pop() == Some(true) {
+                if matches!(parens.pop(), Some(Paren::Subquery | Paren::Block)) {
                     newline(&mut out, depth(&parens));
                 }
                 out.push(')');
@@ -377,10 +486,51 @@ pub fn format(sql: &str) -> String {
                 }
                 parens.clear();
                 prev_word.clear();
+                first_word.clear();
+                table = false;
+                between = false;
             }
-            Kind::Punct if t.text == "," => out.push(','),
+            Kind::Punct if t.text == "," => {
+                out.push(',');
+                if tidy
+                    && parens.last() != Some(&Paren::Call)
+                    && !matches!(first_word.as_str(), "GRANT" | "REVOKE")
+                    && (parens.last() == Some(&Paren::Block) || list_width(&tokens, n) > LIST_WIDTH)
+                {
+                    let extra = usize::from(parens.last() != Some(&Paren::Block));
+                    newline(&mut out, depth(&parens) + extra);
+                }
+            }
+            Kind::Comment if tidy => {
+                let before = n.checked_sub(1).map(|p| &tokens[p]);
+                let own_line = before.is_none_or(|p| p.kind == Kind::Space && breaks(p) > 0);
+                if own_line {
+                    if before.is_some_and(|p| breaks(p) > 1) && !out.ends_with("\n\n") {
+                        while out.ends_with([' ', '\t', '\n']) {
+                            out.pop();
+                        }
+                        out.push_str("\n\n");
+                    }
+                    newline(&mut out, depth(&parens) + listed);
+                    out.push_str(t.text);
+                } else if !out.is_empty() && at_line_start(&out) {
+                    // It was at the end of a line that has been broken since.
+                    let end = out.trim_end_matches([' ', '\t', '\n']).len();
+                    let rest = out.split_off(end);
+                    out.push(' ');
+                    out.push_str(t.text);
+                    out.push_str(&rest);
+                    space = false;
+                    continue;
+                } else {
+                    if space && !out.ends_with('(') {
+                        out.push(' ');
+                    }
+                    out.push_str(t.text);
+                }
+            }
             _ => {
-                if space && !out.is_empty() && !out.ends_with('\n') && !out.ends_with('(') {
+                if space && !out.is_empty() && !at_line_start(&out) && !out.ends_with('(') {
                     out.push(' ');
                 }
                 out.push_str(t.text);
@@ -388,6 +538,9 @@ pub fn format(sql: &str) -> String {
                     prev_word = t.text.to_ascii_uppercase();
                 }
             }
+        }
+        if t.kind != Kind::Comment {
+            after_comma = t.text == ",";
         }
         space = false;
         line_comment = t.kind == Kind::Comment && t.text.starts_with("--");

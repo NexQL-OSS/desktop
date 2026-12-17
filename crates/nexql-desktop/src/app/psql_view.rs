@@ -1,11 +1,12 @@
 //! The embedded `psql` terminal pane.
 
+use crate::kit::{tpx, zpx};
 use std::time::Duration;
 
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement as _,
-    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    ScrollEvent, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 use nexql_policy::AccessMode;
 use nexql_state::PrivacyMode;
@@ -21,35 +22,37 @@ const ROWS: u16 = 24;
 fn columns_for(window: &Window) -> u16 {
     let width = f32::from(window.viewport_size().width);
     // The rail and sidebar take about 300px; a cell is about 7.2px wide.
-    ((width - 320.) / 7.2).clamp(60., 240.) as u16
+    // Both grow with the zoom, and the cell with the text size too.
+    let (chrome, cell) = (f32::from(zpx(320.)), f32::from(tpx(7.2)));
+    ((width - chrome) / cell).clamp(60., 240.) as u16
 }
 
 impl NexqlDesktopApp {
     pub(super) fn stop_psql(&mut self) {
         // Dropping the terminal kills the process.
-        self.psql = None;
-        self.psql_error = None;
+        self.ws.psql = None;
+        self.ws.psql_error = None;
     }
 
     pub(super) fn start_psql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(live) = self.live() else {
-            self.psql_error = Some("Connect first.".into());
+            self.ws.psql_error = Some("Connect first.".into());
             cx.notify();
             return;
         };
         let options = PsqlOptions {
             tunneled: live.session.is_tunneled(),
-            read_only: self.access_mode == AccessMode::Read,
+            read_only: self.ws.access_mode == AccessMode::Read,
             no_history: self.env.state_store.privacy() == PrivacyMode::HipaaStrict,
         };
         match PsqlTerminal::spawn(live.session.params(), options, ROWS, columns_for(window)) {
             Ok(terminal) => {
-                self.psql = Some(terminal);
-                self.psql_error = None;
+                self.ws.psql = Some(terminal);
+                self.ws.psql_error = None;
                 self.psql_focus.focus(window, cx);
                 self.poll_psql(cx);
             }
-            Err(why) => self.psql_error = Some(why),
+            Err(why) => self.ws.psql_error = Some(why),
         }
         cx.notify();
     }
@@ -62,7 +65,7 @@ impl NexqlDesktopApp {
             self.open_tab(None, String::new(), window, cx);
         }
         self.show_result_tab(ResultTab::Psql);
-        if self.psql.as_ref().is_some_and(PsqlTerminal::is_running) {
+        if self.ws.psql.as_ref().is_some_and(PsqlTerminal::is_running) {
             self.psql_focus.focus(window, cx);
             cx.notify();
         } else {
@@ -71,13 +74,13 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn fit_psql(&mut self, window: &Window) {
-        if let Some(terminal) = self.psql.as_mut() {
+        if let Some(terminal) = self.ws.psql.as_mut() {
             terminal.resize(ROWS, columns_for(window));
         }
     }
 
     /// Redraws while output arrives. Ends when psql exits or is stopped.
-    fn poll_psql(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn poll_psql(&mut self, cx: &mut Context<Self>) {
         self.psql_epoch += 1;
         let epoch = self.psql_epoch;
         cx.spawn(async move |this, cx| {
@@ -89,7 +92,7 @@ impl NexqlDesktopApp {
                     if app.psql_epoch != epoch {
                         return false;
                     }
-                    let Some(terminal) = app.psql.as_mut() else {
+                    let Some(terminal) = app.ws.psql.as_mut() else {
                         return false;
                     };
                     if terminal.poll() {
@@ -106,16 +109,16 @@ impl NexqlDesktopApp {
     }
 
     fn psql_send(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
-        if let Some(terminal) = self.psql.as_mut() {
+        if let Some(terminal) = self.ws.psql.as_mut() {
             if let Err(why) = terminal.send(bytes) {
-                self.psql_error = Some(why);
+                self.ws.psql_error = Some(why);
             }
             cx.notify();
         }
     }
 
     pub(super) fn render_psql_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let running = self.psql.as_ref().is_some_and(PsqlTerminal::is_running);
+        let running = self.ws.psql.as_ref().is_some_and(PsqlTerminal::is_running);
 
         let header = h_flex()
             .px_3()
@@ -134,7 +137,7 @@ impl NexqlDesktopApp {
                 self.button("psql-toggle-btn", "Start psql", Btn::Primary)
                     .on_click(cx.listener(|this, _, window, cx| this.start_psql(window, cx)))
             })
-            .child(self.muted(if self.access_mode == AccessMode::Read {
+            .child(self.muted(if self.ws.access_mode == AccessMode::Read {
                 "Starts with read-only transactions. This guards against mistakes only."
             } else {
                 "psql runs what you type, with this user's full rights."
@@ -149,15 +152,15 @@ impl NexqlDesktopApp {
             .p_2()
             .overflow_hidden()
             .text_ui()
-            .line_height(px(15.))
+            .line_height(zpx(15.))
             .font_family(cx.theme().mono_font_family.clone())
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.psql_focus.focus(window, cx)),
             )
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
-                let delta = f32::from(event.delta.pixel_delta(px(15.)).y);
-                if let Some(terminal) = this.psql.as_mut() {
+                let delta = f32::from(event.delta.pixel_delta(zpx(15.)).y);
+                if let Some(terminal) = this.ws.psql.as_mut() {
                     terminal.scroll((delta / 15.).round() as i32);
                     cx.notify();
                 }
@@ -186,21 +189,21 @@ impl NexqlDesktopApp {
                 }
             }));
 
-        if let Some(why) = &self.psql_error {
+        if let Some(why) = &self.ws.psql_error {
             screen = screen.child(
                 div()
                     .text_color(self.c(self.palette.err))
                     .child(why.clone()),
             );
         }
-        match &self.psql {
+        match &self.ws.psql {
             Some(terminal) => {
                 let lines = terminal.lines();
                 // Keep the prompt in view when the pane is short.
                 for line in lines {
                     screen = screen.child(
                         div()
-                            .h(px(15.))
+                            .h(zpx(15.))
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .child(line.replace(' ', "\u{a0}")),

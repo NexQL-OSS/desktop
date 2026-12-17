@@ -1,12 +1,13 @@
 //! Interactive schema ERD canvas + foreign-key relationship explorer.
 
+use crate::kit::zpx;
 use std::collections::{BTreeMap, BTreeSet};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind};
 
@@ -15,7 +16,7 @@ use super::{NexqlDesktopApp, RailSection};
 
 impl NexqlDesktopApp {
     pub(super) fn render_erd_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let index = self.schema_index.borrow();
+        let index = self.ws.schema_index.borrow();
         let tables: Vec<DbObject> = index
             .objects
             .iter()
@@ -48,19 +49,19 @@ impl NexqlDesktopApp {
                 "erd-schema-all",
                 LucideIcon::Layers,
                 "All",
-                if self.erd_schema.is_none() {
+                if self.ws.erd_schema.is_none() {
                     Btn::Active
                 } else {
                     Btn::Normal
                 },
             )
             .on_click(cx.listener(|this, _, _, cx| {
-                this.erd_schema = None;
+                this.ws.erd_schema = None;
                 cx.notify();
             })),
         );
         for (idx, s) in schemas.into_iter().enumerate() {
-            let active = self.erd_schema.as_deref() == Some(s.as_str());
+            let active = self.ws.erd_schema.as_deref() == Some(s.as_str());
             let s_val = s.clone();
             schema_bar = schema_bar.child(
                 self.button(
@@ -69,14 +70,14 @@ impl NexqlDesktopApp {
                     if active { Btn::Active } else { Btn::Normal },
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.erd_schema = Some(s_val.clone());
+                    this.ws.erd_schema = Some(s_val.clone());
                     cx.notify();
                 })),
             );
         }
 
         let header = h_flex()
-            .h(px(PANEL_HEADER_H))
+            .h(zpx(PANEL_HEADER_H))
             .flex_shrink_0()
             .px_3()
             .gap_2()
@@ -147,11 +148,11 @@ impl NexqlDesktopApp {
 
         let filtered_tables: Vec<&DbObject> = tables
             .iter()
-            .filter(|t| self.erd_schema.as_deref().is_none_or(|s| s == t.schema))
+            .filter(|t| self.ws.erd_schema.as_deref().is_none_or(|s| s == t.schema))
             .take(60)
             .collect();
 
-        let selected_key = self.erd_selected.as_deref();
+        let selected_key = self.ws.erd_selected.as_deref();
         let connected_keys: BTreeSet<String> = selected_key
             .map(|sel| {
                 let mut set = BTreeSet::new();
@@ -188,20 +189,21 @@ impl NexqlDesktopApp {
 
             let mut card = v_flex()
                 .id(("erd-card", idx))
-                .w(px(260.))
+                .w(zpx(260.))
                 .bg(bg1)
                 .border_1()
                 .border_color(card_border)
-                .rounded(px(RADIUS))
+                .rounded(zpx(RADIUS))
                 .cursor_pointer()
                 .on_click(cx.listener({
                     let k = key.clone();
                     move |this, _, _, cx| {
-                        this.erd_selected = if this.erd_selected.as_deref() == Some(k.as_str()) {
-                            None
-                        } else {
-                            Some(k.clone())
-                        };
+                        this.ws.erd_selected =
+                            if this.ws.erd_selected.as_deref() == Some(k.as_str()) {
+                                None
+                            } else {
+                                Some(k.clone())
+                            };
                         cx.notify();
                     }
                 }))
@@ -224,7 +226,7 @@ impl NexqlDesktopApp {
                                 .items_center()
                                 .child(
                                     Icon::new(LucideIcon::Table2)
-                                        .size(px(13.))
+                                        .size(zpx(13.))
                                         .text_color(accent),
                                 )
                                 .child(
@@ -303,7 +305,7 @@ impl NexqlDesktopApp {
                                 );
                                 this.open_tab(Some(target_obj.name.clone()), sql, window, cx);
                                 this.active_rail = RailSection::Sql;
-                                this.run_active_sql(cx);
+                                this.run_whole_tab(cx);
                             },
                         )),
                     ),
@@ -335,7 +337,7 @@ impl NexqlDesktopApp {
                         .bg(bg1)
                         .border_1()
                         .border_color(border)
-                        .rounded(px(RADIUS))
+                        .rounded(zpx(RADIUS))
                         .justify_between()
                         .items_center()
                         .child(div().text_small().font_family(mono.clone()).child(format!(

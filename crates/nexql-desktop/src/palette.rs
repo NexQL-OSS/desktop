@@ -1,5 +1,8 @@
 use nexql_desktop_engine::DbObject;
 
+use crate::app::PanelAlign;
+use crate::commands::COMMANDS;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCategory {
     Action,
@@ -15,6 +18,7 @@ pub enum PaletteAction {
     ExplainAnalyze,
     CancelQuery,
     NewTab,
+    NewWindow,
     SaveQuery,
     RefreshSchema,
     OpenSettings,
@@ -27,6 +31,7 @@ pub enum PaletteAction {
     ToggleSidebar,
     TogglePanel,
     MaximizePanel,
+    AlignPanel(PanelAlign),
     ToggleAiDrawer,
     ToggleEditMode,
     OpenNotebooks,
@@ -41,6 +46,38 @@ pub enum PaletteAction {
     SwitchTheme(String),
     SelectConnection(String),
     OpenObject(u32),
+    /// A search result on any connection.
+    OpenHit(Box<crate::search::Hit>),
+    TogglePalette,
+    /// The palette with a scope prefix typed in.
+    OpenPalette(&'static str),
+    OpenShortcuts,
+    CloseOverlay,
+    PressToast(usize),
+    CloseTab,
+    /// Moves along the SQL tabs, wrapping around.
+    StepTab(isize),
+    NewNotebook,
+    NewConnection,
+    CycleAccessMode,
+    ShowPanel(PanelPage),
+    CommitEdits,
+    DiscardEdits,
+    FormatSql,
+    ToggleComment,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+}
+
+/// A page of the bottom panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelPage {
+    Results,
+    Explain,
+    Object,
+    History,
+    Messages,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,175 +86,9 @@ pub struct PaletteItem {
     pub label: String,
     pub detail: String,
     pub action: PaletteAction,
+    /// Its id in the command table, for showing the shortcut.
+    pub command: Option<&'static str>,
 }
-
-const ACTIONS: &[(PaletteAction, &str, &str)] = &[
-    (
-        PaletteAction::RunQuery,
-        "Run query",
-        "Execute the active tab (Ctrl+Enter)",
-    ),
-    (
-        PaletteAction::ExplainQuery,
-        "Explain plan",
-        "Show the plan without running the query",
-    ),
-    (
-        PaletteAction::ExplainAnalyze,
-        "Explain analyze",
-        "Run a read-only query and show timings",
-    ),
-    (
-        PaletteAction::CancelQuery,
-        "Cancel running query",
-        "Ask the server to stop it",
-    ),
-    (
-        PaletteAction::NewTab,
-        "New SQL tab",
-        "Open a new query editor tab",
-    ),
-    (
-        PaletteAction::SaveQuery,
-        "Save query",
-        "Keep the active tab under Saved queries",
-    ),
-    (
-        PaletteAction::ToggleSidebar,
-        "Toggle sidebar",
-        "Show or hide the schema explorer",
-    ),
-    (
-        PaletteAction::TogglePanel,
-        "Toggle results panel",
-        "Show or hide the panel under the editor (Ctrl+J)",
-    ),
-    (
-        PaletteAction::MaximizePanel,
-        "Maximize results panel",
-        "Let the results panel fill the editor area",
-    ),
-    (
-        PaletteAction::ToggleAiDrawer,
-        "Toggle AI drawer",
-        "Show or hide the planner drawer",
-    ),
-    (
-        PaletteAction::ToggleEditMode,
-        "Toggle row editing",
-        "Edit rows of a single-table result",
-    ),
-    (
-        PaletteAction::RefreshSchema,
-        "Refresh schema",
-        "Read tables and functions again",
-    ),
-    (
-        PaletteAction::OpenSettings,
-        "Open settings",
-        "Every preference, connection and integration",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("appearance"),
-        "Settings: Appearance",
-        "Theme gallery and custom themes",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("editor"),
-        "Settings: Editor & keys",
-        "Vim preset, autocomplete, keyboard shortcuts",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("connections"),
-        "Settings: Connections",
-        "Add, import and open connections",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("privacy"),
-        "Settings: Privacy & data",
-        "Privacy mode and result memory",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("ai"),
-        "Settings: AI assistant",
-        "Provider, model, API key variable, budget",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("integrations"),
-        "Settings: Integrations",
-        "MCP clients and pg_dump / psql tools",
-    ),
-    (
-        PaletteAction::OpenSettingsPage("account"),
-        "Settings: Account",
-        "License tier and sync",
-    ),
-    (
-        PaletteAction::OpenNotebooks,
-        "Open notebooks",
-        "Multi-cell .pgsql runner",
-    ),
-    (
-        PaletteAction::OpenNotebookFile,
-        "Open notebook file",
-        "Load a .pgsql file",
-    ),
-    (
-        PaletteAction::OpenDashboard,
-        "Open dashboard",
-        "Database size, connections, cache hits",
-    ),
-    (
-        PaletteAction::OpenErd,
-        "Open schema ERD",
-        "Tables, columns, and foreign-key relationships",
-    ),
-    (
-        PaletteAction::OpenActivityMonitor,
-        "Open activity monitor",
-        "Sessions in pg_stat_activity",
-    ),
-    (
-        PaletteAction::OpenLocks,
-        "Open lock tree",
-        "Who is blocking whom",
-    ),
-    (
-        PaletteAction::OpenMaintenance,
-        "Open table maintenance",
-        "VACUUM, ANALYZE, REINDEX",
-    ),
-    (
-        PaletteAction::OpenBackupRestore,
-        "Open backup and restore",
-        "pg_dump and pg_restore",
-    ),
-    (
-        PaletteAction::OpenServerConfig,
-        "Open server configuration",
-        "pg_settings, ALTER SYSTEM and reload",
-    ),
-    (
-        PaletteAction::OpenSchemaDiff,
-        "Open schema diff",
-        "compare two schemas and script the changes",
-    ),
-    (
-        PaletteAction::OpenPsqlPane,
-        "Open psql terminal",
-        "Interactive psql on this connection",
-    ),
-    (
-        PaletteAction::ExportCsv,
-        "Export results as CSV",
-        "Save the visible result set",
-    ),
-    (
-        PaletteAction::ExportJson,
-        "Export results as JSON",
-        "Save the visible result set",
-    ),
-];
 
 /// `themes` is `(id, label)`.
 pub fn build_palette_items(
@@ -225,13 +96,15 @@ pub fn build_palette_items(
     objects: &[DbObject],
     themes: &[(String, String)],
 ) -> Vec<PaletteItem> {
-    let mut items: Vec<PaletteItem> = ACTIONS
+    let mut items: Vec<PaletteItem> = COMMANDS
         .iter()
-        .map(|(action, label, detail)| PaletteItem {
+        .filter(|c| c.in_palette)
+        .map(|c| PaletteItem {
             category: PaletteCategory::Action,
-            label: (*label).into(),
-            detail: (*detail).into(),
-            action: action.clone(),
+            label: c.label.into(),
+            detail: c.about.into(),
+            action: c.action.clone(),
+            command: Some(c.id),
         })
         .collect();
 
@@ -240,18 +113,21 @@ pub fn build_palette_items(
         label: format!("Theme: {label}"),
         detail: id.clone(),
         action: PaletteAction::SwitchTheme(id.clone()),
+        command: None,
     }));
     items.extend(connections.iter().map(|name| PaletteItem {
         category: PaletteCategory::Connection,
         label: format!("Connect: {name}"),
         detail: "Switch connection".into(),
         action: PaletteAction::SelectConnection(name.clone()),
+        command: None,
     }));
     items.extend(objects.iter().map(|object| PaletteItem {
         category: PaletteCategory::SchemaObject,
         label: format!("{}.{}", object.schema, object.name),
         detail: object.kind.label().into(),
         action: PaletteAction::OpenObject(object.oid),
+        command: None,
     }));
     items
 }

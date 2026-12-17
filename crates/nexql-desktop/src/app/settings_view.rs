@@ -2,15 +2,16 @@
 //! files, adding and importing connections, MCP client approval, account and
 //! help. The other pages are in `settings_pages`.
 
+use crate::kit::{tpx, zpx};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
 
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_account::{
     AccountTier, PaidFeature, UpdateChannel, detect_package_manager, hash_license_key,
@@ -28,7 +29,6 @@ pub(super) use super::settings_pages::{SettingsForm, SettingsPage};
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
-use crate::completion::SqlCompletion;
 use crate::kit::enter;
 
 const IMPORTS: &[(ImportSource, &str)] = &[
@@ -60,6 +60,13 @@ impl NexqlDesktopApp {
         if let Err(why) = self.env.settings.save(&path) {
             self.log(format!("Could not save settings: {why}"));
         }
+        self.publish_settings();
+    }
+
+    pub(super) fn publish_settings(&self) {
+        self.publish(super::windows::Change::Settings(Box::new(
+            self.env.settings.clone(),
+        )));
     }
 
     /// Applies the opt-in and privacy mode to the telemetry sender.
@@ -78,12 +85,42 @@ impl NexqlDesktopApp {
 
     pub(super) fn reload_profiles(&mut self) {
         let mut problems = Vec::new();
-        self.config = load_config(&self.env.config_path, &mut problems);
+        let before = std::mem::replace(
+            &mut self.config,
+            load_config(&self.env.config_path, &mut problems),
+        );
         for problem in problems {
             self.log(problem);
         }
         self.profile_names = sorted_profile_names(&self.config);
         self.profile_groups = load_profile_groups(&self.env.config_path, &self.profile_names);
+        self.profile_envs =
+            super::connect::load_profile_envs(&self.env.config_path, &self.profile_names);
+        // A parked connection to a profile that changed is not kept, unless it
+        // is working: an edit, perhaps in another window, cancels nothing.
+        // A working one is held to the new access mode and redone later.
+        let mut changed: BTreeSet<String> = before
+            .profiles
+            .iter()
+            .filter(|(name, old)| {
+                self.config
+                    .profiles
+                    .get(*name)
+                    .is_none_or(|new| format!("{new:?}") != format!("{old:?}"))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        // The desktop's own settings (SSH, pooler) are not in `config`.
+        changed.extend(self.workspaces().filter_map(|ws| {
+            let name = ws.profile.clone()?;
+            (ws.settings? != self.settings_fingerprint(&name)).then_some(name)
+        }));
+        for name in &changed {
+            self.mark_profile_changed(name);
+        }
+        self.close_parked(|ws| {
+            ws.idle() && ws.profile.as_ref().is_some_and(|p| changed.contains(p))
+        });
     }
 
     pub(super) fn import_file(
@@ -107,6 +144,7 @@ impl NexqlDesktopApp {
                     }
                 }
                 self.reload_profiles();
+                self.publish(super::windows::Change::Profiles(None));
                 let mut note = format!(
                     "Imported {added} connection(s), {skipped} already present. Passwords are not imported."
                 );
@@ -154,13 +192,7 @@ impl NexqlDesktopApp {
     pub(super) fn toggle_autocomplete(&mut self, cx: &mut Context<Self>) {
         let enabled = !self.env.settings.autocomplete;
         self.env.settings.autocomplete = enabled;
-        for editor in [&self.editor, &self.notebook_editor] {
-            let index = Rc::clone(&self.schema_index);
-            editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider =
-                    enabled.then(|| Rc::new(SqlCompletion { index }) as _);
-            });
-        }
+        self.install_completion(cx);
         self.save_settings();
         cx.notify();
     }
@@ -219,7 +251,7 @@ impl NexqlDesktopApp {
 
     /// A hairline between rows inside a card.
     pub(super) fn divider(&self) -> gpui_kit::Div {
-        div().w_full().h(px(1.)).bg(self.c(self.palette.border))
+        div().w_full().h(zpx(1.)).bg(self.c(self.palette.border))
     }
 
     /// A segmented control: mutually exclusive options in one tray.
@@ -274,11 +306,11 @@ impl NexqlDesktopApp {
     ) -> gpui_kit::Div {
         v_flex()
             .flex_1()
-            .min_w(px(150.))
+            .min_w(zpx(150.))
             .gap_1()
             .px_3p5()
             .py_3()
-            .rounded(px(8.))
+            .rounded(zpx(8.))
             .bg(self.c(self.palette.bg1))
             .border_1()
             .border_color(self.c(self.palette.border))
@@ -302,7 +334,7 @@ impl NexqlDesktopApp {
             .unwrap_or(0);
         let mut nav = v_flex()
             .id("settings-nav")
-            .w(px(236.))
+            .w(zpx(236.))
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
@@ -318,7 +350,7 @@ impl NexqlDesktopApp {
                     .gap_0p5()
                     .child(
                         div()
-                            .text_size(px(18.))
+                            .text_size(tpx(18.))
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .child("Settings"),
                     )
@@ -346,8 +378,8 @@ impl NexqlDesktopApp {
                     .relative()
                     .gap_3()
                     .px_3()
-                    .h(px(36.))
-                    .rounded(px(12.))
+                    .h(zpx(36.))
+                    .rounded(zpx(12.))
                     .items_center()
                     .cursor_pointer()
                     .text_ui()
@@ -360,7 +392,7 @@ impl NexqlDesktopApp {
                         el.text_color(self.c(self.palette.fg1))
                             .hover(move |el| el.bg(hover).text_color(fg0))
                     })
-                    .child(Icon::new(item.icon()).size(px(16.)).text_color(if active {
+                    .child(Icon::new(item.icon()).size(zpx(16.)).text_color(if active {
                         self.c(self.palette.accent)
                     } else {
                         self.c(self.palette.fg_muted)
@@ -389,15 +421,15 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         div()
-                            .size(px(36.))
-                            .rounded(px(10.))
+                            .size(zpx(36.))
+                            .rounded(zpx(10.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .bg(self.ca(self.palette.accent, 0.14))
                             .child(
                                 Icon::new(page.icon())
-                                    .size(px(18.))
+                                    .size(zpx(18.))
                                     .text_color(self.c(self.palette.accent)),
                             ),
                     )
@@ -406,7 +438,7 @@ impl NexqlDesktopApp {
                             .gap_0p5()
                             .child(
                                 div()
-                                    .text_size(px(22.))
+                                    .text_size(tpx(22.))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(page.label()),
                             )
@@ -445,7 +477,7 @@ impl NexqlDesktopApp {
 
         let mut body = v_flex()
             .w_full()
-            .max_w(px(840.))
+            .max_w(zpx(840.))
             .mx_auto()
             .px_10()
             .pt_10()
@@ -497,7 +529,7 @@ impl NexqlDesktopApp {
             .pl_5()
             .pr_2()
             .py_2p5()
-            .rounded(px(8.))
+            .rounded(zpx(8.))
             .items_center()
             .bg(self.ca(self.palette.accent, 0.08))
             .border_1()
@@ -508,12 +540,12 @@ impl NexqlDesktopApp {
                     .left_0()
                     .top_0()
                     .bottom_0()
-                    .w(px(3.))
+                    .w(zpx(3.))
                     .bg(self.c(self.palette.accent)),
             )
             .child(
                 Icon::new(LucideIcon::Info)
-                    .size(px(15.))
+                    .size(zpx(15.))
                     .text_color(self.c(self.palette.accent)),
             )
             .child(div().flex_1().text_ui().child(self.settings_note.clone()))
@@ -561,7 +593,7 @@ impl NexqlDesktopApp {
                         "2. Every connection opens in READ mode. Switch to WRITE in the top bar when you mean to change data.",
                     ))
                     .child(div().text_ui().child(
-                        "3. Press Ctrl+K for commands, themes and objects.",
+                        "3. Open the command palette for commands, themes and objects; Keyboard shortcuts lists every key.",
                     ))
                     .child(
                         h_flex()
@@ -639,6 +671,60 @@ impl NexqlDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
                 ))
                 .into_any_element(),
+        );
+
+        out.push(
+            self.section("Explorer", "The tree of connections and databases.")
+                .child(self.setting_row(
+                    "Collapse other databases",
+                    "Opening a database folds the other open ones. They stay connected.",
+                    self.toggle(
+                        "collapse-dbs-btn",
+                        settings.collapse_other_databases,
+                        cx,
+                        |this, on, _, _| {
+                            this.env.settings.collapse_other_databases = on;
+                            this.save_settings();
+                        },
+                    ),
+                ))
+                .into_any_element(),
+        );
+
+        out.push(
+            self.section(
+                "Notifications",
+                "System notifications for queries, notebook runs, backups and restores that end while NexQL is not focused.",
+            )
+            .child(self.setting_row(
+                "Notify when long work ends",
+                "Shows the connection, whether it worked and how long it took. Never SQL, data or error text.",
+                self.toggle(
+                    "notify-btn",
+                    settings.notify_long_queries,
+                    cx,
+                    |this, on, _, _| {
+                        this.env.settings.notify_long_queries = on;
+                        this.save_settings();
+                    },
+                ),
+            ))
+            .child(self.divider())
+            .child(self.setting_row(
+                "Longer than",
+                "Shorter runs stay quiet.",
+                self.choice(
+                    "notify-after-btn",
+                    &[(5, "5 s"), (10, "10 s"), (30, "30 s"), (60, "1 min"), (300, "5 min")],
+                    settings.notify_after_secs,
+                    cx,
+                    |this, secs, _, _| {
+                        this.env.settings.notify_after_secs = secs;
+                        this.save_settings();
+                    },
+                ),
+            ))
+            .into_any_element(),
         );
 
         out.push(
@@ -830,7 +916,7 @@ impl NexqlDesktopApp {
                     }
                 })
                 .unwrap_or_default();
-            let connected = self.active_profile.as_deref() == Some(name.as_str());
+            let connected = self.ws.profile.as_deref() == Some(name.as_str());
             let is_default = self.config.default_profile.as_deref() == Some(name.as_str());
             let connect = name.clone();
             let edit = name.clone();
@@ -840,7 +926,7 @@ impl NexqlDesktopApp {
             let tested = self.profile_tests.get(name).cloned();
             list = list.child(
                 v_flex()
-                    .rounded(px(12.))
+                    .rounded(zpx(12.))
                     .bg(self.c(self.palette.bg0))
                     .child(
                         h_flex()
@@ -848,7 +934,7 @@ impl NexqlDesktopApp {
                             .py_2()
                             .items_center()
                             .px_3()
-                            .child(Icon::new(LucideIcon::Database).size(px(15.)).text_color(
+                            .child(Icon::new(LucideIcon::Database).size(zpx(15.)).text_color(
                                 self.c(if connected {
                                     self.palette.ok
                                 } else {
@@ -938,10 +1024,10 @@ impl NexqlDesktopApp {
                                     if connected { Btn::Active } else { Btn::Normal },
                                 )
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                    move |this, _, window, cx| {
                                         this.active_rail = RailSection::Sql;
                                         this.sidebar_open = true;
-                                        this.connect_profile(&connect, cx);
+                                        this.connect_profile(&connect, window, cx);
                                         cx.notify();
                                     },
                                 )),
@@ -964,7 +1050,7 @@ impl NexqlDesktopApp {
                                 .mb_2()
                                 .px_3()
                                 .py_1p5()
-                                .rounded(px(10.))
+                                .rounded(zpx(10.))
                                 .bg(self.ca(color, 0.12))
                                 .text_color(self.c(color))
                                 .text_small()
@@ -981,7 +1067,7 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|_| PathBuf::from("nexql-desktop"))
             .display()
             .to_string();
-        let mut section = self.section("AI clients (MCP hub)", "Each program that connects through this app needs your approval once. Access is read-only.");
+        let mut section = self.section("AI clients (MCP hub)", "Each program that connects through this app needs your approval once. Approval gives read-only access to your databases. Controlling the app is a separate permission.");
         if self.env.hub.is_none() {
             return section.child(self.muted(self.env.hub_note.clone()));
         }
@@ -994,7 +1080,7 @@ impl NexqlDesktopApp {
                 .pr_1()
                 .py_1()
                 .items_center()
-                .rounded(px(6.))
+                .rounded(zpx(6.))
                 .border_1()
                 .border_color(self.c(self.palette.border))
                 .bg(self.c(self.palette.bg0))
@@ -1048,13 +1134,57 @@ impl NexqlDesktopApp {
                     ),
             );
         }
-        for (idx, key) in self.env.allowlist.approved().into_iter().enumerate() {
+        let strict = self.strict_privacy();
+        let approved = self.env.allowlist.approved();
+        if !approved.is_empty() {
+            section = section.child(self.muted(if strict {
+                "Controlling the app is not available in HIPAA strict mode."
+            } else {
+                "Allow control lets a program open pages, read and write the editor and run SQL in this window. Anything that changes something asks you first. It covers every script that program runs, and ends when the app closes. Reconnect the program to see the new tools."
+            }));
+        }
+        for (idx, key) in approved.into_iter().enumerate() {
             let revoke = key.clone();
+            let toggle = key.clone();
+            let controls = self.env.allowlist.may_control(&key);
             section = section.child(
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().text_ui().child(format!("Approved: {key}")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_ui()
+                            .child(format!("Approved: {key}"))
+                            .when(controls, |el| {
+                                el.child(self.muted("Can control the app until it closes."))
+                            }),
+                    )
+                    .when(!strict, |el| {
+                        el.child(
+                            self.button(
+                                ("mcp-control", idx),
+                                if controls {
+                                    "Stop control"
+                                } else {
+                                    "Allow control"
+                                },
+                                Btn::Normal,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if controls {
+                                        this.env.allowlist.stop_control(&toggle);
+                                        this.log(format!("{toggle} can no longer control the app"));
+                                    } else if this.env.allowlist.allow_control(&toggle) {
+                                        this.log(format!("{toggle} can control the app"));
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         self.button(("mcp-revoke", idx), "Revoke", Btn::Danger)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1254,16 +1384,31 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn open_shortcuts_button(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        h_flex()
+            .gap_2()
+            .items_center()
+            .child(
+                self.button(id, "Open keyboard shortcuts", Btn::Normal)
+                    .on_click(cx.listener(|this, _, window, cx| this.open_shortcuts(window, cx))),
+            )
+            .children(self.keys_for("shortcuts").map(|keys| self.kbd(keys)))
+    }
+
     fn render_help_section(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
         let shortcut_grid = |rows: &[(&'static str, &'static str)]| {
             let mut grid = h_flex().flex_wrap().gap_x_6().gap_y_2();
             for (keys, what) in rows {
                 grid = grid.child(
                     h_flex()
-                        .w(px(340.))
+                        .w(zpx(340.))
                         .gap_3()
                         .items_center()
-                        .child(div().w(px(150.)).flex().child(self.kbd(*keys)))
+                        .child(div().w(zpx(150.)).flex().child(self.kbd(*keys)))
                         .child(
                             div()
                                 .text_ui()
@@ -1277,19 +1422,9 @@ impl NexqlDesktopApp {
         let shortcuts = self
             .section(
                 "Shortcuts",
-                "Defaults. Change any of them under Editor & keys.",
+                "Every command has one, and you can change them all.",
             )
-            .child(shortcut_grid(&[
-                ("Ctrl K", "Command palette"),
-                ("Ctrl Enter", "Run query"),
-                ("Ctrl Shift Enter", "Explain query"),
-                ("Ctrl S", "Save query"),
-                ("Ctrl T", "New tab"),
-                ("Ctrl W", "Close tab"),
-                ("Ctrl B", "Toggle sidebar"),
-                ("Ctrl J", "Toggle results panel"),
-                ("Escape", "Close overlay"),
-            ]));
+            .child(self.open_shortcuts_button("help-open-shortcuts", cx));
         let vim = self
             .section(
                 "Vim preset",

@@ -1,10 +1,11 @@
 //! Visual EXPLAIN tree, PlanDiff comparison, and one-click hypopg / SQL fixes.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, relative,
 };
 use nexql_planner::{DiagnosticSeverity, ExplainPlan, PlanDiff};
 
@@ -13,17 +14,17 @@ use super::{NexqlDesktopApp, RailSection, ResultTab};
 
 impl NexqlDesktopApp {
     pub(super) fn refresh_parsed_explain(&mut self) {
-        self.explain_plan = ExplainPlan::from_json_str(&self.explain_text).ok();
+        self.ws.explain_plan = ExplainPlan::from_json_str(&self.ws.explain_text).ok();
     }
 
     pub(super) fn render_explain_panel(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let Some(ref plan) = self.explain_plan else {
+        let Some(ref plan) = self.ws.explain_plan else {
             let mut lines = v_flex()
                 .p_3()
                 .text_small()
-                .line_height(px(19.))
+                .line_height(zpx(19.))
                 .font_family(cx.theme().mono_font_family.clone());
-            for line in self.explain_text.lines() {
+            for line in self.ws.explain_text.lines() {
                 lines = lines.child(div().whitespace_nowrap().child(line.to_string()));
             }
             return div()
@@ -77,19 +78,19 @@ impl NexqlDesktopApp {
                         self.icon_button(
                             "explain-pin-baseline",
                             LucideIcon::Pin,
-                            if self.baseline_plan.is_some() {
+                            if self.ws.baseline_plan.is_some() {
                                 "Pin this plan as the new baseline"
                             } else {
                                 "Pin this plan as a baseline to compare later plans with"
                             },
-                            self.baseline_plan.is_some(),
+                            self.ws.baseline_plan.is_some(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.baseline_plan = this.explain_plan.clone();
+                            this.ws.baseline_plan = this.ws.explain_plan.clone();
                             cx.notify();
                         })),
                     )
-                    .when(self.baseline_plan.is_some(), |el| {
+                    .when(self.ws.baseline_plan.is_some(), |el| {
                         el.child(
                             self.icon_button(
                                 "explain-clear-baseline",
@@ -98,7 +99,7 @@ impl NexqlDesktopApp {
                                 false,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.baseline_plan = None;
+                                this.ws.baseline_plan = None;
                                 cx.notify();
                             })),
                         )
@@ -112,7 +113,7 @@ impl NexqlDesktopApp {
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             let sql = this.editor.read(cx).value().to_string();
-                            let plan = this.explain_text.clone();
+                            let plan = this.ws.explain_text.clone();
                             this.open_assistant(
                                 crate::ext::AgentIntent::AnalyzePlan { sql, plan },
                                 window,
@@ -165,7 +166,7 @@ impl NexqlDesktopApp {
 
         let mut body = v_flex().size_full().child(header);
 
-        if let Some(ref baseline) = self.baseline_plan {
+        if let Some(ref baseline) = self.ws.baseline_plan {
             let diff = PlanDiff::compare(baseline, plan);
             let badge_rgba = if diff.improved {
                 self.palette.ok
@@ -186,7 +187,7 @@ impl NexqlDesktopApp {
                         div()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(RADIUS))
+                            .rounded(zpx(RADIUS))
                             .bg(badge_color)
                             .text_color(self.c(self.palette.bg0))
                             .text_label()
@@ -222,9 +223,9 @@ impl NexqlDesktopApp {
             let mut raw = v_flex()
                 .p_3()
                 .text_small()
-                .line_height(px(19.))
+                .line_height(zpx(19.))
                 .font_family(mono);
-            for line in self.explain_text.lines() {
+            for line in self.ws.explain_text.lines() {
                 raw = raw.child(div().whitespace_nowrap().child(line.to_string()));
             }
             return body
@@ -240,7 +241,7 @@ impl NexqlDesktopApp {
 
         let mut tree = v_flex().p_2().gap_1();
         for (idx, row) in plan.flatten_outline().into_iter().enumerate() {
-            let indent = px((row.depth as f32) * 18.0);
+            let indent = zpx((row.depth as f32) * 18.0);
             let bar_frac = (row.cost_share_pct as f32 / 100.0).clamp(0.03, 1.0);
             let row_metrics = match row.actual_rows {
                 Some(act) => format!(
@@ -261,7 +262,7 @@ impl NexqlDesktopApp {
                     .bg(bg1)
                     .border_1()
                     .border_color(border)
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .gap_1()
                     .child(
                         h_flex()
@@ -292,7 +293,7 @@ impl NexqlDesktopApp {
                                         el.child(
                                             div()
                                                 .px_1()
-                                                .rounded(px(3.))
+                                                .rounded(zpx(3.))
                                                 .bg(self.ca(self.palette.err, 0.16))
                                                 .text_color(err)
                                                 .text_label()
@@ -309,8 +310,8 @@ impl NexqlDesktopApp {
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(140.))
-                                    .h(px(4.))
+                                    .w(zpx(140.))
+                                    .h(zpx(4.))
                                     .bg(self.ca(self.palette.fg0, 0.08))
                                     .child(div().h_full().w(relative(bar_frac)).bg(accent)),
                             )
@@ -356,7 +357,7 @@ impl NexqlDesktopApp {
                         .bg(self.ca(badge_rgba, 0.08))
                         .border_1()
                         .border_color(self.ca(badge_rgba, 0.4))
-                        .rounded(px(RADIUS))
+                        .rounded(zpx(RADIUS))
                         .child(
                             v_flex()
                                 .flex_1()
@@ -367,7 +368,7 @@ impl NexqlDesktopApp {
                                         .items_center()
                                         .child(
                                             Icon::new(LucideIcon::TriangleAlert)
-                                                .size(px(13.))
+                                                .size(zpx(13.))
                                                 .text_color(badge_c),
                                         )
                                         .child(
@@ -391,7 +392,7 @@ impl NexqlDesktopApp {
                                             .flex_1()
                                             .min_w_0()
                                             .p_1p5()
-                                            .rounded(px(4.))
+                                            .rounded(zpx(4.))
                                             .bg(self.c(self.palette.bg0))
                                             .child(self.sql_line(&sql, mono.clone())),
                                     )

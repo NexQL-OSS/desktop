@@ -3,6 +3,7 @@
 //! Edit and Drop entries. Scripts open in an editor tab to read and run;
 //! nothing here changes the database on its own.
 
+use crate::kit::zpx;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -186,7 +187,7 @@ pub(super) fn object_menu(
         let system = is_system_schema(&o.schema);
         let table = matches!(kind, ObjectKind::Table | ObjectKind::PartitionedTable);
         let readable = kind.is_relation() && kind != ObjectKind::Sequence;
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         if readable {
             menu = menu
                 .item(entry(
@@ -488,7 +489,7 @@ pub(super) fn child_menu(
     definition: String,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
-        let mut menu = menu.min_w(gpui_kit::px(200.));
+        let mut menu = menu.min_w(zpx(200.));
         if kind == ChildKind::Column && table.kind != ObjectKind::View {
             menu = menu
                 .item(entry(
@@ -535,7 +536,7 @@ pub(super) fn schema_menu(
     move |menu, window, cx| {
         let s = &schema;
         if is_system_schema(s) {
-            return menu.min_w(gpui_kit::px(160.)).item(entry(
+            return menu.min_w(zpx(160.)).item(entry(
                 &weak,
                 "Copy name",
                 Some(LucideIcon::Copy),
@@ -544,7 +545,7 @@ pub(super) fn schema_menu(
         }
         let dialog = |kind: DialogKind| MenuCommand::Dialog(kind, s.clone(), String::new());
         let mut menu = menu
-            .min_w(gpui_kit::px(220.))
+            .min_w(zpx(220.))
             .item(entry(
                 &weak,
                 "Create table…",
@@ -666,7 +667,7 @@ pub(super) fn connection_menu(
     active: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, window, cx| {
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         if !active {
             return menu.item(entry(
                 &weak,
@@ -788,7 +789,7 @@ impl NexqlDesktopApp {
                 self.open_script_tab(s.tab_title(), database_script(s), window, cx)
             }
             MenuCommand::Erd(schema) => {
-                self.erd_schema = Some(schema);
+                self.ws.erd_schema = Some(schema);
                 self.active_rail = RailSection::Erd;
             }
             MenuCommand::NewQuery => {
@@ -797,8 +798,10 @@ impl NexqlDesktopApp {
             }
             MenuCommand::Refresh => self.load_catalog(),
             MenuCommand::Dashboard => self.open_dba_tab(DbaTab::Dashboard, cx),
-            MenuCommand::Connect(profile) => self.connect_profile(&profile, cx),
-            MenuCommand::Disconnect => self.disconnect(cx),
+            MenuCommand::Connect(profile) => self.connect_profile(&profile, window, cx),
+            MenuCommand::Disconnect => {
+                self.disconnect(cx);
+            }
             MenuCommand::Grant(object, schema, name, arguments) => {
                 self.open_grant_dialog(object, &schema, &name, &arguments, window, cx)
             }
@@ -849,9 +852,9 @@ impl NexqlDesktopApp {
             MenuCommand::DatabaseTool(database, tool) => {
                 self.open_database_tool(&database, tool, window, cx)
             }
-            MenuCommand::SwitchDatabase(database) => self.switch_database(&database, cx),
+            MenuCommand::SwitchDatabase(database) => self.switch_database(&database, window, cx),
             MenuCommand::AlterColumn(table, column) => {
-                let found = match self.table_tree.parts.get(&table.oid) {
+                let found = match self.ws.table_tree.parts.get(&table.oid) {
                     Some(Ok(info)) => info.columns.iter().find(|c| c.name == column).cloned(),
                     _ => None,
                 };
@@ -916,8 +919,20 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_tab(Some(title), sql, window, cx);
-        self.active_rail = RailSection::Sql;
+        if self.background {
+            // Waits in a tab of its own connection, without switching to it.
+            self.log(format!("{title} is ready in a new tab."));
+            self.tabs.push(super::QueryTab {
+                id: uuid::Uuid::new_v4(),
+                title,
+                sql,
+                conn: Some(self.ws.key()),
+                used: 0,
+            });
+        } else {
+            self.open_tab(Some(title), sql, window, cx);
+            self.active_rail = RailSection::Sql;
+        }
         cx.notify();
     }
 
@@ -925,7 +940,7 @@ impl NexqlDesktopApp {
     fn known_target(&self, object: &DbObject) -> ScriptTarget {
         let mut target = ScriptTarget::new(&object.schema, &object.name, object.kind);
         target.arguments = object.arguments.clone();
-        let index = self.schema_index.borrow();
+        let index = self.ws.schema_index.borrow();
         target.columns = index
             .columns
             .iter()
@@ -950,7 +965,7 @@ impl NexqlDesktopApp {
         let live = self.live().map(|l| Arc::clone(&l.meta));
         match (needs_keys, live) {
             (true, Some(meta)) => {
-                let (events, generation) = (self.events.clone(), self.generation);
+                let (events, workspace) = (self.events.clone(), self.ws.id);
                 self.env.runtime.spawn(async move {
                     let mut target = target;
                     if let Ok(info) = catalog::table_info(&meta, object.oid).await {
@@ -973,7 +988,7 @@ impl NexqlDesktopApp {
                     }
                     let sql = script(s, &target).unwrap_or_else(|e| format!("-- {e}\n"));
                     let _ = events.send(UiEvent::OpenScript {
-                        generation,
+                        workspace,
                         title: s.tab_title(&target),
                         sql,
                     });
@@ -992,7 +1007,7 @@ impl NexqlDesktopApp {
             self.warn("Connect to read the definition.", cx);
             return;
         };
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let sql = match catalog::object_definition(&meta, &object).await {
                 Ok(Some(sql)) => match object.kind {
@@ -1019,7 +1034,7 @@ impl NexqlDesktopApp {
                 Err(err) => format!("-- Could not read the definition: {err}\n"),
             };
             let _ = events.send(UiEvent::OpenScript {
-                generation,
+                workspace,
                 title: format!("{}_create.sql", object.name),
                 sql,
             });
@@ -1038,8 +1053,8 @@ pub(super) fn tab_menu(
             entry(&weak, label, icon, MenuCommand::Tab(index, command))
         };
         let mut menu = menu
-            .min_w(gpui_kit::px(200.))
-            .item(tab("Run", Some(LucideIcon::Play), TabCommand::Run))
+            .min_w(zpx(200.))
+            .item(tab("Run all", Some(LucideIcon::Play), TabCommand::Run))
             .item(tab(
                 "Explain",
                 Some(LucideIcon::ListTree),
@@ -1078,12 +1093,12 @@ pub(super) fn cell_menu(
 ) -> PopupMenu {
     let editable = weak
         .upgrade()
-        .is_some_and(|app| app.read(cx).edit_target.is_some());
+        .is_some_and(|app| app.read(cx).ws.edit_target.is_some());
     let cell = |label: &str, icon: Option<LucideIcon>, command: CellCommand| {
         entry(weak, label, icon, MenuCommand::Cell(row, col, command))
     };
     let mut menu = menu
-        .min_w(gpui_kit::px(220.))
+        .min_w(zpx(220.))
         .item(cell(
             "Copy value",
             Some(LucideIcon::Copy),
@@ -1152,7 +1167,7 @@ impl NexqlDesktopApp {
     ) {
         use crate::row_text;
         let (sql, columns, values) = {
-            let delegate = self.table.read(cx).delegate();
+            let delegate = self.ws.table.read(cx).delegate();
             let Some(set) = delegate.active() else {
                 return;
             };
@@ -1184,7 +1199,7 @@ impl NexqlDesktopApp {
                 cx,
             ),
             CellCommand::CopyInsert => {
-                let Some(target) = &self.edit_target else {
+                let Some(target) = &self.ws.edit_target else {
                     return;
                 };
                 let (cols, vals): (Vec<_>, Vec<_>) = target
@@ -1205,7 +1220,8 @@ impl NexqlDesktopApp {
                 self.open_script_tab(format!("{name}_filter.sql"), text, window, cx);
             }
             CellCommand::Edit | CellCommand::SetNull | CellCommand::DeleteRow => {
-                self.table
+                self.ws
+                    .table
                     .update(cx, |table, cx| table.set_selected_cell(row, col, cx));
                 self.select_cell(row, col, command == CellCommand::Edit, window, cx);
                 match command {
@@ -1232,7 +1248,7 @@ pub(super) fn history_menu(
                 MenuCommand::History(sql.clone(), command),
             )
         };
-        menu.min_w(gpui_kit::px(200.))
+        menu.min_w(zpx(200.))
             .item(item(
                 "Open in a new tab",
                 LucideIcon::SquarePen,
@@ -1260,7 +1276,7 @@ pub(super) fn session_menu(
             entry(&weak, label, icon, MenuCommand::Session(pid, command))
         };
         let mut menu = menu
-            .min_w(gpui_kit::px(210.))
+            .min_w(zpx(210.))
             .item(item(
                 "Open query in a tab",
                 Some(LucideIcon::SquarePen),
@@ -1301,7 +1317,7 @@ pub(super) fn roles_group_menu(
     weak: Weak,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        menu.min_w(gpui_kit::px(200.))
+        menu.min_w(zpx(200.))
             .item(entry(
                 &weak,
                 "Create role…",
@@ -1327,7 +1343,7 @@ pub(super) fn role_menu(
             let e = entry(&weak, s.label(), None, MenuCommand::Role(role.clone(), s));
             if s.destructive() { e.danger() } else { e }
         };
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         for s in RoleScript::ALL.into_iter().filter(|s| s.is_report()) {
             menu = menu.item(item(s));
         }
@@ -1355,7 +1371,7 @@ pub(super) fn extensions_group_menu(
     weak: Weak,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        menu.min_w(gpui_kit::px(200.)).item(entry(
+        menu.min_w(zpx(200.)).item(entry(
             &weak,
             "Refresh",
             Some(LucideIcon::RefreshCw),
@@ -1371,7 +1387,7 @@ pub(super) fn extension_menu(
     installed: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         let mut separated = false;
         for s in ExtensionScript::ALL
             .into_iter()
@@ -1399,7 +1415,7 @@ pub(super) fn types_group_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     use catalog::TypeKind;
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(gpui_kit::px(200.));
+        let mut menu = menu.min_w(zpx(200.));
         for (label, kind) in [
             ("New enum type", TypeKind::Enum),
             ("New domain", TypeKind::Domain),
@@ -1428,7 +1444,7 @@ pub(super) fn type_menu(
     info: catalog::TypeInfo,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         let mut separated = false;
         for s in TypeScript::ALL.into_iter().filter(|s| s.applies(info.kind)) {
             if s.destructive() && !separated {
@@ -1459,7 +1475,7 @@ pub(super) fn databases_group_menu(
     weak: Weak,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        menu.min_w(gpui_kit::px(200.))
+        menu.min_w(zpx(200.))
             .item(entry(
                 &weak,
                 "Create database…",
@@ -1492,7 +1508,7 @@ pub(super) fn server_database_menu(
             );
             if s.destructive() { e.danger() } else { e }
         };
-        let mut menu = menu.min_w(gpui_kit::px(230.));
+        let mut menu = menu.min_w(zpx(230.));
         if !current && info.allow_connections {
             menu = menu.item(entry(
                 &weak,
@@ -1562,7 +1578,7 @@ pub(super) fn setting_menu(
     use crate::server_config::ConfigScript;
     move |menu, _window, _cx| {
         let name = setting.name.clone();
-        let mut menu = menu.min_w(gpui_kit::px(230.));
+        let mut menu = menu.min_w(zpx(230.));
         for which in ConfigScript::ALL {
             if !which.applies_to(&setting) {
                 continue;
@@ -1613,7 +1629,7 @@ pub(super) fn server_objects_group_menu(
     group: ServerGroup,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         for kind in group.object_kinds() {
             menu = menu.item(entry(
                 &weak,
@@ -1639,7 +1655,7 @@ pub(super) fn server_object_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     use crate::server_objects::ServerObjectScript;
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(gpui_kit::px(220.));
+        let mut menu = menu.min_w(zpx(220.));
         let mut separated = false;
         for s in ServerObjectScript::ALL
             .into_iter()

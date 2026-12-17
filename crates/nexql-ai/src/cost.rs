@@ -59,6 +59,8 @@ impl BudgetTracker {
             AiProviderKind::DeepSeek => (0.30, 1.20),
             AiProviderKind::Moonshot => (0.60, 2.50),
             AiProviderKind::Mistral => (2.00, 6.00),
+            // Billed by the CLI's own plan, not by this app.
+            _ => (0.0, 0.0),
         };
         let cost = (input_tokens as f64 / 1_000_000.0) * in_per_m
             + (output_tokens as f64 / 1_000_000.0) * out_per_m;

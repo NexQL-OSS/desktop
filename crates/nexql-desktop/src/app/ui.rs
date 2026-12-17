@@ -1,6 +1,7 @@
 //! The window's building blocks, drawn by [`crate::kit::Kit`] in the active
 //! palette. These wrappers keep the call sites short (`self.button(..)`).
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::{Div, ElementId, Hsla, SharedString, Stateful};
 
@@ -16,11 +17,11 @@ impl NexqlDesktopApp {
     /// A rounded panel floating on the window background, with a gap around
     /// it. The sidebar, editor and assistant each sit in one.
     pub(super) fn floating(&self, content: impl gpui_kit::IntoElement) -> Div {
-        use gpui_kit::{ParentElement as _, Styled as _, div, px};
-        div().size_full().p(px(4.)).child(
+        use gpui_kit::{ParentElement as _, Styled as _, div};
+        div().size_full().p(zpx(4.)).child(
             div()
                 .size_full()
-                .rounded(px(crate::kit::CARD_RADIUS))
+                .rounded(zpx(crate::kit::CARD_RADIUS))
                 .overflow_hidden()
                 .bg(self.c(self.palette.bg0))
                 .border_1()
@@ -78,7 +79,7 @@ impl NexqlDesktopApp {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
     ) -> Stateful<Div> {
         self.kit().icon_button(id, icon, tooltip, active)
@@ -88,7 +89,7 @@ impl NexqlDesktopApp {
         &self,
         id: impl Into<ElementId>,
         icon: LucideIcon,
-        tooltip: &'static str,
+        tooltip: impl Into<SharedString>,
         active: bool,
         box_size: f32,
         icon_size: f32,

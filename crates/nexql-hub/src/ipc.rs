@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 #[cfg(unix)]
+use std::os::fd::AsRawFd as _;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nexql_proto::ToolBackend;
 #[cfg(unix)]
-use nexql_proto::{McpHandler, StdioServer};
+use nexql_proto::{McpHandler, StdioServer, ToolCallResult, ToolDescriptor};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(unix)]
@@ -16,6 +18,8 @@ use uuid::Uuid;
 
 use crate::error::HubError;
 use crate::interop::write_private_atomic;
+#[cfg(unix)]
+use crate::peer::{self, Process};
 
 /// A process that tried to reach the hub and is waiting for the user's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +34,10 @@ pub struct PendingClient {
 struct AllowState {
     approved: BTreeSet<String>,
     pending: Vec<PendingClient>,
+    /// Approved programs that may also drive the window (ADR-012). Never
+    /// saved: the key is an executable path, and one like `node` stands for
+    /// every script it runs.
+    control: BTreeSet<String>,
     store: Option<PathBuf>,
 }
 
@@ -58,6 +66,7 @@ impl ClientAllowlist {
             state: Arc::new(Mutex::new(AllowState {
                 approved,
                 pending: Vec::new(),
+                control: BTreeSet::new(),
                 store: Some(path),
             })),
         }
@@ -93,6 +102,7 @@ impl ClientAllowlist {
 
     pub fn revoke(&self, client_key: &str) -> bool {
         self.with(|s| {
+            s.control.remove(client_key);
             let removed = s.approved.remove(client_key);
             if removed {
                 Self::persist(s);
@@ -108,6 +118,37 @@ impl ClientAllowlist {
 
     pub fn is_approved(&self, client_key: &str) -> bool {
         self.with(|s| s.approved.contains(client_key))
+    }
+
+    /// Lets an approved program drive the window until the app closes.
+    /// Returns false when the program is not approved.
+    pub fn allow_control(&self, client_key: &str) -> bool {
+        self.with(|s| {
+            let approved = s.approved.contains(client_key);
+            if approved {
+                s.control.insert(client_key.to_string());
+            }
+            approved
+        })
+    }
+
+    pub fn stop_control(&self, client_key: &str) {
+        self.with(|s| {
+            s.control.remove(client_key);
+        });
+    }
+
+    pub fn stop_all_control(&self) {
+        self.with(|s| s.control.clear());
+    }
+
+    pub fn may_control(&self, client_key: &str) -> bool {
+        self.with(|s| s.control.contains(client_key))
+    }
+
+    /// Whether any program may drive the window now.
+    pub fn any_control(&self) -> bool {
+        self.with(|s| !s.control.is_empty())
     }
 
     pub fn approved(&self) -> Vec<String> {
@@ -127,60 +168,199 @@ impl ClientAllowlist {
     }
 }
 
-#[cfg(unix)]
-fn command_line(pid: i32) -> Vec<String> {
-    std::fs::read(format!("/proc/{pid}/cmdline"))
-        .map(|raw| {
-            raw.split(|b| *b == 0)
-                .filter(|a| !a.is_empty())
-                .map(|a| String::from_utf8_lossy(a).into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-#[cfg(unix)]
-fn parent_pid(pid: i32) -> Option<i32> {
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    status
-        .lines()
-        .find_map(|l| l.strip_prefix("PPid:"))?
-        .trim()
-        .parse()
-        .ok()
-}
-
 /// Works out which program is on the other end. When it is our own
 /// `attach` bridge, the program that launched the bridge is the real client.
 #[cfg(unix)]
-fn identify_client(pid: i32) -> Option<PendingClient> {
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let is_bridge = std::env::current_exe().is_ok_and(|own| own == exe)
-        && command_line(pid).get(1).is_some_and(|a| a == "attach");
+fn identify_client(pid: i32) -> Option<(PendingClient, Vec<Process>)> {
+    let mut watched = vec![Process::find(pid)?];
+    let exe = peer::exe_path(pid)?;
+    // macOS reports resolved paths, `current_exe` may not.
+    let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let is_bridge = std::env::current_exe().is_ok_and(|own| resolved(&own) == resolved(&exe))
+        && peer::command_line(pid)
+            .get(1)
+            .is_some_and(|a| a == "attach");
     let (pid, exe) = if is_bridge {
-        let parent = parent_pid(pid)?;
-        (
-            parent,
-            std::fs::read_link(format!("/proc/{parent}/exe")).ok()?,
-        )
+        let parent = peer::parent_pid(pid)?;
+        watched.push(Process::find(parent)?);
+        (parent, peer::exe_path(parent)?)
     } else {
         (pid, exe)
     };
-    let mut command = command_line(pid).join(" ");
+    let mut command = peer::command_line(pid).join(" ");
     // `str::floor_char_boundary` is newer than our minimum Rust version.
     let end = (0..=command.len().min(200))
         .rev()
         .find(|&i| command.is_char_boundary(i))
         .unwrap_or(0);
     command.truncate(end);
-    Some(PendingClient {
+    let client = PendingClient {
         key: exe.to_string_lossy().into_owned(),
         command,
-    })
+    };
+    Some((client, watched))
+}
+
+/// An approved program on one connection to the hub.
+#[derive(Debug, Clone)]
+pub struct HubClient {
+    /// Unique to this connection.
+    pub id: String,
+    /// What the approval was granted to: the executable path.
+    pub key: String,
+    /// The process holding the connection.
+    pub pid: i32,
+    /// That process and, behind an `attach` bridge, the program that started
+    /// it.
+    #[cfg(unix)]
+    watched: Vec<Process>,
+}
+
+impl HubClient {
+    /// False once the agent or its bridge has gone. The transport reads
+    /// nothing while a call runs, so it cannot notice by itself.
+    pub fn is_running(&self) -> bool {
+        #[cfg(unix)]
+        return !self.watched.is_empty() && self.watched.iter().all(Process::is_running);
+        #[cfg(not(unix))]
+        false
+    }
 }
 
 /// Factory creating a fresh [`ToolBackend`] per accepted IPC client.
-pub type BackendFactory = Arc<dyn Fn(&str) -> Arc<dyn ToolBackend> + Send + Sync>;
+pub type BackendFactory = Arc<dyn Fn(&HubClient) -> Arc<dyn ToolBackend> + Send + Sync>;
+
+/// Serves one client until it hangs up.
+#[cfg(unix)]
+async fn serve_client(stream: tokio::net::UnixStream, backend: Arc<dyn ToolBackend>, id: &str) {
+    let (reader, writer) = stream.into_split();
+    let handler = McpHandler::new(backend).with_server_title("NexQL Desktop MCP Hub");
+    if let Err(err) = StdioServer::from_handler(handler)
+        .serve(reader, writer)
+        .await
+    {
+        tracing::debug!(client_id = id, "UDS MCP client disconnected: {err}");
+    }
+}
+
+/// Ends a connection's use of the hub when its program's approval is revoked.
+#[cfg(unix)]
+struct Revocable {
+    inner: Arc<dyn ToolBackend>,
+    allowlist: ClientAllowlist,
+    key: String,
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ToolBackend for Revocable {
+    async fn list_tools(&self) -> Vec<ToolDescriptor> {
+        if !self.allowlist.is_approved(&self.key) {
+            return Vec::new();
+        }
+        self.inner.list_tools().await
+    }
+
+    async fn call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolCallResult {
+        if !self.allowlist.is_approved(&self.key) {
+            return ToolCallResult {
+                text: "the person revoked this program's approval.".into(),
+                structured: None,
+                is_error: true,
+            };
+        }
+        self.inner.call_tool(name, arguments).await
+    }
+}
+
+/// Whether `pid` is `ancestor` or was started, directly or not, by it.
+#[cfg(unix)]
+fn descends_from(mut pid: i32, ancestor: i32) -> bool {
+    // The limit only guards against a loop from reused process numbers.
+    for _ in 0..64 {
+        if pid == ancestor {
+            return true;
+        }
+        match peer::parent_pid(pid) {
+            Some(parent) if parent > 1 => pid = parent,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// An MCP server for an agent this app started itself. Only processes that
+/// descend from the app are served, so it needs no approval and no secret.
+/// Dropping it disconnects them.
+#[cfg(unix)]
+pub struct ChildServer {
+    socket_path: PathBuf,
+    accept_task: JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl ChildServer {
+    pub fn bind(
+        socket_path: impl AsRef<Path>,
+        backend: Arc<dyn ToolBackend>,
+    ) -> Result<Self, HubError> {
+        use std::os::unix::fs::PermissionsExt;
+        if !peer::supported() {
+            return Err(HubError::Config(
+                "agents cannot be identified on this system".into(),
+            ));
+        }
+        let socket_path = socket_path.as_ref().to_path_buf();
+        let listener = UnixListener::bind(&socket_path)?;
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+        let own_uid = current_uid();
+        let own_pid = std::process::id() as i32;
+        let accept_task = tokio::spawn(async move {
+            // Dropped with this task, which ends every connection.
+            let mut clients = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let ours = stream.peer_cred().is_ok_and(|c| {
+                    c.uid() == own_uid
+                        && peer::peer_pid(stream.as_raw_fd(), c.pid())
+                            .is_some_and(|pid| descends_from(pid, own_pid))
+                });
+                if !ours {
+                    tracing::warn!("rejecting a process this app did not start");
+                    continue;
+                }
+                let backend = Arc::clone(&backend);
+                clients.spawn(async move { serve_client(stream, backend, "child").await });
+            }
+        });
+        Ok(Self {
+            socket_path,
+            accept_task,
+        })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ChildServer {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+#[cfg(not(unix))]
+pub struct ChildServer;
+
+#[cfg(not(unix))]
+impl ChildServer {
+    pub fn bind(
+        _socket_path: impl AsRef<Path>,
+        _backend: Arc<dyn ToolBackend>,
+    ) -> Result<Self, HubError> {
+        Err(HubError::Config(
+            "the MCP hub is not available on Windows yet".into(),
+        ))
+    }
+}
 
 /// Unix Domain Socket MCP Hub listener (`0600` perms, `SO_PEERCRED` UID check,
 /// and per-program approval).
@@ -265,7 +445,9 @@ impl McpHubServer {
                     continue;
                 }
 
-                let Some(client) = cred.pid().and_then(identify_client) else {
+                let Some((pid, (client, watched))) = peer::peer_pid(stream.as_raw_fd(), cred.pid())
+                    .and_then(|pid| Some((pid, identify_client(pid)?)))
+                else {
                     tracing::warn!("rejecting UDS MCP client that cannot be identified");
                     continue;
                 };
@@ -276,17 +458,18 @@ impl McpHubServer {
                     continue;
                 }
 
-                let client_id = format!("{client_key}:{}", Uuid::new_v4());
-                let backend = (backend_factory)(&client_id);
-                tokio::spawn(async move {
-                    let (reader, writer) = stream.into_split();
-                    let handler =
-                        McpHandler::new(backend).with_server_title("NexQL Desktop MCP Hub");
-                    let server = StdioServer::from_handler(handler);
-                    if let Err(err) = server.serve(reader, writer).await {
-                        tracing::debug!(client_id, "UDS MCP client disconnected: {err}");
-                    }
+                let client = HubClient {
+                    id: format!("{client_key}:{}", Uuid::new_v4()),
+                    key: client_key,
+                    pid,
+                    watched,
+                };
+                let backend: Arc<dyn ToolBackend> = Arc::new(Revocable {
+                    inner: (backend_factory)(&client),
+                    allowlist: allowlist.clone(),
+                    key: client.key.clone(),
                 });
+                tokio::spawn(async move { serve_client(stream, backend, &client.id).await });
             }
         });
 
@@ -317,22 +500,56 @@ pub fn current_uid() -> u32 {
 
 #[cfg(unix)]
 pub fn current_uid() -> u32 {
-    nix_uid_shim()
+    peer::effective_uid()
 }
 
-#[cfg(unix)]
-fn nix_uid_shim() -> u32 {
-    // Derive current effective UID cleanly from `/proc/self/status` (`Uid:`) on Linux
-    // without adding a `libc` direct dependency.
-    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(euid) = rest.split_whitespace().nth(1)
-                && let Ok(uid) = euid.parse::<u32>()
-            {
-                return uid;
-            }
-        }
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_needs_approval_and_is_never_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-clients.json");
+        let list = ClientAllowlist::load(&path);
+        assert!(!list.allow_control("/bin/agent"), "not approved yet");
+        assert!(!list.may_control("/bin/agent"));
+
+        list.approve("/bin/agent");
+        assert!(!list.may_control("/bin/agent"), "approval is read-only");
+        assert!(list.allow_control("/bin/agent"));
+        assert!(list.may_control("/bin/agent") && list.any_control());
+
+        let reopened = ClientAllowlist::load(&path);
+        assert!(reopened.is_approved("/bin/agent"));
+        assert!(!reopened.may_control("/bin/agent"));
+
+        list.revoke("/bin/agent");
+        list.approve("/bin/agent");
+        assert!(!list.may_control("/bin/agent"), "revoking ends control too");
     }
-    0
+
+    #[test]
+    fn only_own_processes_count_as_children() {
+        let me = std::process::id() as i32;
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+        let running = HubClient {
+            id: String::new(),
+            key: String::new(),
+            pid,
+            watched: vec![Process::find(pid).unwrap()],
+        };
+        assert!(descends_from(me, me));
+        assert!(descends_from(pid, me));
+        assert!(!descends_from(me, pid));
+        assert!(!descends_from(peer::parent_pid(me).unwrap(), me));
+        assert!(running.is_running());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!running.is_running());
+    }
 }

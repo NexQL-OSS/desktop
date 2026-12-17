@@ -28,6 +28,7 @@ nexql-hub = { workspace = true }
 nexql-planner = { workspace = true }
 nexql-account = { workspace = true }
 nexql-policy = { workspace = true }
+nexql-proto = { workspace = true }
 nexql-state = { workspace = true }
 nexql-theme = { workspace = true }
 nexql-tools = { workspace = true }
@@ -43,7 +44,8 @@ uuid = { workspace = true }
 vt100 = "=0.18.1"
 # Only with the `test-support` feature (see below).
 gpui_wgpu = { package = "gpui-pre-wgpu", version = "=0.3.16", optional = true }
-tempfile = { workspace = true, optional = true }
+tempfile = { workspace = true }
+toml = { workspace = true }
 
 # The workspace keyring only enables the Linux Secret Service backend, so on
 # Windows and macOS it falls back to a store that never holds anything
@@ -61,7 +63,7 @@ default = ["telemetry"]
 telemetry = []
 # An offscreen window harness (`nexql_desktop::testing`) for screenshot tests
 # in crates that extend the app. Never enabled in release builds.
-test-support = ["gpui-kit/test-support", "dep:gpui_wgpu", "dep:tempfile"]
+test-support = ["gpui-kit/test-support", "dep:gpui_wgpu"]
 
 [dev-dependencies]
 nexql-conn = { workspace = true, features = ["isolated-credentials"] }
