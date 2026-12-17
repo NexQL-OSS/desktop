@@ -1024,7 +1024,7 @@ impl NexqlDesktopApp {
         let data_dir = self.env.data_dir.clone();
         self.settings_form.tools_checking = true;
         let task = cx.background_executor().spawn(async move {
-            ["psql", "pg_dump", "pg_restore"]
+            ["psql", "pg_dump", "pg_restore", "pg_dumpall"]
                 .into_iter()
                 .map(|tool| {
                     match crate::pg_tools::resolve_tool(tool, user_dir.as_deref(), &data_dir, None)

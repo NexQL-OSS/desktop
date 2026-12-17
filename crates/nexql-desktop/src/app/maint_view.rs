@@ -460,7 +460,9 @@ impl NexqlDesktopApp {
                     gpui_kit::component::tooltip::Tooltip::new("Back up with pg_dump")
                         .build(window, cx)
                 })
-                .on_click(cx.listener(|this, _, _, cx| this.run_backup_tool(false, cx))),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_backup_tool(super::backup_view::BackupAction::Backup, cx)
+                })),
             )
             .child(
                 self.icon_label_button(
@@ -483,13 +485,15 @@ impl NexqlDesktopApp {
                     )
                     .build(window, cx)
                 })
-                .on_click(cx.listener(|this, _, _, cx| this.run_backup_tool(true, cx))),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.run_backup_tool(super::backup_view::BackupAction::Restore, cx)
+                })),
             )
             .child(self.hint_icon(
                 "bak-tools",
                 LucideIcon::Info,
-                "Uses pg_dump and pg_restore from Settings → Connections, or your PATH. \
-                 Restore plain SQL files with psql.",
+                "Uses pg_dump, pg_restore, pg_dumpall and psql from Settings → Connections, \
+                 or your PATH. A .sql file is restored with psql.",
                 muted,
             ));
         let form = v_flex()
@@ -521,10 +525,14 @@ impl NexqlDesktopApp {
             .filter(|l| {
                 l.starts_with("[pg_dump]")
                     || l.starts_with("[pg_restore]")
+                    || l.starts_with("[pg_dumpall]")
+                    || l.starts_with("[psql]")
                     || l.starts_with("pg_dump")
                     || l.starts_with("pg_restore")
                     || l.contains("/pg_dump ")
                     || l.contains("/pg_restore ")
+                    || l.contains("/pg_dumpall ")
+                    || l.contains("/psql ")
             })
             .collect();
         let mut output = v_flex()
@@ -559,6 +567,7 @@ impl NexqlDesktopApp {
             .p_3()
             .gap_3()
             .child(self.card("Backup and restore", form.into_any_element()))
+            .child(self.render_backup_extras(cx))
             .child(self.card("Output", output.into_any_element()))
     }
 }

@@ -16,6 +16,8 @@ use gpui_kit::{
 use nexql_desktop_engine::{ColumnSchema, EngineError, ResultPage, SpillStore};
 use nexql_theme::{ThemePalette, rgba_to_hsla};
 
+use crate::staging::NewRow;
+
 /// Longest cell text drawn in the grid. Exports always contain the full value.
 const MAX_CELL_CHARS: usize = 300;
 
@@ -34,6 +36,8 @@ pub struct ResultSet {
     /// First row number of each page.
     page_starts: Vec<usize>,
     total_rows: usize,
+    /// When set, reading stopped at this profile `max_rows` limit.
+    pub truncated_at: Option<usize>,
     store: RefCell<SpillStore>,
 }
 
@@ -50,6 +54,7 @@ impl ResultSet {
             schema,
             page_starts: Vec::new(),
             total_rows: 0,
+            truncated_at: None,
             store: RefCell::new(SpillStore::new(&spill.dir, spill.budget_bytes, true)?),
         })
     }
@@ -117,6 +122,8 @@ pub struct ResultGridDelegate {
     spill: SpillConfig,
     staged_overrides: HashMap<(usize, usize), Option<String>>,
     deleted_rows: HashSet<usize>,
+    /// Staged new rows, drawn below the rows that were read.
+    new_rows: Vec<NewRow>,
     ok_color: Hsla,
     warn_color: Hsla,
     accent_color: Hsla,
@@ -138,6 +145,7 @@ impl ResultGridDelegate {
             spill,
             staged_overrides: HashMap::new(),
             deleted_rows: HashSet::new(),
+            new_rows: Vec::new(),
             ok_color: rgba_to_hsla(palette.ok),
             warn_color: rgba_to_hsla(palette.warn),
             accent_color: rgba_to_hsla(palette.accent),
@@ -189,6 +197,16 @@ impl ResultGridDelegate {
         }
     }
 
+    pub fn mark_truncated(&mut self, statement_index: usize, limit: usize) {
+        if let Some(set) = self
+            .results
+            .iter_mut()
+            .find(|r| r.statement_index == statement_index)
+        {
+            set.truncated_at = Some(limit);
+        }
+    }
+
     pub fn results(&self) -> &[ResultSet] {
         &self.results
     }
@@ -234,6 +252,31 @@ impl ResultGridDelegate {
     pub fn clear_staging(&mut self) {
         self.staged_overrides.clear();
         self.deleted_rows.clear();
+        self.new_rows.clear();
+    }
+
+    pub fn set_new_rows(&mut self, rows: Vec<NewRow>) {
+        self.new_rows = rows;
+    }
+
+    /// The staged new row drawn at `row`. Rows that were read always come
+    /// first, so staging never shifts their numbers.
+    fn new_row(&self, row: usize) -> Option<&NewRow> {
+        self.new_rows.get(row.checked_sub(self.total_rows())?)
+    }
+
+    /// Text of a cell of a new row.
+    fn new_cell_text(row: &NewRow, col: usize) -> String {
+        let text = match row.get(&col) {
+            Some(Some(value)) => one_line(value),
+            Some(None) => "NULL".into(),
+            None => "default".into(),
+        };
+        if col == 0 {
+            format!("[NEW] {text}")
+        } else {
+            text
+        }
     }
 
     pub fn set_staged_override(&mut self, row: usize, col: usize, val: Option<Option<String>>) {
@@ -275,7 +318,7 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.total_rows()
+        self.total_rows() + self.new_rows.len()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -316,6 +359,9 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        if let Some(row) = self.new_row(row_ix) {
+            return Some(Self::new_cell_text(row, col_ix).into());
+        }
         self.cell_display(row_ix, col_ix)
             .map(|(s, _)| one_line(&s).into())
     }
@@ -349,6 +395,18 @@ impl TableDelegate for ResultGridDelegate {
 
 impl ResultGridDelegate {
     fn cell(&self, row_ix: usize, col_ix: usize) -> gpui_kit::AnyElement {
+        if let Some(row) = self.new_row(row_ix) {
+            let el = div()
+                .px_1()
+                .border_l_2()
+                .border_color(self.ok_color)
+                .child(Self::new_cell_text(row, col_ix));
+            return match row.get(&col_ix) {
+                Some(Some(_)) => el.text_color(self.ok_color),
+                _ => el.text_color(self.muted_color).italic(),
+            }
+            .into_any_element();
+        }
         let is_deleted = self.deleted_rows.contains(&row_ix);
         if let Some(override_val) = self.staged_overrides.get(&(row_ix, col_ix)) {
             let label = match override_val {
@@ -474,6 +532,63 @@ pub fn export_json(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<u
     Ok(rows)
 }
 
+/// Writes a result set as an `.xlsx` workbook, streaming one page at a time
+/// with bounded memory. Uses private file permissions (`0o600` on Unix) and
+/// respects Excel's row and cell length limits.
+pub fn export_xlsx(path: impl AsRef<Path>, set: &ResultSet) -> Result<u64, String> {
+    use crate::xlsx_export::SheetItem;
+
+    let store = set.store.borrow();
+    let page_count = set.page_starts.len();
+    let col_count = set.schema.len();
+    let mut stage = 0usize; // 0 = columns, 1..=page_count = pages, page_count+1 = end
+    let mut page_err: Option<String> = None;
+
+    let res = crate::xlsx_export::write_file(path.as_ref(), "Results", || {
+        if page_err.is_some() {
+            return None;
+        }
+        if stage == 0 {
+            stage = 1;
+            return Some(SheetItem::Columns(set.schema.clone()));
+        }
+        let page_ix = stage - 1;
+        if page_ix < page_count {
+            stage += 1;
+            match store.load_page(page_ix) {
+                Ok(Some(page)) => {
+                    let mut rows = Vec::with_capacity(page.row_count);
+                    for r in 0..page.row_count {
+                        let vals: Vec<Option<String>> = (0..col_count)
+                            .map(|c| page.text_at(r, c).flatten())
+                            .collect();
+                        rows.push(vals);
+                    }
+                    return Some(SheetItem::Rows(rows));
+                }
+                Ok(None) => {
+                    page_err = Some("a result page is missing".into());
+                    return None;
+                }
+                Err(e) => {
+                    page_err = Some(e.to_string());
+                    return None;
+                }
+            }
+        }
+        if stage == page_count + 1 {
+            stage += 1;
+            return Some(SheetItem::End);
+        }
+        None
+    });
+
+    if let Some(err) = page_err {
+        return Err(err);
+    }
+    res
+}
+
 fn json_value(pg_type: &str, value: Option<&str>) -> serde_json::Value {
     use serde_json::Value;
     let Some(text) = value else {
@@ -562,6 +677,36 @@ mod tests {
     }
 
     #[test]
+    fn new_rows_come_after_spilled_rows_and_shift_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(0, dir.path());
+        let schema = [
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("label", "text"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.to_vec())
+            .unwrap();
+        grid.push_page(0, page(&schema, &[&[Some("1"), Some("a")]]))
+            .unwrap();
+        grid.push_page(0, page(&schema, &[&[Some("2"), Some("b")]]))
+            .unwrap();
+        grid.set_new_rows(vec![[(1, None)].into(), NewRow::new()]);
+
+        assert_eq!(grid.value(1, 1), Some(Some("b".into())));
+        assert!(grid.new_row(1).is_none());
+        // A new row is not a row of the result.
+        assert_eq!(grid.total_rows(), 2);
+        assert_eq!(grid.value(2, 1), None);
+        let first = grid.new_row(2).unwrap();
+        assert_eq!(ResultGridDelegate::new_cell_text(first, 0), "[NEW] default");
+        assert_eq!(ResultGridDelegate::new_cell_text(first, 1), "NULL");
+        assert!(grid.new_row(3).is_some());
+        assert!(grid.new_row(4).is_none());
+        grid.clear_staging();
+        assert!(grid.new_row(2).is_none());
+    }
+
+    #[test]
     fn exports_keep_full_values_nulls_and_duplicate_columns() {
         let dir = tempfile::tempdir().unwrap();
         let mut grid = grid(0, &dir.path().join("spill"));
@@ -603,5 +748,17 @@ mod tests {
         assert_eq!(parsed[0]["note"], "hello, \"world\"");
         assert_eq!(parsed[0]["note_2"], serde_json::Value::Null);
         assert_eq!(parsed[1]["note_2"], "x");
+
+        let xlsx = dir.path().join("out.xlsx");
+        assert_eq!(export_xlsx(&xlsx, set).unwrap(), 2);
+        let mut book: calamine::Xlsx<_> = calamine::open_workbook(&xlsx).unwrap();
+        use calamine::{Data, Reader as _};
+        let range = book.worksheet_range("Results").unwrap();
+        // >15-digit numeric stays text so no precision is lost.
+        assert_eq!(
+            range.get((1, 0)),
+            Some(&Data::String("12345678901234567890.5".into()))
+        );
+        assert!(matches!(range.get((1, 2)), None | Some(Data::Empty)));
     }
 }

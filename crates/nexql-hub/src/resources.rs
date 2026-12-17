@@ -172,7 +172,10 @@ mod tests {
         assert!(ctx_text.contains("nexql_prod"));
         assert!(ctx_text.contains("Production"));
 
-        let conns = resources.read_resource("nexql://connections").await.unwrap();
+        let conns = resources
+            .read_resource("nexql://connections")
+            .await
+            .unwrap();
         let conns_text = conns["contents"][0]["text"].as_str().unwrap();
         assert!(conns_text.contains("db.prod.internal"));
 

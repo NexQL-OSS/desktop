@@ -2,6 +2,14 @@
 
 ## [0.2.1] - 2026-12-17
 
+- **Data compare** of two tables or queries by key, with a reviewable sync script (deletes are commented out), and **Table transfer** between connections with progress, cancel and one transaction on the target.
+- **Search data** looks for a text in the rows of many tables, one read-only statement per table.
+- Results: export to Excel (`.xlsx`); import `.xlsx` and JSON into a table; add, duplicate and remove rows in the grid; follow a foreign key from a cell, in either direction.
+- SQL tabs ask for `:name` and `$1` parameters. Values stay in memory, and each becomes one quoted literal. An error position leads back to the text you wrote.
+- Manual commit mode with Commit and Rollback for the open transaction.
+- Server log viewer, and a scheduled jobs page for pg_cron and pgAgent.
+- Connect through a SOCKS5 or HTTP proxy, or with a cloud login (AWS, Azure, GCP) instead of a stored password.
+- Guided dialogs for domains, rules, event triggers, extensions and foreign data; ERD export to SVG; backup and restore moved to its own page.
 - Explorer: connections and databases stay open side by side. Opening one no longer folds or hides another, and the "Collapse other databases" setting is gone.
 - Explorer: connecting only lists the databases. A database, the default one included, is read when you open it or when something needs its schema, such as typing SQL.
 - Explorer: a click on a table or view only unfolds it. A double-click still shows the first 100 rows, and **Properties** in the right-click menu shows its details.

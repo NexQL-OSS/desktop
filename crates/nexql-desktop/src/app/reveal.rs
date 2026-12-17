@@ -51,7 +51,12 @@ impl NexqlDesktopApp {
         }
         self.open_connection(conn.clone(), window, cx);
         // A connect that failed at once has said why.
-        if self.ws.key() != *conn || matches!(self.ws.conn, ConnState::Failed(_)) {
+        if self.ws.key() != *conn
+            || matches!(
+                self.ws.conn,
+                ConnState::Failed(_) | ConnState::Disconnected(_)
+            )
+        {
             return;
         }
         self.pending_reveal = Some(target);

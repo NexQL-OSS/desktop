@@ -30,6 +30,17 @@ const SQL_PREVIEW_CHARS: usize = 160;
 pub(super) struct BlockedRun {
     pub sql: String,
     pub origin: Origin,
+    pub sent: Option<crate::sent_sql::SentSql>,
+}
+
+impl BlockedRun {
+    /// SQL safe to show in previews (placeholders instead of parameter values).
+    fn display_sql(&self) -> String {
+        self.sent
+            .as_ref()
+            .map(|s| s.recorded(&self.sql))
+            .unwrap_or_else(|| self.sql.clone())
+    }
 }
 
 /// What a button on a toast or in the Messages panel does.
@@ -100,7 +111,7 @@ impl NexqlDesktopApp {
         let actions = self.mode_actions(needs, blocked.is_some());
         let why = why.into();
         let detail = match &blocked {
-            Some(run) => format!("{why}\n{}", sql_preview(&run.sql)),
+            Some(run) => format!("{why}\n{}", sql_preview(&run.display_sql())),
             None => why,
         };
         self.ws.blocked_run = blocked;
@@ -218,13 +229,13 @@ impl NexqlDesktopApp {
         mode: AccessMode,
         cx: &mut Context<Self>,
     ) {
-        let Some(BlockedRun { sql, origin }) = blocked else {
+        let Some(BlockedRun { sql, origin, sent }) = blocked else {
             return;
         };
         let mode = limit_mode(mode, self.ws.access_ceiling);
         let started = match origin {
             Origin::Notebook(id) => self.run_notebook_sql(id, sql, mode, cx),
-            origin => self.run(sql, mode, origin, cx),
+            origin => self.run_with_sent(sql, mode, origin, sent, cx),
         };
         if started {
             self.show_result_tab(ResultTab::Results);
@@ -243,7 +254,7 @@ impl NexqlDesktopApp {
         } else {
             format!(
                 "Blocked by READ mode, nothing was changed: {}",
-                sql_preview(&blocked.sql)
+                sql_preview(&blocked.display_sql())
             )
         };
         let warn = self.palette.warn;

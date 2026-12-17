@@ -117,7 +117,7 @@ pub fn print_doctor() {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    for tool in ["psql", "pg_dump", "pg_restore"] {
+    for tool in ["psql", "pg_dump", "pg_restore", "pg_dumpall"] {
         match resolve_tool(tool, user_tools_dir.as_deref(), &data_dir, None) {
             Some(resolved) => {
                 let ver = resolved
@@ -161,7 +161,7 @@ pub fn write_diagnostics_bundle(
         .map(PathBuf::from);
 
     let mut tools = serde_json::Map::new();
-    for tool in ["psql", "pg_dump", "pg_restore"] {
+    for tool in ["psql", "pg_dump", "pg_restore", "pg_dumpall"] {
         let entry = match resolve_tool(tool, user_dir.as_deref(), data_dir, None) {
             Some(r) => json!({
                 "found": true,

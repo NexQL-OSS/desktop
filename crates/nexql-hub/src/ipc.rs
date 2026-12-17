@@ -145,10 +145,7 @@ impl ClientAllowlist {
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
-        let tokens = tokens_vec
-            .into_iter()
-            .map(|t| (t.id.clone(), t))
-            .collect();
+        let tokens = tokens_vec.into_iter().map(|t| (t.id.clone(), t)).collect();
         let (events, _) = broadcast::channel(32);
         Self {
             state: Arc::new(Mutex::new(AllowState {
@@ -214,7 +211,11 @@ impl ClientAllowlist {
 
     /// Issue a new paired client token. Returns `(metadata, raw_secret)`; the
     /// raw secret is shown once and only its SHA-256 hash is persisted.
-    pub fn issue_token(&self, label: impl Into<String>, allow_control: bool) -> (PairedToken, String) {
+    pub fn issue_token(
+        &self,
+        label: impl Into<String>,
+        allow_control: bool,
+    ) -> (PairedToken, String) {
         let secret = generate_token_secret();
         let entry = PairedToken {
             id: Uuid::new_v4().to_string(),
@@ -971,7 +972,11 @@ mod tests {
             async fn list_tools(&self) -> Vec<ToolDescriptor> {
                 vec![]
             }
-            async fn call_tool(&self, _name: &str, _arguments: serde_json::Value) -> ToolCallResult {
+            async fn call_tool(
+                &self,
+                _name: &str,
+                _arguments: serde_json::Value,
+            ) -> ToolCallResult {
                 ToolCallResult {
                     text: "ok".into(),
                     structured: None,
@@ -1009,7 +1014,10 @@ mod tests {
             .unwrap()
             .unwrap();
         let init_json: serde_json::Value = serde_json::from_str(&init_line).unwrap();
-        assert_eq!(init_json["result"]["capabilities"]["tools"]["listChanged"], true);
+        assert_eq!(
+            init_json["result"]["capabilities"]["tools"]["listChanged"],
+            true
+        );
 
         // Granting control broadcasts `notifications/tools/list_changed` live.
         assert!(allowlist.allow_control(&format!("token:{}", meta.id)));

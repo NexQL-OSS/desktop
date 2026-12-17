@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Hardened runtime, nothing extra. The app is a native Rust binary: Metal
+     rendering, network sockets and file access need no entitlement outside the
+     sandbox, and it has no JIT, no plug-in loading and no unsigned code. Add a
+     key here only when a notarized build shows a concrete crash that needs it. -->
+<plist version="1.0">
+<dict/>
+</plist>

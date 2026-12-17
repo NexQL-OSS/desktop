@@ -507,6 +507,16 @@ impl NexqlDesktopApp {
                     })),
             );
         }
+        if strip == Strip::Save {
+            row = row.child(
+                self.button("rv-format-xlsx", "Excel (.xlsx)", Btn::Normal)
+                    .h(zpx(22.))
+                    .tooltip(|window, cx| Tooltip::new("Save as Excel workbook").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_view_rows_xlsx(target, cx);
+                    })),
+            );
+        }
         row.into_any_element()
     }
 
@@ -568,6 +578,61 @@ impl NexqlDesktopApp {
                     Err(err) => self.warn(format!("Save failed: {err}"), cx),
                 }
             }
+        }
+        self.update_view(target, cx, |v| v.strip = None);
+    }
+
+    /// Saves the rows `target` shows (filtered and sorted) as an `.xlsx` file.
+    pub(super) fn export_view_rows_xlsx(&mut self, target: ViewTarget, cx: &mut Context<Self>) {
+        let Some(out) = self.view_output(target, cx) else {
+            return;
+        };
+        let state = self.result_view_state(target);
+        let order = visible_rows(&out.rows, &out.kinds, &state.filter, state.sort);
+        let schema: Vec<nexql_desktop_engine::ColumnSchema> = out
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let ty = out.types.get(i).cloned().unwrap_or_else(|| "text".into());
+                nexql_desktop_engine::ColumnSchema::new(name.clone(), ty)
+            })
+            .collect();
+        let rows: Vec<Vec<Option<String>>> = order.iter().map(|&i| out.rows[i].clone()).collect();
+        let dir = self.env.data_dir.join("exports");
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
+        let path = dir.join(format!("nexql_rows_{stamp}.xlsx"));
+        let mut items = vec![
+            crate::xlsx_export::SheetItem::Columns(schema),
+            crate::xlsx_export::SheetItem::Rows(rows),
+            crate::xlsx_export::SheetItem::End,
+        ]
+        .into_iter();
+        let res = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| crate::xlsx_export::write_file(&path, "Results", || items.next()));
+        match res {
+            Ok(n) => {
+                let mut msg = format!(
+                    "Saved {} to {}",
+                    plural(n as usize, "row", "rows"),
+                    path.display()
+                );
+                let profile = self.ws.profile.clone().unwrap_or_default();
+                let database = self.database_name();
+                if let Err(why) = super::query::audit(
+                    &self.env.state_store,
+                    &profile,
+                    &database,
+                    self.ws.access_mode,
+                    "export_xlsx",
+                    &out.sql,
+                ) {
+                    msg.push_str(&format!(" (audit log failed: {why})"));
+                }
+                self.warn(msg, cx);
+            }
+            Err(err) => self.warn(format!("Save failed: {err}"), cx),
         }
         self.update_view(target, cx, |v| v.strip = None);
     }

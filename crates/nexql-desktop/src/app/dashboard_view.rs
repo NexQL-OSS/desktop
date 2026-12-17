@@ -120,6 +120,7 @@ impl NexqlDesktopApp {
         // Activity and Locks refresh at the same rate.
         self.sessions_tick(every);
         self.maintenance_tick(every);
+        self.server_log_tick();
         if every == 0 || !self.dashboard_visible() {
             return;
         }

@@ -37,6 +37,8 @@ pub(super) enum ConnState {
     Offline,
     Connecting,
     Live(Live),
+    /// The server or network closed a previously live connection.
+    Disconnected(String),
     Failed(String),
 }
 
@@ -135,16 +137,17 @@ impl NexqlDesktopApp {
             ConnState::Offline => format!("{name} · not connected"),
             ConnState::Connecting => format!("{name} · connecting..."),
             ConnState::Live(live) => {
-                let tunnel = if live.session.is_tunneled() {
-                    " · SSH"
-                } else {
-                    ""
-                };
+                let tunnel = live
+                    .session
+                    .tunnel_label()
+                    .map(|via| format!(" · {via}"))
+                    .unwrap_or_default();
                 format!(
                     "{name} · {:?}{tunnel}",
                     live.session.capabilities().effective_mode
                 )
             }
+            ConnState::Disconnected(_) => format!("{name} · disconnected"),
             ConnState::Failed(_) => format!("{name} · connection failed"),
         }
     }
@@ -204,6 +207,9 @@ impl NexqlDesktopApp {
         self.ws.pending_tool = None;
         self.ws.access_mode = AccessMode::Read;
         self.ws.access_ceiling = AccessMode::Read;
+        self.ws.max_rows = None;
+        self.ws.reconnect_mode = None;
+        self.ws.pending_run = None;
         self.ws.host_key_prompt = None;
         self.ws.passphrase_prompt = None;
         self.ws.last_exec_ms = None;
@@ -224,6 +230,10 @@ impl NexqlDesktopApp {
         }
         self.ws.erd_selected = None;
         self.ws.erd_schema = None;
+        self.ws.erd_positions.clear();
+        self.ws.erd_drag = None;
+        self.ws.erd_link_from = None;
+        self.ws.erd_link_mode = false;
         self.ws.catalog_loading = false;
         self.ws.schema_read = false;
         self.ws.selected_object = None;
@@ -384,6 +394,7 @@ impl NexqlDesktopApp {
             return;
         };
         self.ws.access_ceiling = profiles::access_ceiling(profile.access_mode.as_deref());
+        self.ws.max_rows = profile.max_rows.filter(|&n| n > 0).map(|n| n as usize);
         self.ws.conn = ConnState::Connecting;
         self.ws.settings = Some(self.settings_fingerprint(&name));
 
@@ -422,7 +433,59 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn on_connected(&mut self, opened: Opened) {
+    /// Reconnects the active workspace with the same profile, database, access
+    /// mode, commit mode and limits.
+    pub(super) fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.ws.profile.is_none() {
+            self.warn("No connection selected to reconnect.", cx);
+            return;
+        }
+        let reconnect_mode = self.ws.reconnect_mode.unwrap_or(self.ws.access_mode);
+        let pending_run = self.ws.pending_run.take();
+        let commit_mode = self.ws.commit_mode;
+        self.connect_current(true, cx);
+        self.ws.commit_mode = commit_mode;
+        if matches!(self.ws.conn, ConnState::Connecting) {
+            self.ws.reconnect_mode = Some(reconnect_mode);
+            self.ws.pending_run = pending_run;
+        }
+        cx.notify();
+    }
+
+    /// Marks the active workspace as disconnected after the server or network
+    /// closed the session. Preserves the access mode so a reconnect restores it.
+    pub(super) fn mark_disconnected(
+        &mut self,
+        reason: String,
+        lost_tx: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let already_disconnected = matches!(self.ws.conn, ConnState::Disconnected(_));
+        let mode = self.ws.reconnect_mode.unwrap_or(self.ws.access_mode);
+        let msg = if lost_tx {
+            format!("Connection lost ({reason}). Your open transaction was lost.")
+        } else {
+            format!("Connection lost: {reason}")
+        };
+        if let Some(running) = self.ws.running.take() {
+            self.answer_agent_waits(
+                running.id,
+                &nexql_ai::agent::ToolResult::err("the connection to the server was lost."),
+            );
+        }
+        self.ws.conn = ConnState::Disconnected(msg.clone());
+        self.ws.reconnect_mode = Some(mode);
+        self.stop_psql();
+        if !already_disconnected || lost_tx {
+            self.log(msg.clone());
+            if !self.background {
+                self.warn(msg, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_connected(&mut self, opened: Opened, cx: &mut Context<Self>) {
         crate::telemetry::track(
             "connection_opened",
             &[("connectionKind", "postgres".into())],
@@ -449,8 +512,12 @@ impl NexqlDesktopApp {
         });
         self.ws.conn = ConnState::Live(live);
         let name = self.ws.profile.clone().unwrap_or_default();
-        self.ws.access_mode =
-            crate::access_memory::recall(&self.env.state_store, &name, self.ws.access_ceiling);
+        self.ws.access_mode = match self.ws.reconnect_mode.take() {
+            Some(mode) => limit_mode(mode, self.ws.access_ceiling),
+            None => {
+                crate::access_memory::recall(&self.env.state_store, &name, self.ws.access_ceiling)
+            }
+        };
         self.log(format!(
             "Connected to \"{name}\" in {} mode.",
             mode_label(self.ws.access_mode)
@@ -461,6 +528,10 @@ impl NexqlDesktopApp {
             self.load_catalog();
         } else {
             self.reload_server_groups();
+        }
+        if let Some(pending) = self.ws.pending_run.take() {
+            let mode = limit_mode(pending.mode, self.ws.access_ceiling);
+            self.run_with_sent(pending.sql, mode, pending.origin, pending.sent, cx);
         }
     }
 
@@ -483,6 +554,8 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn on_connect_failed(&mut self, error: ConnectError) {
+        self.ws.pending_run = None;
+        self.ws.reconnect_mode = None;
         crate::telemetry::track(
             "connection_error",
             &[("errorCategory", "connect_failed".into())],
@@ -562,7 +635,7 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn on_server_event(&mut self, event: ServerEvent) {
+    pub(super) fn on_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
         match event {
             ServerEvent::Notice { severity, message } => {
                 self.log(format!("{severity}: {message}"));
@@ -573,11 +646,8 @@ impl NexqlDesktopApp {
                 process_id,
             } => self.log(format!("NOTIFY {channel} (pid {process_id}): {payload}")),
             ServerEvent::Disconnected(reason) => {
-                self.log(format!("Disconnected: {reason}"));
-                self.ws.conn = ConnState::Failed(format!("Disconnected: {reason}"));
-                self.ws.running = None;
-                self.ws.access_mode = AccessMode::Read;
-                self.stop_psql();
+                let lost_tx = self.live().is_some_and(|l| l.session.in_transaction());
+                self.mark_disconnected(reason, lost_tx, cx);
             }
         }
     }

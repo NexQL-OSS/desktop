@@ -4,15 +4,24 @@
 mod access_memory;
 mod ai_keys;
 mod app;
+mod cancel;
+mod cloud_login;
 mod commands;
 mod completion;
 mod copy_options;
+mod cron_jobs;
 mod dashboard;
+mod data_compare;
+mod data_search;
+mod data_sync;
 mod dba;
 mod ddl;
 mod ddl_access;
+mod ddl_more;
 mod diagnostics;
+mod erd_svg;
 pub mod ext;
+mod file_import;
 mod grid;
 pub mod kit;
 mod local_state;
@@ -29,17 +38,23 @@ mod row_text;
 mod schema_compare;
 mod scripts;
 mod search;
+mod sent_sql;
 mod server_config;
+mod server_log;
 mod server_objects;
 mod settings;
 mod sql_format;
+mod sql_params;
 mod sql_pretty;
 mod staging;
+mod table_columns;
 mod telemetry;
+mod transfer;
 pub mod updater;
 mod vim;
 mod win_console;
 mod window_state;
+mod xlsx_export;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]

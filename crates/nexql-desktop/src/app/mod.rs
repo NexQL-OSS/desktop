@@ -8,6 +8,7 @@ mod ai_setup;
 mod ai_thread;
 mod ai_view;
 mod appearance;
+mod backup_view;
 mod bot_marks;
 mod chat_links;
 mod chat_sql;
@@ -18,16 +19,21 @@ mod connect;
 mod connection_editor;
 mod connection_form;
 mod control;
+mod cron_view;
 mod dashboard_view;
+mod data_compare_view;
+mod data_search_view;
 mod database_folds;
 mod dba_view;
 mod ddl_dialog;
+mod ddl_more_dialog;
 mod erd_view;
 mod explain_view;
 mod explorer;
 #[cfg(feature = "test-support")]
 pub mod harness;
 mod history_view;
+mod key_nav;
 mod layout;
 mod maint_view;
 mod named;
@@ -35,6 +41,7 @@ mod notebook_view;
 mod notify;
 mod object_menu;
 mod object_view;
+mod params_prompt;
 mod persist;
 mod pins;
 mod psql_view;
@@ -42,10 +49,12 @@ mod query;
 mod quit_guard;
 mod result_view;
 mod reveal;
+mod row_edit;
 mod schema_diff_view;
 #[cfg(test)]
 mod screenshots;
 mod search_view;
+mod server_log_view;
 mod server_tree;
 mod sessions_view;
 mod settings_pages;
@@ -57,6 +66,7 @@ mod table_tree;
 #[cfg(test)]
 mod tests;
 mod toast;
+mod transfer_view;
 mod ui;
 mod update_ui;
 mod vim_view;
@@ -229,6 +239,12 @@ enum UiEvent {
         sql: String,
         target: Result<EditTarget, String>,
     },
+    /// The foreign keys of the tables behind a result.
+    KeyLinks {
+        workspace: WorkspaceId,
+        request: key_nav::LinkRequest,
+        found: key_nav::ResultLinks,
+    },
     EditsApplied {
         workspace: WorkspaceId,
         statements: Vec<String>,
@@ -316,6 +332,7 @@ impl UiEvent {
             | Self::Query { workspace, .. }
             | Self::QueryDone { workspace, .. }
             | Self::EditTarget { workspace, .. }
+            | Self::KeyLinks { workspace, .. }
             | Self::EditsApplied { workspace, .. }
             | Self::Dba { workspace, .. }
             | Self::TableParts { workspace, .. }
@@ -445,6 +462,14 @@ pub struct NexqlDesktopApp {
 
     explain_raw_mode: bool,
     messages: Vec<String>,
+    /// Error-jump metadata parallel to `messages` (`None` for non-positioned lines).
+    message_marks: Vec<Option<params_prompt::ErrorMark>>,
+    /// Last parameter values used in each SQL tab. Memory only; never persisted.
+    tab_params: HashMap<Uuid, crate::sql_params::Values>,
+    /// Open parameter prompt modal, if any.
+    params_prompt: Option<params_prompt::ParamsPrompt>,
+    /// Active server error mark shown in the SQL editor, cleared on edit or run.
+    query_error: Option<params_prompt::ErrorMark>,
     history_rows: Vec<HistoryEntry>,
     history_ui: history_view::HistoryUi,
     history_focus: FocusHandle,
@@ -715,6 +740,7 @@ impl NexqlDesktopApp {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                         tab.sql = sql.clone();
                     }
+                    this.query_error = None;
                     this.workspace_dirty = true;
                     // Completion needs it.
                     this.want_schema();
@@ -995,7 +1021,11 @@ impl NexqlDesktopApp {
             table_filter: String::new(),
             saved_queries,
             explain_raw_mode: false,
+            message_marks: vec![None; messages.len()],
             messages,
+            tab_params: HashMap::new(),
+            params_prompt: None,
+            query_error: None,
             history_rows,
             history_ui: Default::default(),
             history_focus: cx.focus_handle(),
@@ -1158,7 +1188,7 @@ impl NexqlDesktopApp {
     fn apply_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             UiEvent::Connected { opened, .. } => {
-                self.on_connected(*opened);
+                self.on_connected(*opened, cx);
                 // A parked one opens its tool when it comes on screen.
                 if !self.background {
                     self.open_pending_tool(window, cx);
@@ -1169,7 +1199,7 @@ impl NexqlDesktopApp {
             }
             UiEvent::Server { event, .. } => {
                 let run = self.ws.running.as_ref().map(|r| (r.origin, r.started));
-                self.on_server_event(event);
+                self.on_server_event(event, cx);
                 // A lost connection ends the run without a result.
                 if self.ws.running.is_none()
                     && let Some((origin, started)) = run
@@ -1219,6 +1249,7 @@ impl NexqlDesktopApp {
                 target,
                 ..
             } => self.on_edit_target(result_index, &sql, target, cx),
+            UiEvent::KeyLinks { request, found, .. } => self.on_key_links(request, found, cx),
             UiEvent::EditsApplied {
                 statements, result, ..
             } => self.on_edits_applied(statements, result, cx),
@@ -1253,13 +1284,26 @@ impl NexqlDesktopApp {
     }
 
     fn log(&mut self, message: impl Into<String>) {
+        self.log_with_mark(message, None);
+    }
+
+    fn log_with_mark(
+        &mut self,
+        message: impl Into<String>,
+        mark: Option<params_prompt::ErrorMark>,
+    ) {
         let mut message = message.into();
         if self.background {
             message = format!("[{}] {message}", self.target_name(&self.ws.key()));
         }
+        if self.message_marks.len() != self.messages.len() {
+            self.message_marks.resize(self.messages.len(), None);
+        }
         self.messages.push(message);
+        self.message_marks.push(mark);
         if self.messages.len() > 500 {
             self.messages.drain(..100);
+            self.message_marks.drain(..100);
         }
     }
 
@@ -1294,12 +1338,14 @@ impl NexqlDesktopApp {
     }
 
     fn check_syntax(&mut self, sql: &str, cx: &mut Context<Self>) {
-        self.syntax = syntax_problem(sql);
-        self.statement_count = pg_query::split_with_scanner(sql).map_or(0, |s| s.len());
-        let problem = self.syntax.clone();
-        self.editor.update(cx, |editor, cx| {
-            workspace_view::show_problem(editor, problem, cx)
-        });
+        let checked = if self.env.settings.ask_parameters {
+            std::borrow::Cow::Owned(crate::sql_params::masked(sql))
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        };
+        self.syntax = syntax_problem(&checked);
+        self.statement_count = pg_query::split_with_scanner(&checked).map_or(0, |s| s.len());
+        self.apply_editor_diagnostics(cx);
     }
 }
 
@@ -1324,6 +1370,7 @@ impl Render for NexqlDesktopApp {
         if self.page_needs_schema() {
             self.want_schema();
         }
+        self.prepare_params_prompt(window, cx);
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {
             self.shown_rail = self.active_rail;
@@ -1428,6 +1475,9 @@ impl Render for NexqlDesktopApp {
             })
             .when(self.shortcuts.open, |el| {
                 el.child(self.render_shortcuts(cx))
+            })
+            .when(self.params_prompt.is_some(), |el| {
+                el.child(self.render_params_prompt(cx))
             })
             .when(self.quit_prompt.is_some(), |el| {
                 el.child(self.render_quit_prompt(cx))

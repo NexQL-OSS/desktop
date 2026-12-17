@@ -73,6 +73,9 @@ pub struct Settings {
     pub word_wrap: bool,
     /// Formats SQL when a query or notebook is saved. Off unless asked for.
     pub format_on_save: bool,
+    /// Asks for the values of `:name` and `$1` before running SQL that has
+    /// them. Off sends the SQL as it is written.
+    pub ask_parameters: bool,
     /// A system notification when something long ends while NexQL is not
     /// focused.
     pub notify_long_queries: bool,
@@ -110,6 +113,7 @@ impl Default for Settings {
             indent_tabs: false,
             word_wrap: true,
             format_on_save: false,
+            ask_parameters: true,
             notify_long_queries: true,
             notify_after_secs: 10,
         }

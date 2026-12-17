@@ -257,13 +257,17 @@ pub async fn tool_session(scope: ToolScope, mode: AccessMode) -> Result<Arc<Tool
         policy_from_profile(scope.profile_config.as_ref(), mode, PolicyCaps::default());
     // The profile may allow more than the window is using right now.
     policy.access_mode = mode;
+    // The login token the window connected with may have expired.
+    let params =
+        crate::profiles::refresh_login(&scope.profile, scope.profile_config.as_ref(), scope.params)
+            .await?;
     let info = ConnectionInfo {
         id: scope.profile.clone(),
         name: scope.profile.clone(),
-        host: scope.params.host.clone(),
-        port: scope.params.port,
+        host: params.host.clone(),
+        port: params.port,
         database: Some(scope.database.clone()),
-        params: scope.params,
+        params,
         policy: agent_policy(scope.profile_config.as_ref()),
     };
     ToolSession::from_connections(vec![info], Some(scope.profile))

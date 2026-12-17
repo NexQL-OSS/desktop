@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use nexql_conn::ConnectionParams;
 use nexql_desktop_engine::{
-    ActiveQueryRegistry, ColumnSchema, EngineError, PinnedSession, PoolerMode, QueryEvent,
-    ResultPage, build_edit_target, catalog, editable_table_oid,
+    ActiveQueryRegistry, ColumnSchema, CommitMode, EngineError, LinkDirection, PinnedSession,
+    PoolerMode, QueryEvent, ResultPage, ScriptOptions, ServerEvent, build_edit_target, catalog,
+    column_rules, editable_table_oid, key_links,
 };
 use nexql_policy::AccessMode;
 use tokio::sync::mpsc;
@@ -253,7 +254,7 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let columns = &outcome.sets[0].1;
     let oid = editable_table_oid(&sql, columns).expect("editable");
     let info = catalog::table_info(&s, oid).await.expect("table info");
-    let target = build_edit_target(&info, columns).expect("edit target");
+    let target = build_edit_target(&info, columns, &[]).expect("edit target");
     let keys: Vec<&str> = target.key_columns.iter().map(|(_, n)| n.as_str()).collect();
     assert_eq!(keys, vec!["order_id", "line_no"]);
 
@@ -274,6 +275,66 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let outcome = ok(&s, &read, AccessMode::Read).await;
     assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("11"));
     assert_eq!(outcome.cell(0, 1, 0).as_deref(), Some("20"));
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn new_rows_take_defaults_and_foreign_keys_can_be_followed() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.lines(id int GENERATED ALWAYS AS IDENTITY, order_id int, \
+             line_no int DEFAULT 1, twice int GENERATED ALWAYS AS (line_no * 2) STORED, \
+             PRIMARY KEY (order_id, line_no)); \
+             CREATE TABLE {schema}.ship(id int, o int, l int, \
+             FOREIGN KEY (l, o) REFERENCES {schema}.lines(line_no, order_id)) \
+             PARTITION BY LIST (id); \
+             CREATE TABLE {schema}.ship_1 PARTITION OF {schema}.ship FOR VALUES IN (1)"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let sql = format!("SELECT * FROM {schema}.lines");
+    let columns = ok(&s, &sql, AccessMode::Read).await.sets[0].1.clone();
+    let oid = editable_table_oid(&sql, &columns).expect("editable");
+    let info = catalog::table_info(&s, oid).await.expect("table info");
+    let rules = column_rules(&s, oid).await.expect("column rules");
+    let target = build_edit_target(&info, &columns, &rules).expect("edit target");
+    assert_eq!(target.locked, [0, 3].into());
+    assert_eq!(target.key_defaults, [2].into());
+
+    let insert = format!(
+        "INSERT INTO {} (\"order_id\") VALUES ('7')",
+        target.table_ref
+    );
+    assert_eq!(s.apply_edits(&[insert]).await.unwrap(), 1);
+    let stored = ok(&s, &sql, AccessMode::Read).await;
+    assert_eq!(stored.cell(0, 0, 3).as_deref(), Some("2"));
+
+    // The partition's copy of the key is not listed again.
+    let links = key_links(&s, &columns).await.expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].direction, LinkDirection::Referencing);
+    assert_eq!(links[0].other_table, "ship");
+    assert_eq!(links[0].result_columns(&columns, 1), Some(vec![2, 1]));
+
+    let ship = format!("SELECT * FROM {schema}.ship");
+    let columns = ok(&s, &ship, AccessMode::Read).await.sets[0].1.clone();
+    let links = key_links(&s, &columns).await.expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].direction, LinkDirection::Referenced);
+    let select = links[0]
+        .select_sql(&[Some("1".into()), Some("7".into())])
+        .unwrap();
+    let found = ok(&s, &select, AccessMode::Read).await;
+    assert_eq!(found.cell(0, 0, 1).as_deref(), Some("7"));
     ok(
         &s,
         &format!("DROP SCHEMA {schema} CASCADE"),
@@ -822,4 +883,143 @@ async fn search_extras_reads_indexes_and_routine_fields() {
         .find(|r| r.0 == schema)
         .expect("the function is listed");
     assert!(found.2.contains("order_id") && found.2.contains("OUT grand_sum"));
+}
+
+#[tokio::test]
+async fn statement_timeout_cancels_slow_queries_in_session_and_pooler_modes() {
+    for mode in [PoolerMode::Session, PoolerMode::Transaction] {
+        let Some(s) = connect_with(mode, ActiveQueryRegistry::default()).await else {
+            return;
+        };
+        s.apply_statement_timeout(150)
+            .await
+            .expect("apply statement_timeout");
+        let outcome = run(&s, "SELECT pg_sleep(5)", AccessMode::Write).await;
+        let err = outcome.result.expect_err("slow query should time out");
+        assert_eq!(err.history_code(), "57014", "mode={mode:?}, err={err}");
+        // Session stays usable after a timeout.
+        let quick = ok(&s, "SELECT 1", AccessMode::Read).await;
+        assert_eq!(quick.cell(0, 0, 0).as_deref(), Some("1"));
+    }
+}
+
+#[tokio::test]
+async fn max_rows_stops_select_and_does_not_cut_update_returning_short() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.nums (id int PRIMARY KEY, v int NOT NULL); \
+             INSERT INTO {schema}.nums SELECT g, 0 FROM generate_series(1, 20) g"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+
+    let run_capped = |sql: &str, mode: AccessMode| {
+        let s = &s;
+        let sql = sql.to_string();
+        async move {
+            let (tx, mut rx) = mpsc::channel(64);
+            let collect = async {
+                let mut rows = 0usize;
+                let mut truncated = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        QueryEvent::Page { page, .. } => rows += page.row_count,
+                        QueryEvent::Truncated { limit, .. } => truncated = Some(limit),
+                        _ => {}
+                    }
+                }
+                (rows, truncated)
+            };
+            let opts = ScriptOptions {
+                max_rows: Some(5),
+                commit_mode: CommitMode::Auto,
+                bypass_timeout: false,
+            };
+            let (res, (rows, truncated)) = tokio::join!(
+                s.execute_script_with_options(Uuid::new_v4(), &sql, mode, opts, tx),
+                collect
+            );
+            res.expect("capped query succeeds");
+            (rows, truncated)
+        }
+    };
+
+    let (rows, truncated) = run_capped("SELECT generate_series(1, 50)", AccessMode::Read).await;
+    assert_eq!(rows, 5);
+    assert_eq!(truncated, Some(5));
+
+    // Cutting displayed rows must never cut an UPDATE ... RETURNING short.
+    let (rows, truncated) = run_capped(
+        &format!("UPDATE {schema}.nums SET v = 1 RETURNING id"),
+        AccessMode::Write,
+    )
+    .await;
+    assert_eq!(rows, 5);
+    assert_eq!(truncated, Some(5));
+    let updated = ok(
+        &s,
+        &format!("SELECT count(*) FROM {schema}.nums WHERE v = 1"),
+        AccessMode::Read,
+    )
+    .await;
+    assert_eq!(updated.cell(0, 0, 0).as_deref(), Some("20"));
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn terminated_backend_is_detected_as_connection_lost() {
+    let Some(s) = connect().await else { return };
+    let Some(killer) = connect().await else {
+        return;
+    };
+    let mut events = s.subscribe_events();
+
+    let pid = ok(&s, "SELECT pg_backend_pid()", AccessMode::Read)
+        .await
+        .cell(0, 0, 0)
+        .expect("backend pid");
+    ok(&s, "BEGIN", AccessMode::Write).await;
+    assert!(s.in_transaction());
+
+    ok(
+        &killer,
+        &format!("SELECT pg_terminate_backend({pid})"),
+        AccessMode::Write,
+    )
+    .await;
+
+    // Driver task emits Disconnected and the next run reports connection lost.
+    let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(ServerEvent::Disconnected(_)) => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(disconnected, "expected ServerEvent::Disconnected");
+
+    let err = run(&s, "SELECT 1", AccessMode::Write)
+        .await
+        .result
+        .expect_err("terminated session must fail");
+    assert!(
+        err.is_connection_lost(),
+        "expected connection lost, got {err}"
+    );
+    assert!(s.is_closed());
+    assert!(!s.in_transaction());
 }

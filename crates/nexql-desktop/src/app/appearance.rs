@@ -155,7 +155,10 @@ impl NexqlDesktopApp {
             s.indent_tabs = d.indent_tabs;
             s.word_wrap = d.word_wrap;
             s.format_on_save = d.format_on_save;
+            s.ask_parameters = d.ask_parameters;
         });
+        let sql = self.editor.read(cx).value().to_string();
+        self.check_syntax(&sql, cx);
     }
 
     // ----- Format SQL ---------------------------------------------------------
@@ -623,6 +626,20 @@ impl NexqlDesktopApp {
                 cx,
                 |this, on, window, cx| {
                     this.change_appearance(window, cx, |s| s.format_on_save = on)
+                },
+            ),
+        ))
+        .child(self.setting_row(
+            "Prompt for query parameters",
+            "Ask for values of :name and $1 placeholders before running or explaining SQL.",
+            self.toggle(
+                "ask-parameters-btn",
+                settings.ask_parameters,
+                cx,
+                |this, on, window, cx| {
+                    this.change_appearance(window, cx, |s| s.ask_parameters = on);
+                    let sql = this.editor.read(cx).value().to_string();
+                    this.check_syntax(&sql, cx);
                 },
             ),
         ))

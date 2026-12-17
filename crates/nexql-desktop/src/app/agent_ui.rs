@@ -175,6 +175,18 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "open_data_compare",
+            PaletteAction::OpenDataCompare,
+            "data compare page: compare rows of a table or query between two databases",
+            true,
+        ),
+        a(
+            "open_transfer",
+            PaletteAction::OpenTransfer,
+            "table transfer page: stream table rows from one connection to another",
+            true,
+        ),
+        a(
             "explain_plan",
             PaletteAction::ExplainQuery,
             "Show the plan of the SQL in the editor without running it",
@@ -220,6 +232,12 @@ fn action_specs() -> Vec<ActionSpec> {
             "export_json",
             PaletteAction::ExportJson,
             "Write the visible result set to a JSON file",
+            false,
+        ),
+        a(
+            "export_xlsx",
+            PaletteAction::ExportXlsx,
+            "Write the visible result set to an Excel (.xlsx) file",
             false,
         ),
         a(
@@ -889,6 +907,7 @@ impl NexqlDesktopApp {
             ConnState::Offline => "offline",
             ConnState::Connecting => "connecting",
             ConnState::Live(_) => "connected",
+            ConnState::Disconnected(_) => "disconnected",
             ConnState::Failed(_) => "failed",
         };
         json!({
@@ -1624,6 +1643,7 @@ mod tests {
                             | PaletteAction::SaveQuery
                             | PaletteAction::ExportCsv
                             | PaletteAction::ExportJson
+                            | PaletteAction::ExportXlsx
                             | PaletteAction::OpenPsqlPane
                             | PaletteAction::CancelQuery
                     ),

@@ -17,14 +17,16 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::backup_view::{BackupAction, BackupForm};
 use super::conn_workspace::WorkspaceId;
 use super::notify::{Finished, Job};
 use super::query::Origin;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
 use crate::dba::{
-    BackupFormat, BackupOptions, MaintenanceOp, PgPassTempFile, build_maintenance_sql,
-    build_pg_dump_args, build_pg_restore_args, database_name, libpq_env,
+    BackupFormat, MaintenanceOp, PgPassTempFile, build_maintenance_sql, build_pg_dump_args,
+    build_pg_dumpall_globals_args, build_pg_restore_args, build_psql_restore_args,
+    create_private_file, database_name, is_plain_sql_file, libpq_env,
 };
 
 type Rows = Vec<Vec<Option<String>>>;
@@ -38,6 +40,11 @@ pub(super) enum DbaTab {
     Backup,
     Config,
     SchemaDiff,
+    ServerLog,
+    ScheduledJobs,
+    DataSearch,
+    DataCompare,
+    Transfer,
 }
 
 const TABS: &[(DbaTab, &str)] = &[
@@ -48,6 +55,11 @@ const TABS: &[(DbaTab, &str)] = &[
     (DbaTab::Backup, "Backup / Restore"),
     (DbaTab::Config, "Configuration"),
     (DbaTab::SchemaDiff, "Schema diff"),
+    (DbaTab::ServerLog, "Server log"),
+    (DbaTab::ScheduledJobs, "Jobs"),
+    (DbaTab::DataSearch, "Data search"),
+    (DbaTab::DataCompare, "Data compare"),
+    (DbaTab::Transfer, "Transfer"),
 ];
 
 pub(super) enum DbaReply {
@@ -64,6 +76,14 @@ pub(super) enum DbaReply {
     Settings(Result<Rows, String>),
     /// A finished schema comparison, for compare request `0`.
     SchemaDiff(u64, Box<Result<crate::schema_compare::Comparison, String>>),
+    ServerLog(Box<super::server_log_view::ServerLogReply>),
+    Cron(Box<super::cron_view::CronLoad>),
+    DataSearch(Box<super::data_search_view::DataSearchReply>),
+    DataCompare(
+        u64,
+        Box<Result<crate::data_compare::DataComparison, String>>,
+    ),
+    Transfer(u64, Box<Result<crate::transfer::TransferOutcome, String>>),
     Signal {
         sql: String,
         result: Result<(), String>,
@@ -77,6 +97,8 @@ pub(super) struct DbaState {
     pub maint_verbose: bool,
     pub backup_format: BackupFormat,
     pub backup_path_input: Entity<InputState>,
+    /// The options, picked objects and roles file of the backup page.
+    pub backup: BackupForm,
     /// Destructive buttons need a second press.
     pub restore_armed: bool,
     pub tool_running: bool,
@@ -90,6 +112,11 @@ pub(super) struct DbaState {
     pub progress_last: Option<std::time::Instant>,
     pub config: super::config_view::ConfigState,
     pub diff: super::schema_diff_view::SchemaDiffState,
+    pub server_log: super::server_log_view::ServerLogState,
+    pub cron: super::cron_view::CronState,
+    pub data_search: super::data_search_view::DataSearchState,
+    pub data_compare: super::data_compare_view::DataCompareState,
+    pub transfer: super::transfer_view::TransferState,
 }
 
 impl DbaState {
@@ -111,6 +138,7 @@ impl DbaState {
             backup_format: BackupFormat::Custom,
             backup_path_input: cx
                 .new(|cx| InputState::new(window, cx).default_value(default_backup)),
+            backup: BackupForm::new(window, cx, data_dir),
             restore_armed: false,
             tool_running: false,
             log: Vec::new(),
@@ -122,6 +150,11 @@ impl DbaState {
             progress_last: None,
             config: super::config_view::ConfigState::new(window, cx),
             diff: super::schema_diff_view::SchemaDiffState::new(window, cx),
+            server_log: super::server_log_view::ServerLogState::new(window, cx),
+            cron: super::cron_view::CronState::new(window, cx),
+            data_search: super::data_search_view::DataSearchState::new(window, cx),
+            data_compare: super::data_compare_view::DataCompareState::new(window, cx),
+            transfer: super::transfer_view::TransferState::new(window, cx),
         }
     }
 
@@ -138,8 +171,14 @@ impl DbaState {
         self.sessions.forget_server();
         self.progress = None;
         self.restore_armed = false;
+        self.backup.forget_server();
         self.config.forget_server();
         self.diff.forget_server();
+        self.server_log.forget_server();
+        self.cron.forget_server();
+        self.data_search.forget_server();
+        self.data_compare.forget_server();
+        self.transfer.forget_server();
     }
 }
 
@@ -218,6 +257,9 @@ impl NexqlDesktopApp {
             DbaTab::Backup => {}
             DbaTab::Config => self.refresh_settings(),
             DbaTab::SchemaDiff => {}
+            DbaTab::ServerLog => self.refresh_server_log(),
+            DbaTab::ScheduledJobs => self.refresh_cron_jobs(),
+            DbaTab::DataSearch | DbaTab::DataCompare | DbaTab::Transfer => {}
         }
     }
 
@@ -242,6 +284,11 @@ impl NexqlDesktopApp {
             }
             DbaReply::Settings(result) => self.on_settings(result),
             DbaReply::SchemaDiff(request, result) => self.on_schema_diff(request, *result),
+            DbaReply::ServerLog(reply) => self.on_server_log(*reply),
+            DbaReply::Cron(load) => self.on_cron_jobs(*load),
+            DbaReply::DataSearch(reply) => self.on_data_search(*reply),
+            DbaReply::DataCompare(request, result) => self.on_data_compare(request, *result),
+            DbaReply::Transfer(request, result) => self.on_transfer(request, *result),
             DbaReply::Signal { sql, result } => {
                 match result {
                     Ok(()) => self.ws.dba.log(format!("Done: {sql}")),
@@ -277,7 +324,7 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn run_backup_tool(&mut self, restore: bool, cx: &mut Context<Self>) {
+    pub(super) fn run_backup_tool(&mut self, action: BackupAction, cx: &mut Context<Self>) {
         let Some(session) = self.live().map(|l| Arc::clone(&l.session)) else {
             self.ws.dba.log("Not connected.".into());
             cx.notify();
@@ -290,8 +337,16 @@ impl NexqlDesktopApp {
             cx.notify();
             return;
         }
-        let path = PathBuf::from(self.ws.dba.backup_path_input.read(cx).value().trim());
+        let restore = action == BackupAction::Restore;
+        let path_input = if action == BackupAction::Roles {
+            &self.ws.dba.backup.roles_path_input
+        } else {
+            &self.ws.dba.backup_path_input
+        };
+        let path = PathBuf::from(path_input.read(cx).value().trim());
         let params = session.params().clone();
+        // The file a failed run leaves half written, to remove again.
+        let mut partial: Option<PathBuf> = None;
         let (tool, args) = if restore {
             if self.ws.access_mode != AccessMode::Admin {
                 self.ws.dba.log("Restore needs ADMIN mode.".into());
@@ -316,10 +371,31 @@ impl NexqlDesktopApp {
                 return;
             }
             self.ws.dba.restore_armed = false;
-            (
-                "pg_restore",
-                build_pg_restore_args(&database, &path, false, 1),
-            )
+            let options = self.ws.dba.backup.restore_options();
+            if is_plain_sql_file(&path) {
+                if options.no_owner
+                    || options.no_privileges
+                    || options.schema_only
+                    || options.data_only
+                    || !options.schemas.is_empty()
+                    || !options.tables.is_empty()
+                {
+                    self.ws.dba.log(
+                        "A SQL script is run as written by psql. Only Single transaction applies; \
+                         the other restore options are ignored."
+                            .into(),
+                    );
+                }
+                (
+                    "psql",
+                    build_psql_restore_args(&database, &path, options.single_transaction),
+                )
+            } else {
+                (
+                    "pg_restore",
+                    build_pg_restore_args(&database, &path, &options),
+                )
+            }
         } else {
             if path.exists() {
                 self.ws.dba.log(format!(
@@ -338,14 +414,37 @@ impl NexqlDesktopApp {
                 cx.notify();
                 return;
             }
-            let options = BackupOptions {
-                format: self.ws.dba.backup_format,
-                schema_only: false,
-                data_only: false,
-                jobs: 1,
-                output_path: path,
+            let args = if action == BackupAction::Roles {
+                build_pg_dumpall_globals_args(&path, self.ws.dba.backup.roles_no_passwords)
+            } else {
+                let options = self
+                    .ws
+                    .dba
+                    .backup
+                    .dump_options(self.ws.dba.backup_format, path.clone());
+                build_pg_dump_args(&options)
             };
-            ("pg_dump", build_pg_dump_args(&options))
+            // A directory backup is made by pg_dump itself. Every other
+            // backup file is created private before anything is written.
+            if action == BackupAction::Roles || self.ws.dba.backup_format != BackupFormat::Directory
+            {
+                if let Err(err) = create_private_file(&path) {
+                    self.ws
+                        .dba
+                        .log(format!("Cannot create {}: {err}", path.display()));
+                    cx.notify();
+                    return;
+                }
+                partial = Some(path.clone());
+            }
+            (
+                if action == BackupAction::Roles {
+                    "pg_dumpall"
+                } else {
+                    "pg_dump"
+                },
+                args,
+            )
         };
 
         let tunneled = session.is_tunneled();
@@ -369,6 +468,9 @@ impl NexqlDesktopApp {
         if let Some(ref r) = resolved
             && let Err(err) = crate::pg_tools::ensure_tool_for_server(r, server_ver)
         {
+            if let Some(file) = &partial {
+                let _ = std::fs::remove_file(file);
+            }
             self.ws.dba.log(err);
             cx.notify();
             return;
@@ -381,6 +483,7 @@ impl NexqlDesktopApp {
         let (events, workspace) = (self.events.clone(), self.ws.id);
         let job = if restore { Job::Restore } else { Job::Backup };
         let connection = self.ws.profile.clone().unwrap_or_default();
+        let profile = self.config.profiles.get(&connection).cloned();
         let started = std::time::Instant::now();
         self.ws.dba.tool_running = true;
         self.ws.tool_id = Some(workspace);
@@ -388,9 +491,12 @@ impl NexqlDesktopApp {
             .dba
             .log(format!("{} {}", binary.display(), args.join(" ")));
         self.env.runtime.spawn(async move {
-            // The session is kept alive so an SSH tunnel stays open.
+            // The session is kept alive so an SSH or proxy forward stays open.
             let _session = session;
             let outcome = async {
+                let params = crate::profiles::refresh_login(&connection, profile.as_ref(), params)
+                    .await
+                    .map_err(std::io::Error::other)?;
                 let pgpass = PgPassTempFile::create(&params)?;
                 let env = libpq_env(&params, tunneled, pgpass.as_ref().map(PgPassTempFile::path));
                 let mut command = Command::new(&binary);
@@ -427,6 +533,11 @@ impl NexqlDesktopApp {
                 ok: outcome.as_ref().is_ok_and(|status| status.success()),
                 took: started.elapsed(),
             };
+            if !outcome.as_ref().is_ok_and(|status| status.success())
+                && let Some(file) = partial
+            {
+                let _ = std::fs::remove_file(file);
+            }
             let line = match outcome {
                 Ok(status) if status.success() => format!("{tool} finished."),
                 Ok(status) => format!("{tool} failed: {status}"),
@@ -492,6 +603,11 @@ impl NexqlDesktopApp {
             DbaTab::Backup => self.render_backup(cx).into_any_element(),
             DbaTab::Config => self.render_config(cx).into_any_element(),
             DbaTab::SchemaDiff => self.render_schema_diff(cx).into_any_element(),
+            DbaTab::ServerLog => self.render_server_log(cx).into_any_element(),
+            DbaTab::ScheduledJobs => self.render_cron(cx).into_any_element(),
+            DbaTab::DataSearch => self.render_data_search(cx).into_any_element(),
+            DbaTab::DataCompare => self.render_data_compare(cx).into_any_element(),
+            DbaTab::Transfer => self.render_transfer(cx).into_any_element(),
         };
 
         let mut log = v_flex()

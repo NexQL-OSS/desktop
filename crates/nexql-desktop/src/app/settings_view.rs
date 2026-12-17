@@ -1481,6 +1481,7 @@ mod tests {
         let mut form = super::super::connection_form::ParsedConnectionForm {
             name: "analytics_ro".into(),
             password: None,
+            proxy_password: None,
             profile: Default::default(),
             desktop: Default::default(),
         };

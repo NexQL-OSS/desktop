@@ -173,7 +173,15 @@ impl NexqlDesktopApp {
         if index >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(index);
+        let removed = self.tabs.remove(index);
+        self.tab_params.remove(&removed.id);
+        if self
+            .query_error
+            .as_ref()
+            .is_some_and(|m| m.tab == removed.id)
+        {
+            self.query_error = None;
+        }
         self.workspace_dirty = true;
         if self.tabs.is_empty() {
             // No editor has to stay open: the welcome page takes over.
@@ -498,6 +506,9 @@ impl NexqlDesktopApp {
                 )
             });
 
+        let disconnected = matches!(self.ws.conn, super::connect::ConnState::Disconnected(_));
+        let in_tx = self.live().is_some_and(|l| l.session.in_transaction());
+        let tx_aborted = self.live().is_some_and(|l| l.session.tx_aborted());
         h_flex()
             .h(zpx(TOOLBAR_H))
             .flex_shrink_0()
@@ -508,6 +519,59 @@ impl NexqlDesktopApp {
             .border_b_1()
             .border_color(self.c(self.palette.border))
             .child(crumbs)
+            .when(disconnected, |el| {
+                el.child(
+                    self.icon_label_button(
+                        "toolbar-reconnect-btn",
+                        LucideIcon::RefreshCw,
+                        "Reconnect",
+                        Btn::Primary,
+                    )
+                    .tooltip({
+                        let tip = self.tip("Reconnect to the server", "reconnect");
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                )
+            })
+            .when(in_tx, |el| {
+                el.child(
+                    self.icon_label_button(
+                        "tx-commit-btn",
+                        LucideIcon::GitCommitHorizontal,
+                        "Commit",
+                        if tx_aborted || self.ws.access_mode == AccessMode::Read || running {
+                            Btn::Disabled
+                        } else {
+                            Btn::Primary
+                        },
+                    )
+                    .tooltip({
+                        let tip = if tx_aborted {
+                            gpui_kit::SharedString::from(
+                                "Transaction aborted — roll back before continuing",
+                            )
+                        } else {
+                            self.tip("Commit open transaction", "commit_transaction")
+                        };
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.commit_transaction(cx))),
+                )
+                .child(
+                    self.icon_label_button(
+                        "tx-rollback-btn",
+                        LucideIcon::Undo2,
+                        "Rollback",
+                        if running { Btn::Disabled } else { Btn::Danger },
+                    )
+                    .tooltip({
+                        let tip = self.tip("Roll back open transaction", "rollback_transaction");
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.rollback_transaction(cx))),
+                )
+            })
             .when(running, |el| {
                 el.child(
                     self.icon_label_button(
@@ -700,6 +764,15 @@ impl NexqlDesktopApp {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.export_results(true, cx))),
                     )
+                    .child(
+                        self.icon_button(
+                            "export-xlsx-btn",
+                            LucideIcon::Table,
+                            "Export results as Excel (.xlsx)",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.export_results_xlsx(cx))),
+                    )
                     .child(self.render_panel_align_menu(cx))
                     .child(
                         self.icon_button(
@@ -828,8 +901,14 @@ impl NexqlDesktopApp {
                 let mut list = v_flex().py_1();
                 let border = self.ca(self.palette.border, 0.6);
                 let mono = cx.theme().mono_font_family.clone();
+                let total = self.messages.len();
                 // Newest first, so the latest message is always in view.
                 for (idx, message) in self.messages.iter().rev().enumerate() {
+                    let orig_idx = total - 1 - idx;
+                    let mark = (self.message_marks.len() == total)
+                        .then(|| self.message_marks[orig_idx].as_ref())
+                        .flatten()
+                        .cloned();
                     let lower = message.to_ascii_lowercase();
                     let (icon, color) = if lower.contains("error") || lower.contains("fail") {
                         (LucideIcon::CircleX, self.palette.err)
@@ -837,6 +916,57 @@ impl NexqlDesktopApp {
                         (LucideIcon::TriangleAlert, self.palette.warn)
                     } else {
                         (LucideIcon::Info, self.palette.fg_muted)
+                    };
+                    let content = if let Some(mark) = mark {
+                        let (body, pos_line) = super::params_prompt::split_position_line(message);
+                        let valid = self.error_mark_valid(&mark);
+                        let pos_label = match pos_line {
+                            Some(tail) => {
+                                format!("Line {}, column {} ({tail})", mark.line, mark.column)
+                            }
+                            None => format!("Line {}, column {}", mark.line, mark.column),
+                        };
+                        let link = if valid {
+                            let click_mark = mark.clone();
+                            let hover = self.ca(self.palette.accent, 0.14);
+                            h_flex()
+                                .child(
+                                    div()
+                                        .id(("msg-error-pos", orig_idx))
+                                        .px_1()
+                                        .rounded(zpx(4.))
+                                        .cursor_pointer()
+                                        .text_color(self.c(self.palette.accent))
+                                        .hover(move |s| s.bg(hover))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.jump_to_error(&click_mark, window, cx);
+                                        }))
+                                        .child(pos_label),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_color(self.c(self.palette.fg_muted))
+                                .child(format!("{pos_label} (text changed)"))
+                                .into_any_element()
+                        };
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .text_small()
+                            .font_family(mono.clone())
+                            .child(body.to_string())
+                            .child(link)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_small()
+                            .font_family(mono.clone())
+                            .child(message.clone())
+                            .into_any_element()
                     };
                     list =
                         list.child(
@@ -851,20 +981,18 @@ impl NexqlDesktopApp {
                                 .child(div().pt(zpx(2.)).child(
                                     Icon::new(icon).size(zpx(13.)).text_color(self.c(color)),
                                 ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_small()
-                                        .font_family(mono.clone())
-                                        .child(message.clone()),
-                                ),
+                                .child(content),
                         );
                 }
                 // Blocked by READ mode is not a mistake in the SQL, so it
                 // gets the ways to run it and not the ways to fix it.
                 let blocked_bar = self.render_blocked_bar(cx);
                 let failed = self.ws.last_error.is_some() && blocked_bar.is_none();
+                let jump_mark = self
+                    .query_error
+                    .as_ref()
+                    .filter(|m| self.error_mark_valid(m))
+                    .cloned();
                 let error_actions = failed.then(|| {
                     h_flex()
                         .px_3()
@@ -884,6 +1012,14 @@ impl NexqlDesktopApp {
                                 .flex_1()
                                 .child(self.muted("The last statement failed.")),
                         )
+                        .when_some(jump_mark, |el, mark| {
+                            let label = format!("Line {}, col {}", mark.line, mark.column);
+                            el.child(self.button("msg-jump-error", label, Btn::Normal).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.jump_to_error(&mark, window, cx);
+                                }),
+                            ))
+                        })
                         .child(
                             self.icon_label_button(
                                 "msg-explain-error",
@@ -1089,21 +1225,29 @@ impl NexqlDesktopApp {
         match &self.ws.edit_target {
             Some(t) => {
                 let keys: Vec<&str> = t.key_columns.iter().map(|(_, n)| n.as_str()).collect();
-                target = target
-                    .child(self.icon_chip(
-                        "edit-target",
-                        LucideIcon::Pencil,
-                        t.display.clone(),
-                        "The table these edits change",
-                        self.c(p.warn),
-                    ))
-                    .child(self.icon_chip(
+                target = target.child(self.icon_chip(
+                    "edit-target",
+                    LucideIcon::Pencil,
+                    t.display.clone(),
+                    "The table these edits change",
+                    self.c(p.warn),
+                ));
+                target = match &t.rows_blocked {
+                    None => target.child(self.icon_chip(
                         "edit-keys",
                         LucideIcon::KeyRound,
                         keys.join(", "),
                         "Rows are matched on these key columns",
                         muted,
-                    ));
+                    )),
+                    Some(why) => target.child(self.icon_chip(
+                        "edit-new-only",
+                        LucideIcon::PencilOff,
+                        "New rows only".into(),
+                        why.clone(),
+                        muted,
+                    )),
+                };
             }
             None => {
                 target = target
@@ -1131,7 +1275,10 @@ impl NexqlDesktopApp {
                     .get(col)
                     .map(|c| c.name.clone())
                     .unwrap_or_default();
-                format!("row {} · {name}", row + 1)
+                match self.ws.new_row_index(row, cx) {
+                    Some(index) => format!("new row {} · {name}", index + 1),
+                    None => format!("row {} · {name}", row + 1),
+                }
             }
             None => "Click a cell".into(),
         };
@@ -1143,6 +1290,10 @@ impl NexqlDesktopApp {
             .child(target);
         if self.ws.edit_target.is_some() {
             let changes = self.ws.staging.change_count();
+            let on_new_row = self
+                .ws
+                .selected_cell
+                .is_some_and(|(row, _)| self.ws.new_row_index(row, cx).is_some());
             bar = bar.child(
                 h_flex()
                     .px_3()
@@ -1181,6 +1332,34 @@ impl NexqlDesktopApp {
                             false,
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.stage_selected_cell(true, cx))),
+                    )
+                    .when(on_new_row, |el| {
+                        el.child(
+                            self.icon_button(
+                                "stage-default-btn",
+                                LucideIcon::Eraser,
+                                "Leave the cell to the server's default",
+                                false,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.use_default_for_selected_cell(cx)
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        self.icon_button("stage-add-btn", LucideIcon::ListPlus, "Add row", false)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_new_row(cx))),
+                    )
+                    .child(
+                        self.icon_button(
+                            "stage-duplicate-btn",
+                            LucideIcon::CopyPlus,
+                            "Duplicate row",
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_row(cx))),
                     )
                     .child(
                         self.icon_button(
@@ -1245,18 +1424,37 @@ impl NexqlDesktopApp {
     fn render_result_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let delegate = self.ws.table.read(cx).delegate();
         let spilled = delegate.active().map_or(0, |r| r.spilled_pages());
+        let truncated_at = delegate.active().and_then(|r| r.truncated_at);
         let mut note = format!("Privacy: {:?}", self.env.state_store.privacy());
         if spilled > 0 {
             note.push_str(&format!(" · {spilled} result pages on disk (encrypted)"));
         }
-        let summary = match (delegate.results().is_empty(), self.ws.last_exec_ms) {
-            (true, Some(ms)) if !self.ws.outcomes.is_empty() => match self.ws.outcomes.as_slice() {
-                [only] => format!("{} · {ms} ms", only.summary),
-                many => format!("{} statements · {ms} ms", many.len()),
-            },
-            (true, _) => String::new(),
-            (false, Some(ms)) => format!("{} rows · {ms} ms", delegate.total_rows()),
-            (false, None) => format!("{} rows", delegate.total_rows()),
+        let summary = match (
+            delegate.results().is_empty(),
+            truncated_at,
+            self.ws.last_exec_ms,
+        ) {
+            (true, _, Some(ms)) if !self.ws.outcomes.is_empty() => {
+                match self.ws.outcomes.as_slice() {
+                    [only] => format!("{} · {ms} ms", only.summary),
+                    many => format!("{} statements · {ms} ms", many.len()),
+                }
+            }
+            (true, _, _) => String::new(),
+            (false, Some(limit), Some(ms)) => {
+                format!(
+                    "{} rows (stopped at profile limit of {limit}) · {ms} ms",
+                    delegate.total_rows()
+                )
+            }
+            (false, Some(limit), None) => {
+                format!(
+                    "{} rows (stopped at profile limit of {limit})",
+                    delegate.total_rows()
+                )
+            }
+            (false, None, Some(ms)) => format!("{} rows · {ms} ms", delegate.total_rows()),
+            (false, None, None) => format!("{} rows", delegate.total_rows()),
         };
         h_flex()
             .h(zpx(26.))

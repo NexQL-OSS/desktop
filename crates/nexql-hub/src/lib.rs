@@ -25,7 +25,7 @@ pub use importers::{
 };
 pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
 pub use interop::{
-    DesktopProfile, PgsqlCell, PgsqlNotebook, SharedProfileUpdate, SshProfile,
+    DesktopProfile, PgsqlCell, PgsqlNotebook, ProxyProfile, SharedProfileUpdate, SshProfile,
     load_and_update_profile_lossless, read_desktop_profile, write_atomic_keeping_mode,
     write_private_atomic,
 };

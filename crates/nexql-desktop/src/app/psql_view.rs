@@ -40,12 +40,55 @@ impl NexqlDesktopApp {
             cx.notify();
             return;
         };
+        let params = live.session.params().clone();
+        let name = self.ws.profile.clone().unwrap_or_default();
+        let profile = self.config.profiles.get(&name).cloned();
+        if profile
+            .as_ref()
+            .is_none_or(|p| p.password_command.is_none())
+        {
+            self.launch_psql(&params, window, cx);
+            return;
+        }
+        // The login token this session connected with may have expired.
+        let id = self.ws.id;
+        let fresh = self.env.runtime.spawn(async move {
+            crate::profiles::refresh_login(&name, profile.as_ref(), params).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let fresh = fresh.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |app, window, cx| {
+                // Another connection may be on screen by now.
+                if app.ws.id != id {
+                    return;
+                }
+                match fresh {
+                    Ok(params) => app.launch_psql(&params, window, cx),
+                    Err(why) => {
+                        app.ws.psql_error = Some(why);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn launch_psql(
+        &mut self,
+        params: &nexql_conn::ConnectionParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.live() else {
+            return;
+        };
         let options = PsqlOptions {
             tunneled: live.session.is_tunneled(),
             read_only: self.ws.access_mode == AccessMode::Read,
             no_history: self.env.state_store.privacy() == PrivacyMode::HipaaStrict,
         };
-        match PsqlTerminal::spawn(live.session.params(), options, ROWS, columns_for(window)) {
+        match PsqlTerminal::spawn(params, options, ROWS, columns_for(window)) {
             Ok(terminal) => {
                 self.ws.psql = Some(terminal);
                 self.ws.psql_error = None;

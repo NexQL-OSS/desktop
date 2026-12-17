@@ -86,6 +86,41 @@ const NEW_OBJECT_DIALOGS: &[(LucideIcon, &str, DialogKind)] = &[
         DialogKind::CreateProcedure,
     ),
     (LucideIcon::Braces, "New type", DialogKind::CreateType),
+    (
+        LucideIcon::ShieldCheck,
+        "New domain",
+        DialogKind::CreateDomain,
+    ),
+    (
+        LucideIcon::FileCode,
+        "New rule on the selected table",
+        DialogKind::CreateRule,
+    ),
+    (
+        LucideIcon::TableProperties,
+        "New foreign table",
+        DialogKind::CreateForeignTable,
+    ),
+    (
+        LucideIcon::Puzzle,
+        "New extension",
+        DialogKind::CreateExtension,
+    ),
+    (
+        LucideIcon::Server,
+        "New foreign server",
+        DialogKind::CreateServer,
+    ),
+    (
+        LucideIcon::KeyRound,
+        "New user mapping",
+        DialogKind::CreateUserMapping,
+    ),
+    (
+        LucideIcon::Zap,
+        "New event trigger",
+        DialogKind::CreateEventTrigger,
+    ),
     (LucideIcon::Folder, "New schema", DialogKind::CreateSchema),
 ];
 
@@ -831,6 +866,45 @@ impl NexqlDesktopApp {
         let err = self.c(self.palette.err);
         let warn = self.c(self.palette.warn);
         let mut list = v_flex();
+        if let ConnState::Disconnected(why) = &self.ws.conn {
+            list = list.child(
+                v_flex()
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded(zpx(RADIUS))
+                    .bg(self.ca(self.palette.warn, 0.08))
+                    .border_1()
+                    .border_color(self.ca(self.palette.warn, 0.4))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(zpx(14.))
+                                    .text_color(warn),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_small()
+                                    .text_color(warn)
+                                    .child(why.clone()),
+                            ),
+                    )
+                    .child(
+                        self.icon_label_button(
+                            "explorer-reconnect-btn",
+                            LucideIcon::RefreshCw,
+                            "Reconnect",
+                            Btn::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                    ),
+            );
+        }
         if let ConnState::Failed(why) = &self.ws.conn {
             list = list.child(
                 h_flex()
@@ -1118,12 +1192,19 @@ impl NexqlDesktopApp {
             .unwrap_or_default();
         for (idx, (icon, tip, kind)) in NEW_OBJECT_DIALOGS.iter().enumerate() {
             let (kind, schema) = (*kind, default_schema.clone());
-            let object = if kind == DialogKind::CreateIndex {
+            let object = if matches!(kind, DialogKind::CreateIndex | DialogKind::CreateRule) {
                 selected_table.clone()
             } else {
                 String::new()
             };
-            let schema = if kind == DialogKind::CreateSchema {
+            let schema = if matches!(
+                kind,
+                DialogKind::CreateSchema
+                    | DialogKind::CreateExtension
+                    | DialogKind::CreateServer
+                    | DialogKind::CreateUserMapping
+                    | DialogKind::CreateEventTrigger
+            ) {
                 String::new()
             } else {
                 schema

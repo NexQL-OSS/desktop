@@ -12,16 +12,32 @@ pub enum CopyFormat {
     Csv,
     Text,
     Binary,
+    Xlsx,
+    Json,
 }
 
 impl CopyFormat {
-    pub const ALL: [CopyFormat; 3] = [CopyFormat::Csv, CopyFormat::Text, CopyFormat::Binary];
+    pub const EXPORT_ALL: [CopyFormat; 4] = [
+        CopyFormat::Csv,
+        CopyFormat::Text,
+        CopyFormat::Binary,
+        CopyFormat::Xlsx,
+    ];
+    pub const IMPORT_ALL: [CopyFormat; 5] = [
+        CopyFormat::Csv,
+        CopyFormat::Text,
+        CopyFormat::Binary,
+        CopyFormat::Xlsx,
+        CopyFormat::Json,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Csv => "CSV",
             Self::Text => "Text",
             Self::Binary => "Binary",
+            Self::Xlsx => "Excel (.xlsx)",
+            Self::Json => "JSON",
         }
     }
 
@@ -30,7 +46,13 @@ impl CopyFormat {
             Self::Csv => "csv",
             Self::Text => "txt",
             Self::Binary => "bin",
+            Self::Xlsx => "xlsx",
+            Self::Json => "json",
         }
+    }
+
+    pub fn is_structured(self) -> bool {
+        matches!(self, Self::Xlsx | Self::Json)
     }
 
     fn sql(self) -> &'static str {
@@ -38,6 +60,7 @@ impl CopyFormat {
             Self::Csv => "csv",
             Self::Text => "text",
             Self::Binary => "binary",
+            Self::Xlsx | Self::Json => "text",
         }
     }
 }
@@ -167,8 +190,8 @@ fn parsed(sql: String) -> Result<String, String> {
     Ok(sql)
 }
 
-/// `COPY (SELECT ...) TO STDOUT`, for the qualified, quoted `table`.
-pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
+/// `SELECT cols FROM table [WHERE filter]` for non-COPY exports (such as Excel).
+pub fn select_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
     let columns = options.column_list()?;
     let select = if columns.is_empty() {
         "*".to_string()
@@ -179,6 +202,18 @@ pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> 
     if let Some(filter) = optional(&options.filter) {
         query.push_str(&format!(" WHERE {}", expression("Filter", filter)?));
     }
+    parsed(query)
+}
+
+/// `COPY (SELECT ...) TO STDOUT`, for the qualified, quoted `table`.
+pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
+    if options.format == CopyFormat::Xlsx {
+        return select_sql(table, options);
+    }
+    if options.format == CopyFormat::Json {
+        return Err("JSON export is available from the result toolbar.".into());
+    }
+    let query = select_sql(table, options)?;
     parsed(format!(
         "COPY ({query}) TO STDOUT WITH ({})",
         options.with()?

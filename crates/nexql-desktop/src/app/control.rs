@@ -472,7 +472,9 @@ impl NexqlDesktopApp {
         add("access mode", &form.access_mode);
         add("pooler mode", &form.pooler_mode);
         add("sslmode", &form.sslmode);
+        add("sign-in", form.sign_in.label());
         add("ssh tunnel", if form.ssh_enabled { "on" } else { "off" });
+        add("proxy", if form.proxy_enabled { "on" } else { "off" });
         for (label, input) in [
             ("name", &form.name_input),
             ("group", &form.group_input),
@@ -488,6 +490,11 @@ impl NexqlDesktopApp {
             ("ssh user", &form.ssh_user_input),
             ("ssh key", &form.ssh_key_input),
             ("ssh jump", &form.ssh_jump_input),
+            ("aws region", &form.aws_region_input),
+            ("aws profile", &form.aws_profile_input),
+            ("proxy host", &form.proxy_host_input),
+            ("proxy port", &form.proxy_port_input),
+            ("proxy user", &form.proxy_user_input),
             ("max rows", &form.max_rows_input),
             ("statement timeout", &form.statement_timeout_input),
         ] {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClickEvent, Context, WeakEntity, Window};
-use nexql_desktop_engine::{DbObject, ObjectKind, catalog};
+use nexql_desktop_engine::{DbObject, LinkDirection, ObjectKind, catalog};
 
 use super::connect::DatabaseTool;
 use super::dba_view::DbaTab;
@@ -46,6 +46,8 @@ pub(super) enum MenuCommand {
     Schema(String, SchemaScript),
     Database(DatabaseScript),
     Erd(String),
+    /// The backup page with this schema, or this table of it, picked.
+    Backup(String, Option<String>),
     NewQuery,
     Refresh,
     Dashboard,
@@ -70,6 +72,8 @@ pub(super) enum MenuCommand {
     SwitchDatabase(String),
     /// The alter column dialog, for a column of a table.
     AlterColumn(DbObject, String),
+    /// The alter domain dialog, prefilled from a domain's definition.
+    AlterDomain(catalog::TypeInfo),
     /// A script for a tablespace, publication, foreign server or the like.
     ServerObject(
         catalog::ServerObject,
@@ -126,6 +130,12 @@ pub(super) enum CellCommand {
     Edit,
     SetNull,
     DeleteRow,
+    AddRow,
+    DuplicateRow,
+    /// Leaves a cell of a new row to the server.
+    UseDefault,
+    /// Opens the other end of a foreign key, by its place in the result's links.
+    FollowKey(usize),
 }
 
 /// What the right-click menu of an editor tab does.
@@ -300,15 +310,28 @@ pub(super) fn object_menu(
                                 "Create policy…",
                                 None,
                                 dialog(DialogKind::CreatePolicy),
+                            ))
+                            .item(entry(
+                                &w,
+                                "Create rule…",
+                                None,
+                                dialog(DialogKind::CreateRule),
                             ));
                     }
                     if obj.kind == ObjectKind::View {
-                        menu = menu.item(entry(
-                            &w,
-                            "Create trigger…",
-                            None,
-                            dialog(DialogKind::CreateTrigger),
-                        ));
+                        menu = menu
+                            .item(entry(
+                                &w,
+                                "Create trigger…",
+                                None,
+                                dialog(DialogKind::CreateTrigger),
+                            ))
+                            .item(entry(
+                                &w,
+                                "Create rule…",
+                                None,
+                                dialog(DialogKind::CreateRule),
+                            ));
                     }
                     if obj.kind == ObjectKind::MaterializedView {
                         menu = menu.item(entry(
@@ -442,6 +465,14 @@ pub(super) fn object_menu(
                     Some(LucideIcon::Upload),
                     MenuCommand::Import(o.clone()),
                 ));
+        }
+        if table && !system {
+            menu = menu.item(entry(
+                &weak,
+                "Back up…",
+                Some(LucideIcon::Archive),
+                MenuCommand::Backup(o.schema.clone(), Some(o.name.clone())),
+            ));
         }
         if !system && (table || kind == ObjectKind::View || kind == ObjectKind::MaterializedView) {
             menu = menu.item(entry(
@@ -582,6 +613,18 @@ pub(super) fn schema_menu(
                 Some(LucideIcon::Braces),
                 dialog(DialogKind::CreateType),
             ))
+            .item(entry(
+                &weak,
+                "Create domain…",
+                Some(LucideIcon::ShieldCheck),
+                dialog(DialogKind::CreateDomain),
+            ))
+            .item(entry(
+                &weak,
+                "Create foreign table…",
+                Some(LucideIcon::TableProperties),
+                dialog(DialogKind::CreateForeignTable),
+            ))
             .separator()
             .item(entry(
                 &weak,
@@ -611,6 +654,12 @@ pub(super) fn schema_menu(
                 "Show in ERD",
                 Some(LucideIcon::Workflow),
                 MenuCommand::Erd(s.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Back up…",
+                Some(LucideIcon::Archive),
+                MenuCommand::Backup(s.clone(), None),
             ));
         let (w, name) = (weak.clone(), s.clone());
         menu = menu.submenu_with_icon(
@@ -788,6 +837,11 @@ impl NexqlDesktopApp {
             MenuCommand::Database(s) => {
                 self.open_script_tab(s.tab_title(), database_script(s), window, cx)
             }
+            MenuCommand::Backup(schema, table) => {
+                self.ws.dba.backup.pick(&schema, table.as_deref());
+                self.active_rail = RailSection::Dashboard;
+                self.open_dba_tab(DbaTab::Backup, cx);
+            }
             MenuCommand::Erd(schema) => {
                 self.ws.erd_schema = Some(schema);
                 self.active_rail = RailSection::Erd;
@@ -833,12 +887,16 @@ impl NexqlDesktopApp {
                 );
             }
             MenuCommand::NewType(kind) => {
-                self.open_script_tab(
-                    format!("new_{}.sql", kind.label()),
-                    new_type_script(kind),
-                    window,
-                    cx,
-                );
+                if kind == catalog::TypeKind::Domain {
+                    self.open_ddl_dialog(DialogKind::CreateDomain, "public", "", window, cx);
+                } else {
+                    self.open_script_tab(
+                        format!("new_{}.sql", kind.label()),
+                        new_type_script(kind),
+                        window,
+                        cx,
+                    );
+                }
             }
             MenuCommand::ServerDatabase(database, s) => {
                 let verb = s.label().to_ascii_lowercase().replace([' ', ','], "_");
@@ -865,6 +923,9 @@ impl NexqlDesktopApp {
                     None => self.warn("Read the table's columns again, then retry.", cx),
                 }
             }
+            MenuCommand::AlterDomain(info) => {
+                self.open_alter_domain_dialog(&info, window, cx);
+            }
             MenuCommand::ServerObject(object, s) => {
                 match crate::server_objects::server_object_script(s, &object) {
                     Ok(sql) => {
@@ -879,12 +940,23 @@ impl NexqlDesktopApp {
                     Err(e) => self.warn(e, cx),
                 }
             }
-            MenuCommand::NewServerObject(kind) => self.open_script_tab(
-                format!("new_{}.sql", kind.label().replace(' ', "_")),
-                crate::server_objects::new_server_object_script(kind),
-                window,
-                cx,
-            ),
+            MenuCommand::NewServerObject(kind) => match kind {
+                catalog::ServerObjectKind::ForeignServer => {
+                    self.open_ddl_dialog(DialogKind::CreateServer, "", "", window, cx);
+                }
+                catalog::ServerObjectKind::UserMapping => {
+                    self.open_ddl_dialog(DialogKind::CreateUserMapping, "", "", window, cx);
+                }
+                catalog::ServerObjectKind::EventTrigger => {
+                    self.open_ddl_dialog(DialogKind::CreateEventTrigger, "", "", window, cx);
+                }
+                _ => self.open_script_tab(
+                    format!("new_{}.sql", kind.label().replace(' ', "_")),
+                    crate::server_objects::new_server_object_script(kind),
+                    window,
+                    cx,
+                ),
+            },
             MenuCommand::Config(name, which) => self.open_config_script(&name, which, window, cx),
             MenuCommand::ReloadConfig => self.reload_config(cx),
             MenuCommand::RefreshServer(group) => self.load_server_group(group),
@@ -1090,11 +1162,24 @@ pub(super) fn cell_menu(
     row: usize,
     col: usize,
     menu: PopupMenu,
+    window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    let editable = weak
-        .upgrade()
-        .is_some_and(|app| app.read(cx).ws.edit_target.is_some());
+    let Some(app) = weak.upgrade() else {
+        return menu;
+    };
+    let (editable, settable, changeable, is_new, links) = {
+        let ws = &app.read(cx).ws;
+        let target = ws.edit_target.as_ref();
+        let is_new = ws.new_row_index(row, cx).is_some();
+        (
+            target.is_some(),
+            target.is_some_and(|t| t.columns.contains_key(&col) && !t.locked.contains(&col)),
+            is_new || target.is_some_and(|t| t.rows_blocked.is_none()),
+            is_new,
+            ws.cell_links(row, col, cx),
+        )
+    };
     let cell = |label: &str, icon: Option<LucideIcon>, command: CellCommand| {
         entry(weak, label, icon, MenuCommand::Cell(row, col, command))
     };
@@ -1115,7 +1200,7 @@ pub(super) fn cell_menu(
             Some(LucideIcon::Braces),
             CellCommand::CopyJson,
         ));
-    if editable {
+    if editable && !is_new {
         menu = menu.item(cell(
             "Copy row as INSERT",
             Some(LucideIcon::FileCode),
@@ -1135,23 +1220,79 @@ pub(super) fn cell_menu(
             Some(LucideIcon::FunnelX),
             CellCommand::FilterOther,
         ));
+    let (referenced, referencing): (Vec<_>, Vec<_>) = links
+        .into_iter()
+        .partition(|link| link.direction == LinkDirection::Referenced);
+    if !referenced.is_empty() || !referencing.is_empty() {
+        menu = menu.separator();
+    }
+    for link in &referenced {
+        // A column can belong to more than one foreign key.
+        let label = if referenced.len() == 1 {
+            "Go to referenced row".to_string()
+        } else {
+            format!("Go to referenced row in {}", link.label)
+        };
+        menu = menu.item(cell(
+            &label,
+            Some(LucideIcon::ArrowUpRight),
+            CellCommand::FollowKey(link.index),
+        ));
+    }
+    if !referencing.is_empty() {
+        let weak = weak.clone();
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::ListTree.into()),
+            "Show rows that reference this",
+            window,
+            cx,
+            move |menu, _, _| {
+                let mut menu = menu.scrollable(true).max_h(zpx(360.));
+                for link in &referencing {
+                    menu = menu.item(entry(
+                        &weak,
+                        &link.label,
+                        None,
+                        MenuCommand::Cell(row, col, CellCommand::FollowKey(link.index)),
+                    ));
+                }
+                menu
+            },
+        );
+    }
     if editable {
+        menu = menu.separator();
+        if settable && changeable {
+            menu = menu
+                .item(cell(
+                    "Edit value",
+                    Some(LucideIcon::Pencil),
+                    CellCommand::Edit,
+                ))
+                .item(cell("Set NULL", None, CellCommand::SetNull));
+        }
+        if settable && is_new {
+            menu = menu.item(cell("Use the default", None, CellCommand::UseDefault));
+        }
         menu = menu
-            .separator()
             .item(cell(
-                "Edit value",
-                Some(LucideIcon::Pencil),
-                CellCommand::Edit,
+                "Add row",
+                Some(LucideIcon::ListPlus),
+                CellCommand::AddRow,
             ))
-            .item(cell("Set NULL", None, CellCommand::SetNull))
-            .item(
-                cell(
-                    "Delete row",
-                    Some(LucideIcon::Trash),
-                    CellCommand::DeleteRow,
-                )
-                .danger(),
-            );
+            .item(cell(
+                "Duplicate row",
+                Some(LucideIcon::CopyPlus),
+                CellCommand::DuplicateRow,
+            ));
+        if changeable {
+            let label = if is_new {
+                "Remove new row"
+            } else {
+                "Delete row"
+            };
+            menu = menu.item(cell(label, Some(LucideIcon::Trash), CellCommand::DeleteRow).danger());
+        }
     }
     menu
 }
@@ -1177,8 +1318,12 @@ impl NexqlDesktopApp {
                 .iter()
                 .map(|c| (c.name.clone(), c.pg_type.clone()))
                 .collect();
+            let new_row = self.ws.new_row_index(row, cx);
             let values: Vec<Option<String>> = (0..columns.len())
-                .map(|c| delegate.value(row, c).flatten())
+                .map(|c| match new_row {
+                    Some(_) => self.ws.cell_value(row, c, cx).flatten(),
+                    None => delegate.value(row, c).flatten(),
+                })
                 .collect();
             (set.sql.clone(), columns, values)
         };
@@ -1219,6 +1364,20 @@ impl NexqlDesktopApp {
                 let keep = command == CellCommand::FilterEqual;
                 let text = row_text::filter_sql(&sql, &name, &pg_type, value.as_deref(), keep);
                 self.open_script_tab(format!("{name}_filter.sql"), text, window, cx);
+            }
+            CellCommand::AddRow => self.add_new_row(cx),
+            CellCommand::FollowKey(index) => self.follow_key_link(row, col, index, window, cx),
+            CellCommand::DeleteRow if self.ws.new_row_index(row, cx).is_some() => {
+                self.ws.selected_cell = Some((row, col));
+                self.toggle_delete_selected_row(cx);
+            }
+            CellCommand::DuplicateRow => {
+                self.ws.selected_cell = Some((row, col));
+                self.duplicate_selected_row(cx);
+            }
+            CellCommand::UseDefault => {
+                self.ws.selected_cell = Some((row, col));
+                self.use_default_for_selected_cell(cx);
             }
             CellCommand::Edit | CellCommand::SetNull | CellCommand::DeleteRow => {
                 self.ws
@@ -1372,12 +1531,20 @@ pub(super) fn extensions_group_menu(
     weak: Weak,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        menu.min_w(zpx(200.)).item(entry(
-            &weak,
-            "Refresh",
-            Some(LucideIcon::RefreshCw),
-            MenuCommand::RefreshServer(ServerGroup::Extensions),
-        ))
+        menu.min_w(zpx(200.))
+            .item(entry(
+                &weak,
+                "Create extension…",
+                Some(LucideIcon::Plus),
+                MenuCommand::Dialog(DialogKind::CreateExtension, String::new(), String::new()),
+            ))
+            .separator()
+            .item(entry(
+                &weak,
+                "Refresh",
+                Some(LucideIcon::RefreshCw),
+                MenuCommand::RefreshServer(ServerGroup::Extensions),
+            ))
     }
 }
 
@@ -1389,6 +1556,46 @@ pub(super) fn extension_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
         let mut menu = menu.min_w(zpx(220.));
+        if installed {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "Update extension…",
+                    Some(LucideIcon::Pencil),
+                    MenuCommand::Dialog(
+                        DialogKind::UpdateExtension,
+                        String::new(),
+                        extension.clone(),
+                    ),
+                ))
+                .item(
+                    entry(
+                        &weak,
+                        "Drop extension…",
+                        Some(LucideIcon::Trash),
+                        MenuCommand::Dialog(
+                            DialogKind::DropExtension,
+                            String::new(),
+                            extension.clone(),
+                        ),
+                    )
+                    .danger(),
+                )
+                .separator();
+        } else {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "Create extension…",
+                    Some(LucideIcon::Plus),
+                    MenuCommand::Dialog(
+                        DialogKind::CreateExtension,
+                        String::new(),
+                        extension.clone(),
+                    ),
+                ))
+                .separator();
+        }
         let mut separated = false;
         for s in ExtensionScript::ALL
             .into_iter()
@@ -1446,6 +1653,16 @@ pub(super) fn type_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
         let mut menu = menu.min_w(zpx(220.));
+        if info.kind == catalog::TypeKind::Domain {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "Alter domain…",
+                    Some(LucideIcon::Pencil),
+                    MenuCommand::AlterDomain(info.clone()),
+                ))
+                .separator();
+        }
         let mut separated = false;
         for s in TypeScript::ALL.into_iter().filter(|s| s.applies(info.kind)) {
             if s.destructive() && !separated {
@@ -1663,6 +1880,30 @@ pub(super) fn server_object_menu(
     use crate::server_objects::ServerObjectScript;
     move |menu, _window, _cx| {
         let mut menu = menu.min_w(zpx(220.));
+        if object.kind == catalog::ServerObjectKind::ForeignServer {
+            menu = menu
+                .item(entry(
+                    &weak,
+                    "Create user mapping…",
+                    Some(LucideIcon::KeyRound),
+                    MenuCommand::Dialog(
+                        DialogKind::CreateUserMapping,
+                        String::new(),
+                        object.name.clone(),
+                    ),
+                ))
+                .item(entry(
+                    &weak,
+                    "Create foreign table…",
+                    Some(LucideIcon::TableProperties),
+                    MenuCommand::Dialog(
+                        DialogKind::CreateForeignTable,
+                        "public".into(),
+                        object.name.clone(),
+                    ),
+                ))
+                .separator();
+        }
         let mut separated = false;
         for s in ServerObjectScript::ALL
             .into_iter()
