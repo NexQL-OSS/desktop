@@ -15,9 +15,12 @@ use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement as _, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, SystemNotification, Window, div, px,
 };
-use nexql_ai::agent::{AppRequest, ToolDef, ToolResult, find_sensitive, scrub_output};
+use nexql_ai::agent::{
+    AppRequest, ReadOnlyLock, ToolDef, ToolResult, find_sensitive, scrub_output, tool_is_read_only,
+};
 use nexql_policy::AccessMode;
 use nexql_proto::{ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
+use nexql_tools::ToolName;
 use serde_json::Value;
 use tokio::sync::oneshot;
 use uuid::Uuid;
@@ -35,11 +38,16 @@ const ASK_FOR: Duration = Duration::from_secs(120);
 /// How long the window gets to perform a command.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(90);
 
+const READ_ONLY_CHAT: &str = "the chat is in Ask or Plan mode, which changes nothing. Describe the \
+     change instead; the person can switch to Agent mode to run it.";
+
 /// An agent outside the app, on one connection.
 pub(crate) struct ControlClient {
     /// What the person sees it called.
     pub label: String,
     allowed: Box<dyn Fn() -> bool + Send + Sync>,
+    /// Engaged while it may change nothing: the chat's Ask and Plan modes.
+    lock: ReadOnlyLock,
     /// The window and connection it last saw or used.
     at: Mutex<Option<(u64, WorkspaceKey)>>,
 }
@@ -53,8 +61,15 @@ impl ControlClient {
         Self {
             label: label.into(),
             allowed: Box::new(allowed),
+            lock: ReadOnlyLock::default(),
             at: Mutex::new(None),
         }
+    }
+
+    /// Follows the mode of the chat this agent answers.
+    pub fn locked_by(mut self, lock: ReadOnlyLock) -> Self {
+        self.lock = lock;
+        self
     }
 
     pub(super) fn is_at(&self, window: u64, key: WorkspaceKey) {
@@ -130,10 +145,16 @@ impl ControlBackend {
         self
     }
 
-    /// Keeps only the commands that run without asking.
-    pub fn free_only(mut self) -> Self {
-        self.tools.retain(|t| t.read_only);
-        self
+    /// Whether the mode lets this tool, by its name outside the app, run now.
+    /// A name nobody knows may change something.
+    fn mode_allows(&self, name: &str) -> bool {
+        if !self.client.lock.is_engaged() {
+            return true;
+        }
+        match self.tools.iter().find(|t| exposed(&t.name) == name) {
+            Some(tool) => tool.read_only,
+            None => ToolName::parse(name).is_some_and(tool_is_read_only),
+        }
     }
 
     async fn control(&self, tool: &ToolDef, args: Value) -> ToolResult {
@@ -204,10 +225,18 @@ impl ToolBackend for ControlBackend {
                 }),
             }));
         }
+        out.retain(|t| self.mode_allows(&t.name));
         out
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> ToolCallResult {
+        if !self.mode_allows(name) {
+            return ToolCallResult {
+                text: format!("`{name}` was not run: {READ_ONLY_CHAT}"),
+                structured: None,
+                is_error: true,
+            };
+        }
         let result = match self.tools.iter().find(|t| exposed(&t.name) == name) {
             Some(tool) => self.control(tool, arguments).await,
             None => match &self.database {
@@ -321,6 +350,9 @@ impl NexqlDesktopApp {
         }
         if !(call.client.allowed)() {
             return Some("the person turned off control of the app.".into());
+        }
+        if call.asks && call.client.lock.is_engaged() {
+            return Some(READ_ONLY_CHAT.into());
         }
         if is_quiet(&call.name) {
             return None;
@@ -472,6 +504,8 @@ impl NexqlDesktopApp {
         };
         let why = if ask.call.reply.is_closed() || !(ask.call.client.allowed)() {
             "the request was withdrawn."
+        } else if ask.call.client.lock.is_engaged() {
+            READ_ONLY_CHAT
         } else if self.strict_privacy() {
             "agents cannot control the app in HIPAA strict mode."
         } else if ask.since.elapsed() >= ASK_FOR {
@@ -654,12 +688,14 @@ mod tests {
     #[async_trait]
     impl ToolBackend for Database {
         async fn list_tools(&self) -> Vec<ToolDescriptor> {
-            vec![ToolDescriptor {
-                name: "run_select".into(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                annotations: None,
-            }]
+            ["run_select", "execute_sql"]
+                .map(|name| ToolDescriptor {
+                    name: name.into(),
+                    description: String::new(),
+                    input_schema: json!({"type": "object"}),
+                    annotations: None,
+                })
+                .into()
         }
         async fn call_tool(&self, name: &str, _: Value) -> ToolCallResult {
             ToolCallResult {
@@ -704,14 +740,14 @@ mod tests {
             Some(Arc::new(Database)),
             |call| call.reply.send(ToolResult::ok(call.name)).is_ok(),
         );
-        assert_eq!(backend.list_tools().await.len(), 1);
+        assert_eq!(backend.list_tools().await.len(), 2);
         let refused = backend.call_tool("app_state", json!({})).await;
         assert!(refused.is_error, "{}", refused.text);
 
         on.store(true, Ordering::SeqCst);
         assert_eq!(
             backend.list_tools().await.len(),
-            1 + app_command_tools().len()
+            2 + app_command_tools().len()
         );
         let opened = backend
             .call_tool("app_open_object", json!({"name": "t"}))
@@ -730,8 +766,22 @@ mod tests {
 
     #[tokio::test]
     async fn a_read_only_chat_gets_no_command_that_asks() {
-        let backend =
-            ControlBackend::new(ControlClient::new("cli", || true), None, |_| false).free_only();
+        let lock = ReadOnlyLock::default();
+        let backend = ControlBackend::new(
+            ControlClient::new("cli", || true).locked_by(lock.clone()),
+            Some(Arc::new(Database)),
+            |_| false,
+        );
+        let write = || backend.call_tool("execute_sql", json!({"sql": "x"}));
+        assert!(!write().await.is_error, "Agent mode passes it on");
+        // The person leaves Agent mode, also in the middle of an answer.
+        lock.engage();
+        for name in ["execute_sql", "apply_ddl", "set_approval_mode", "made_up"] {
+            let refused = backend.call_tool(name, json!({})).await;
+            assert!(refused.is_error, "{name}: {}", refused.text);
+        }
+        let select = backend.call_tool("run_select", json!({})).await;
+        assert_eq!(select.text, "database:run_select");
         let names: Vec<String> = backend
             .list_tools()
             .await
@@ -739,6 +789,8 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert!(names.contains(&"app_navigate".to_string()));
+        assert!(names.contains(&"run_select".to_string()));
+        assert!(!names.contains(&"execute_sql".to_string()));
         assert!(!names.contains(&"app_run_sql".to_string()));
         assert!(
             backend

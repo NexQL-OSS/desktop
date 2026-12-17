@@ -218,6 +218,7 @@ fn screenshots() {
     s.settle();
 
     if pg.is_some() {
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("the catalog", |app, _| {
             app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
         });
@@ -249,6 +250,10 @@ fn screenshots() {
         });
         s.wait("its results", |app, cx| {
             app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+        });
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
+        s.wait("its schema", |app, _| {
+            !app.ws.schema_index.borrow().objects.is_empty()
         });
         s.shoot("01-two-connections");
         // Back to the first, as it was left, and close the second.
@@ -1227,6 +1232,7 @@ fn explorer_screenshots() {
         out,
     };
     let loaded = |s: &mut Shooter| {
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("the catalog", |app, _| {
             app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
         });

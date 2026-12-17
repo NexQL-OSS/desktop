@@ -1,0 +1,28 @@
+#pragma code_page(65001)
+// GPUI loads the window icon by this id.
+1 ICON "../../packaging/icons/nexql-desktop.ico"
+
+// FileDescription is the name Windows shows on the taskbar and in "Open with".
+1 VERSIONINFO
+FILEVERSION VERSION_NUMBERS
+PRODUCTVERSION VERSION_NUMBERS
+FILEOS 0x40004L
+FILETYPE 0x1L
+{
+    BLOCK "StringFileInfo"
+    {
+        BLOCK "040904b0"
+        {
+            VALUE "CompanyName", "NexQL-OSS"
+            VALUE "FileDescription", "NexQL Desktop"
+            VALUE "ProductName", "NexQL Desktop"
+            VALUE "OriginalFilename", "nexql-desktop.exe"
+            VALUE "FileVersion", VERSION_TEXT
+            VALUE "ProductVersion", VERSION_TEXT
+        }
+    }
+    BLOCK "VarFileInfo"
+    {
+        VALUE "Translation", 0x409, 1200
+    }
+}

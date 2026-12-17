@@ -5225,7 +5225,6 @@ dependencies = [
 [[package]]
 name = "nexql-conn"
 version = "0.7.4"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5252,6 +5251,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "chrono",
+ "embed-resource",
+ "fs2",
  "gpui-kit",
  "gpui-pre-wgpu",
  "http",
@@ -5322,6 +5323,7 @@ version = "0.2.1"
 dependencies = [
  "async-trait",
  "fs2",
+ "getrandom 0.3.4",
  "libc",
  "nexql-conn",
  "nexql-index",
@@ -5330,6 +5332,7 @@ dependencies = [
  "nexql-tools",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -5342,7 +5345,6 @@ dependencies = [
 [[package]]
 name = "nexql-index"
 version = "0.7.4"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5371,7 +5373,6 @@ dependencies = [
 [[package]]
 name = "nexql-policy"
 version = "0.7.4"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "pg_query",
  "serde",
@@ -5383,7 +5384,6 @@ dependencies = [
 [[package]]
 name = "nexql-proto"
 version = "0.7.4"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "axum",
@@ -5434,7 +5434,6 @@ dependencies = [
 [[package]]
 name = "nexql-tools"
 version = "0.7.4"
-source = "git+https://github.com/NexQL-OSS/mcp?tag=v0.7.4#d477f5993dedf25642828dda17289a00d822cdf2"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

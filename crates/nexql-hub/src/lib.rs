@@ -13,6 +13,7 @@ pub mod paths;
 mod peer;
 #[cfg(windows)]
 mod pipe;
+pub mod resources;
 pub mod scoped;
 
 pub use attach::attach_stream;
@@ -31,10 +32,11 @@ pub use interop::{
 #[cfg(unix)]
 pub use ipc::ChildServer;
 pub use ipc::{
-    BackendFactory, ClientAllowlist, HubClient, McpHubServer, PendingClient, child_address,
-    current_uid,
+    BackendFactory, ClientAllowlist, HubClient, HubEvent, HubExtras, McpHubServer, PairedToken,
+    PendingClient, child_address, current_uid,
 };
 pub use jsonc::{patch_jsonc, strip_jsonc};
 #[cfg(windows)]
 pub use pipe::ChildServer;
+pub use resources::{HubPromptBackend, HubResourceBackend};
 pub use scoped::{McpSessionContext, ScopedToolBackend};

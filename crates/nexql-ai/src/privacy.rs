@@ -261,6 +261,59 @@ fn match_mrn(b: &[u8], i: usize) -> Option<usize> {
     (j - digit_start >= 4 && is_bound_after(b, j)).then_some(j - i)
 }
 
+/// Masks the literals in an EXPLAIN plan. Its conditions quote the query's
+/// values; node types, names, costs and row counts stay. A plan that is not
+/// JSON is withheld.
+pub fn scrub_plan_literals(plan: &str) -> String {
+    fn walk(v: &mut serde_json::Value) {
+        use serde_json::Value;
+        match v {
+            Value::String(s) => *s = scrub_sql_literals(s),
+            Value::Array(items) => items.iter_mut().for_each(walk),
+            Value::Object(map) => map.values_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(plan) else {
+        return "[plan withheld under HIPAA strict mode]".into();
+    };
+    walk(&mut value);
+    serde_json::to_string_pretty(&value).unwrap_or_default()
+}
+
+/// A statement error without the values it may quote. Messages about the SQL
+/// itself (SQLSTATE class 42: unknown tables, columns, types, bad syntax) name
+/// objects, so they stay, less any quoted text from the statement. Others,
+/// such as a duplicate key or a bad input value, can quote row data: only the
+/// code stays.
+pub fn scrub_error_values(error: &str) -> String {
+    let code = error
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .take(8)
+        .find(|w| {
+            w.len() == 5
+                && w.bytes()
+                    .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
+                && w.bytes().any(|b| b.is_ascii_digit())
+        });
+    match code {
+        Some(code) if code.starts_with("42") => {
+            let first = error.lines().next().unwrap_or_default();
+            // `syntax error at or near "..."` quotes the statement.
+            let first = match first.split_once(" near \"") {
+                Some((head, _)) => format!("{head} near [MASKED]"),
+                None => first.to_string(),
+            };
+            match first.split_once('\'') {
+                Some((head, _)) => format!("{head}{MASKED}"),
+                None => first,
+            }
+        }
+        Some(code) => format!("ERROR {code} (message withheld under HIPAA strict mode)"),
+        None => "the statement failed (message withheld under HIPAA strict mode)".into(),
+    }
+}
+
 /// Placed where a masked value was.
 pub const MASKED: &str = "[MASKED]";
 
@@ -529,7 +582,12 @@ impl PrivacyBoundary {
         if let Some(ref explain) = payload.explain_json
             && !explain.trim().is_empty()
         {
-            let (exp_clean, hits) = redact_phi_patterns(explain.trim());
+            let explain = if self.mode == PrivacyMode::HipaaStrict {
+                scrub_plan_literals(explain)
+            } else {
+                explain.trim().to_string()
+            };
+            let (exp_clean, hits) = redact_phi_patterns(&explain);
             redacted += hits;
             sections.push(wrap_untrusted_db_content("explain_plan", &exp_clean));
         }
@@ -576,6 +634,58 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn plans_keep_their_shape_and_lose_literals() {
+        let plan = r#"[{"Plan":{"Node Type":"Index Scan","Index Name":"visits_2024_idx",
+            "Plan Rows":10,"Filter":"((mrn = 48213) AND (name = 'Maya Smith'::text))"}}]"#;
+        let out = scrub_plan_literals(plan);
+        assert!(!out.contains("48213") && !out.contains("Maya"), "{out}");
+        for kept in ["Index Scan", "visits_2024_idx", "mrn", "\"Plan Rows\": 10"] {
+            assert!(out.contains(kept), "{kept}: {out}");
+        }
+        assert!(!scrub_plan_literals("Filter: (name = 'Maya')").contains("Maya"));
+    }
+
+    #[test]
+    fn the_boundary_masks_plan_literals_under_hipaa_only() {
+        let payload = OutboundPayload {
+            user_prompt: "Why?".into(),
+            sql: None,
+            explain_json: Some(r#"[{"Plan":{"Filter":"(chart_no = 48213)"}}]"#.into()),
+            schema_summary: None,
+            contains_row_data: false,
+        };
+        let sent = |mode| {
+            PrivacyBoundary::new(mode, false)
+                .prepare_outbound(AiProviderKind::LocalOllama, &payload)
+                .unwrap()
+                .user_message
+        };
+        let strict = sent(PrivacyMode::HipaaStrict);
+        assert!(
+            !strict.contains("48213") && strict.contains("chart_no"),
+            "{strict}"
+        );
+        assert!(sent(PrivacyMode::Standard).contains("48213"));
+    }
+
+    #[test]
+    fn errors_keep_object_names_and_lose_values() {
+        let missing = "ERROR 42P01: relation \"visitz\" does not exist";
+        assert_eq!(scrub_error_values(missing), missing);
+        for error in [
+            "ERROR 23505: duplicate key value violates unique constraint \"v\"\nKey (name)=(Maya) already exists.",
+            "ERROR 22P02: invalid input syntax for type integer: \"Maya\"",
+            "ERROR 42601: syntax error at or near \"Maya\"",
+            "ERROR 42601: unterminated quoted string 'Maya",
+            "Maya went wrong",
+        ] {
+            let out = scrub_error_values(error);
+            assert!(!out.contains("Maya"), "{out}");
+        }
+        assert!(scrub_error_values("ERROR 23505: x").contains("23505"));
+    }
 
     #[test]
     fn row_results_keep_their_shape_and_lose_identifiers() {

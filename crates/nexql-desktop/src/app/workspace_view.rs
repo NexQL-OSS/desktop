@@ -1,6 +1,9 @@
 //! The centre of the window: query tabs, editor, toolbar and the result panel.
 
+use std::path::Path;
+
 use crate::kit::zpx;
+use crate::open_files::{self, SqlFile};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -69,9 +72,75 @@ impl NexqlDesktopApp {
             title,
             sql,
             conn: self.ws.profile.is_some().then(|| self.ws.key()),
+            file: None,
             used: 0,
         });
         self.select_tab(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Opens a file from disk: a notebook in the notebook page, anything else
+    /// as SQL text. Nothing in it runs.
+    pub(super) fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if open_files::is_notebook(path) {
+            self.active_rail = RailSection::Notebooks;
+            self.open_notebook_file(path, window, cx);
+            cx.notify();
+            return;
+        }
+        let (file, sql) = match SqlFile::read(path) {
+            Ok(read) => read,
+            Err(why) => {
+                self.warn(format!("Could not open {}: {why}", path.display()), cx);
+                return;
+            }
+        };
+        self.active_rail = RailSection::Sql;
+        let open = self
+            .tabs
+            .iter()
+            .position(|t| t.file.as_ref().is_some_and(|f| f.path == file.path));
+        if let Some(index) = open {
+            let tab = &mut self.tabs[index];
+            let edited = !tab.file.as_ref().is_some_and(|f| f.matches(&tab.sql));
+            if !edited {
+                tab.sql = sql;
+                tab.file = Some(file);
+            } else if tab.file.as_ref() != Some(&file) {
+                self.warn(
+                    format!("{} changed on disk. Your edits are kept.", path.display()),
+                    cx,
+                );
+            }
+            self.select_tab(index, window, cx);
+            return;
+        }
+        let title = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        self.open_tab(title, sql, window, cx);
+        self.tabs[self.active_tab].file = Some(file);
+        self.log(format!("Opened {}", path.display()));
+    }
+
+    /// Writes the open tab back to its file. A file changed by another program
+    /// is only replaced when saving a second time.
+    pub(super) fn save_tab_file(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return;
+        };
+        let Some(file) = tab.file.as_mut() else {
+            return;
+        };
+        let path = file.path.display().to_string();
+        let saved = file.save(&tab.sql);
+        self.workspace_dirty = true;
+        match saved {
+            Ok(true) => self.log(format!("Saved {path}")),
+            Ok(false) => self.warn(
+                format!("{path} changed on disk. Save again to replace it."),
+                cx,
+            ),
+            Err(why) => self.warn(format!("Could not save {path}: {why}"), cx),
+        }
+        cx.notify();
     }
 
     pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -164,6 +233,7 @@ impl NexqlDesktopApp {
                         title,
                         sql: tab.sql,
                         conn: tab.conn,
+                        file: None,
                         used: 0,
                     },
                 );

@@ -50,8 +50,6 @@ pub struct Settings {
     /// this flag is not trusted (see `load`).
     pub privacy_chosen: bool,
     pub autocomplete: bool,
-    /// Unfolding a database in the explorer folds the other open ones.
-    pub collapse_other_databases: bool,
     pub onboarding_done: bool,
     pub telemetry_opt_in: bool,
     pub pg_tools_dir: Option<String>,
@@ -95,7 +93,6 @@ impl Default for Settings {
             privacy: PrivacyMode::Standard,
             privacy_chosen: false,
             autocomplete: true,
-            collapse_other_databases: false,
             onboarding_done: false,
             telemetry_opt_in: false,
             pg_tools_dir: None,

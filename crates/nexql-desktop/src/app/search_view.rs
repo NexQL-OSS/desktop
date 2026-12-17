@@ -186,7 +186,6 @@ impl NexqlDesktopApp {
             ),
             None => {
                 self.open_connection(key, window, cx);
-                self.collapsed_sections.remove("active-connection");
                 let shown = self.ws.key();
                 self.unfold_database(&shown);
             }

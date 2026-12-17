@@ -103,6 +103,10 @@ pub(super) struct Workspace {
     /// Shared with the editors' completion.
     pub schema_index: Rc<RefCell<SchemaIndex>>,
     pub catalog_loading: bool,
+    /// The schema was asked for, so it is read as soon as it can be.
+    pub schema_wanted: bool,
+    /// Reading the schema was started on this connection.
+    pub schema_read: bool,
     pub expanded_schemas: BTreeSet<String>,
     pub table_tree: TableTree,
     pub server_tree: ServerTree,
@@ -188,6 +192,8 @@ impl Workspace {
             notebook_run: None,
             schema_index: Default::default(),
             catalog_loading: false,
+            schema_wanted: false,
+            schema_read: false,
             expanded_schemas: BTreeSet::new(),
             table_tree: Default::default(),
             server_tree: Default::default(),
@@ -467,8 +473,6 @@ impl NexqlDesktopApp {
         self.toasts.clear();
         self.workspace_dirty = true;
         self.install_completion(cx);
-        let shown = self.ws.key();
-        self.unfold_database(&shown);
 
         let cell = self.ws.selected_cell.map(|(row, col)| {
             match self.ws.staging.staged_value(row, col) {
@@ -741,6 +745,7 @@ impl NexqlDesktopApp {
 
     /// Cancels what `ws` runs, before it goes away.
     pub(super) fn release(&mut self, ws: &mut Workspace) {
+        self.forget_fold(&ws.key());
         if let Some(running) = ws.running.take() {
             self.answer_agent_waits(
                 running.id,
@@ -817,6 +822,8 @@ impl NexqlDesktopApp {
             return;
         }
         self.drop_connection(false, cx);
+        self.forget_fold(&key);
+        self.ws.schema_wanted = false;
         let next = self
             .parked
             .values()

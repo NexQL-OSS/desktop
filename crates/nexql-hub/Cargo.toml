@@ -10,6 +10,7 @@ description = "Embedded MCP hub, scoped client sessions, IndexCache, and three-w
 [dependencies]
 async-trait = { workspace = true }
 fs2 = { workspace = true }
+getrandom = { workspace = true }
 nexql-conn = { workspace = true }
 nexql-index = { workspace = true }
 nexql-policy = { workspace = true }
@@ -17,6 +18,7 @@ nexql-proto = { workspace = true }
 nexql-tools = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 toml_edit = { workspace = true }

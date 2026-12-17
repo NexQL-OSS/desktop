@@ -147,15 +147,18 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 4.0.5
+          wix extension add --global WixToolset.UI.wixext/4.0.5
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $arch = if ('${{ matrix.target }}' -like 'aarch64-*') { 'arm64' } else { 'x64' }
           $label = if ($arch -eq 'arm64') { 'arm64' } else { 'x86_64' }
           New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/installers" | Out-Null
           wix build packaging/windows/nexql-desktop.wxs `
+            -ext WixToolset.UI.wixext `
             -arch $arch `
             -d Version=$version `
             -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
             -d IconPath=packaging/icons/nexql-desktop.ico `
+            -d ArtDir=packaging/windows `
             -pdbtype none `
             -o "${{ github.workspace }}/installers/nexql-desktop-windows-$label.msi"
 

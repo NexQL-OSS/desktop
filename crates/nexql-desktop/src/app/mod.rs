@@ -67,7 +67,7 @@ mod windows;
 mod workspace_view;
 
 pub(crate) use control::{ControlBackend, ControlCall, ControlClient};
-pub(crate) use windows::serve_control;
+pub(crate) use windows::{serve_control, serve_files, window_options};
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -139,6 +139,8 @@ struct QueryTab {
     sql: String,
     /// The connection it runs on. `None` until there is one to take.
     conn: Option<WorkspaceKey>,
+    /// The file on disk it was opened from, which saving writes back to.
+    file: Option<crate::open_files::SqlFile>,
     /// Higher for the tab chosen more recently.
     used: u64,
 }
@@ -413,10 +415,14 @@ pub struct NexqlDesktopApp {
     palette_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     pins: pins::Pins,
-    /// Open databases folded away in the explorer, by `profile/database`.
-    folded_dbs: std::collections::HashSet<String>,
+    /// Databases unfolded in the explorer, by `profile/database`.
+    unfolded_dbs: std::collections::HashSet<String>,
+    /// Open connections folded away in the explorer.
+    folded_conns: std::collections::HashSet<String>,
     /// Trees of the other open databases, built for the explorer being drawn.
     other_trees: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
+    /// The same for what hangs off the other open connections.
+    other_connections: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
     /// Saved catalogs, read when a search starts.
     search_cache: std::cell::RefCell<Option<Vec<crate::search::Catalog>>>,
     /// Servers already read for search, and whether they were connected then.
@@ -454,6 +460,8 @@ pub struct NexqlDesktopApp {
     notebook_text_editor: Entity<EditorState>,
     notebook_ui: notebook_view::NotebookUi,
     notebook_focus: FocusHandle,
+    /// Holds focus when nothing on screen has it, so shortcuts still work.
+    workspace_focus: FocusHandle,
     /// Filters the rows of the result whose filter box is open.
     result_filter_input: Entity<InputState>,
     notebook_scroll: ScrollHandle,
@@ -571,6 +579,7 @@ impl NexqlDesktopApp {
                 title: "query_1.sql".into(),
                 sql: String::new(),
                 conn: None,
+                file: None,
                 used: 0,
             }]
         };
@@ -707,6 +716,8 @@ impl NexqlDesktopApp {
                         tab.sql = sql.clone();
                     }
                     this.workspace_dirty = true;
+                    // Completion needs it.
+                    this.want_schema();
                     this.check_syntax(&sql, cx);
                     cx.notify();
                 }
@@ -719,6 +730,7 @@ impl NexqlDesktopApp {
                     let active = this.notebook.active_cell;
                     this.notebook.update_cell_value(active, sql);
                     this.workspace_dirty = true;
+                    this.want_schema();
                     cx.notify();
                 }
             }),
@@ -738,6 +750,7 @@ impl NexqlDesktopApp {
                     let text = editor.read(cx).value().to_string();
                     this.notebook.apply_text(&text);
                     this.workspace_dirty = true;
+                    this.want_schema();
                     cx.notify();
                 }
             }),
@@ -967,8 +980,10 @@ impl NexqlDesktopApp {
             palette_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             pins: Default::default(),
-            folded_dbs: Default::default(),
+            unfolded_dbs: Default::default(),
+            folded_conns: Default::default(),
             other_trees: Default::default(),
+            other_connections: Default::default(),
             search_cache: Default::default(),
             search_indexed: Default::default(),
             reveal_row: Default::default(),
@@ -993,6 +1008,7 @@ impl NexqlDesktopApp {
             notebook_ui: notebook_view::NotebookUi::default(),
             result_filter_input,
             notebook_focus: cx.focus_handle(),
+            workspace_focus: cx.focus_handle(),
             notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),
             ai,
@@ -1300,6 +1316,14 @@ impl Render for NexqlDesktopApp {
             });
         }
 
+        // Deferred: what has focus is known only once this frame is drawn.
+        let focused = window.focused(cx);
+        cx.defer_in(window, move |app, window, cx| {
+            app.keep_focus(focused, window, cx);
+        });
+        if self.page_needs_schema() {
+            self.want_schema();
+        }
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {
             self.shown_rail = self.active_rail;
@@ -1356,14 +1380,17 @@ impl Render for NexqlDesktopApp {
         );
         let drawer = show_drawer.then(|| {
             let drawer = match self.ensure_agent_panel(window, cx) {
-                Some(panel) => panel.view().into_any_element(),
+                Some(panel) => {
+                    self.want_schema();
+                    panel.view().into_any_element()
+                }
                 None => self.render_ai_drawer(cx).into_any_element(),
             };
             self.floating(drawer)
                 .child(self.measure_chat(cx))
                 .into_any_element()
         });
-        self.draw_other_databases(cx);
+        self.draw_other_trees(cx);
         let workspace = self.render_workspace(center.into_any_element(), drawer, cx);
         let corner: Vec<gpui_kit::AnyElement> = self
             .render_update_card(cx)
@@ -1384,6 +1411,9 @@ impl Render for NexqlDesktopApp {
             .bg(self.c(self.palette.bg1))
             .text_color(self.c(self.palette.fg0))
             .text_size(px(13.))
+            // Not on the root: a click on any empty space would then take
+            // focus from the editor.
+            .child(div().absolute().size_0().track_focus(&self.workspace_focus))
             .child(self.render_top_bar(cx))
             .child(div().flex_1().min_h_0().child(workspace))
             .child(self.render_status_bar(cx))

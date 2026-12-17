@@ -13,6 +13,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 chrono = { workspace = true }
+fs2 = "0.4"
 gpui-kit = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
@@ -56,6 +57,10 @@ keyring = { workspace = true, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, features = ["apple-native"] }
+
+# The app icon and version details in the Windows program.
+[build-dependencies]
+embed-resource = "3"
 
 [features]
 default = ["telemetry"]

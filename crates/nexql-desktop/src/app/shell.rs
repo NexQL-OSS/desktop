@@ -1,14 +1,16 @@
 //! Window chrome: top bar, activity rail, status bar, command palette and the
 //! AI drawer.
 
+use std::sync::{Arc, LazyLock};
+
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Escape as InputEscape, MoveDown, MoveUp};
 use gpui_kit::component::{Icon, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
-    relative,
+    Context, Focusable as _, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, img,
+    prelude::FluentBuilder as _, relative,
 };
 use nexql_policy::AccessMode;
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, builtin_themes, find_theme};
@@ -23,6 +25,11 @@ use crate::palette::{
     filter_palette_items,
 };
 use crate::profiles::mode_label;
+
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    let png = include_bytes!("../../../../packaging/icons/nexql-mark.png");
+    Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))
+});
 
 /// A built-in or user theme by id.
 pub(super) fn find_palette(id: &str, custom: &[ThemePalette]) -> Option<ThemePalette> {
@@ -44,6 +51,27 @@ impl NexqlDesktopApp {
         self.env.settings.theme = id.to_string();
         self.save_settings();
         cx.notify();
+    }
+
+    /// Keys reach the workspace's shortcuts only from a focused element inside
+    /// it. With no editor on screen (the welcome page) nothing is focused, or
+    /// the hidden editor is, so a stand-in takes focus.
+    pub(super) fn keep_focus(
+        &mut self,
+        drawn_with: Option<gpui_kit::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A key handled since the frame was drawn may have moved focus to
+        // something the next frame shows; that frame checks again.
+        if window.focused(cx) != drawn_with {
+            return;
+        }
+        // A menu or dialog drawn outside the workspace has contexts of its own.
+        let stack = window.context_stack();
+        if stack.len() <= 1 && !stack.iter().any(|c| c.contains("NexqlWorkspace")) {
+            self.workspace_focus.focus(window, cx);
+        }
     }
 
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,7 +256,7 @@ impl NexqlDesktopApp {
             PaletteAction::CommitEdits => self.commit_staging(cx),
             PaletteAction::DiscardEdits => self.discard_staging(cx),
             PaletteAction::SwitchTheme(id) => self.switch_theme(&id, cx),
-            PaletteAction::SelectConnection(name) => self.connect_profile(&name, window, cx),
+            PaletteAction::SelectConnection(name) => self.open_profile(&name, window, cx),
             PaletteAction::OpenHit(hit) => self.open_hit(&hit, window, cx),
             PaletteAction::OpenObject(oid) => {
                 let object = self
@@ -271,7 +299,6 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = self.palette.accent;
         let hover = self.hover_bg();
         let fg_muted = self.c(self.palette.fg_muted);
 
@@ -285,20 +312,7 @@ impl NexqlDesktopApp {
         let brand = h_flex()
             .gap_2()
             .items_center()
-            .child(
-                div()
-                    .size(zpx(22.))
-                    .rounded(zpx(7.))
-                    .bg(self.c(accent))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(LucideIcon::Database)
-                            .size(zpx(12.))
-                            .text_color(self.c(self.palette.accent_fg)),
-                    ),
-            )
+            .child(img(Arc::clone(&LOGO)).size(zpx(22.)).flex_none())
             .child(
                 div()
                     .text_ui()

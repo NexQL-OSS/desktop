@@ -522,7 +522,11 @@ impl NexqlDesktopApp {
                 Origin::Maintenance => {
                     self.ws.dba.log("Maintenance finished.".into());
                     // Sizes and statistics may have changed.
-                    self.load_catalog();
+                    if self.ws.schema_read {
+                        self.load_catalog();
+                    } else {
+                        self.reload_server_groups();
+                    }
                 }
             },
             Err(failure) => {

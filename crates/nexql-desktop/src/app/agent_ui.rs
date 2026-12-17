@@ -361,7 +361,7 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
             "Switches the color theme. Use app_list_actions for the ids.",
             json!({"id": {"type": "string"}}),
             &["id"],
-            true,
+            false,
         ),
         tool(
             "switch_tab",
@@ -1190,6 +1190,7 @@ impl NexqlDesktopApp {
             "open_object" => {
                 let wanted = text(args, "name").ok_or("name is required.")?;
                 let schema = text(args, "schema");
+                self.want_schema();
                 let found: Vec<_> = self
                     .ws
                     .schema_index
@@ -1211,6 +1212,9 @@ impl NexqlDesktopApp {
                         let named = named.cloned().expect("just checked");
                         self.show_named(named, true, window, cx);
                         done("opened")
+                    }
+                    [] if self.ws.catalog_loading => {
+                        Err("the schema is still being read. Try again in a moment.".into())
                     }
                     [] => Err(format!(
                         "no object named \"{wanted}\" in the loaded schema. Is a connection open?"
@@ -1602,6 +1606,7 @@ mod tests {
             "save_connection_form",
             "set_access_mode",
             "set_setting",
+            "set_theme",
             "close_tab",
         ] {
             assert!(!by(asks), "{asks} should ask first");

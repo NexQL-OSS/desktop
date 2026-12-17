@@ -169,6 +169,8 @@ impl NexqlDesktopApp {
         self.close_parked(|ws| ws.profile == profile);
         self.pending_reveal = None;
         self.drop_connection(false, cx);
+        self.forget_fold(&self.ws.key());
+        self.ws.schema_wanted = false;
         true
     }
 
@@ -223,6 +225,7 @@ impl NexqlDesktopApp {
         self.ws.erd_selected = None;
         self.ws.erd_schema = None;
         self.ws.catalog_loading = false;
+        self.ws.schema_read = false;
         self.ws.selected_object = None;
         self.ws.object_detail = None;
         self.ws.focus = None;
@@ -373,9 +376,7 @@ impl NexqlDesktopApp {
         self.drop_connection(same_server, cx);
         if !same_server {
             // A new connection opens unfolded.
-            self.collapsed_sections.remove("active-connection");
-            let key = self.ws.key();
-            self.unfold_database(&key);
+            self.folded_conns.remove(&name);
         }
         self.workspace_dirty = true;
         let Some(profile) = self.config.profiles.get(&name).cloned() else {
@@ -454,7 +455,31 @@ impl NexqlDesktopApp {
             "Connected to \"{name}\" in {} mode.",
             mode_label(self.ws.access_mode)
         ));
-        self.load_catalog();
+        // Until someone looks inside the database, its server's list of
+        // databases is all that is read.
+        if self.ws.schema_wanted || self.unfolded_dbs.contains(&self.ws.key().label()) {
+            self.load_catalog();
+        } else {
+            self.reload_server_groups();
+        }
+    }
+
+    /// Reads the schema of the database on screen once, now or as soon as it
+    /// is connected.
+    pub(super) fn want_schema(&mut self) {
+        self.ws.schema_wanted = true;
+        if !self.ws.schema_read {
+            self.load_catalog();
+        }
+    }
+
+    /// What is on screen shows objects of the schema.
+    pub(super) fn page_needs_schema(&self) -> bool {
+        self.palette_open
+            || self.ddl_dialog.is_some()
+            || self.active_rail == RailSection::Erd
+            || (self.active_rail == RailSection::Dashboard
+                && self.ws.dba.tab == super::dba_view::DbaTab::SchemaDiff)
     }
 
     pub(super) fn on_connect_failed(&mut self, error: ConnectError) {
@@ -602,6 +627,7 @@ impl NexqlDesktopApp {
         let workspace = self.ws.id;
         let events = self.events.clone();
         self.ws.catalog_loading = true;
+        self.ws.schema_read = true;
         // On a new connection the databases come first: they are quick to
         // read and give the tree its shape while the schema loads.
         let databases_first =

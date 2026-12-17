@@ -19,6 +19,7 @@ use gpui_kit::{
 use nexql_desktop_engine::NamedKind;
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
+use super::conn_workspace::Workspace;
 use super::connect::ConnState;
 use super::connection_form::ProfileTest;
 use super::ddl_dialog::DialogKind;
@@ -504,8 +505,7 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let selected_bg = self.selected_bg();
         let active = self.ws.profile.as_deref() == Some(name);
-        let expandable = active && !matches!(self.ws.conn, ConnState::Offline);
-        let open = self.section_open("active-connection");
+        let open = !self.folded_conns.contains(name);
         let connected = matches!(self.ws.conn, ConnState::Live(_) | ConnState::Connecting);
         let status = active.then(|| self.connection_dot());
         // Open behind the one on screen.
@@ -517,6 +517,9 @@ impl NexqlDesktopApp {
                     .map(|ws| self.connection_color(&ws.key()))
             })
             .flatten();
+        let expandable =
+            parked.is_some() || (active && !matches!(self.ws.conn, ConnState::Offline));
+        let fold = name.to_string();
         let target = name.to_string();
         let edit = name.to_string();
         let test = name.to_string();
@@ -538,6 +541,7 @@ impl NexqlDesktopApp {
         });
         h_flex()
             .id(("conn-prof", idx))
+            .debug_selector(|| format!("conn-{name}"))
             .group(group.clone())
             .h(zpx(28.))
             .mx_1()
@@ -553,21 +557,30 @@ impl NexqlDesktopApp {
                 let tip = format!("Connect to {name}");
                 el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // The connected one folds and unfolds; any other connects.
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // The first click of a double-click opened it.
+                if event.click_count() > 1 {
+                    return;
+                }
+                // The one on screen folds and unfolds; any other opens.
                 if active && connected {
-                    this.toggle_section("active-connection", cx);
+                    this.toggle_connection(&target, cx);
                 } else {
-                    this.connect_profile(&target, window, cx);
+                    this.open_profile(&target, window, cx);
                 }
             }))
             .child(
                 div()
+                    .id(("conn-unfold", idx))
                     .w(zpx(14.))
                     .flex_shrink_0()
-                    .when(expandable || parked.is_some(), |el| {
-                        el.child(
-                            Icon::new(if expandable && open {
+                    .when(expandable, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_connection(&fold, cx);
+                        }))
+                        .child(
+                            Icon::new(if open {
                                 LucideIcon::ChevronDown
                             } else {
                                 LucideIcon::ChevronRight
@@ -674,38 +687,53 @@ impl NexqlDesktopApp {
             .child(row_name(format!("{title} ({count})")).text_xs())
     }
 
-    /// A connection and, when it is the active one and unfolded, everything
-    /// under it.
+    /// A connection and, when it is open and unfolded, everything under it.
     fn push_connection(
         &self,
         list: gpui_kit::Div,
         idx: usize,
         name: &str,
-        indent_px: f32,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
+        let indent_px = self.connection_indent();
         let list = list.child(self.render_connection_row(idx, name, indent_px, cx));
-        if self.ws.profile.as_deref() == Some(name) && self.section_open("active-connection") {
-            let children = self.render_connection_children(indent_px, cx);
-            list.child(self.pin_branch(
-                0,
-                name.to_string(),
-                LucideIcon::Server,
-                children,
-                |this, cx| this.toggle_section("active-connection", cx),
-            ))
+        let active = self.ws.profile.as_deref() == Some(name);
+        let children = if self.folded_conns.contains(name) {
+            None
+        } else if active {
+            Some(self.render_connection_children(cx).into_any_element())
         } else {
-            list
-        }
+            self.other_connections.borrow_mut().remove(name)
+        };
+        let Some(children) = children else {
+            return list;
+        };
+        let behind = self.parked_database(name).map(Workspace::key);
+        // Ids are kept apart per connection, and stay the same when it moves
+        // on screen, so the click that moved it still lands.
+        let body = div()
+            .id(SharedString::from(format!("conn-tree-{name}")))
+            .when_some(behind.filter(|_| !active), |el, key| {
+                // Its rows and menus work on the connection on screen.
+                el.capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    this.show_workspace(key.clone(), window, cx);
+                }))
+            })
+            .child(children);
+        let fold = name.to_string();
+        list.child(self.pin_branch(
+            0,
+            name.to_string(),
+            LucideIcon::Server,
+            body,
+            move |this, cx| this.toggle_connection(&fold, cx),
+        ))
     }
 
-    /// What hangs off the active connection: its databases (the connected
-    /// one open into schemas and objects), then the server's own groups.
-    fn render_connection_children(
-        &self,
-        indent_px: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    /// What hangs off the connection in `self.ws`: its databases (the open
+    /// ones unfold into schemas and objects), then the server's own groups.
+    pub(super) fn render_connection_children(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let indent_px = self.connection_indent();
         let filter = &self.table_filter;
         // Row margin (4) + its indent + half the chevron slot.
         let mut level = self
@@ -719,6 +747,15 @@ impl NexqlDesktopApp {
                 .child(self.render_server_level_groups(filter, cx));
         }
         level
+    }
+
+    /// Connections step right when they are listed in groups.
+    fn connection_indent(&self) -> f32 {
+        if self.profile_groups.is_empty() {
+            4.
+        } else {
+            16.
+        }
     }
 
     fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -744,7 +781,7 @@ impl NexqlDesktopApp {
             );
         } else if self.profile_groups.is_empty() {
             for (idx, name) in self.profile_names.iter().enumerate() {
-                list = self.push_connection(list, idx, name, 4., cx);
+                list = self.push_connection(list, idx, name, cx);
             }
         } else {
             let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -768,7 +805,7 @@ impl NexqlDesktopApp {
                 ));
                 group_idx += 1;
                 for member in members {
-                    list = self.push_connection(list, row_idx, member, 16., cx);
+                    list = self.push_connection(list, row_idx, member, cx);
                     row_idx += 1;
                 }
             }
@@ -779,7 +816,7 @@ impl NexqlDesktopApp {
                     ungrouped.len(),
                 ));
                 for member in ungrouped {
-                    list = self.push_connection(list, row_idx, member, 16., cx);
+                    list = self.push_connection(list, row_idx, member, cx);
                     row_idx += 1;
                 }
             }
@@ -1418,12 +1455,7 @@ impl NexqlDesktopApp {
                                 .when(!selected, |el| el.hover(move |s| s.bg(hover)))
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
-                                        // Double-click previews rows, as in most SQL workbenches.
-                                        if event.click_count() >= 2 && previewable {
-                                            this.preview_rows(&target, window, cx);
-                                        } else {
-                                            this.select_object(target.clone(), window, cx);
-                                        }
+                                        this.click_object(&target, event.click_count(), window, cx);
                                     },
                                 ))
                                 .child(chevron)

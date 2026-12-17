@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 #[cfg(unix)]
@@ -6,13 +6,15 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nexql_proto::ToolBackend;
-use nexql_proto::{McpHandler, StdioServer};
+use nexql_proto::{McpHandler, PromptBackend, ResourceBackend, StdioServer, ToolBackend};
 #[cfg(unix)]
 use nexql_proto::{ToolCallResult, ToolDescriptor};
-use tokio::io::{AsyncRead, AsyncWrite};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixListener;
+use tokio::sync::broadcast;
 #[cfg(unix)]
 use tokio::task::JoinHandle;
 use uuid::Uuid;
@@ -21,6 +23,30 @@ use crate::error::HubError;
 use crate::interop::write_private_atomic;
 #[cfg(unix)]
 use crate::peer::{self, Process};
+
+/// Live hub change events forwarded as MCP `list_changed` notifications.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubEvent {
+    ToolsListChanged,
+    ResourcesListChanged,
+}
+
+/// A paired per-client capability token (stored hashed at rest; never holds raw secret).
+/// Solves identity for wrapper runtimes (`node`, `python`, `npx`) and Windows clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedToken {
+    pub id: String,
+    pub label: String,
+    pub token_hash: String,
+    pub allow_control: bool,
+}
+
+/// Optional MCP Resources / Prompts wired into [`McpHubServer::bind_with_extras`].
+#[derive(Clone, Default)]
+pub struct HubExtras {
+    pub resources: Option<Arc<dyn ResourceBackend>>,
+    pub prompts: Option<Arc<dyn PromptBackend>>,
+}
 
 /// A process that tried to reach the hub and is waiting for the user's answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,16 +65,67 @@ struct AllowState {
     /// saved: the key is an executable path, and one like `node` stands for
     /// every script it runs.
     control: BTreeSet<String>,
+    /// Paired per-client capability tokens keyed by `token.id`.
+    tokens: BTreeMap<String, PairedToken>,
     store: Option<PathBuf>,
 }
 
-/// Revocable allowlist of programs that may use the MCP Hub (ADR-005).
+fn token_store_path(clients_path: &Path) -> PathBuf {
+    clients_path.with_file_name("mcp-tokens.json")
+}
+
+fn sha256_hex(secret: &str) -> String {
+    let digest = Sha256::digest(secret.as_bytes());
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn generate_token_secret() -> String {
+    let mut bytes = [0u8; 32];
+    let _ = getrandom::fill(&mut bytes);
+    let mut out = String::with_capacity(10 + 64);
+    out.push_str("nexql_tok_");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Revocable allowlist of programs and paired client tokens that may use the
+/// MCP Hub (ADR-005 / ADR-012).
 ///
 /// Nothing is approved until the user says so. With [`ClientAllowlist::load`]
-/// the approvals survive restarts.
-#[derive(Debug, Clone, Default)]
+/// the approvals and paired token hashes survive restarts.
+#[derive(Debug, Clone)]
 pub struct ClientAllowlist {
     state: Arc<Mutex<AllowState>>,
+    events: broadcast::Sender<HubEvent>,
+}
+
+impl Default for ClientAllowlist {
+    fn default() -> Self {
+        let (events, _) = broadcast::channel(32);
+        Self {
+            state: Arc::new(Mutex::new(AllowState::default())),
+            events,
+        }
+    }
 }
 
 impl ClientAllowlist {
@@ -56,21 +133,48 @@ impl ClientAllowlist {
         Self::default()
     }
 
-    /// Reads approvals from `path` and writes later changes back to it.
+    /// Reads approvals (and sibling `mcp-tokens.json`) from `path` and writes
+    /// later changes back to disk.
     pub fn load(path: impl Into<PathBuf>) -> Self {
         let path = path.into();
         let approved = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
             .unwrap_or_default();
+        let tokens_vec: Vec<PairedToken> = std::fs::read_to_string(token_store_path(&path))
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let tokens = tokens_vec
+            .into_iter()
+            .map(|t| (t.id.clone(), t))
+            .collect();
+        let (events, _) = broadcast::channel(32);
         Self {
             state: Arc::new(Mutex::new(AllowState {
                 approved,
                 pending: Vec::new(),
                 control: BTreeSet::new(),
+                tokens,
                 store: Some(path),
             })),
+            events,
         }
+    }
+
+    /// Subscribe to live hub events (`tools/list_changed`, `resources/list_changed`).
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.events.subscribe()
+    }
+
+    /// Notify all connected hub clients to re-query `tools/list`.
+    pub fn notify_tools_changed(&self) {
+        let _ = self.events.send(HubEvent::ToolsListChanged);
+    }
+
+    /// Notify all connected hub clients to re-query `resources/list`.
+    pub fn notify_resources_changed(&self) {
+        let _ = self.events.send(HubEvent::ResourcesListChanged);
     }
 
     fn with<T: Default>(&self, f: impl FnOnce(&mut AllowState) -> T) -> T {
@@ -92,6 +196,70 @@ impl ClientAllowlist {
         }
     }
 
+    fn persist_tokens(state: &AllowState) {
+        let Some(ref path) = state.store else { return };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let list: Vec<&PairedToken> = state.tokens.values().collect();
+        match serde_json::to_vec_pretty(&list) {
+            Ok(bytes) => {
+                if let Err(err) = write_private_atomic(&token_store_path(path), &bytes) {
+                    tracing::warn!("could not save MCP client tokens: {err}");
+                }
+            }
+            Err(err) => tracing::warn!("could not encode MCP client tokens: {err}"),
+        }
+    }
+
+    /// Issue a new paired client token. Returns `(metadata, raw_secret)`; the
+    /// raw secret is shown once and only its SHA-256 hash is persisted.
+    pub fn issue_token(&self, label: impl Into<String>, allow_control: bool) -> (PairedToken, String) {
+        let secret = generate_token_secret();
+        let entry = PairedToken {
+            id: Uuid::new_v4().to_string(),
+            label: label.into(),
+            token_hash: sha256_hex(&secret),
+            allow_control,
+        };
+        self.with(|s| {
+            s.tokens.insert(entry.id.clone(), entry.clone());
+            Self::persist_tokens(s);
+        });
+        (entry, secret)
+    }
+
+    /// Verify a presented bearer/capability token in constant time.
+    pub fn verify_token(&self, secret: &str) -> Option<PairedToken> {
+        let candidate = sha256_hex(secret);
+        let candidate_bytes = candidate.as_bytes();
+        self.with(|s| {
+            s.tokens
+                .values()
+                .find(|t| constant_time_eq(t.token_hash.as_bytes(), candidate_bytes))
+                .cloned()
+        })
+    }
+
+    /// Revoke a paired client token by id and notify connected clients.
+    pub fn revoke_token(&self, id: &str) -> bool {
+        let removed = self.with(|s| {
+            let removed = s.tokens.remove(id).is_some();
+            if removed {
+                Self::persist_tokens(s);
+            }
+            removed
+        });
+        if removed {
+            self.notify_tools_changed();
+        }
+        removed
+    }
+
+    pub fn tokens(&self) -> Vec<PairedToken> {
+        self.with(|s| s.tokens.values().cloned().collect())
+    }
+
     pub fn approve(&self, client_key: impl Into<String>) {
         let key = client_key.into();
         self.with(|s| {
@@ -102,14 +270,21 @@ impl ClientAllowlist {
     }
 
     pub fn revoke(&self, client_key: &str) -> bool {
-        self.with(|s| {
+        if let Some(token_id) = client_key.strip_prefix("token:") {
+            return self.revoke_token(token_id);
+        }
+        let removed = self.with(|s| {
             s.control.remove(client_key);
             let removed = s.approved.remove(client_key);
             if removed {
                 Self::persist(s);
             }
             removed
-        })
+        });
+        if removed {
+            self.notify_tools_changed();
+        }
+        removed
     }
 
     /// Drops a waiting request without approving it.
@@ -118,38 +293,83 @@ impl ClientAllowlist {
     }
 
     pub fn is_approved(&self, client_key: &str) -> bool {
+        if let Some(token_id) = client_key.strip_prefix("token:") {
+            return self.with(|s| s.tokens.contains_key(token_id));
+        }
         self.with(|s| s.approved.contains(client_key))
     }
 
     /// Lets an approved program drive the window until the app closes.
     /// Returns false when the program is not approved.
     pub fn allow_control(&self, client_key: &str) -> bool {
-        self.with(|s| {
-            let approved = s.approved.contains(client_key);
-            if approved {
-                s.control.insert(client_key.to_string());
-            }
-            approved
-        })
+        let ok = if let Some(token_id) = client_key.strip_prefix("token:") {
+            self.with(|s| {
+                if let Some(tok) = s.tokens.get_mut(token_id) {
+                    tok.allow_control = true;
+                    Self::persist_tokens(s);
+                    true
+                } else {
+                    false
+                }
+            })
+        } else {
+            self.with(|s| {
+                let approved = s.approved.contains(client_key);
+                if approved {
+                    s.control.insert(client_key.to_string());
+                }
+                approved
+            })
+        };
+        if ok {
+            self.notify_tools_changed();
+        }
+        ok
     }
 
     pub fn stop_control(&self, client_key: &str) {
-        self.with(|s| {
-            s.control.remove(client_key);
-        });
+        if let Some(token_id) = client_key.strip_prefix("token:") {
+            self.with(|s| {
+                if let Some(tok) = s.tokens.get_mut(token_id) {
+                    tok.allow_control = false;
+                    Self::persist_tokens(s);
+                }
+            });
+        } else {
+            self.with(|s| {
+                s.control.remove(client_key);
+            });
+        }
+        self.notify_tools_changed();
     }
 
     pub fn stop_all_control(&self) {
-        self.with(|s| s.control.clear());
+        self.with(|s| {
+            s.control.clear();
+            let mut changed_tokens = false;
+            for tok in s.tokens.values_mut() {
+                if tok.allow_control {
+                    tok.allow_control = false;
+                    changed_tokens = true;
+                }
+            }
+            if changed_tokens {
+                Self::persist_tokens(s);
+            }
+        });
+        self.notify_tools_changed();
     }
 
     pub fn may_control(&self, client_key: &str) -> bool {
+        if let Some(token_id) = client_key.strip_prefix("token:") {
+            return self.with(|s| s.tokens.get(token_id).is_some_and(|t| t.allow_control));
+        }
         self.with(|s| s.control.contains(client_key))
     }
 
-    /// Whether any program may drive the window now.
+    /// Whether any program or paired token may drive the window now.
     pub fn any_control(&self) -> bool {
-        self.with(|s| !s.control.is_empty())
+        self.with(|s| !s.control.is_empty() || s.tokens.values().any(|t| t.allow_control))
     }
 
     pub fn approved(&self) -> Vec<String> {
@@ -178,10 +398,18 @@ fn identify_client(pid: i32) -> Option<(PendingClient, Vec<Process>)> {
     let exe = peer::exe_path(pid)?;
     // macOS reports resolved paths, `current_exe` may not.
     let resolved = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    let is_bridge = std::env::current_exe().is_ok_and(|own| resolved(&own) == resolved(&exe))
-        && peer::command_line(pid)
-            .get(1)
-            .is_some_and(|a| a == "attach");
+    let cmdline = peer::command_line(pid);
+    let is_own_bridge = std::env::current_exe().is_ok_and(|own| resolved(&own) == resolved(&exe))
+        && cmdline.get(1).is_some_and(|a| a == "attach");
+    let is_mcp_bridge = exe
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem == "nexql-mcp")
+        && cmdline
+            .iter()
+            .skip(1)
+            .any(|a| a == "attach" || a == "--attach");
+    let is_bridge = is_own_bridge || is_mcp_bridge;
     let (pid, exe) = if is_bridge {
         let parent = peer::parent_pid(pid)?;
         watched.push(Process::find(parent)?);
@@ -232,20 +460,76 @@ impl HubClient {
 /// Factory creating a fresh [`ToolBackend`] per accepted IPC client.
 pub type BackendFactory = Arc<dyn Fn(&HubClient) -> Arc<dyn ToolBackend> + Send + Sync>;
 
-/// Serves one client until it hangs up.
+/// Serves one client until it hangs up, forwarding hub `list_changed` events
+/// when `events` is provided.
 pub(crate) async fn serve_client(
     reader: impl AsyncRead + Unpin + Send + 'static,
     writer: impl AsyncWrite + Unpin + Send + 'static,
     backend: Arc<dyn ToolBackend>,
     id: &str,
 ) {
-    let handler = McpHandler::new(backend).with_server_title("NexQL Desktop MCP Hub");
+    serve_client_with_extras(reader, writer, backend, HubExtras::default(), None, id).await;
+}
+
+pub(crate) async fn serve_client_with_extras(
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+    backend: Arc<dyn ToolBackend>,
+    extras: HubExtras,
+    events: Option<broadcast::Receiver<HubEvent>>,
+    id: &str,
+) {
+    let mut handler = McpHandler::new(backend)
+        .with_server_title("NexQL Desktop MCP Hub")
+        .with_tools_list_changed(events.is_some());
+    if let Some(res) = extras.resources {
+        handler = handler
+            .with_resources(res)
+            .with_resources_list_changed(events.is_some());
+    }
+    if let Some(prompts) = extras.prompts {
+        handler = handler.with_prompts(prompts);
+    }
+
+    let notifier_task = events.map(|mut rx| {
+        let notify_handler = handler.clone();
+        tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                match ev {
+                    HubEvent::ToolsListChanged => {
+                        let _ = notify_handler.notify_tools_list_changed().await;
+                    }
+                    HubEvent::ResourcesListChanged => {
+                        let _ = notify_handler.notify_resources_list_changed().await;
+                    }
+                }
+            }
+        })
+    });
+
     if let Err(err) = StdioServer::from_handler(handler)
         .serve(reader, writer)
         .await
     {
         tracing::debug!(client_id = id, "MCP client disconnected: {err}");
     }
+    if let Some(task) = notifier_task {
+        task.abort();
+    }
+}
+
+/// Parses an optional `nexql/authenticate` JSON-RPC notification line and
+/// returns the presented token if well-formed.
+fn parse_auth_notification(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    if v.get("method").and_then(|m| m.as_str()) != Some("nexql/authenticate") {
+        return None;
+    }
+    v.get("params")
+        .and_then(|p| p.get("token"))
+        .and_then(|t| t.as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 /// Ends a connection's use of the hub when its program's approval is revoked.
@@ -390,6 +674,22 @@ impl McpHubServer {
         _allowlist: ClientAllowlist,
         _backend_factory: BackendFactory,
     ) -> Result<Self, HubError> {
+        Self::bind_with_extras(
+            _socket_path,
+            _expected_uid,
+            _allowlist,
+            _backend_factory,
+            HubExtras::default(),
+        )
+    }
+
+    pub fn bind_with_extras(
+        _socket_path: impl AsRef<Path>,
+        _expected_uid: u32,
+        _allowlist: ClientAllowlist,
+        _backend_factory: BackendFactory,
+        _extras: HubExtras,
+    ) -> Result<Self, HubError> {
         Err(HubError::Config(
             "the MCP hub is not available on Windows yet".into(),
         ))
@@ -407,6 +707,22 @@ impl McpHubServer {
         expected_uid: u32,
         allowlist: ClientAllowlist,
         backend_factory: BackendFactory,
+    ) -> Result<Self, HubError> {
+        Self::bind_with_extras(
+            socket_path,
+            expected_uid,
+            allowlist,
+            backend_factory,
+            HubExtras::default(),
+        )
+    }
+
+    pub fn bind_with_extras(
+        socket_path: impl AsRef<Path>,
+        expected_uid: u32,
+        allowlist: ClientAllowlist,
+        backend_factory: BackendFactory,
+        extras: HubExtras,
     ) -> Result<Self, HubError> {
         let socket_path = socket_path.as_ref().to_path_buf();
         if let Some(parent) = socket_path.parent() {
@@ -450,33 +766,92 @@ impl McpHubServer {
                     continue;
                 }
 
-                let Some((pid, (client, watched))) = peer::peer_pid(stream.as_raw_fd(), cred.pid())
-                    .and_then(|pid| Some((pid, identify_client(pid)?)))
+                let Some((pid, (pending_client, watched))) =
+                    peer::peer_pid(stream.as_raw_fd(), cred.pid())
+                        .and_then(|pid| Some((pid, identify_client(pid)?)))
                 else {
                     tracing::warn!("rejecting UDS MCP client that cannot be identified");
                     continue;
                 };
-                let client_key = client.key.clone();
-                if !allowlist.is_approved(&client_key) {
-                    tracing::info!(client_key, "MCP client is waiting for approval");
-                    allowlist.request(client);
+                let client_key = pending_client.key.clone();
+                if allowlist.is_approved(&client_key) {
+                    let client = HubClient {
+                        id: format!("{client_key}:{}", Uuid::new_v4()),
+                        key: client_key,
+                        pid,
+                        watched,
+                    };
+                    let backend: Arc<dyn ToolBackend> = Arc::new(Revocable {
+                        inner: (backend_factory)(&client),
+                        allowlist: allowlist.clone(),
+                        key: client.key.clone(),
+                    });
+                    let extras = extras.clone();
+                    let events = allowlist.subscribe();
+                    tokio::spawn(async move {
+                        let (reader, writer) = stream.into_split();
+                        serve_client_with_extras(
+                            reader,
+                            writer,
+                            backend,
+                            extras,
+                            Some(events),
+                            &client.id,
+                        )
+                        .await;
+                    });
                     continue;
                 }
 
-                let client = HubClient {
-                    id: format!("{client_key}:{}", Uuid::new_v4()),
-                    key: client_key,
-                    pid,
-                    watched,
-                };
-                let backend: Arc<dyn ToolBackend> = Arc::new(Revocable {
-                    inner: (backend_factory)(&client),
-                    allowlist: allowlist.clone(),
-                    key: client.key.clone(),
-                });
+                // Not pre-approved by executable path: allow an immediate
+                // `nexql/authenticate` frame carrying a paired client token.
+                let allowlist_c = allowlist.clone();
+                let backend_factory_c = Arc::clone(&backend_factory);
+                let extras_c = extras.clone();
                 tokio::spawn(async move {
-                    let (reader, writer) = stream.into_split();
-                    serve_client(reader, writer, backend, &client.id).await;
+                    let (read_half, write_half) = stream.into_split();
+                    let mut buf_reader = BufReader::new(read_half);
+                    let mut first_line = String::new();
+                    let read_ok = tokio::time::timeout(
+                        std::time::Duration::from_millis(250),
+                        buf_reader.read_line(&mut first_line),
+                    )
+                    .await;
+                    let paired = match read_ok {
+                        Ok(Ok(n)) if n > 0 && n <= 4096 => parse_auth_notification(&first_line)
+                            .and_then(|tok| allowlist_c.verify_token(&tok)),
+                        _ => None,
+                    };
+                    let Some(paired) = paired else {
+                        tracing::info!(
+                            client_key = pending_client.key,
+                            "MCP client is waiting for approval"
+                        );
+                        allowlist_c.request(pending_client);
+                        return;
+                    };
+                    let token_key = format!("token:{}", paired.id);
+                    let client = HubClient {
+                        id: format!("{token_key}:{}", Uuid::new_v4()),
+                        key: token_key.clone(),
+                        pid,
+                        watched,
+                    };
+                    let backend: Arc<dyn ToolBackend> = Arc::new(Revocable {
+                        inner: (backend_factory_c)(&client),
+                        allowlist: allowlist_c.clone(),
+                        key: token_key,
+                    });
+                    let events = allowlist_c.subscribe();
+                    serve_client_with_extras(
+                        buf_reader,
+                        write_half,
+                        backend,
+                        extras_c,
+                        Some(events),
+                        &client.id,
+                    )
+                    .await;
                 });
             }
         });
@@ -559,5 +934,93 @@ mod tests {
         child.kill().unwrap();
         child.wait().unwrap();
         assert!(!running.is_running());
+    }
+
+    #[test]
+    fn paired_tokens_authenticate_persist_and_revoke() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-clients.json");
+        let list = ClientAllowlist::load(&path);
+
+        let (meta, secret) = list.issue_token("Cursor via npx", true);
+        let key = format!("token:{}", meta.id);
+        assert!(secret.starts_with("nexql_tok_"));
+        assert!(list.verify_token(&secret).is_some());
+        assert!(list.verify_token("nexql_tok_wrong").is_none());
+        assert!(list.is_approved(&key));
+        assert!(list.may_control(&key));
+
+        let reopened = ClientAllowlist::load(&path);
+        assert!(reopened.verify_token(&secret).is_some());
+        assert!(reopened.may_control(&key));
+
+        assert!(list.revoke_token(&meta.id));
+        assert!(!list.is_approved(&key));
+        assert!(!list.may_control(&key));
+        assert!(list.verify_token(&secret).is_none());
+    }
+
+    #[tokio::test]
+    async fn paired_token_client_connects_and_receives_live_list_changed() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        struct EmptyTools;
+        #[async_trait::async_trait]
+        impl ToolBackend for EmptyTools {
+            async fn list_tools(&self) -> Vec<ToolDescriptor> {
+                vec![]
+            }
+            async fn call_tool(&self, _name: &str, _arguments: serde_json::Value) -> ToolCallResult {
+                ToolCallResult {
+                    text: "ok".into(),
+                    structured: None,
+                    is_error: false,
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mcp.sock");
+        let allowlist = ClientAllowlist::new();
+        let (meta, secret) = allowlist.issue_token("Test Agent", false);
+        let factory: BackendFactory = Arc::new(|_| Arc::new(EmptyTools));
+
+        let _hub = McpHubServer::bind(&sock, current_uid(), allowlist.clone(), factory).unwrap();
+
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let (r, mut w) = stream.into_split();
+        let mut lines = BufReader::new(r).lines();
+
+        let auth = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "nexql/authenticate",
+            "params": { "token": secret }
+        });
+        w.write_all(format!("{auth}\n").as_bytes()).await.unwrap();
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+
+        let init_line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let init_json: serde_json::Value = serde_json::from_str(&init_line).unwrap();
+        assert_eq!(init_json["result"]["capabilities"]["tools"]["listChanged"], true);
+
+        // Granting control broadcasts `notifications/tools/list_changed` live.
+        assert!(allowlist.allow_control(&format!("token:{}", meta.id)));
+        let notif_line = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            notif_line.contains("notifications/tools/list_changed"),
+            "expected tools/list_changed notification, got: {notif_line}"
+        );
     }
 }

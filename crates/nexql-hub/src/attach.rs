@@ -216,7 +216,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let revoked = lines2.next_line().await.unwrap().unwrap();
+        // Revoking emits `notifications/tools/list_changed` and rejects further calls.
+        let mut revoked = lines2.next_line().await.unwrap().unwrap();
+        if revoked.contains("notifications/tools/list_changed") {
+            revoked = lines2.next_line().await.unwrap().unwrap();
+        }
         assert!(revoked.contains("revoked"), "{revoked}");
 
         drop(lines1);

@@ -798,7 +798,7 @@ impl NexqlDesktopApp {
             }
             MenuCommand::Refresh => self.load_catalog(),
             MenuCommand::Dashboard => self.open_dba_tab(DbaTab::Dashboard, cx),
-            MenuCommand::Connect(profile) => self.connect_profile(&profile, window, cx),
+            MenuCommand::Connect(profile) => self.open_profile(&profile, window, cx),
             MenuCommand::Disconnect => {
                 self.disconnect(cx);
             }
@@ -927,6 +927,7 @@ impl NexqlDesktopApp {
                 title,
                 sql,
                 conn: Some(self.ws.key()),
+                file: None,
                 used: 0,
             });
         } else {

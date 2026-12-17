@@ -24,10 +24,17 @@ impl NexqlDesktopApp {
     /// when the build has one, otherwise the built-in drawer.
     pub(super) fn open_assistant(
         &mut self,
-        intent: AgentIntent,
+        mut intent: AgentIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The error goes into the prompt, and can quote row values.
+        if self.strict_privacy()
+            && let AgentIntent::ExplainError { error, .. } | AgentIntent::FixQuery { error, .. } =
+                &mut intent
+        {
+            *error = nexql_ai::scrub_error_values(error);
+        }
         self.ai_drawer_open = true;
         if let Some(panel) = self.ensure_agent_panel(window, cx) {
             // After this update ends, so the panel can read the window.

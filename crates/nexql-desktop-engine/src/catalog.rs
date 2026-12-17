@@ -829,7 +829,7 @@ pub async fn list_extensions(session: &PinnedSession) -> Result<Vec<ExtensionInf
 }
 
 /// A database on the server, as the Databases group lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DatabaseInfo {
     pub name: String,
     pub owner: String,

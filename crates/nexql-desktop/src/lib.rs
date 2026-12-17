@@ -18,6 +18,7 @@ pub mod kit;
 mod local_state;
 mod notebook;
 mod notebook_text;
+mod open_files;
 mod palette;
 mod pg_tools;
 mod profiles;
@@ -50,12 +51,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::{App, AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, AppContext as _, TaskExt as _, WindowBounds, px, size};
 use nexql_account::{BootGuard, BootStatus};
 use nexql_conn::ConfigFile;
 use nexql_hub::{
-    BackendFactory, ClientAllowlist, McpHubServer, McpSessionContext, ScopedToolBackend,
-    attach_stream, current_uid,
+    BackendFactory, ClientAllowlist, HubExtras, HubPromptBackend, HubResourceBackend, McpHubServer,
+    McpSessionContext, ScopedToolBackend, attach_stream, current_uid,
 };
 use nexql_policy::{AccessMode, PolicyCaps};
 use nexql_state::StateStore;
@@ -105,6 +106,10 @@ fn start_hub(
     let session = runtime
         .block_on(build_tool_session(config))
         .ok_or("MCP is off: add a connection, then restart.")?;
+    let extras = HubExtras {
+        resources: Some(Arc::new(HubResourceBackend::new(Arc::clone(&session)))),
+        prompts: Some(Arc::new(HubPromptBackend)),
+    };
     let grants = allowlist.clone();
     let factory: BackendFactory = Arc::new(move |client| {
         let context = McpSessionContext::new(client.id.clone(), None, None);
@@ -123,11 +128,12 @@ fn start_hub(
             move |call| calls.send(call).is_ok(),
         ))
     });
-    McpHubServer::bind(
+    McpHubServer::bind_with_extras(
         nexql_hub_socket_path(),
         current_uid(),
         allowlist.clone(),
         factory,
+        extras,
     )
     .map(Arc::new)
     .map_err(|e| format!("MCP is off: {e}"))
@@ -244,6 +250,19 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     let data_dir = nexql_data_dir();
     let mut startup_messages = Vec::new();
 
+    // A double-clicked file goes to the running app, if there is one.
+    let files = open_files::files_in(&args);
+    let mut inbox = open_files::Inbox::new(&data_dir);
+    if !smoke_mode && !inbox.claim() && !files.is_empty() {
+        win_console::let_others_take_focus();
+        match inbox.send(&files) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(why) => {
+                startup_messages.push(format!("Could not reach the running window: {why}"));
+            }
+        }
+    }
+
     let (settings, warning) = Settings::load(&config_dir.join("settings.json"));
     startup_messages.extend(warning);
 
@@ -341,6 +360,9 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
             // Also on macOS, where the default is to stay running.
             cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
             app::serve_control(control_rx, cx);
+            if !smoke_mode {
+                app::serve_files(inbox, files, cx);
+            }
             let mut env = env;
             env.startup_messages.extend(bind_keys(&config_dir, cx));
 
@@ -354,17 +376,10 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
                     ))
                 });
             let mut env = Some(env);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(bounds),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    let env = env.take().expect("the window is opened once");
-                    cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
-                },
-            )
+            gpui_kit::open_window(app::window_options(bounds), cx, move |window, cx| {
+                let env = env.take().expect("the window is opened once");
+                cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
+            })
             .detach_and_log_err(cx);
         });
     telemetry::shutdown();
