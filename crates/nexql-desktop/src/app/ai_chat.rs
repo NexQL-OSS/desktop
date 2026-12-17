@@ -19,11 +19,12 @@ use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
 use nexql_ai::agent::{
     APP_SERVER, AgentConfig, AgentEvent, AgentMessage, AgentMode, AgentSession, ApprovalRequest,
     CancelToken, ChannelApprover, CliRequest, CommandAction, CommandKind, ContextItem, Decision,
-    HttpCompleter, McpHub, McpLaunch, McpServerConfig, NexqlToolsBackend, PermissionPolicy, Rule,
-    SlashCommand, StopReason, ToolBackend, ToolRouter, TriggerKind, TurnConnection, TurnContext,
-    Usage, active_trigger, all_commands, apply_completion, build_invocation, expand_template,
-    filter_commands, load_mcp_servers_merged, parse_slash, prepare_item, read_project_rules,
-    referenced, render_prompt, render_turn_context, resolve_mcp, run_cli, system_prompt,
+    HttpCompleter, McpHub, McpLaunch, McpServerConfig, NexqlToolsBackend, PermissionPolicy,
+    ReadOnlyLock, Rule, SlashCommand, StopReason, ToolBackend, ToolRouter, TriggerKind,
+    TurnConnection, TurnContext, Usage, active_trigger, all_commands, apply_completion,
+    build_invocation, expand_template, filter_commands, load_mcp_servers_merged, parse_slash,
+    prepare_context_item, prepare_item, read_project_rules, referenced, render_prompt,
+    render_turn_context, resolve_mcp, run_cli, system_prompt,
 };
 use nexql_ai::{
     AiClient, AiMessage, AiProviderKind, BudgetStatus, BudgetTracker, OutboundPayload,
@@ -166,7 +167,10 @@ pub(super) struct AiDrawerState {
     permission_scope: Arc<std::sync::Mutex<String>>,
     pub what_if: Option<WhatIfResult>,
     pub budget: BudgetTracker,
+    /// Changed through `set_ai_mode`.
     pub mode: AgentMode,
+    /// Shared with the running answer: leaving Agent mode engages it.
+    turn_lock: ReadOnlyLock,
     /// `None` while a turn holds it.
     pub session: Option<AgentSession>,
     pub turn: u64,
@@ -266,6 +270,7 @@ impl AiDrawerState {
             what_if: None,
             budget: BudgetTracker::new(budget_usd),
             mode: AgentMode::Ask,
+            turn_lock: ReadOnlyLock::default(),
             session: None,
             turn: 0,
             cancel: None,
@@ -800,6 +805,39 @@ impl NexqlDesktopApp {
         self.send_chat(trimmed, None, cx);
     }
 
+    /// What goes along with `text`: attached files, `@` references still in it,
+    /// and the editor's SQL unless it was named already. Ready for the model.
+    /// Also returns the labels `text` names.
+    pub(super) fn chat_context(
+        &self,
+        text: &str,
+        editor_sql: &str,
+    ) -> (Vec<ContextItem>, Vec<String>) {
+        let mut items: Vec<ContextItem> = self.ai.files.clone();
+        let labels: Vec<String> = self.ai.mentions.iter().map(|m| m.label.clone()).collect();
+        let kept: Vec<String> = referenced(text, &labels).into_iter().cloned().collect();
+        for m in &self.ai.mentions {
+            if kept.contains(&m.label) {
+                items.push(m.clone());
+            }
+        }
+        if !self.ai.skip_editor
+            && !items.iter().any(|i| i.kind == "editor")
+            && !editor_sql.trim().is_empty()
+        {
+            items.push(ContextItem {
+                kind: "editor".into(),
+                label: "active editor".into(),
+                content: editor_sql.to_string(),
+            });
+        }
+        let strict = self.strict_privacy();
+        for item in &mut items {
+            item.content = prepare_context_item(item, strict);
+        }
+        (items, kept)
+    }
+
     /// `display` is what the transcript shows when it differs from `text`
     /// (a slash command shows what was typed, the model gets the template).
     fn send_chat(&mut self, text: String, display: Option<String>, cx: &mut Context<Self>) {
@@ -807,6 +845,7 @@ impl NexqlDesktopApp {
         if (text.is_empty() && self.ai.files.is_empty()) || self.ai.busy {
             return;
         }
+        self.want_schema();
         let cfg = self.env.settings.ai.clone();
         if !cfg.kind.is_local()
             && !cfg.kind.is_cli()
@@ -820,30 +859,8 @@ impl NexqlDesktopApp {
             return;
         }
 
-        // What goes along: attached files, `@` references still in the text,
-        // and the editor's SQL unless it was named already.
-        let mut items: Vec<ContextItem> = self.ai.files.clone();
-        let labels: Vec<String> = self.ai.mentions.iter().map(|m| m.label.clone()).collect();
-        let kept: Vec<String> = referenced(&text, &labels).into_iter().cloned().collect();
-        for m in &self.ai.mentions {
-            if kept.contains(&m.label) {
-                items.push(m.clone());
-            }
-        }
         let editor_sql = self.editor.read(cx).value().to_string();
-        if !self.ai.skip_editor
-            && !items.iter().any(|i| i.kind == "editor")
-            && !editor_sql.trim().is_empty()
-        {
-            items.push(ContextItem {
-                kind: "editor".into(),
-                label: "active editor".into(),
-                content: editor_sql.clone(),
-            });
-        }
-        for item in &mut items {
-            item.content = prepare_item(&item.content);
-        }
+        let (items, kept) = self.chat_context(&text, &editor_sql);
         let ref_labels: Vec<String> = items
             .iter()
             .filter(|i| i.kind != "editor" || kept.contains(&i.label))
@@ -927,6 +944,8 @@ impl NexqlDesktopApp {
             .take()
             .unwrap_or_else(|| self.new_agent_session());
         session.mode = self.ai.mode;
+        self.ai.turn_lock = ReadOnlyLock::for_mode(self.ai.mode);
+        session.policy.lock = self.ai.turn_lock.clone();
         session.policy.rules = self.ai.rules.clone();
         session.policy.scope = self.permission_scope();
         self.sync_permission_scope();
@@ -945,6 +964,12 @@ impl NexqlDesktopApp {
             "dba" => ToolProfile::Dba,
             _ => ToolProfile::Full,
         };
+        // Ask and Plan get a read-only database session, whatever the window's.
+        let access = if self.ai.mode == AgentMode::Agent {
+            self.ws.access_mode
+        } else {
+            AccessMode::Read
+        };
         // The connection attempt is part of it: a reconnect may have a new
         // tunnel port.
         let cache_key = format!(
@@ -952,7 +977,7 @@ impl NexqlDesktopApp {
             self.ws.id,
             self.ws.profile.clone().unwrap_or_default(),
             self.database_name(),
-            self.ws.access_mode,
+            access,
             cfg.tool_profile
         );
         let cached = self
@@ -990,7 +1015,7 @@ impl NexqlDesktopApp {
             context,
             session,
             scope,
-            access: self.ws.access_mode,
+            access,
             tool_profile,
             cache_key,
             cached,
@@ -1061,6 +1086,21 @@ impl NexqlDesktopApp {
             conn: Some(self.ws.key()),
             links: Vec::new(),
         });
+    }
+
+    /// Picks the mode. Leaving Agent mode holds at once: an answer still
+    /// running changes nothing more, and the changes it waits to be allowed
+    /// are declined.
+    pub(super) fn set_ai_mode(&mut self, mode: AgentMode, cx: &mut Context<Self>) {
+        self.ai.mode = mode;
+        if mode != AgentMode::Agent {
+            self.ai.turn_lock.engage();
+            let waiting: Vec<String> = self.ai.approvals.keys().cloned().collect();
+            for call_id in waiting {
+                self.answer_tool(&call_id, Decision::Deny, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub(super) fn stop_chat(&mut self, cx: &mut Context<Self>) {
@@ -1430,7 +1470,7 @@ impl NexqlDesktopApp {
     ) {
         match action {
             CommandAction::Plan => {
-                self.ai.mode = AgentMode::Plan;
+                self.set_ai_mode(AgentMode::Plan, cx);
                 if args.trim().is_empty() {
                     self.ai_notice("Plan mode: NexQL Bot investigates and proposes a plan, and changes nothing.");
                 } else {
@@ -2156,16 +2196,14 @@ async fn serve_turn(
     let cancel = turn.cancel.clone();
     let window = turn.window.clone();
     let (seq, key) = turn.here.clone();
-    let mut backend = ControlBackend::new(
-        ControlClient::new(turn.cfg.kind.label(), move || !cancel.is_cancelled()),
+    let backend = ControlBackend::new(
+        // Ask and Plan change nothing, through the window or the database.
+        ControlClient::new(turn.cfg.kind.label(), move || !cancel.is_cancelled())
+            .locked_by(turn.session.policy.lock.clone()),
         database,
         move |call| window.send(UiEvent::Control(call)).is_ok(),
     )
     .at(seq, key);
-    // Ask and Plan change nothing.
-    if turn.session.mode != AgentMode::Agent {
-        backend = backend.free_only();
-    }
     let socket = nexql_hub::child_address(dir);
     let server =
         nexql_hub::ChildServer::bind(&socket, Arc::new(backend)).map_err(|e| e.to_string())?;
@@ -2204,7 +2242,15 @@ async fn run_external(mut turn: ExternalTurn<'_>) -> Result<StopReason, String> 
         }
     };
     let drives_app = mcp.is_some();
-    if mcp.is_none()
+    let agent_mode = turn.session.mode == AgentMode::Agent;
+    if mcp.is_none() && has_database && !agent_mode {
+        // nexql-mcp offers its write tools too, and this app cannot hold
+        // them back.
+        turn.notes.push(
+            "Answering without database tools: this app could not serve them read-only. Restarting NexQL usually fixes it."
+                .into(),
+        );
+    } else if mcp.is_none()
         && let Some(scope) = &turn.scope
     {
         let path = scope
@@ -2242,9 +2288,15 @@ async fn run_external(mut turn: ExternalTurn<'_>) -> Result<StopReason, String> 
              looking at: open pages and objects, write SQL into the editor, run it. Use them when \
              the person asks for something to be done in the app, such as opening a connection, a \
              database, a table or a notebook: look the name up with app_list_connections, \
-             app_list_databases or app_list_notebooks first. The ones that change something \
-             ask the person first, and app_run_sql is the way to run a change.",
+             app_list_databases or app_list_notebooks first.",
         );
+        system.push_str(if agent_mode {
+            " The ones that change something ask the person first, and app_run_sql is the way to \
+             run a change."
+        } else {
+            " This chat is read-only: no tool here changes anything, so never say that a change \
+             was made."
+        });
     }
     if let Some(rules) = turn.rules {
         system.push_str("\n\n## Project rules\n\n");
@@ -2455,6 +2507,8 @@ pub(super) fn composer_changed(
     if matches!(event, InputEvent::Change) {
         app.ai.popup_index = 0;
         app.ai.popup_off = false;
+        // `@` offers its objects, and the answer may name them.
+        app.want_schema();
         cx.notify();
     }
 }

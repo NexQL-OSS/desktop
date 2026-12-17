@@ -11,7 +11,8 @@ pub use cost::{BudgetStatus, BudgetTracker, estimate_tokens};
 pub use error::AiError;
 pub use privacy::{
     MASKED, OutboundPayload, PrivacyBoundary, SanitizedPayload, is_identifier_column,
-    mask_row_data, redact_phi_patterns, scrub_sql_literals, wrap_untrusted_db_content,
+    mask_row_data, redact_phi_patterns, scrub_error_values, scrub_plan_literals,
+    scrub_sql_literals, wrap_untrusted_db_content,
 };
 pub use provider::{
     AiClient, AiMessage, AiProviderConfig, AiProviderKind, AiResponse, BuiltAiRequest,

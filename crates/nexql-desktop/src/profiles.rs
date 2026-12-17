@@ -1,16 +1,22 @@
 //! Turns a `config.toml` profile into live connections: credentials, access
-//! ceiling, pooler mode and SSH tunnel.
+//! ceiling, pooler mode, proxy and SSH tunnel.
 
 use std::path::{Path, PathBuf};
 
-use nexql_conn::{ConnectionParams, ProfileConfig, params_from_url, resolve_profile};
+use nexql_conn::{
+    ConnectionParams, ProfileConfig, params_from_url, resolve_profile,
+    resolve_stored_profile_password,
+};
 use nexql_desktop_engine::{
-    ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, SshAuthMethod, SshHop,
-    SshPassphrase, SshTunnelConfig, default_known_hosts_path, open_ssh_tunnel,
+    ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, ProxyConfig, ProxyKind,
+    ProxyPassword, SshAuthMethod, SshHop, SshPassphrase, SshTunnelConfig,
+    default_known_hosts_path, open_proxy_forward, open_ssh_tunnel_via,
 };
 use nexql_hub::paths::expand_home;
-use nexql_hub::{DesktopProfile, SshProfile};
+use nexql_hub::{DesktopProfile, ProxyProfile, SshProfile};
 use nexql_policy::AccessMode;
+
+use crate::cloud_login;
 
 /// The highest access mode a profile lets the user switch to. A value we do not
 /// understand is treated as read-only.
@@ -154,6 +160,80 @@ pub fn tunnel_config(
     })
 }
 
+/// The keyring entry that holds the proxy password of `profile`.
+pub fn proxy_secret_name(profile: &str) -> String {
+    format!("proxy-password-{profile}")
+}
+
+/// Turns the saved proxy settings into ones that can be dialled. `typed` is a
+/// password from the open form, used instead of the stored one. Blocks on the
+/// keyring.
+fn proxy_config(
+    profile: &str,
+    proxy: &ProxyProfile,
+    typed: Option<String>,
+) -> Result<ProxyConfig, String> {
+    let kind = ProxyKind::parse(&proxy.kind)
+        .ok_or_else(|| format!("Unknown proxy type \"{}\".", proxy.kind))?;
+    let password = match (typed, &proxy.credential_provider) {
+        (Some(typed), _) => Some(typed),
+        (None, Some(provider)) => Some(
+            resolve_stored_profile_password(
+                &proxy_secret_name(profile),
+                proxy.password_file.as_deref().map(Path::new),
+                Some(provider),
+            )
+            .map_err(|_| {
+                "The saved proxy password could not be read. Edit the connection and type it again."
+                    .to_string()
+            })?,
+        ),
+        (None, None) => None,
+    };
+    Ok(ProxyConfig {
+        kind,
+        host: proxy.host.clone(),
+        port: proxy.port.unwrap_or(match kind {
+            ProxyKind::Socks5 => 1080,
+            ProxyKind::Http => 8080,
+        }),
+        user: proxy.user.clone(),
+        password: password.map(ProxyPassword::new),
+    })
+}
+
+/// Finds the password of `profile`. Runs its `password_command`, if it has
+/// one, or talks to the keyring.
+async fn resolve_params(name: String, profile: ProfileConfig) -> Result<ConnectionParams, String> {
+    tokio::task::spawn_blocking(move || {
+        let profile = cloud_login::enforce_tls(&profile)?.unwrap_or(profile);
+        resolve_profile(&name, &profile).map_err(|e| cloud_login::explain(&profile, &e))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// `params` of an open session, for another program or pool that is about to
+/// connect with them. Login tokens live for minutes, so a profile with a
+/// `password_command` is asked again; other passwords stay as they are.
+pub async fn refresh_login(
+    name: &str,
+    profile: Option<&ProfileConfig>,
+    mut params: ConnectionParams,
+) -> Result<ConnectionParams, String> {
+    let Some(profile) = profile.filter(|p| p.password_command.is_some()) else {
+        return Ok(params);
+    };
+    let fresh = resolve_params(name.to_string(), profile.clone()).await?;
+    if fresh.password.is_some() {
+        params.password = fresh.password;
+        if params.url.is_some() {
+            params.url = fresh.url;
+        }
+    }
+    Ok(params)
+}
+
 #[derive(Debug, Clone)]
 pub enum ConnectError {
     /// The SSH server is new to us; the user has to confirm its key.
@@ -233,13 +313,22 @@ pub async fn open_single(
 struct Target {
     params: ConnectionParams,
     pooler: PoolerMode,
-    desktop: DesktopProfile,
+    ssh: Option<SshProfile>,
+    proxy: Option<ProxyConfig>,
     confirmed_fingerprints: Vec<String>,
     ssh_passphrase: Option<SshPassphrase>,
+    statement_timeout_ms: Option<u32>,
 }
 
 impl Target {
     async fn resolve(request: ConnectRequest) -> Result<Self, ConnectError> {
+        Self::resolve_with(request, None).await
+    }
+
+    async fn resolve_with(
+        request: ConnectRequest,
+        proxy_password: Option<String>,
+    ) -> Result<Self, ConnectError> {
         let ConnectRequest {
             name,
             profile,
@@ -248,11 +337,21 @@ impl Target {
             ssh_passphrase,
             database,
         } = request;
-        // May run `password_command` or talk to the keyring.
-        let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
+        let proxy = match desktop.proxy {
+            Some(proxy) => {
+                let name = name.clone();
+                tokio::task::spawn_blocking(move || proxy_config(&name, &proxy, proxy_password))
+                    .await
+                    .map_err(|e| ConnectError::Failed(e.to_string()))?
+                    .map(Some)
+                    .map_err(ConnectError::Failed)?
+            }
+            None => None,
+        };
+        let statement_timeout_ms = profile.statement_timeout_ms.filter(|&ms| ms > 0);
+        let params = resolve_params(name, profile)
             .await
-            .map_err(|e| ConnectError::Failed(e.to_string()))?
-            .map_err(|e| ConnectError::Failed(e.to_string()))?;
+            .map_err(ConnectError::Failed)?;
         let params = match database {
             Some(database) => ConnectionParams {
                 dbname: Some(database),
@@ -263,49 +362,43 @@ impl Target {
         Ok(Self {
             params,
             pooler: pooler_mode(desktop.pooler_mode.as_deref()),
-            desktop,
+            ssh: desktop.ssh,
+            proxy,
             confirmed_fingerprints,
             ssh_passphrase,
+            statement_timeout_ms,
         })
     }
 
     async fn open(&self, registry: ActiveQueryRegistry) -> Result<PinnedSession, ConnectError> {
-        open_one(
+        let session = open_one(
             &self.params,
             self.pooler,
-            self.desktop.ssh.as_ref(),
+            self.ssh.as_ref(),
+            self.proxy.as_ref(),
             &self.confirmed_fingerprints,
             self.ssh_passphrase.as_ref(),
             registry,
         )
-        .await
+        .await?;
+        if let Some(ms) = self.statement_timeout_ms {
+            session.apply_statement_timeout(ms).await?;
+        }
+        Ok(session)
     }
 }
 
 /// Connects once with `request` and reports the server version, for the
-/// connection editor's Test button. Nothing is kept open.
-pub async fn test_connection(request: ConnectRequest) -> Result<String, ConnectError> {
-    let ConnectRequest {
-        name,
-        profile,
-        desktop,
-        confirmed_fingerprints,
-        ssh_passphrase,
-        database: _,
-    } = request;
-    let params = tokio::task::spawn_blocking(move || resolve_profile(&name, &profile))
-        .await
-        .map_err(|e| ConnectError::Failed(e.to_string()))?
-        .map_err(|e| ConnectError::Failed(e.to_string()))?;
-    let session = open_one(
-        &params,
-        pooler_mode(desktop.pooler_mode.as_deref()),
-        desktop.ssh.as_ref(),
-        &confirmed_fingerprints,
-        ssh_passphrase.as_ref(),
-        ActiveQueryRegistry::default(),
-    )
-    .await?;
+/// connection editor's Test button. Nothing is kept open. `proxy_password` is
+/// one typed in the form and not saved yet.
+pub async fn test_connection(
+    request: ConnectRequest,
+    proxy_password: Option<String>,
+) -> Result<String, ConnectError> {
+    let session = Target::resolve_with(request, proxy_password)
+        .await?
+        .open(ActiveQueryRegistry::default())
+        .await?;
     let rows = session
         .query_rows("SELECT version()")
         .await
@@ -321,14 +414,26 @@ async fn open_one(
     params: &ConnectionParams,
     pooler: PoolerMode,
     ssh: Option<&SshProfile>,
+    proxy: Option<&ProxyConfig>,
     confirmed: &[String],
     passphrase: Option<&SshPassphrase>,
     registry: ActiveQueryRegistry,
 ) -> Result<PinnedSession, ConnectError> {
-    let Some(ssh) = ssh else {
+    if ssh.is_none() && proxy.is_none() {
         return Ok(PinnedSession::connect(params.clone(), pooler, registry).await?);
-    };
+    }
     let params = split_url(params.clone()).map_err(ConnectError::Failed)?;
+    let Some(ssh) = ssh else {
+        let forward = match proxy {
+            Some(proxy) => {
+                let host = params.host.clone().unwrap_or_else(|| "127.0.0.1".into());
+                let port = params.port.unwrap_or(5432);
+                Some(open_proxy_forward(proxy.clone(), host, port).await?)
+            }
+            None => None,
+        };
+        return Ok(PinnedSession::connect_with_tunnel(params, pooler, registry, forward).await?);
+    };
     let home = nexql_hub::paths::home_dir().unwrap_or_default();
     let user = nexql_hub::paths::os_user().unwrap_or_default();
     let config = tunnel_config(
@@ -340,7 +445,8 @@ async fn open_one(
         passphrase.cloned(),
     )
     .map_err(ConnectError::Failed)?;
-    let tunnel = open_ssh_tunnel(config).await?;
+    // With both, the proxy carries the SSH connection.
+    let tunnel = open_ssh_tunnel_via(config, proxy).await?;
     Ok(PinnedSession::connect_with_tunnel(params, pooler, registry, Some(tunnel)).await?)
 }
 
@@ -357,6 +463,25 @@ mod tests {
         assert_eq!(next_mode(AccessMode::Write, write), AccessMode::Read);
         assert_eq!(access_ceiling(None), AccessMode::Admin);
         assert_eq!(access_ceiling(Some("everything")), AccessMode::Read);
+    }
+
+    #[test]
+    fn proxy_settings_get_default_ports_and_the_typed_password() {
+        let mut proxy = ProxyProfile {
+            kind: "socks5".into(),
+            host: "gate".into(),
+            user: Some("bob".into()),
+            ..Default::default()
+        };
+        let config = proxy_config("p", &proxy, Some("typed".into())).unwrap();
+        assert_eq!((config.kind, config.port), (ProxyKind::Socks5, 1080));
+        assert_eq!(config.password.as_ref().map(ProxyPassword::expose), Some("typed"));
+        proxy.kind = "http".into();
+        let config = proxy_config("p", &proxy, None).unwrap();
+        assert_eq!((config.kind, config.port), (ProxyKind::Http, 8080));
+        assert!(config.password.is_none());
+        proxy.kind = "ftp".into();
+        assert!(proxy_config("p", &proxy, None).is_err());
     }
 
     #[test]

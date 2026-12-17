@@ -1,31 +1,82 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
   <Package
       Name="NexQL Desktop"
       Manufacturer="NexQL-OSS"
       Version="$(Version)"
       UpgradeCode="84d8f2d1-7c65-43f9-91f2-8640b2ea9b12">
+    <!-- An update keeps the features chosen before. -->
     <MajorUpgrade DowngradeErrorMessage="A newer version of NexQL Desktop is already installed." />
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="AppIcon.ico" SourceFile="$(IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/NexQL-OSS/desktop" />
+
+    <!-- Welcome, options and folder, install, then a finish page that can
+         start the app. The stock license page is skipped. -->
+    <ui:WixUI Id="WixUI_FeatureTree" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(ArtDir)/banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(ArtDir)/dialog.bmp" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch NexQL Desktop" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <!-- Windows does not let an installer pin to the taskbar. -->
+    <Property
+        Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+        Value="To keep NexQL Desktop on the taskbar, right-click its icon there while it is open and choose Pin to taskbar." />
+    <CustomAction
+        Id="LaunchApp"
+        Directory="INSTALLFOLDER"
+        ExeCommand="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot;"
+        Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="CustomizeDlg" Order="10" Condition="NOT Installed" />
+      <Publish Dialog="CustomizeDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="10" Condition="NOT Installed" />
+      <Publish
+          Dialog="ExitDialog"
+          Control="Finish"
+          Event="DoAction"
+          Value="LaunchApp"
+          Order="1"
+          Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT Installed" />
+    </UI>
 
     <StandardDirectory Id="ProgramFiles6432Folder">
       <Directory Id="INSTALLFOLDER" Name="NexQL Desktop">
         <Component Id="MainExecutable" Guid="*">
           <File Id="NexqlExe" Source="$(BinPath)" KeyPath="yes" />
-          <ProgId Id="NexQL.Notebook" Description="NexQL PostgreSQL Notebook">
+          <RegistryValue Root="HKCU" Key="Software\Classes\nexql" Name="URL Protocol" Value="" Type="string" />
+          <RegistryValue Root="HKCU" Key="Software\Classes\nexql\shell\open\command" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot; &quot;%1&quot;" Type="string" />
+          <!-- Lists the app in Settings, Default apps. -->
+          <RegistryValue Root="HKLM" Key="Software\RegisteredApplications" Name="NexQL Desktop" Value="Software\NexQL\Desktop\Capabilities" Type="string" />
+          <RegistryValue Root="HKLM" Key="Software\NexQL\Desktop\Capabilities" Name="ApplicationName" Value="NexQL Desktop" Type="string" />
+          <RegistryValue Root="HKLM" Key="Software\NexQL\Desktop\Capabilities" Name="ApplicationDescription" Value="PostgreSQL workbench" Type="string" />
+        </Component>
+
+        <Component Id="NotebookFiles" Guid="0b3c1f0e-5a0c-4a57-9a55-0c5f1b6e7d21">
+          <RegistryValue Root="HKLM" Key="Software\NexQL\Desktop\Capabilities\FileAssociations" Name=".pgsql" Value="NexQL.Notebook" Type="string" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\NexQL\Desktop\Capabilities\FileAssociations" Name=".nexql" Value="NexQL.Notebook" Type="string" />
+          <ProgId Id="NexQL.Notebook" Description="NexQL PostgreSQL Notebook" Icon="NexqlExe" IconIndex="0">
             <Extension Id="pgsql" ContentType="application/x-nexql-notebook">
               <Verb Id="open" Command="Open" TargetFile="NexqlExe" Argument="&quot;%1&quot;" />
             </Extension>
             <!-- The open verb lives on the ProgId, so it is declared once. -->
             <Extension Id="nexql" ContentType="application/x-nexql-notebook" />
           </ProgId>
-          <RegistryValue Root="HKCU" Key="Software\Classes\nexql" Name="URL Protocol" Value="" Type="string" />
-          <RegistryValue Root="HKCU" Key="Software\Classes\nexql\shell\open\command" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot; &quot;%1&quot;" Type="string" />
+        </Component>
+
+        <!-- Offers the app for .sql without replacing the program another one
+             set: Windows asks the person which to use. -->
+        <Component Id="SqlFiles" Guid="5d9a7c84-2f6b-4c3e-8f0d-6a1e4b92c7f3">
+          <RegistryValue Root="HKLM" Key="Software\NexQL\Desktop\Capabilities\FileAssociations" Name=".sql" Value="NexQL.Sql" Type="string" KeyPath="yes" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\.sql\OpenWithProgids" Name="NexQL.Sql" Value="" Type="string" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\NexQL.Sql" Value="SQL File" Type="string" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\NexQL.Sql\DefaultIcon" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot;,0" Type="string" />
+          <RegistryValue Root="HKLM" Key="Software\Classes\NexQL.Sql\shell\open\command" Value="&quot;[INSTALLFOLDER]nexql-desktop.exe&quot; &quot;%1&quot;" Type="string" />
         </Component>
       </Directory>
     </StandardDirectory>
 
+    <!-- The shortcuts carry the id the app gives its windows (lib.rs), so a
+         pinned icon and the open window share one taskbar button. -->
     <StandardDirectory Id="ProgramMenuFolder">
       <Directory Id="ApplicationProgramsFolder" Name="NexQL Desktop">
         <Component Id="StartMenuShortcut" Guid="*">
@@ -34,16 +85,64 @@
               Name="NexQL Desktop"
               Target="[INSTALLFOLDER]nexql-desktop.exe"
               Icon="AppIcon.ico"
-              WorkingDirectory="INSTALLFOLDER" />
+              WorkingDirectory="INSTALLFOLDER">
+            <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.nexql.desktop" />
+          </Shortcut>
           <RemoveFolder Id="CleanProgramsFolder" On="uninstall" />
           <RegistryValue Root="HKCU" Key="Software\NexQL\Desktop" Name="installed" Type="integer" Value="1" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
 
-    <Feature Id="MainFeature" Title="NexQL Desktop" Level="1">
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="*">
+        <Shortcut
+            Id="NexqlDesktopShortcut"
+            Name="NexQL Desktop"
+            Target="[INSTALLFOLDER]nexql-desktop.exe"
+            Icon="AppIcon.ico"
+            WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="dev.nexql.desktop" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\NexQL\Desktop" Name="desktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature
+        Id="MainFeature"
+        Title="NexQL Desktop"
+        Description="The app and its Start menu shortcut."
+        ConfigurableDirectory="INSTALLFOLDER"
+        AllowAbsent="no"
+        AllowAdvertise="no"
+        Display="expand"
+        Level="1">
       <ComponentRef Id="MainExecutable" />
       <ComponentRef Id="StartMenuShortcut" />
+      <Feature
+          Id="DesktopShortcutFeature"
+          Title="Desktop shortcut"
+          Description="Puts a NexQL Desktop icon on the desktop."
+          AllowAdvertise="no"
+          Level="1">
+        <ComponentRef Id="DesktopShortcut" />
+      </Feature>
+      <Feature
+          Id="SqlFilesFeature"
+          Title="Open .sql files"
+          Description="Adds NexQL Desktop to the programs for .sql files. Windows asks which one to use the next time you open one."
+          AllowAdvertise="no"
+          Level="1">
+        <ComponentRef Id="SqlFiles" />
+      </Feature>
+      <Feature
+          Id="NotebookFilesFeature"
+          Title="Open notebooks"
+          Description="Opens .pgsql and .nexql notebooks with NexQL Desktop."
+          AllowAdvertise="no"
+          Level="1">
+        <ComponentRef Id="NotebookFiles" />
+      </Feature>
     </Feature>
   </Package>
 </Wix>

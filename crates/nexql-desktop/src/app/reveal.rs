@@ -51,11 +51,17 @@ impl NexqlDesktopApp {
         }
         self.open_connection(conn.clone(), window, cx);
         // A connect that failed at once has said why.
-        if self.ws.key() != *conn || matches!(self.ws.conn, ConnState::Failed(_)) {
+        if self.ws.key() != *conn
+            || matches!(
+                self.ws.conn,
+                ConnState::Failed(_) | ConnState::Disconnected(_)
+            )
+        {
             return;
         }
         self.pending_reveal = Some(target);
         self.pending_by_bot = by_bot;
+        self.want_schema();
         let loaded = matches!(self.ws.conn, ConnState::Live(_))
             || !self.ws.schema_index.borrow().objects.is_empty();
         // Otherwise it is shown when the schema arrives.
@@ -184,7 +190,6 @@ impl NexqlDesktopApp {
         }
         self.ws.expanded_schemas.insert(schema);
         self.ws.server_tree.databases_open = true;
-        self.collapsed_sections.remove("active-connection");
         let shown = self.ws.key();
         self.unfold_database(&shown);
         // A filter could hide the row.

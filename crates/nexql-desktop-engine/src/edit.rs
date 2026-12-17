@@ -3,25 +3,78 @@
 //! Nothing is guessed from column names: the source table and column of every
 //! cell come from the server, and the key is the table's real primary key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pg_query::protobuf::node::Node as NodeEnum;
 use pg_query::protobuf::{RangeVar, SelectStmt, SetOperation};
 
 use crate::catalog::{TableInfo, quote_ident};
 use crate::columnar::ColumnSchema;
+use crate::error::EngineError;
+use crate::session::PinnedSession;
 
 /// Where a grid edit is written.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditTarget {
     /// Quoted `"schema"."table"`.
     pub table_ref: String,
     /// `schema.table` for the user interface.
     pub display: String,
     /// `(result column index, column name)` for each primary key column.
+    /// Empty when rows cannot be told apart, which `rows_blocked` explains.
     pub key_columns: Vec<(usize, String)>,
-    /// Result column index to table column name, for every editable cell.
+    /// Result column index to table column name, for every cell that comes
+    /// straight from the table.
     pub columns: BTreeMap<usize, String>,
+    /// Why existing rows cannot be changed or deleted. New rows still can be
+    /// added: an INSERT does not have to find a row.
+    pub rows_blocked: Option<String>,
+    /// Result columns only the server may set: generated columns and
+    /// `GENERATED ALWAYS` identity columns.
+    pub locked: BTreeSet<usize>,
+    /// Result columns of the primary key that the server fills in when an
+    /// INSERT leaves them out.
+    pub key_defaults: BTreeSet<usize>,
+}
+
+/// What the server does on its own with one column of a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnRule {
+    pub attnum: i16,
+    /// Generated, or an identity column that is `GENERATED ALWAYS`.
+    pub locked: bool,
+    /// It has a default or is an identity column.
+    pub has_default: bool,
+}
+
+/// Which columns of table `oid` the server fills in by itself.
+pub async fn column_rules(
+    session: &PinnedSession,
+    oid: u32,
+) -> Result<Vec<ColumnRule>, EngineError> {
+    let rows = session
+        .query_rows(&format!(
+            "SELECT a.attnum, \
+                    a.attgenerated <> '' OR a.attidentity = 'a', \
+                    a.atthasdef OR a.attidentity <> '' \
+             FROM pg_catalog.pg_attribute a \
+             WHERE a.attrelid = {oid} AND a.attnum > 0 AND NOT a.attisdropped"
+        ))
+        .await?;
+    let is_true = |row: &[Option<String>], i: usize| {
+        row.get(i)
+            .is_some_and(|value| value.as_deref() == Some("t"))
+    };
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some(ColumnRule {
+                attnum: row.first()?.as_deref()?.parse().ok()?,
+                locked: is_true(row, 1),
+                has_default: is_true(row, 2),
+            })
+        })
+        .collect())
 }
 
 /// The one table a SELECT reads, as written in the query.
@@ -203,20 +256,22 @@ pub fn infer_column_origins(
     Ok(out)
 }
 
-/// Maps result columns onto `table`. Fails unless the whole primary key is part
-/// of the result.
-pub fn build_edit_target(table: &TableInfo, schema: &[ColumnSchema]) -> Result<EditTarget, String> {
+/// Maps result columns onto `table`. When the primary key is missing from the
+/// result, or the table has none, the target only takes new rows. `rules` come
+/// from [`column_rules`].
+pub fn build_edit_target(
+    table: &TableInfo,
+    schema: &[ColumnSchema],
+    rules: &[ColumnRule],
+) -> Result<EditTarget, String> {
     let display = format!("{}.{}", table.schema, table.name);
     if !matches!(table.relkind, 'r' | 'p') {
         return Err(format!("{display} is not a table"));
     }
-    if table.primary_key.is_empty() {
-        return Err(format!(
-            "{display} has no primary key, so rows cannot be identified safely"
-        ));
-    }
 
     let mut columns = BTreeMap::new();
+    let mut locked = BTreeSet::new();
+    let mut key_defaults = BTreeSet::new();
     for (ix, col) in schema.iter().enumerate() {
         if col.table_oid != Some(table.oid) {
             continue;
@@ -228,9 +283,51 @@ pub fn build_edit_target(table: &TableInfo, schema: &[ColumnSchema]) -> Result<E
             continue;
         };
         columns.insert(ix, info.name.clone());
+        if let Some(rule) = rules.iter().find(|r| r.attnum == info.attnum) {
+            if rule.locked {
+                locked.insert(ix);
+            }
+            if rule.has_default && table.primary_key.contains(&info.attnum) {
+                key_defaults.insert(ix);
+            }
+        }
+    }
+    if columns.is_empty() {
+        return Err(format!("no column comes straight from {display}"));
     }
 
-    let mut key_columns = Vec::with_capacity(table.primary_key.len());
+    let (key_columns, rows_blocked) = match key_columns(table, &display, &columns) {
+        Ok(keys) => (keys, None),
+        Err(why) => (Vec::new(), Some(why)),
+    };
+    Ok(EditTarget {
+        table_ref: format!(
+            "{}.{}",
+            quote_ident(&table.schema),
+            quote_ident(&table.name)
+        ),
+        display,
+        key_columns,
+        columns,
+        rows_blocked,
+        locked,
+        key_defaults,
+    })
+}
+
+/// Where the whole primary key of `table` is in the result, or why existing
+/// rows cannot be addressed.
+fn key_columns(
+    table: &TableInfo,
+    display: &str,
+    columns: &BTreeMap<usize, String>,
+) -> Result<Vec<(usize, String)>, String> {
+    if table.primary_key.is_empty() {
+        return Err(format!(
+            "{display} has no primary key, so rows cannot be identified safely"
+        ));
+    }
+    let mut keys = Vec::with_capacity(table.primary_key.len());
     for attnum in &table.primary_key {
         let name = table
             .columns
@@ -245,19 +342,9 @@ pub fn build_edit_target(table: &TableInfo, schema: &[ColumnSchema]) -> Result<E
             .ok_or_else(|| {
                 format!("add the primary key column \"{name}\" to the SELECT to edit this result")
             })?;
-        key_columns.push((ix, name));
+        keys.push((ix, name));
     }
-
-    Ok(EditTarget {
-        table_ref: format!(
-            "{}.{}",
-            quote_ident(&table.schema),
-            quote_ident(&table.name)
-        ),
-        display,
-        key_columns,
-        columns,
-    })
+    Ok(keys)
 }
 
 #[cfg(test)]
@@ -312,7 +399,7 @@ mod tests {
             col("line", 42, 3),
             col("qty", 42, 4),
         ];
-        let target = build_edit_target(&table(vec![2, 3]), &schema).unwrap();
+        let target = build_edit_target(&table(vec![2, 3]), &schema, &[]).unwrap();
         assert_eq!(
             target.key_columns,
             vec![(1, "order_id".to_string()), (2, "line_no".to_string())]
@@ -323,10 +410,55 @@ mod tests {
     }
 
     #[test]
-    fn refuses_when_the_key_is_missing_or_absent() {
-        let partial = [col("customer_id", 42, 1), col("qty", 42, 4)];
-        assert!(build_edit_target(&table(vec![2, 3]), &partial).is_err());
-        assert!(build_edit_target(&table(vec![]), &partial).is_err());
+    fn without_the_whole_key_only_new_rows_are_possible() {
+        let partial = [
+            col("customer_id", 42, 1),
+            col("order_id", 42, 2),
+            col("qty", 42, 4),
+        ];
+        let target = build_edit_target(&table(vec![2, 3]), &partial, &[]).unwrap();
+        // Half a key must never be used to find a row.
+        assert!(target.key_columns.is_empty());
+        assert!(target.rows_blocked.unwrap().contains("line_no"));
+        assert_eq!(target.columns.len(), 3);
+
+        let target = build_edit_target(&table(vec![]), &partial, &[]).unwrap();
+        assert!(target.key_columns.is_empty());
+        assert!(target.rows_blocked.unwrap().contains("no primary key"));
+
+        let mut view = table(vec![2, 3]);
+        view.relkind = 'v';
+        assert!(build_edit_target(&view, &partial, &[]).is_err());
+    }
+
+    #[test]
+    fn server_filled_columns_are_marked() {
+        let rule = |attnum, locked, has_default| ColumnRule {
+            attnum,
+            locked,
+            has_default,
+        };
+        let schema = [
+            col("qty", 42, 4),
+            col("order_id", 42, 2),
+            col("line_no", 42, 3),
+            col("customer_id", 42, 1),
+        ];
+        let target = build_edit_target(
+            &table(vec![2, 3]),
+            &schema,
+            &[
+                rule(1, false, true),
+                rule(2, false, true),
+                rule(3, false, false),
+                rule(4, true, true),
+            ],
+        )
+        .unwrap();
+        assert_eq!(target.locked, BTreeSet::from([0]));
+        // customer_id has a default too, but it is not part of the key.
+        assert_eq!(target.key_defaults, BTreeSet::from([1]));
+        assert_eq!(target.rows_blocked, None);
     }
 
     #[test]
@@ -375,7 +507,7 @@ mod tests {
         let got = infer_column_origins("SELECT * FROM order_lines", &star, &t).unwrap();
         assert_eq!(origins(&got), vec![Some(1), Some(2), Some(3), Some(4)]);
         assert!(got.iter().all(|c| c.table_oid == Some(42)));
-        let target = build_edit_target(&t, &got).unwrap();
+        let target = build_edit_target(&t, &got, &[]).unwrap();
         assert_eq!(target.key_columns.len(), 2);
 
         let cols = [
@@ -455,8 +587,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(origins(&got), vec![None, None, None, None]);
-        // Nothing mapped means no key, so no editing.
-        assert!(build_edit_target(&t, &got).is_err());
+        // Nothing mapped means nothing to write to.
+        assert!(build_edit_target(&t, &got, &[]).is_err());
     }
 
     #[test]

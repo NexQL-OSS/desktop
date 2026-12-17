@@ -47,6 +47,13 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
+    # Signing switches on when the secrets exist (docs/code-signing.md). A
+    # secret cannot be read in a step's `if`, so only these flags are tested
+    # there; the secrets themselves go to the one step that needs them. Without
+    # them every flag is false and the build is unsigned, as before.
+    env:
+      MAC_SIGN: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_NOTARY_KEY_P8 != '' }}
+      WIN_SIGN: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_SECRET != '' && secrets.TRUSTED_SIGNING_ACCOUNT != '' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -83,6 +90,56 @@ jobs:
       - name: Build release binary
         working-directory: desktop
         run: cargo build --release -p nexql-desktop --target ${{ matrix.target }}
+
+      # Signing comes before every package, so the archive, the installer and
+      # the checksums made later in `publish` all see the signed file.
+      - name: Import macOS signing certificate
+        if: runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        env:
+          CERT_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY_P8: ${{ secrets.MACOS_NOTARY_KEY_P8 }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/nexql-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          # Paths first, so the cleanup step still finds them if a later line fails.
+          echo "KEYCHAIN_PATH=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "NOTARY_KEY_PATH=$RUNNER_TEMP/notary-key.p8" >> "$GITHUB_ENV"
+          printf '%s' "$CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$NOTARY_KEY_P8" | base64 --decode > "$RUNNER_TEMP/notary-key.p8"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ {print $2; exit}')"
+          [ -n "$IDENTITY" ] || { echo "No Developer ID Application identity in the certificate" >&2; exit 1; }
+          echo "SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+
+      - name: Sign macOS binary
+        if: runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        working-directory: desktop
+        run: |
+          codesign --force --options runtime --timestamp \
+            --entitlements packaging/macos/entitlements.plist \
+            --sign "$SIGN_IDENTITY" target/${{ matrix.target }}/release/${{ matrix.bin }}
+          codesign --verify --strict --verbose=2 target/${{ matrix.target }}/release/${{ matrix.bin }}
+
+      - name: Sign Windows executable
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        working-directory: desktop
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+        run: ./packaging/windows/sign.ps1 "target/${{ matrix.target }}/release/${{ matrix.bin }}"
 
       - name: Package Unix archive
         if: runner.os != 'Windows'
@@ -133,12 +190,19 @@ jobs:
         working-directory: desktop
         env:
           OUT_DIR: ${{ github.workspace }}/installers
+          NOTARY_KEY_ID_SECRET: ${{ secrets.MACOS_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_SECRET: ${{ secrets.MACOS_NOTARY_ISSUER_ID }}
         run: |
           case "${{ matrix.target }}" in
             aarch64-*) export LABEL=arm64 ;;
             x86_64-*)  export LABEL=x86_64 ;;
           esac
           export BIN_PATH="$PWD/target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          # SIGN_IDENTITY and NOTARY_KEY_PATH are set by the import step, and
+          # only then: build-dmg.sh signs, notarizes and staples when they exist.
+          if [ "$MAC_SIGN" = true ]; then
+            export NOTARY_KEY_ID="$NOTARY_KEY_ID_SECRET" NOTARY_ISSUER="$NOTARY_ISSUER_SECRET"
+          fi
           packaging/macos/build-dmg.sh
 
       - name: Windows MSI
@@ -147,17 +211,40 @@ jobs:
         shell: pwsh
         run: |
           dotnet tool install --global wix --version 4.0.5
+          wix extension add --global WixToolset.UI.wixext/4.0.5
           $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $arch = if ('${{ matrix.target }}' -like 'aarch64-*') { 'arm64' } else { 'x64' }
           $label = if ($arch -eq 'arm64') { 'arm64' } else { 'x86_64' }
           New-Item -ItemType Directory -Force -Path "${{ github.workspace }}/installers" | Out-Null
           wix build packaging/windows/nexql-desktop.wxs `
+            -ext WixToolset.UI.wixext `
             -arch $arch `
             -d Version=$version `
             -d "BinPath=target/${{ matrix.target }}/release/${{ matrix.bin }}" `
             -d IconPath=packaging/icons/nexql-desktop.ico `
+            -d ArtDir=packaging/windows `
             -pdbtype none `
             -o "${{ github.workspace }}/installers/nexql-desktop-windows-$label.msi"
+
+      - name: Sign Windows MSI
+        if: runner.os == 'Windows' && env.WIN_SIGN == 'true'
+        working-directory: desktop
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          TRUSTED_SIGNING_ENDPOINT: ${{ secrets.TRUSTED_SIGNING_ENDPOINT }}
+          TRUSTED_SIGNING_ACCOUNT: ${{ secrets.TRUSTED_SIGNING_ACCOUNT }}
+          TRUSTED_SIGNING_PROFILE: ${{ secrets.TRUSTED_SIGNING_PROFILE }}
+        run: ./packaging/windows/sign.ps1 (Get-ChildItem "${{ github.workspace }}/installers/*.msi").FullName
+
+      # The keychain holds the private key, so it goes even when a step failed.
+      - name: Remove macOS keychain
+        if: always() && runner.os == 'macOS' && env.MAC_SIGN == 'true'
+        run: |
+          [ -z "${KEYCHAIN_PATH:-}" ] || security delete-keychain "$KEYCHAIN_PATH" || true
+          rm -f "$RUNNER_TEMP/cert.p12" "$RUNNER_TEMP/notary-key.p8"
 
       - uses: actions/upload-artifact@v4
         with:

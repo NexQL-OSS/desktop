@@ -3,7 +3,11 @@
 #   BIN_PATH   the release binary (required)
 #   LABEL      arm64 or x86_64, for the file name (required)
 #   OUT_DIR    where the .dmg goes (default: dist)
-# The app is ad-hoc signed, not notarized: Gatekeeper asks once on first open.
+# Unsigned by default: the app is ad-hoc signed, not notarized, and Gatekeeper
+# asks once on first open. Set SIGN_IDENTITY (a Developer ID Application
+# identity already in a keychain) to sign with the hardened runtime and sign
+# the dmg. Also set NOTARY_KEY_PATH, NOTARY_KEY_ID and NOTARY_ISSUER (an App
+# Store Connect API key) to notarize and staple it. See docs/code-signing.md.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -30,11 +34,33 @@ done
 iconutil -c icns "$ICONSET" -o "${APP}/Contents/Resources/AppIcon.icns"
 rm -rf "$ICONSET"
 
-codesign --force --deep --sign - "$APP"
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  # --timestamp is required for notarization; the hardened runtime too.
+  codesign --force --options runtime --timestamp \
+    --entitlements "${ROOT_DIR}/packaging/macos/entitlements.plist" \
+    --sign "$SIGN_IDENTITY" "$APP"
+  codesign --verify --strict --verbose=2 "$APP"
+else
+  codesign --force --deep --sign - "$APP"
+fi
 
 ln -s /Applications "${STAGE}/Applications"
 mkdir -p "$OUT_DIR"
 OUT="${OUT_DIR}/nexql-desktop-macos-${LABEL}.dmg"
 rm -f "$OUT"
 hdiutil create -volname "NexQL Desktop" -srcfolder "$STAGE" -ov -format UDZO "$OUT"
+
+if [ -n "${SIGN_IDENTITY:-}" ]; then
+  codesign --force --timestamp --sign "$SIGN_IDENTITY" "$OUT"
+  if [ -n "${NOTARY_KEY_PATH:-}" ]; then
+    : "${NOTARY_KEY_ID:?set NOTARY_KEY_ID}" "${NOTARY_ISSUER:?set NOTARY_ISSUER}"
+    LOG="$(mktemp)"
+    xcrun notarytool submit "$OUT" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" \
+      --issuer "$NOTARY_ISSUER" --wait --timeout 30m | tee "$LOG"
+    # notarytool exits 0 for a rejected upload, so read the verdict.
+    grep -q 'status: Accepted' "$LOG" || { echo "Notarization was not accepted" >&2; exit 1; }
+    xcrun stapler staple "$OUT"
+    xcrun stapler validate "$OUT"
+  fi
+fi
 echo "Built ${OUT}"

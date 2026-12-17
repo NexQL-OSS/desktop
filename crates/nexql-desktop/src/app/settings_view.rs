@@ -658,7 +658,7 @@ impl NexqlDesktopApp {
                 .child(self.divider())
                 .child(self.setting_row(
                     "Check automatically",
-                    "Asks GitHub for new releases a few seconds after start and every few hours. Sends nothing about you.",
+                    "Asks GitHub for new releases a few seconds after start and every hour. Sends nothing about you.",
                     self.toggle(
                         "auto-update-btn",
                         settings.auto_update_check,
@@ -675,24 +675,6 @@ impl NexqlDesktopApp {
                     self.update_status_line(),
                     self.button("update-check-btn", "Check for updates", Btn::Normal)
                         .on_click(cx.listener(|this, _, _, cx| this.check_for_updates(true, cx))),
-                ))
-                .into_any_element(),
-        );
-
-        out.push(
-            self.section("Explorer", "The tree of connections and databases.")
-                .child(self.setting_row(
-                    "Collapse other databases",
-                    "Opening a database folds the other open ones. They stay connected.",
-                    self.toggle(
-                        "collapse-dbs-btn",
-                        settings.collapse_other_databases,
-                        cx,
-                        |this, on, _, _| {
-                            this.env.settings.collapse_other_databases = on;
-                            this.save_settings();
-                        },
-                    ),
                 ))
                 .into_any_element(),
         );
@@ -1499,6 +1481,7 @@ mod tests {
         let mut form = super::super::connection_form::ParsedConnectionForm {
             name: "analytics_ro".into(),
             password: None,
+            proxy_password: None,
             profile: Default::default(),
             desktop: Default::default(),
         };

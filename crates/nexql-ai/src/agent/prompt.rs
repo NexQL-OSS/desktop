@@ -130,9 +130,11 @@ fn mode_line(mode: AgentMode, tools: bool) -> &'static str {
         return "mode: ask — answer from the conversation and the context below (no tools this turn).";
     }
     match mode {
-        AgentMode::Ask => "mode: ask — answer the question; read-only tools only; make no changes.",
+        AgentMode::Ask => {
+            "mode: ask — answer the question with read-only tools; make no changes. If a change is wanted, give the SQL, say it was not run, and say that Agent mode can run it."
+        }
         AgentMode::Plan => {
-            "mode: plan — investigate with read-only tools, then give a numbered plan with SQL; make no changes."
+            "mode: plan — investigate with read-only tools, then give a numbered plan with SQL; make no changes, and say that Agent mode can carry it out."
         }
         AgentMode::Agent => {
             "mode: agent — carry out the task; writes go to the user for approval automatically."

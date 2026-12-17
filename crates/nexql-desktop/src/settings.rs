@@ -50,8 +50,6 @@ pub struct Settings {
     /// this flag is not trusted (see `load`).
     pub privacy_chosen: bool,
     pub autocomplete: bool,
-    /// Unfolding a database in the explorer folds the other open ones.
-    pub collapse_other_databases: bool,
     pub onboarding_done: bool,
     pub telemetry_opt_in: bool,
     pub pg_tools_dir: Option<String>,
@@ -75,6 +73,9 @@ pub struct Settings {
     pub word_wrap: bool,
     /// Formats SQL when a query or notebook is saved. Off unless asked for.
     pub format_on_save: bool,
+    /// Asks for the values of `:name` and `$1` before running SQL that has
+    /// them. Off sends the SQL as it is written.
+    pub ask_parameters: bool,
     /// A system notification when something long ends while NexQL is not
     /// focused.
     pub notify_long_queries: bool,
@@ -95,7 +96,6 @@ impl Default for Settings {
             privacy: PrivacyMode::Standard,
             privacy_chosen: false,
             autocomplete: true,
-            collapse_other_databases: false,
             onboarding_done: false,
             telemetry_opt_in: false,
             pg_tools_dir: None,
@@ -113,6 +113,7 @@ impl Default for Settings {
             indent_tabs: false,
             word_wrap: true,
             format_on_save: false,
+            ask_parameters: true,
             notify_long_queries: true,
             notify_after_secs: 10,
         }

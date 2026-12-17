@@ -235,6 +235,17 @@ fn statement_kind(node: &NodeEnum) -> &'static str {
         NodeEnum::CreateEnumStmt(_)
         | NodeEnum::CompositeTypeStmt(_)
         | NodeEnum::CreateRangeStmt(_) => "CREATE TYPE",
+        NodeEnum::CreateDomainStmt(_) => "CREATE DOMAIN",
+        NodeEnum::AlterDomainStmt(_) => "ALTER DOMAIN",
+        NodeEnum::RuleStmt(_) => "CREATE RULE",
+        NodeEnum::CreateEventTrigStmt(_) => "CREATE EVENT TRIGGER",
+        NodeEnum::CreateExtensionStmt(_) => "CREATE EXTENSION",
+        NodeEnum::AlterExtensionStmt(_) => "ALTER EXTENSION",
+        NodeEnum::AlterObjectSchemaStmt(_) => "SET SCHEMA",
+        NodeEnum::DropStmt(_) => "DROP",
+        NodeEnum::CreateForeignServerStmt(_) => "CREATE SERVER",
+        NodeEnum::CreateUserMappingStmt(_) => "CREATE USER MAPPING",
+        NodeEnum::CreateForeignTableStmt(_) => "CREATE FOREIGN TABLE",
         NodeEnum::CreateRoleStmt(_) => "CREATE ROLE",
         NodeEnum::CreateTrigStmt(_) => "CREATE TRIGGER",
         NodeEnum::GrantStmt(_) => "GRANT",
@@ -1019,7 +1030,7 @@ fn integer(field: &str, raw: &str) -> Result<Option<i64>, String> {
 }
 
 /// Splits `a.b.c` on dots outside double quotes.
-fn split_dotted(raw: &str) -> Vec<String> {
+pub(crate) fn split_dotted(raw: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
     let mut quoted = false;
     for c in raw.trim().chars() {

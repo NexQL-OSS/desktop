@@ -10,11 +10,12 @@ use gpui_kit::{AppContext as _, Context, Entity, Window};
 use nexql_conn::{ProfileConfig, params_from_url, store_profile_password};
 use nexql_hub::interop::{delete_profile_lossless, set_default_profile_lossless};
 use nexql_hub::{
-    DesktopProfile, SharedProfileUpdate, SshProfile, load_and_update_profile_lossless,
-    read_desktop_profile,
+    DesktopProfile, ProxyProfile, SharedProfileUpdate, SshProfile,
+    load_and_update_profile_lossless, read_desktop_profile,
 };
 
 use super::{NexqlDesktopApp, UiEvent};
+use crate::cloud_login::{self, LoginTarget, SignIn};
 use crate::profiles::{self, ConnectRequest};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -130,6 +131,11 @@ pub(super) const POOLER_MODES: &[(&str, &str)] = &[
     ("transaction", "Transaction"),
 ];
 
+pub(super) const PROXY_KINDS: &[(&str, &str)] = &[
+    ("socks5", "SOCKS5"),
+    ("http", "HTTP CONNECT"),
+];
+
 pub(super) struct ConnectionFormState {
     pub open: bool,
     pub editing_profile: Option<String>,
@@ -141,7 +147,11 @@ pub(super) struct ConnectionFormState {
     pub port_input: Entity<InputState>,
     pub database_input: Entity<InputState>,
     pub username_input: Entity<InputState>,
+    pub sign_in: SignIn,
+    pub custom_password_command: Option<String>,
     pub password_input: Entity<InputState>,
+    pub aws_region_input: Entity<InputState>,
+    pub aws_profile_input: Entity<InputState>,
     pub environment: String,
     pub access_mode: String,
     pub pooler_mode: String,
@@ -155,10 +165,19 @@ pub(super) struct ConnectionFormState {
     pub ssh_user_input: Entity<InputState>,
     pub ssh_key_input: Entity<InputState>,
     pub ssh_jump_input: Entity<InputState>,
+    pub proxy_enabled: bool,
+    pub proxy_kind: String,
+    pub proxy_host_input: Entity<InputState>,
+    pub proxy_port_input: Entity<InputState>,
+    pub proxy_user_input: Entity<InputState>,
+    pub proxy_password_input: Entity<InputState>,
+    pub proxy_credential_provider: Option<String>,
+    pub proxy_password_file: Option<String>,
     pub max_rows_input: Entity<InputState>,
     pub statement_timeout_input: Entity<InputState>,
     pub ssl_section_open: bool,
     pub ssh_section_open: bool,
+    pub proxy_section_open: bool,
     pub limits_section_open: bool,
     pub testing: bool,
     pub saving: bool,
@@ -195,6 +214,8 @@ impl ConnectionFormState {
                 .placeholder("•••••••• (stored in keyring)")
                 .masked(true)
         });
+        let aws_region_input = text_input("Auto from RDS host (e.g. us-east-1)", window, cx);
+        let aws_profile_input = text_input("Default AWS CLI profile", window, cx);
         let sslrootcert_input = text_input("/path/to/ca-certificate.crt", window, cx);
         let sslcert_input = text_input("/path/to/client-cert.crt", window, cx);
         let sslkey_input = text_input("/path/to/client-key.key", window, cx);
@@ -207,6 +228,14 @@ impl ConnectionFormState {
         let ssh_user_input = text_input("ubuntu", window, cx);
         let ssh_key_input = text_input("~/.ssh/id_ed25519 (blank = ssh-agent)", window, cx);
         let ssh_jump_input = text_input("Optional [user@]jump-host[:port]", window, cx);
+        let proxy_host_input = text_input("proxy.example.com", window, cx);
+        let proxy_port_input = text_input("1080 or 8080", window, cx);
+        let proxy_user_input = text_input("Optional user name", window, cx);
+        let proxy_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("•••••••• (stored in keyring)")
+                .masked(true)
+        });
         let max_rows_input = text_input("e.g. 5000 (blank = unlimited)", window, cx);
         let statement_timeout_input = text_input("e.g. 30000 ms (blank = none)", window, cx);
 
@@ -221,7 +250,11 @@ impl ConnectionFormState {
             port_input,
             database_input,
             username_input,
+            sign_in: SignIn::Password,
+            custom_password_command: None,
             password_input,
+            aws_region_input,
+            aws_profile_input,
             environment: String::new(),
             access_mode: "write".to_string(),
             pooler_mode: "auto".to_string(),
@@ -235,10 +268,19 @@ impl ConnectionFormState {
             ssh_user_input,
             ssh_key_input,
             ssh_jump_input,
+            proxy_enabled: false,
+            proxy_kind: "socks5".to_string(),
+            proxy_host_input,
+            proxy_port_input,
+            proxy_user_input,
+            proxy_password_input,
+            proxy_credential_provider: None,
+            proxy_password_file: None,
             max_rows_input,
             statement_timeout_input,
             ssl_section_open: false,
             ssh_section_open: false,
+            proxy_section_open: false,
             limits_section_open: false,
             testing: false,
             saving: false,
@@ -290,6 +332,7 @@ fn describe_test_error(err: profiles::ConnectError) -> String {
 pub(super) struct ParsedConnectionForm {
     pub name: String,
     pub password: Option<String>,
+    pub proxy_password: Option<String>,
     pub profile: ProfileConfig,
     pub desktop: DesktopProfile,
 }
@@ -303,7 +346,15 @@ impl NexqlDesktopApp {
         if matches!(self.profile_tests.get(name), Some(ProfileTest::Running)) {
             return;
         }
-        let desktop = read_desktop_profile(&self.env.config_path, name).unwrap_or_default();
+        let desktop = match read_desktop_profile(&self.env.config_path, name) {
+            Ok(desktop) => desktop,
+            Err(err) => {
+                self.profile_tests
+                    .insert(name.to_string(), ProfileTest::Failed(err.to_string()));
+                cx.notify();
+                return;
+            }
+        };
         self.profile_tests
             .insert(name.to_string(), ProfileTest::Running);
         let request = ConnectRequest {
@@ -318,7 +369,7 @@ impl NexqlDesktopApp {
         let events = self.events.clone();
         self.env.runtime.spawn(async move {
             let started = Instant::now();
-            let result = match profiles::test_connection(request).await {
+            let result = match profiles::test_connection(request, None).await {
                 Ok(version) => {
                     let short = version.split(" on ").next().unwrap_or(&version).to_string();
                     Ok(format!(
@@ -353,13 +404,20 @@ impl NexqlDesktopApp {
         self.conn_form.open = true;
         self.conn_form.editing_profile = None;
         self.conn_form.preset = PlatformPreset::Vanilla;
+        self.conn_form.sign_in = SignIn::Password;
+        self.conn_form.custom_password_command = None;
         self.conn_form.environment.clear();
         self.conn_form.access_mode = "write".into();
         self.conn_form.pooler_mode = "auto".into();
         self.conn_form.sslmode.clear();
         self.conn_form.ssh_enabled = false;
+        self.conn_form.proxy_enabled = false;
+        self.conn_form.proxy_kind = "socks5".into();
+        self.conn_form.proxy_credential_provider = None;
+        self.conn_form.proxy_password_file = None;
         self.conn_form.ssl_section_open = false;
         self.conn_form.ssh_section_open = false;
+        self.conn_form.proxy_section_open = false;
         self.conn_form.limits_section_open = false;
         self.conn_form.testing = false;
         self.conn_form.saving = false;
@@ -373,6 +431,8 @@ impl NexqlDesktopApp {
             &self.conn_form.database_input,
             &self.conn_form.username_input,
             &self.conn_form.password_input,
+            &self.conn_form.aws_region_input,
+            &self.conn_form.aws_profile_input,
             &self.conn_form.sslrootcert_input,
             &self.conn_form.sslcert_input,
             &self.conn_form.sslkey_input,
@@ -380,6 +440,10 @@ impl NexqlDesktopApp {
             &self.conn_form.ssh_user_input,
             &self.conn_form.ssh_key_input,
             &self.conn_form.ssh_jump_input,
+            &self.conn_form.proxy_host_input,
+            &self.conn_form.proxy_port_input,
+            &self.conn_form.proxy_user_input,
+            &self.conn_form.proxy_password_input,
             &self.conn_form.max_rows_input,
             &self.conn_form.statement_timeout_input,
         ] {
@@ -535,6 +599,13 @@ impl NexqlDesktopApp {
         self.conn_form.saving = false;
         self.conn_form.status_message = None;
 
+        let detected =
+            cloud_login::detect(profile.password_command.as_deref(), &host, port, &user);
+        self.conn_form.sign_in = detected.sign_in;
+        self.conn_form.custom_password_command = (detected.sign_in == SignIn::Custom)
+            .then(|| profile.password_command.clone())
+            .flatten();
+
         set_input(&self.conn_form.url_paste_input, "", window, cx);
         set_input(&self.conn_form.name_input, name, window, cx);
         set_input(
@@ -548,6 +619,18 @@ impl NexqlDesktopApp {
         set_input(&self.conn_form.database_input, dbname, window, cx);
         set_input(&self.conn_form.username_input, user, window, cx);
         set_input(&self.conn_form.password_input, "", window, cx);
+        set_input(
+            &self.conn_form.aws_region_input,
+            detected.region.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(
+            &self.conn_form.aws_profile_input,
+            detected.aws_profile.unwrap_or_default(),
+            window,
+            cx,
+        );
         set_input(
             &self.conn_form.sslrootcert_input,
             profile.sslrootcert.clone().unwrap_or_default(),
@@ -607,6 +690,38 @@ impl NexqlDesktopApp {
             set_input(&self.conn_form.ssh_user_input, "", window, cx);
             set_input(&self.conn_form.ssh_key_input, "", window, cx);
             set_input(&self.conn_form.ssh_jump_input, "", window, cx);
+        }
+
+        if let Some(proxy) = desktop.proxy {
+            self.conn_form.proxy_enabled = true;
+            self.conn_form.proxy_section_open = true;
+            self.conn_form.proxy_kind = proxy.kind;
+            self.conn_form.proxy_credential_provider = proxy.credential_provider;
+            self.conn_form.proxy_password_file = proxy.password_file;
+            set_input(&self.conn_form.proxy_host_input, proxy.host, window, cx);
+            set_input(
+                &self.conn_form.proxy_port_input,
+                proxy.port.map(|p| p.to_string()).unwrap_or_default(),
+                window,
+                cx,
+            );
+            set_input(
+                &self.conn_form.proxy_user_input,
+                proxy.user.unwrap_or_default(),
+                window,
+                cx,
+            );
+            set_input(&self.conn_form.proxy_password_input, "", window, cx);
+        } else {
+            self.conn_form.proxy_enabled = false;
+            self.conn_form.proxy_section_open = false;
+            self.conn_form.proxy_kind = "socks5".into();
+            self.conn_form.proxy_credential_provider = None;
+            self.conn_form.proxy_password_file = None;
+            set_input(&self.conn_form.proxy_host_input, "", window, cx);
+            set_input(&self.conn_form.proxy_port_input, "", window, cx);
+            set_input(&self.conn_form.proxy_user_input, "", window, cx);
+            set_input(&self.conn_form.proxy_password_input, "", window, cx);
         }
 
         set_input(
@@ -680,6 +795,7 @@ impl NexqlDesktopApp {
                     set_input(&self.conn_form.username_input, user.clone(), window, cx);
                 }
                 if let Some(pw) = &params.password {
+                    self.conn_form.sign_in = SignIn::Password;
                     set_input(&self.conn_form.password_input, pw.clone(), window, cx);
                 }
                 if let Some(ssl) = &params.sslmode {
@@ -730,7 +846,37 @@ impl NexqlDesktopApp {
 
         let dbname = non_empty(&self.conn_form.database_input, cx);
         let user = non_empty(&self.conn_form.username_input, cx);
-        let password = non_empty(&self.conn_form.password_input, cx);
+        let aws_region = non_empty(&self.conn_form.aws_region_input, cx);
+        let aws_profile = non_empty(&self.conn_form.aws_profile_input, cx);
+
+        if self.conn_form.sign_in.is_cloud() && !cloud_login::is_tls(&self.conn_form.sslmode) {
+            return Err(cloud_login::tls_needed(self.conn_form.sign_in));
+        }
+
+        let existing = self.config.profiles.get(&name);
+        let (password, password_command) = match self.conn_form.sign_in {
+            SignIn::Password => (non_empty(&self.conn_form.password_input, cx), None),
+            SignIn::Custom => (
+                None,
+                self.conn_form
+                    .custom_password_command
+                    .clone()
+                    .or_else(|| existing.and_then(|p| p.password_command.clone())),
+            ),
+            cloud => {
+                let cmd = cloud_login::command(
+                    cloud,
+                    LoginTarget {
+                        host: &host,
+                        port,
+                        user: user.as_deref().unwrap_or_default(),
+                        region: aws_region.as_deref(),
+                        aws_profile: aws_profile.as_deref(),
+                    },
+                )?;
+                (None, cmd)
+            }
+        };
 
         let sslmode = (!self.conn_form.sslmode.trim().is_empty())
             .then(|| self.conn_form.sslmode.trim().to_string());
@@ -762,6 +908,65 @@ impl NexqlDesktopApp {
             None
         };
 
+        let (proxy, proxy_password) = if self.conn_form.proxy_enabled {
+            let proxy_host = non_empty(&self.conn_form.proxy_host_input, cx)
+                .ok_or_else(|| "Proxy Host is required when Proxy is enabled.".to_string())?;
+            if proxy_host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            {
+                return Err("Proxy Host cannot contain spaces or control characters.".into());
+            }
+            let proxy_port = match non_empty(&self.conn_form.proxy_port_input, cx) {
+                Some(p) => {
+                    let port: u16 = p.parse().map_err(|_| {
+                        format!("Proxy Port \"{p}\" must be a number between 1 and 65535.")
+                    })?;
+                    if port == 0 {
+                        return Err("Proxy Port must be greater than 0.".into());
+                    }
+                    Some(port)
+                }
+                None => None,
+            };
+            let proxy_kind = if self.conn_form.proxy_kind == "http" {
+                "http".to_string()
+            } else {
+                "socks5".to_string()
+            };
+            let proxy_user = non_empty(&self.conn_form.proxy_user_input, cx);
+            let proxy_password = non_empty(&self.conn_form.proxy_password_input, cx);
+            if proxy_user.is_none() && proxy_password.is_some() {
+                return Err("Proxy User is required when a Proxy Password is set.".into());
+            }
+            if proxy_kind == "http"
+                && proxy_user.as_deref().is_some_and(|u| u.contains(':'))
+            {
+                return Err("HTTP Proxy User cannot contain a colon.".into());
+            }
+            let (credential_provider, password_file) = if proxy_user.is_some() {
+                (
+                    self.conn_form.proxy_credential_provider.clone(),
+                    self.conn_form.proxy_password_file.clone(),
+                )
+            } else {
+                (None, None)
+            };
+            (
+                Some(ProxyProfile {
+                    kind: proxy_kind,
+                    host: proxy_host,
+                    port: proxy_port,
+                    user: proxy_user,
+                    credential_provider,
+                    password_file,
+                }),
+                proxy_password,
+            )
+        } else {
+            (None, None)
+        };
+
         let max_rows = match non_empty(&self.conn_form.max_rows_input, cx) {
             Some(raw) => Some(
                 raw.parse::<u32>()
@@ -777,7 +982,6 @@ impl NexqlDesktopApp {
             None => None,
         };
 
-        let existing = self.config.profiles.get(&name);
         let profile = ProfileConfig {
             url: None,
             host: Some(host),
@@ -785,7 +989,7 @@ impl NexqlDesktopApp {
             dbname,
             user,
             password: None,
-            password_command: existing.and_then(|p| p.password_command.clone()),
+            password_command,
             password_file: existing.and_then(|p| p.password_file.clone()),
             credential_provider: existing.and_then(|p| p.credential_provider.clone()),
             sslmode,
@@ -801,6 +1005,7 @@ impl NexqlDesktopApp {
             pooler_mode: (self.conn_form.pooler_mode != "auto")
                 .then(|| self.conn_form.pooler_mode.clone()),
             ssh,
+            proxy,
             group: non_empty(&self.conn_form.group_input, cx),
             environment: (!self.conn_form.environment.is_empty())
                 .then(|| self.conn_form.environment.clone()),
@@ -808,6 +1013,7 @@ impl NexqlDesktopApp {
         Ok(ParsedConnectionForm {
             name,
             password,
+            proxy_password,
             profile,
             desktop,
         })
@@ -868,6 +1074,7 @@ impl NexqlDesktopApp {
                 self.conn_form.editing_profile = None;
                 self.conn_form.status_message = None;
                 set_input(&self.conn_form.password_input, "", window, cx);
+                set_input(&self.conn_form.proxy_password_input, "", window, cx);
                 self.settings_note = if is_new {
                     format!("Added \"{name}\".")
                 } else {
@@ -918,6 +1125,7 @@ impl NexqlDesktopApp {
         self.conn_form.testing = true;
         self.conn_form.status_message = Some((false, "Testing connection…".into()));
 
+        let proxy_password = parsed.proxy_password.take();
         let request = ConnectRequest {
             name: parsed.name,
             profile: parsed.profile,
@@ -929,7 +1137,7 @@ impl NexqlDesktopApp {
         let events = self.events.clone();
         self.env.runtime.spawn(async move {
             let started = Instant::now();
-            let res = match profiles::test_connection(request).await {
+            let res = match profiles::test_connection(request, proxy_password).await {
                 Ok(version) => {
                     let ms = started.elapsed().as_millis();
                     let short = version.split(" on ").next().unwrap_or(&version);
@@ -969,6 +1177,11 @@ impl NexqlDesktopApp {
             Ok(true) => {
                 // Best effort: the password may never have been stored.
                 if let Ok(entry) = keyring::Entry::new("nexql-mcp", name) {
+                    let _ = entry.delete_credential();
+                }
+                if let Ok(entry) =
+                    keyring::Entry::new("nexql-mcp", &profiles::proxy_secret_name(name))
+                {
                     let _ = entry.delete_credential();
                 }
                 self.reload_profiles();
@@ -1020,6 +1233,17 @@ pub(super) fn save_profile_to_disk(
         None => None,
     };
 
+    let mut proxy = parsed.desktop.proxy;
+    if let (Some(proxy), Some(pw)) = (
+        proxy.as_mut(),
+        parsed.proxy_password.filter(|p| !p.is_empty()),
+    ) {
+        let stored_proxy = store_profile_password(&profiles::proxy_secret_name(&parsed.name), &pw)
+            .map_err(|e| format!("Could not store proxy password securely: {e}"))?;
+        proxy.credential_provider = Some(stored_proxy.provider);
+        proxy.password_file = stored_proxy.password_file;
+    }
+
     let update = SharedProfileUpdate {
         host: parsed.profile.host,
         port: parsed.profile.port,
@@ -1034,10 +1258,13 @@ pub(super) fn save_profile_to_disk(
         statement_timeout_ms: parsed.profile.statement_timeout_ms,
         desktop_pooler_mode: parsed.desktop.pooler_mode.clone(),
         desktop_ssh: parsed.desktop.ssh.clone(),
+        desktop_proxy: proxy.clone(),
         desktop_group: parsed.desktop.group.clone(),
         desktop_environment: parsed.desktop.environment.clone(),
         credential_provider: stored.as_ref().map(|s| s.provider.clone()),
         password_file: stored.and_then(|s| s.password_file),
+        password_command: parsed.profile.password_command.clone(),
+        clear_password_command: parsed.profile.password_command.is_none(),
         clear_url: true,
         clear_access_mode: false,
         clear_sslmode: parsed.profile.sslmode.is_none(),
@@ -1046,6 +1273,7 @@ pub(super) fn save_profile_to_disk(
             && parsed.profile.statement_timeout_ms.is_none(),
         clear_desktop_pooler_mode: parsed.desktop.pooler_mode.is_none(),
         clear_desktop_ssh: parsed.desktop.ssh.is_none(),
+        clear_desktop_proxy: proxy.is_none(),
         clear_desktop_group: parsed.desktop.group.is_none(),
         clear_desktop_environment: parsed.desktop.environment.is_none(),
     };
@@ -1053,4 +1281,88 @@ pub(super) fn save_profile_to_disk(
     load_and_update_profile_lossless(config_path, &parsed.name, &update)
         .map_err(|e| e.to_string())?;
     Ok(parsed.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_profile_round_trips_proxy_and_cloud_password_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        let proxy = ProxyProfile {
+            kind: "socks5".into(),
+            host: "proxy.corp".into(),
+            port: Some(1080),
+            user: Some("alice".into()),
+            credential_provider: None,
+            password_file: None,
+        };
+        let cmd = "gcloud sql generate-login-token".to_string();
+        let mut form = ParsedConnectionForm {
+            name: "cloud_db".into(),
+            password: None,
+            proxy_password: Some("proxy-secret-never-in-toml".into()),
+            profile: ProfileConfig {
+                host: Some("db.cloud.internal".into()),
+                port: Some(5432),
+                dbname: Some("app".into()),
+                user: Some("alice@example.com".into()),
+                sslmode: Some("require".into()),
+                password_command: Some(cmd.clone()),
+                access_mode: Some("read".into()),
+                ..Default::default()
+            },
+            desktop: DesktopProfile {
+                proxy: Some(proxy),
+                ..Default::default()
+            },
+        };
+        save_profile_to_disk(&config_path, form).unwrap();
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains("proxy-secret-never-in-toml"));
+        let desktop = read_desktop_profile(&config_path, "cloud_db").unwrap();
+        let saved_proxy = desktop.proxy.unwrap();
+        assert_eq!(saved_proxy.kind, "socks5");
+        assert_eq!(saved_proxy.host, "proxy.corp");
+        assert_eq!(saved_proxy.port, Some(1080));
+        assert_eq!(saved_proxy.user.as_deref(), Some("alice"));
+        assert!(saved_proxy.credential_provider.is_some());
+
+        let (cfg, _) = nexql_conn::load_path_migrated(&config_path).unwrap();
+        assert_eq!(
+            cfg.profiles["cloud_db"].password_command.as_deref(),
+            Some(cmd.as_str())
+        );
+
+        // Switching back to Password and turning off Proxy clears both fields.
+        form = ParsedConnectionForm {
+            name: "cloud_db".into(),
+            password: None,
+            proxy_password: None,
+            profile: ProfileConfig {
+                host: Some("db.cloud.internal".into()),
+                port: Some(5432),
+                dbname: Some("app".into()),
+                user: Some("alice@example.com".into()),
+                sslmode: Some("require".into()),
+                password_command: None,
+                access_mode: Some("read".into()),
+                ..Default::default()
+            },
+            desktop: DesktopProfile::default(),
+        };
+        save_profile_to_disk(&config_path, form).unwrap();
+        assert_eq!(
+            read_desktop_profile(&config_path, "cloud_db")
+                .unwrap()
+                .proxy,
+            None
+        );
+        let (cfg, _) = nexql_conn::load_path_migrated(&config_path).unwrap();
+        assert_eq!(cfg.profiles["cloud_db"].password_command, None);
+    }
 }

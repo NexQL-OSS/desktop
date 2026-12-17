@@ -188,6 +188,35 @@ fn first_run_starts_offline_in_read_mode_with_the_welcome_page(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_sql_file_opens_once_and_saves_back(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.sql");
+    std::fs::write(&path, "SELECT 1;").unwrap();
+    let state = store();
+    let (app, mut first) = open_app(cx, dir.path(), "", true, Arc::clone(&state));
+    app.update_in(&mut first, |app, window, cx| {
+        app.open_file(&path, window, cx);
+        let tabs = app.tabs.len();
+        // Unedited, so it follows the file on disk.
+        std::fs::write(&path, "SELECT 2;").unwrap();
+        app.open_file(&path, window, cx);
+        assert_eq!(app.tabs.len(), tabs);
+        assert_eq!(app.tabs[app.active_tab].title, "report.sql");
+        assert_eq!(app.tabs[app.active_tab].sql, "SELECT 2;");
+        app.save_workspace_now();
+    });
+
+    let (app, mut second) = open_app(cx, dir.path(), "", true, state);
+    app.update_in(&mut second, |app, _, cx| {
+        let active = app.active_tab;
+        app.tabs[active].sql = "SELECT 3;".into();
+        app.save_active_query(cx);
+        assert!(app.saved_queries.is_empty());
+    });
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "SELECT 3;");
+}
+
+#[gpui_kit::test]
 fn open_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let state = store();
@@ -2248,6 +2277,35 @@ fn closing_every_tab_shows_the_welcome_page(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn hipaa_strict_masks_values_in_what_goes_with_a_chat_message(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let sql = "SELECT * FROM visits WHERE chart_no = 48213 AND name = 'Maya Smith'";
+    let sent = |app: &super::NexqlDesktopApp| {
+        let (items, _) = app.chat_context("Why is this slow?", sql);
+        assert_eq!(items.len(), 1, "the editor's SQL goes along");
+        items[0].content.clone()
+    };
+    app.read_with(&cx, |app, _| assert_eq!(sent(app), sql));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.env.settings.privacy = PrivacyMode::HipaaStrict;
+        let sent = sent(app);
+        assert!(!sent.contains("48213") && !sent.contains("Maya"), "{sent}");
+        assert!(sent.contains("chart_no"), "{sent}");
+        app.open_assistant(
+            crate::ext::AgentIntent::ExplainError {
+                sql: String::new(),
+                error: "ERROR 23505: duplicate key\nKey (name)=(Maya) already exists.".into(),
+            },
+            window,
+            cx,
+        );
+        let chat = format!("{:?}", app.ai.items);
+        assert!(chat.contains("23505") && !chat.contains("Maya"), "{chat}");
+    });
+}
+
+#[gpui_kit::test]
 fn privacy_can_be_switched_from_hipaa_to_standard_by_clicking(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
@@ -2813,6 +2871,37 @@ fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn shortcuts_work_with_nothing_open(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            while !app.tabs.is_empty() {
+                app.close_tab(0, window, cx);
+            }
+        });
+        window.blur(cx);
+    });
+    draw(&mut cx);
+    // Twice: closing the palette focuses the editor, which is not on screen.
+    for _ in 0..2 {
+        cx.simulate_keystrokes("ctrl-k");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert!(app.palette_open));
+        cx.simulate_keystrokes("escape");
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert!(!app.palette_open));
+    }
+    // What the palette opened keeps its own focus.
+    cx.simulate_keystrokes("ctrl-k");
+    draw(&mut cx);
+    cx.simulate_input("theme");
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.palette_input.read(cx).value().as_ref(), "theme");
+    });
+}
+
+#[gpui_kit::test]
 fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_bound_app(cx, dir.path());
@@ -3167,7 +3256,7 @@ fn a_link_opens_only_on_the_connection_of_its_answer(cx: &mut TestAppContext) {
 
         app.table_filter = "nothing".into();
         app.sidebar_open = false;
-        app.folded_dbs.insert(there.label());
+        app.unfolded_dbs.remove(&there.label());
         app.open_chat_link(Some(&there), link, window, cx);
         assert_eq!(app.ws.key(), there);
         // Still connecting: nothing is chosen until its schema is here.
@@ -3187,7 +3276,7 @@ fn a_link_opens_only_on_the_connection_of_its_answer(cx: &mut TestAppContext) {
                 .contains(&("public".into(), "Tables"))
         );
         assert!(app.sidebar_open && app.table_filter.is_empty());
-        assert!(!app.folded_dbs.contains(&there.label()));
+        assert!(app.unfolded_dbs.contains(&there.label()));
         assert_eq!(app.active_result_tab, ResultTab::Object);
         assert!(app.parked[&here].selected_object.is_none());
 
@@ -3725,6 +3814,39 @@ fn an_approval_stays_with_the_connection_it_was_asked_on(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn leaving_agent_mode_declines_what_the_bot_waits_to_change(cx: &mut TestAppContext) {
+    use super::control::ControlClient;
+    use nexql_ai::agent::{AgentMode, ReadOnlyLock};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    let mut answer = app.update(&mut cx, |app, cx| {
+        app.set_ai_mode(AgentMode::Agent, cx);
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        app.ai.approvals.insert("call".into(), (reply, None));
+        answer
+    });
+    assert!(answer.try_recv().is_err(), "still waiting in Agent mode");
+    app.update(&mut cx, |app, cx| app.set_ai_mode(AgentMode::Plan, cx));
+    assert_eq!(answer.try_recv(), Ok(Decision::Deny));
+
+    // The same for a card an agent CLI put up, and for what it asks next.
+    let lock = ReadOnlyLock::for_mode(AgentMode::Agent);
+    let client = Arc::new(ControlClient::new("cli", || true).locked_by(lock.clone()));
+    let sql = || serde_json::json!({"sql": "delete from t"});
+    let mut card = ask_outside(&mut cx, &app, &client, "run_sql", sql());
+    app.read_with(&cx, |app, _| assert!(app.control_ask.is_some()));
+    lock.engage();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.answer_control(true, window, cx);
+        assert!(app.control_ask.is_none());
+    });
+    assert!(card.try_recv().unwrap().is_error);
+    let mut next = ask_outside(&mut cx, &app, &client, "run_sql", sql());
+    assert!(next.try_recv().unwrap().is_error);
+}
+
+#[gpui_kit::test]
 fn background_work_is_not_lost_to_the_connection_on_screen(cx: &mut TestAppContext) {
     let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
         eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
@@ -4149,6 +4271,18 @@ fn what_is_shared_changes_in_every_window(cx: &mut TestAppContext) {
     });
     cx2.run_until_parked();
     first.read_with(&cx1, |app, _| {
+        assert!(app.update_status_line().contains("9.9.9"));
+    });
+
+    // A later check that fails leaves the card up.
+    second.update(&mut cx2, |app, cx| {
+        app.on_update_event(
+            super::update_ui::UpdateEvent::Checked {
+                manual: false,
+                result: Err("offline".into()),
+            },
+            cx,
+        );
         assert!(app.update_status_line().contains("9.9.9"));
     });
 
@@ -4783,30 +4917,104 @@ fn a_program_drives_the_window_over_mcp(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn open_databases_stay_unfolded_unless_asked_to_fold(cx: &mut TestAppContext) {
+fn unfolding_one_database_never_folds_another(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let config = "[profiles.one]\nurl = \"postgres://u@127.0.0.1:1/postgres\"\n\n[profiles.two]\nurl = \"postgres://u@127.0.0.1:1/postgres\"\n";
+    let (app, mut cx) = open_app(cx, dir.path(), config, true, store());
+    let home = key("one", None);
+    let other = key("one", Some("other"));
+    let second = key("two", None);
 
     app.update_in(&mut cx, |app, window, cx| {
-        let here = key("other", None);
-        let behind = key("other", Some("behind"));
-        app.ws.profile = here.profile.clone();
-        let parked = app.new_workspace(&behind, window, cx);
-        app.parked.insert(parked.key(), parked);
+        for key in [&home, &other, &second] {
+            app.show_workspace(key.clone(), window, cx);
+            app.ws.conn = ConnState::Connecting;
+            assert!(!app.unfolded_dbs.contains(&key.label()), "starts folded");
+            assert!(!app.ws.schema_wanted);
+            app.unfold_database(key);
+            assert!(app.ws.schema_wanted);
+        }
+        // All stay unfolded, on both connections, whichever is on screen.
+        assert_eq!(app.unfolded_dbs.len(), 3);
+        assert!(app.folded_conns.is_empty());
+        app.draw_other_trees(cx);
+        assert!(app.other_connections.borrow().contains_key("one"));
+        assert_eq!(app.ws.key(), second);
+        assert!(app.parked.contains_key(&home) && app.parked.contains_key(&other));
+        assert_eq!(app.parked.len(), 2);
 
-        // Each gets a tree of its own, the one behind included.
-        app.draw_other_databases(cx);
-        assert!(app.other_trees.borrow().contains_key(&behind.label()));
-        assert_eq!(app.ws.key().label(), here.label());
-        assert!(app.parked.contains_key(&behind));
+        // Going back shows the database used last, without a new connection.
+        app.open_profile("one", window, cx);
+        assert_eq!(app.ws.key(), other);
+        app.draw_other_trees(cx);
+        assert!(app.other_connections.borrow().contains_key("two"));
+        assert!(app.other_trees.borrow().contains_key(&home.label()));
 
-        app.unfold_database(&here);
-        assert!(app.folded_dbs.is_empty());
+        // Folding is per row, and coming back does not undo it.
+        app.toggle_database(&other, cx);
+        app.toggle_connection("two", cx);
+        app.show_workspace(home.clone(), window, cx);
+        app.show_workspace(other.clone(), window, cx);
+        assert!(!app.unfolded_dbs.contains(&other.label()));
+        assert!(app.unfolded_dbs.contains(&home.label()));
+        app.draw_other_trees(cx);
+        assert!(app.other_connections.borrow().is_empty());
 
-        app.env.settings.collapse_other_databases = true;
-        app.unfold_database(&here);
-        assert!(app.folded_dbs.contains(&behind.label()));
-        assert!(!app.folded_dbs.contains(&here.label()));
+        // Closed, it starts folded again.
+        app.close_connection(home.clone(), window, cx);
+        assert!(!app.unfolded_dbs.contains(&home.label()));
+    });
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_table_only_unfolds_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        let table = object(7, "public", "orders");
+        let (tab, tabs) = (app.active_result_tab, app.tabs.len());
+        app.click_object(&table, 1, window, cx);
+        assert!(app.ws.table_tree.open.contains(&7));
+        assert!(app.ws.selected_object.is_none());
+        assert_eq!(app.active_result_tab, tab);
+
+        // A double-click on an open one previews it and leaves it open.
+        app.click_object(&table, 1, window, cx);
+        app.click_object(&table, 2, window, cx);
+        assert!(app.ws.table_tree.open.contains(&7));
+        assert_eq!(app.tabs.len(), tabs + 1);
+        assert!(app.tabs[app.active_tab].sql.contains("LIMIT 100"));
+
+        // Nothing unfolds under a function: its details are shown.
+        let mut function = object(8, "public", "total");
+        function.kind = nexql_desktop_engine::ObjectKind::Function;
+        app.click_object(&function, 1, window, cx);
+        assert_eq!(app.ws.selected_object.as_ref().unwrap().oid, 8);
+    });
+}
+
+#[gpui_kit::test]
+fn connecting_reads_only_the_databases_until_one_is_unfolded(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_until(&mut cx, &app, "the databases", |app, _| {
+        matches!(app.ws.server_tree.databases, Some(Ok(_)))
+    });
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, _, cx| {
+        assert!(app.live().is_some());
+        assert!(!app.ws.schema_read && !app.ws.catalog_loading);
+        app.toggle_database(&app.ws.key(), cx);
+        assert!(app.ws.catalog_loading);
+    });
+    wait_until(&mut cx, &app, "the schema", |app, _| {
+        !app.ws.catalog_loading
     });
 }
 
@@ -5008,7 +5216,8 @@ fn a_session_allow_does_not_follow_the_chat_to_another_connection(cx: &mut TestA
         });
         wait_until(cx, &app, "the answer", |app, _| app.ai.session.is_some());
     };
-    app.update(&mut cx, |app, _| {
+    app.update(&mut cx, |app, cx| {
+        app.set_ai_mode(AgentMode::Agent, cx);
         app.env.settings.ai.kind = nexql_ai::AiProviderKind::LocalOllama;
         app.env.settings.ai.base_url = "http://127.0.0.1:1".into();
     });

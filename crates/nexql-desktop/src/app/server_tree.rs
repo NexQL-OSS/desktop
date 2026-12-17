@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::catalog::{
@@ -463,11 +463,20 @@ impl NexqlDesktopApp {
         }
 
         // postgres, template0 and template1 are the server's own: they sit
-        // under System, below the databases people created. The connected one
-        // never does: System is folded, which would hide its schemas and its
-        // loading rows.
+        // under System, below the databases people created. An open one never
+        // does: System is folded, so moving to another database would hide
+        // everything unfolded in it.
+        let profile = self.ws.profile.clone().unwrap_or_default();
+        let own = self.profile_database(&profile);
+        let opened: HashSet<String> = self
+            .open_connections()
+            .iter()
+            .filter(|ws| ws.profile.as_deref() == Some(profile.as_str()))
+            .map(|ws| ws.database_override.clone().unwrap_or_else(|| own.clone()))
+            .collect();
         let is_system = |name: &str, info: Option<&DatabaseInfo>| {
             name != current
+                && !opened.contains(name)
                 && (info.is_some_and(|i| i.is_template)
                     || matches!(name, "postgres" | "template0" | "template1"))
         };
@@ -512,7 +521,7 @@ impl NexqlDesktopApp {
                 .filter(|_| self.open_connections().len() > 1);
             let open = connected
                 .as_ref()
-                .is_some_and(|key| !self.folded_dbs.contains(&key.label()));
+                .is_some_and(|key| self.unfolded_dbs.contains(&key.label()));
             let fold = connected.clone();
             let pinned = connected.clone();
             let clicked = connected.clone();
@@ -530,13 +539,18 @@ impl NexqlDesktopApp {
                     .when(is_current, |el| el.bg(self.selected_bg()))
                     .when(!is_current, |el| el.hover(move |s| s.bg(hover)))
                     .when(allowed, |el| {
-                        el.cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        el.cursor_pointer().on_click(cx.listener(
+                            move |this, event: &ClickEvent, window, cx| {
+                                // The first click of a double-click opened it.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 match clicked.as_ref().filter(|_| is_current) {
                                     Some(key) => this.toggle_database(key, cx),
                                     None => this.switch_database(&target, window, cx),
                                 }
-                            }))
+                            },
+                        ))
                     })
                     .child(
                         div()

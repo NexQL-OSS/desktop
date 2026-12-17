@@ -609,9 +609,8 @@ impl NexqlDesktopApp {
                             .child(self.muted(about)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ai.mode = mode;
                         this.ai.menu = None;
-                        cx.notify();
+                        this.set_ai_mode(mode, cx);
                     })),
             );
         }

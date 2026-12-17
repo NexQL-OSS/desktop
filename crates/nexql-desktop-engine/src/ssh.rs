@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use crate::error::EngineError;
+use crate::proxy::ProxyConfig;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -532,17 +533,36 @@ async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineE
     if accepted { Ok(()) } else { Err(rejected()) }
 }
 
-/// Active local loopback forwarder backed by a `russh` SSH session.
+/// Active local loopback forwarder backed by a `russh` SSH session, or by a
+/// proxy (see [`crate::proxy`]).
 pub struct TunnelHandle {
     local_addr: SocketAddr,
     forward_task: JoinHandle<()>,
-    _session: Arc<Session>,
+    _session: Option<Arc<Session>>,
     _jump: Option<Session>,
 }
 
 impl TunnelHandle {
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    pub(crate) fn for_proxy(local_addr: SocketAddr, forward_task: JoinHandle<()>) -> Self {
+        Self {
+            local_addr,
+            forward_task,
+            _session: None,
+            _jump: None,
+        }
+    }
+
+    /// What carries the connection, for the status bar.
+    pub fn label(&self) -> &'static str {
+        if self._session.is_some() {
+            "SSH"
+        } else {
+            "proxy"
+        }
     }
 }
 
@@ -552,7 +572,14 @@ impl Drop for TunnelHandle {
     }
 }
 
-async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, EngineError> {
+async fn tcp_connect(
+    host: &str,
+    port: u16,
+    proxy: Option<&ProxyConfig>,
+) -> Result<TcpStream, EngineError> {
+    if let Some(proxy) = proxy {
+        return proxy.dial(host, port).await;
+    }
     tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| EngineError::Ssh(format!("timed out connecting to {host}:{port}")))?
@@ -561,13 +588,21 @@ async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, EngineError> {
 
 /// Opens a verified SSH tunnel and binds an ephemeral `127.0.0.1:0` listener.
 pub async fn open_ssh_tunnel(cfg: SshTunnelConfig) -> Result<TunnelHandle, EngineError> {
+    open_ssh_tunnel_via(cfg, None).await
+}
+
+/// [`open_ssh_tunnel`], reaching the first SSH server through `proxy`.
+pub async fn open_ssh_tunnel_via(
+    cfg: SshTunnelConfig,
+    proxy: Option<&ProxyConfig>,
+) -> Result<TunnelHandle, EngineError> {
     let (session, jump) = match &cfg.jump {
         None => {
-            let stream = tcp_connect(&cfg.server.host, cfg.server.port).await?;
+            let stream = tcp_connect(&cfg.server.host, cfg.server.port, proxy).await?;
             (connect_hop(stream, &cfg.server, &cfg).await?, None)
         }
         Some(hop) => {
-            let stream = tcp_connect(&hop.host, hop.port).await?;
+            let stream = tcp_connect(&hop.host, hop.port, proxy).await?;
             let bastion = connect_hop(stream, hop, &cfg).await?;
             let channel = bastion
                 .channel_open_direct_tcpip(
@@ -616,7 +651,7 @@ pub async fn open_ssh_tunnel(cfg: SshTunnelConfig) -> Result<TunnelHandle, Engin
     Ok(TunnelHandle {
         local_addr,
         forward_task,
-        _session: session,
+        _session: Some(session),
         _jump: jump,
     })
 }

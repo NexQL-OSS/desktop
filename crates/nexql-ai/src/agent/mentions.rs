@@ -1,7 +1,12 @@
 //! Composer helpers: finding the `/command` or `@reference` being typed, and
 //! preparing attached content for the model.
 
-use crate::privacy::redact_phi_patterns;
+use std::path::Path;
+
+use super::prompt::ContextItem;
+use crate::privacy::{
+    redact_phi_patterns, scrub_error_values, scrub_plan_literals, scrub_sql_literals,
+};
 
 /// About 2.5k tokens.
 pub const MAX_ITEM_CHARS: usize = 10_000;
@@ -88,6 +93,24 @@ pub fn referenced<'a>(text: &str, labels: &'a [String]) -> Vec<&'a String> {
         .collect()
 }
 
+/// Gets one attachment ready for a model. Under HIPAA strict (`strict`) the
+/// values inside SQL, plans and errors are masked first; a text file the
+/// person attached is only checked for PHI patterns, like their own words.
+pub fn prepare_context_item(item: &ContextItem, strict: bool) -> String {
+    let is_sql_file = item.kind == "file"
+        && Path::new(&item.label)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sql") || e.eq_ignore_ascii_case("pgsql"));
+    match item.kind.as_str() {
+        _ if !strict => prepare_item(&item.content),
+        "editor" | "saved-query" => prepare_item(&scrub_sql_literals(&item.content)),
+        "plan" => prepare_item(&scrub_plan_literals(&item.content)),
+        "error" => prepare_item(&scrub_error_values(&item.content)),
+        _ if is_sql_file => prepare_item(&scrub_sql_literals(&item.content)),
+        _ => prepare_item(&item.content),
+    }
+}
+
 /// Caps attached content and redacts PHI patterns before it reaches a model.
 pub fn prepare_item(content: &str) -> String {
     let (clean, _) = redact_phi_patterns(content);
@@ -102,6 +125,34 @@ pub fn prepare_item(content: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_masks_literals_in_every_attachment_that_holds_sql() {
+        let sql = "SELECT * FROM visits WHERE chart_no = 48213 AND name = 'Maya Smith'";
+        for (kind, label) in [
+            ("editor", "active editor"),
+            ("saved-query", "query:visits"),
+            ("file", "visits.SQL"),
+            ("file", "visits.pgsql"),
+        ] {
+            let item = ContextItem {
+                kind: kind.into(),
+                label: label.into(),
+                content: sql.into(),
+            };
+            let out = prepare_context_item(&item, true);
+            assert!(
+                !out.contains("48213") && !out.contains("Maya"),
+                "{kind}: {out}"
+            );
+            assert!(out.contains("visits") && out.contains("chart_no"), "{out}");
+            assert_eq!(
+                prepare_context_item(&item, false),
+                sql,
+                "Standard is unchanged"
+            );
+        }
+    }
 
     #[test]
     fn slash_opens_only_at_the_start() {

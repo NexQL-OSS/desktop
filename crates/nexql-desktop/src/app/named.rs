@@ -84,7 +84,6 @@ impl NexqlDesktopApp {
         self.sidebar_open = true;
         self.active_rail = RailSection::Sql;
         self.ws.server_tree.databases_open = true;
-        self.collapsed_sections.remove("active-connection");
         let shown = self.ws.key();
         self.unfold_database(&shown);
         let waiting = named.kind == NamedKind::SystemRelation;

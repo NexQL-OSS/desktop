@@ -175,6 +175,18 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "open_data_compare",
+            PaletteAction::OpenDataCompare,
+            "data compare page: compare rows of a table or query between two databases",
+            true,
+        ),
+        a(
+            "open_transfer",
+            PaletteAction::OpenTransfer,
+            "table transfer page: stream table rows from one connection to another",
+            true,
+        ),
+        a(
             "explain_plan",
             PaletteAction::ExplainQuery,
             "Show the plan of the SQL in the editor without running it",
@@ -220,6 +232,12 @@ fn action_specs() -> Vec<ActionSpec> {
             "export_json",
             PaletteAction::ExportJson,
             "Write the visible result set to a JSON file",
+            false,
+        ),
+        a(
+            "export_xlsx",
+            PaletteAction::ExportXlsx,
+            "Write the visible result set to an Excel (.xlsx) file",
             false,
         ),
         a(
@@ -361,7 +379,7 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
             "Switches the color theme. Use app_list_actions for the ids.",
             json!({"id": {"type": "string"}}),
             &["id"],
-            true,
+            false,
         ),
         tool(
             "switch_tab",
@@ -889,6 +907,7 @@ impl NexqlDesktopApp {
             ConnState::Offline => "offline",
             ConnState::Connecting => "connecting",
             ConnState::Live(_) => "connected",
+            ConnState::Disconnected(_) => "disconnected",
             ConnState::Failed(_) => "failed",
         };
         json!({
@@ -1190,6 +1209,7 @@ impl NexqlDesktopApp {
             "open_object" => {
                 let wanted = text(args, "name").ok_or("name is required.")?;
                 let schema = text(args, "schema");
+                self.want_schema();
                 let found: Vec<_> = self
                     .ws
                     .schema_index
@@ -1211,6 +1231,9 @@ impl NexqlDesktopApp {
                         let named = named.cloned().expect("just checked");
                         self.show_named(named, true, window, cx);
                         done("opened")
+                    }
+                    [] if self.ws.catalog_loading => {
+                        Err("the schema is still being read. Try again in a moment.".into())
                     }
                     [] => Err(format!(
                         "no object named \"{wanted}\" in the loaded schema. Is a connection open?"
@@ -1602,6 +1625,7 @@ mod tests {
             "save_connection_form",
             "set_access_mode",
             "set_setting",
+            "set_theme",
             "close_tab",
         ] {
             assert!(!by(asks), "{asks} should ask first");
@@ -1619,6 +1643,7 @@ mod tests {
                             | PaletteAction::SaveQuery
                             | PaletteAction::ExportCsv
                             | PaletteAction::ExportJson
+                            | PaletteAction::ExportXlsx
                             | PaletteAction::OpenPsqlPane
                             | PaletteAction::CancelQuery
                     ),

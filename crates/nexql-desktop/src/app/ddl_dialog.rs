@@ -56,6 +56,16 @@ pub(super) enum DialogKind {
     ExportData,
     ImportData,
     FilterRows,
+    CreateDomain,
+    AlterDomain,
+    CreateRule,
+    CreateEventTrigger,
+    CreateExtension,
+    UpdateExtension,
+    DropExtension,
+    CreateServer,
+    CreateUserMapping,
+    CreateForeignTable,
 }
 
 impl DialogKind {
@@ -82,6 +92,16 @@ impl DialogKind {
             Self::ExportData => "Export data",
             Self::ImportData => "Import data",
             Self::FilterRows => "View filtered rows",
+            Self::CreateDomain => "Create domain",
+            Self::AlterDomain => "Alter domain",
+            Self::CreateRule => "Create rule",
+            Self::CreateEventTrigger => "Create event trigger",
+            Self::CreateExtension => "Create extension",
+            Self::UpdateExtension => "Update extension",
+            Self::DropExtension => "Drop extension",
+            Self::CreateServer => "Create foreign server",
+            Self::CreateUserMapping => "Create user mapping",
+            Self::CreateForeignTable => "Create foreign table",
         }
     }
 
@@ -108,6 +128,16 @@ impl DialogKind {
             Self::ExportData => "export.sql",
             Self::ImportData => "import.sql",
             Self::FilterRows => "filtered_rows.sql",
+            Self::CreateDomain => "create_domain.sql",
+            Self::AlterDomain => "alter_domain.sql",
+            Self::CreateRule => "create_rule.sql",
+            Self::CreateEventTrigger => "create_event_trigger.sql",
+            Self::CreateExtension => "create_extension.sql",
+            Self::UpdateExtension => "update_extension.sql",
+            Self::DropExtension => "drop_extension.sql",
+            Self::CreateServer => "create_server.sql",
+            Self::CreateUserMapping => "create_user_mapping.sql",
+            Self::CreateForeignTable => "create_foreign_table.sql",
         }
     }
 }
@@ -339,6 +369,12 @@ struct CopyFields {
     order: Vec<(String, bool)>,
     /// Filtered rows: the row limit.
     limit: Entity<InputState>,
+    /// Structured import (Excel / JSON): picked file, preview, and column mapping.
+    import_path: Option<std::path::PathBuf>,
+    import_sheet: Option<String>,
+    import_preview: Option<crate::file_import::FilePreview>,
+    import_mappings: Vec<crate::file_import::ColumnMapping>,
+    import_error: Option<String>,
 }
 
 /// Fields of the create database dialog.
@@ -355,12 +391,12 @@ const PLPGSQL_BODY: &str = "BEGIN\n    RETURN arg + 1;\nEND;";
 const PLPGSQL_PROCEDURE_BODY: &str = "BEGIN\n    PERFORM arg + 1;\nEND;";
 
 pub(super) struct DdlDialog {
-    kind: DialogKind,
-    schema: Entity<InputState>,
+    pub(super) kind: DialogKind,
+    pub(super) schema: Entity<InputState>,
     /// Table, index, view or schema name.
-    name: Entity<InputState>,
+    pub(super) name: Entity<InputState>,
     /// Indexed table, or a schema's new name.
-    target: Entity<InputState>,
+    pub(super) target: Entity<InputState>,
     /// Schema owner.
     owner: Entity<InputState>,
     index_columns: Entity<InputState>,
@@ -369,8 +405,8 @@ pub(super) struct DdlDialog {
     columns: Vec<ColumnRow>,
     foreign_keys: Vec<FkRow>,
     changes: Vec<AlterRow>,
-    if_not_exists: bool,
-    or_replace: bool,
+    pub(super) if_not_exists: bool,
+    pub(super) or_replace: bool,
     materialized: bool,
     /// A materialized view created `WITH NO DATA`.
     no_data: bool,
@@ -384,9 +420,10 @@ pub(super) struct DdlDialog {
     database: DatabaseFields,
     column: ColumnFields,
     copy: CopyFields,
+    pub(super) more: super::ddl_more_dialog::MoreFields,
 }
 
-fn text_input(
+pub(super) fn text_input(
     placeholder: &'static str,
     value: &str,
     window: &mut Window,
@@ -400,12 +437,12 @@ fn text_input(
     })
 }
 
-fn value(input: &Entity<InputState>, cx: &App) -> String {
+pub(super) fn value(input: &Entity<InputState>, cx: &App) -> String {
     input.read(cx).value().to_string()
 }
 
 /// `a, b DESC` into names and sort orders.
-fn parse_list(raw: &str) -> Vec<String> {
+pub(super) fn parse_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -492,7 +529,11 @@ impl DdlDialog {
                 "",
             ),
             DialogKind::CreateSchema | DialogKind::AlterSchema => (schema, ""),
-            DialogKind::CreateTrigger | DialogKind::CreatePolicy => ("", object),
+            DialogKind::CreateTrigger | DialogKind::CreatePolicy | DialogKind::CreateRule => {
+                ("", object)
+            }
+            DialogKind::CreateUserMapping => ("CURRENT_USER", ""),
+            DialogKind::CreateForeignTable => ("", ""),
             _ => (object, ""),
         };
         let query = cx.new(|cx| {
@@ -560,7 +601,9 @@ impl DdlDialog {
             ),
             target: text_input(
                 match kind {
-                    DialogKind::AlterSchema | DialogKind::AlterDatabase => "new name (optional)",
+                    DialogKind::AlterSchema
+                    | DialogKind::AlterDatabase
+                    | DialogKind::AlterDomain => "new name (optional)",
                     DialogKind::CreateView => "default tablespace",
                     _ => "table",
                 },
@@ -604,6 +647,11 @@ impl DdlDialog {
                 columns: Vec::new(),
                 order: Vec::new(),
                 limit: text_input("every row", row_filter::DEFAULT_LIMIT, window, cx),
+                import_path: None,
+                import_sheet: None,
+                import_preview: None,
+                import_mappings: Vec::new(),
+                import_error: None,
             },
             column: ColumnFields {
                 before: ddl::ColumnState::default(),
@@ -697,6 +745,7 @@ impl DdlDialog {
                 ),
                 subtype: text_input("subtype, e.g. numeric or timestamptz", "", window, cx),
             },
+            more: super::ddl_more_dialog::MoreFields::new(kind, object, window, cx),
         };
         if kind == DialogKind::CreateTrigger && !object.is_empty() {
             let name = format!("{object}_trigger");
@@ -794,6 +843,33 @@ impl DdlDialog {
                 text_input(c.unwrap_or(""), "", window, cx),
             ],
             flag: kind == AlterKind::AddColumn,
+        });
+    }
+
+    /// Prefills one `ADD FOREIGN KEY` row in an Alter Table dialog.
+    pub(super) fn add_fk_change(
+        &mut self,
+        column: &str,
+        ref_schema: &str,
+        ref_table: &str,
+        ref_column: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let [a, b, c] = AlterKind::AddForeignKey.fields();
+        let target = if ref_schema.is_empty() {
+            ref_table.to_string()
+        } else {
+            format!("{ref_schema}.{ref_table}")
+        };
+        self.changes.push(AlterRow {
+            kind: AlterKind::AddForeignKey,
+            inputs: [
+                text_input(a.unwrap_or(""), column, window, cx),
+                text_input(b.unwrap_or(""), &target, window, cx),
+                text_input(c.unwrap_or(""), ref_column, window, cx),
+            ],
+            flag: false,
         });
     }
 
@@ -1101,6 +1177,14 @@ impl DdlDialog {
                     .unwrap_or_default();
                 if self.kind == DialogKind::ExportData {
                     copy_options::export_sql(&table, &options)
+                } else if options.format.is_structured() {
+                    if self.copy.import_path.is_none() {
+                        Err("Pick a file to preview rows and map columns.".into())
+                    } else if let Some(ref err) = self.copy.import_error {
+                        Err(err.clone())
+                    } else {
+                        crate::file_import::build_copy_in_sql(&table, &self.copy.import_mappings)
+                    }
                 } else {
                     // The file's header decides the columns; until a file is
                     // picked, show the picked (or all) columns in its place.
@@ -1186,6 +1270,16 @@ impl DdlDialog {
                     enable_rls: a.enable_rls,
                 })
             }
+            DialogKind::CreateDomain
+            | DialogKind::AlterDomain
+            | DialogKind::CreateRule
+            | DialogKind::CreateEventTrigger
+            | DialogKind::CreateExtension
+            | DialogKind::UpdateExtension
+            | DialogKind::DropExtension
+            | DialogKind::CreateServer
+            | DialogKind::CreateUserMapping
+            | DialogKind::CreateForeignTable => self.sql_more(schema, name, cx),
         }
     }
 }
@@ -1318,6 +1412,7 @@ impl NexqlDesktopApp {
         ) {
             self.ensure_roles_loaded();
         }
+        self.ensure_more_dialog_metadata(kind, cx);
         cx.notify();
     }
 
@@ -1389,6 +1484,22 @@ impl NexqlDesktopApp {
             self.offer_mode(AccessMode::Write, "Importing needs WRITE mode.", None, cx);
             return;
         }
+        if import && options.format.is_structured() {
+            let Some(path) = dialog.copy.import_path.clone() else {
+                self.warn("Pick a file first.", cx);
+                return;
+            };
+            let fmt = match options.format {
+                CopyFormat::Xlsx => crate::file_import::StructuredFormat::Xlsx,
+                _ => crate::file_import::StructuredFormat::Json,
+            };
+            let sheet = dialog.copy.import_sheet.clone();
+            let mappings = dialog.copy.import_mappings.clone();
+            self.ddl_dialog = None;
+            self.import_structured_table(&object, path, fmt, sheet, options.header, mappings, cx);
+            cx.notify();
+            return;
+        }
         self.ddl_dialog = None;
         if import {
             self.choose_import_file(object, options, window, cx);
@@ -1398,18 +1509,89 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    fn pick_structured_import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update_in(cx, |app, _, cx| {
+                if let Ok(Ok(Some(paths))) = picked
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    app.load_structured_import_preview(path, None, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn load_structured_import_preview(
+        &mut self,
+        path: std::path::PathBuf,
+        sheet: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(d) = self.ddl_dialog.as_mut() else {
+            return;
+        };
+        let fmt = match d.copy.format {
+            CopyFormat::Xlsx => crate::file_import::StructuredFormat::Xlsx,
+            CopyFormat::Json => crate::file_import::StructuredFormat::Json,
+            _ => match crate::file_import::StructuredFormat::from_path(&path) {
+                Some(f) => f,
+                None => return,
+            },
+        };
+        let has_header = d.copy.header;
+        let table_cols: Vec<String> = d.copy.columns.iter().map(|(n, _)| n.clone()).collect();
+        d.copy.import_path = Some(path.clone());
+        match crate::file_import::inspect_file(&path, fmt, sheet.as_deref(), has_header) {
+            Ok(preview) => {
+                d.copy.import_sheet = preview.active_sheet.clone();
+                d.copy.import_mappings =
+                    crate::file_import::auto_map_columns(&preview.source_columns, &table_cols);
+                d.copy.import_preview = Some(preview);
+                d.copy.import_error = None;
+            }
+            Err(err) => {
+                d.copy.import_preview = None;
+                d.copy.import_mappings.clear();
+                d.copy.import_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
     fn render_copy_fields(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
         let c = &dialog.copy;
         let export = dialog.kind == DialogKind::ExportData;
-        let mut formats = h_flex().gap_1();
-        for (idx, format) in CopyFormat::ALL.into_iter().enumerate() {
+        let mut formats = h_flex().gap_1().flex_wrap();
+        let format_list: &[CopyFormat] = if export {
+            &CopyFormat::EXPORT_ALL
+        } else {
+            &CopyFormat::IMPORT_ALL
+        };
+        for (idx, &format) in format_list.iter().enumerate() {
             formats = formats.child(
                 self.toggle_chip(("copy-format", idx), format.label(), c.format == format)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(d) = this.dialog_mut() {
                             d.copy.format = format;
-                            if format != CopyFormat::Csv {
+                            if format != CopyFormat::Csv && format != CopyFormat::Xlsx {
                                 d.copy.header = false;
+                            } else if format == CopyFormat::Xlsx {
+                                d.copy.header = true;
+                            }
+                            if format.is_structured() {
+                                d.copy.import_preview = None;
+                                d.copy.import_mappings.clear();
+                                d.copy.import_error = None;
+                                d.copy.import_path = None;
+                                d.copy.import_sheet = None;
                             }
                         }
                         cx.notify();
@@ -1433,6 +1615,8 @@ impl NexqlDesktopApp {
         }
         let csv = c.format == CopyFormat::Csv;
         let binary = c.format == CopyFormat::Binary;
+        let structured = c.format.is_structured();
+        let structured_import = !export && structured;
         let mut columns = h_flex().gap_1().flex_wrap();
         for (idx, (name, on)) in c.columns.iter().enumerate() {
             columns = columns.child(
@@ -1452,6 +1636,167 @@ impl NexqlDesktopApp {
             .as_ref()
             .map(|o| o.qualified_name())
             .unwrap_or_default();
+
+        let structured_section = structured_import.then(|| {
+            let mut box_el = v_flex().gap_2();
+            let file_label = c
+                .import_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "No file chosen yet".into());
+            box_el = box_el.child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        self.button("copy-pick-structured", "Choose file…", Btn::Normal)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_structured_import_file(window, cx);
+                            })),
+                    )
+                    .child(self.muted(file_label))
+                    .when(c.format == CopyFormat::Xlsx, |el| {
+                        el.child(
+                            self.toggle_chip("copy-xlsx-header", "First row is header", c.header)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let reload = if let Some(d) = this.dialog_mut() {
+                                        d.copy.header ^= true;
+                                        d.copy
+                                            .import_path
+                                            .clone()
+                                            .map(|p| (p, d.copy.import_sheet.clone()))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some((path, sheet)) = reload {
+                                        this.load_structured_import_preview(path, sheet, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            );
+            if let Some(ref err) = c.import_error {
+                box_el = box_el.child(
+                    div()
+                        .text_small()
+                        .text_color(self.c(self.palette.err))
+                        .child(err.clone()),
+                );
+            }
+            if let Some(ref preview) = c.import_preview {
+                if preview.sheets.len() > 1 {
+                    let mut sheet_row = h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .items_center()
+                        .child(self.label("SHEET"));
+                    for (idx, sheet_name) in preview.sheets.iter().enumerate() {
+                        let on = c.import_sheet.as_deref() == Some(sheet_name.as_str());
+                        let chosen = sheet_name.clone();
+                        sheet_row = sheet_row.child(
+                            self.toggle_chip(("copy-sheet", idx), sheet_name.clone(), on)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let path = this
+                                        .ddl_dialog
+                                        .as_ref()
+                                        .and_then(|d| d.copy.import_path.clone());
+                                    if let Some(path) = path {
+                                        this.load_structured_import_preview(
+                                            path,
+                                            Some(chosen.clone()),
+                                            cx,
+                                        );
+                                    }
+                                })),
+                        );
+                    }
+                    box_el = box_el.child(sheet_row);
+                }
+
+                let table_cols: Vec<String> = c.columns.iter().map(|(n, _)| n.clone()).collect();
+                let mut map_row = h_flex().gap_1().flex_wrap();
+                for (idx, mapping) in c.import_mappings.iter().enumerate() {
+                    let label = match &mapping.target_column {
+                        Some(tgt) => format!("{} → {tgt}", mapping.source_name),
+                        None => format!("{} → (skip)", mapping.source_name),
+                    };
+                    let mapped = mapping.target_column.is_some();
+                    let cols_clone = table_cols.clone();
+                    map_row = map_row.child(
+                        self.toggle_chip(("copy-map", idx), label, mapped)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(d) = this.dialog_mut()
+                                    && let Some(m) = d.copy.import_mappings.get_mut(idx)
+                                {
+                                    let next = match &m.target_column {
+                                        None => cols_clone.first().cloned(),
+                                        Some(cur) => {
+                                            let pos = cols_clone.iter().position(|n| n == cur);
+                                            pos.and_then(|i| cols_clone.get(i + 1).cloned())
+                                        }
+                                    };
+                                    m.target_column = next;
+                                }
+                                cx.notify();
+                            })),
+                    );
+                }
+                box_el = box_el
+                    .child(self.label("COLUMN MAPPING (click to cycle target column or skip)"))
+                    .child(map_row);
+
+                let mut preview_table = v_flex()
+                    .gap_0p5()
+                    .p_2()
+                    .rounded(zpx(RADIUS))
+                    .border_1()
+                    .border_color(self.c(self.palette.border))
+                    .bg(self.c(self.palette.bg0));
+                let mut head = h_flex().gap_2();
+                for col in preview.source_columns.iter().take(6) {
+                    head = head.child(
+                        div()
+                            .w(zpx(110.))
+                            .truncate()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(col.clone()),
+                    );
+                }
+                preview_table = preview_table.child(head);
+                for row in preview.rows.iter().take(5) {
+                    let mut line = h_flex().gap_2();
+                    for cell in row.iter().take(6) {
+                        let text = cell.clone().unwrap_or_else(|| "NULL".into());
+                        line = line.child(
+                            div()
+                                .w(zpx(110.))
+                                .truncate()
+                                .text_xs()
+                                .text_color(if cell.is_none() {
+                                    self.c(self.palette.fg_muted)
+                                } else {
+                                    self.c(self.palette.fg0)
+                                })
+                                .child(text),
+                        );
+                    }
+                    preview_table = preview_table.child(line);
+                }
+                box_el = box_el
+                    .child(self.label(format!(
+                        "PREVIEW (first {} of {} sampled rows)",
+                        preview.rows.len().min(5),
+                        preview.rows.len()
+                    )))
+                    .child(preview_table);
+            }
+            box_el
+        });
+
         v_flex()
             .gap_2()
             .child(
@@ -1477,7 +1822,8 @@ impl NexqlDesktopApp {
                         ))
                     }),
             )
-            .when(!binary, |el| {
+            .children(structured_section)
+            .when(!binary && !structured, |el| {
                 el.child(
                     h_flex()
                         .gap_2()
@@ -1495,15 +1841,21 @@ impl NexqlDesktopApp {
                         .child(self.field("ESCAPE", &c.escape)),
                 )
             })
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(self.label("COLUMNS"))
-                    .child(columns),
-            )
+            .when(!structured_import, |el| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(self.label("COLUMNS"))
+                        .child(columns),
+                )
+            })
             .when(export, |el| el.child(self.field("WHERE", &c.filter)))
-            .child(self.muted(if export {
+            .child(self.muted(if export && c.format == CopyFormat::Xlsx {
+                "Excel (.xlsx): numbers up to 15 digits stay numbers, dates stay dates, NULLs blank, text never formulas. Private file, works in READ mode."
+            } else if export {
                 "The file is written only to your machine, readable by you alone. Exports work in READ mode."
+            } else if structured_import {
+                "Imported via COPY FROM STDIN in one atomic transaction: one bad row and nothing is added."
             } else if c.header {
                 "The file's first line names the columns. COPY is all or nothing: one bad row and nothing is added."
             } else {
@@ -1701,6 +2053,7 @@ impl NexqlDesktopApp {
         let blocked = Some(BlockedRun {
             sql: sql.clone(),
             origin: Origin::Editor,
+            sent: None,
         });
         self.open_tab(Some(title), sql, window, cx);
         if run {
@@ -1714,7 +2067,7 @@ impl NexqlDesktopApp {
         }
     }
 
-    fn dialog_mut(&mut self) -> Option<&mut DdlDialog> {
+    pub(super) fn dialog_mut(&mut self) -> Option<&mut DdlDialog> {
         self.ddl_dialog.as_mut()
     }
 
@@ -1751,7 +2104,7 @@ impl NexqlDesktopApp {
             .child(label.into())
     }
 
-    fn field(&self, label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
+    pub(super) fn field(&self, label: &'static str, input: &Entity<InputState>) -> impl IntoElement {
         v_flex()
             .gap_1()
             .flex_1()
@@ -1760,7 +2113,7 @@ impl NexqlDesktopApp {
             .child(Input::new(input).small())
     }
 
-    fn remove_button(&self, id: impl Into<ElementId>) -> gpui_kit::Stateful<gpui_kit::Div> {
+    pub(super) fn remove_button(&self, id: impl Into<ElementId>) -> gpui_kit::Stateful<gpui_kit::Div> {
         self.icon_button_sized(id, LucideIcon::Trash, "Remove", false, 22., 13.)
     }
 
@@ -2887,7 +3240,7 @@ impl NexqlDesktopApp {
             )))
     }
 
-    fn if_not_exists_chip(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn if_not_exists_chip(&self, dialog: &DdlDialog, cx: &mut Context<Self>) -> impl IntoElement {
         self.toggle_chip("ddl-if-not-exists", "IF NOT EXISTS", dialog.if_not_exists)
             .on_click(cx.listener(|this, _, _, cx| {
                 if let Some(d) = this.dialog_mut() {
@@ -3091,6 +3444,26 @@ impl NexqlDesktopApp {
                         .child(self.field("POLICY", &dialog.name)),
                 )
                 .child(self.render_policy_fields(dialog, cx)),
+            DialogKind::CreateDomain => body.child(self.render_create_domain_fields(dialog, cx)),
+            DialogKind::AlterDomain => body.child(self.render_alter_domain_fields(dialog, cx)),
+            DialogKind::CreateRule => body.child(self.render_rule_fields(dialog, cx)),
+            DialogKind::CreateEventTrigger => {
+                body.child(self.render_event_trigger_fields(dialog, cx))
+            }
+            DialogKind::CreateExtension => {
+                body.child(self.render_create_extension_fields(dialog, cx))
+            }
+            DialogKind::UpdateExtension => {
+                body.child(self.render_update_extension_fields(dialog, cx))
+            }
+            DialogKind::DropExtension => body.child(self.render_drop_extension_fields(dialog, cx)),
+            DialogKind::CreateServer => body.child(self.render_server_fields(dialog, cx)),
+            DialogKind::CreateUserMapping => {
+                body.child(self.render_user_mapping_fields(dialog, cx))
+            }
+            DialogKind::CreateForeignTable => {
+                body.child(self.render_foreign_table_fields(dialog, cx))
+            }
         };
 
         let preview = dialog.sql(cx);
@@ -3222,10 +3595,17 @@ impl NexqlDesktopApp {
                                 ),
                             )
                             .when(copying, |el| {
+                                let label = if dialog.kind == DialogKind::ImportData
+                                    && dialog.copy.format.is_structured()
+                                {
+                                    "Import"
+                                } else {
+                                    "Choose file…"
+                                };
                                 el.child(
                                     self.button(
                                         "ddl-file",
-                                        "Choose file…",
+                                        label,
                                         if file_blocked {
                                             Btn::Normal
                                         } else {

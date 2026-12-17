@@ -1,6 +1,7 @@
 //! Tool permission policy: what runs without asking.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,27 @@ pub enum AgentMode {
     Plan,
     /// Carry out the task. Anything that changes data asks first.
     Agent,
+}
+
+/// Takes the right to change anything away from a running answer. Shared
+/// between the window and the answer, and one-way: an answer that lost the
+/// right, or never had it, does not get it back when the mode goes up again.
+#[derive(Debug, Clone, Default)]
+pub struct ReadOnlyLock(Arc<AtomicBool>);
+
+impl ReadOnlyLock {
+    /// For an answer that starts in `mode`.
+    pub fn for_mode(mode: AgentMode) -> Self {
+        Self(Arc::new(AtomicBool::new(mode != AgentMode::Agent)))
+    }
+
+    pub fn engage(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_engaged(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +75,8 @@ pub struct PermissionPolicy {
     /// The same for the app's own commands: the window moves this when a
     /// command of the answer takes the assistant to another connection.
     pub app_scope: Arc<Mutex<String>>,
+    /// Engaged when the person leaves Agent mode during an answer.
+    pub lock: ReadOnlyLock,
     /// (connection, tool)
     session_allowed: HashSet<(String, String)>,
 }
@@ -63,6 +87,7 @@ impl PermissionPolicy {
             rules,
             scope: String::new(),
             app_scope: Default::default(),
+            lock: ReadOnlyLock::default(),
             session_allowed: HashSet::new(),
         }
     }
@@ -84,7 +109,17 @@ impl PermissionPolicy {
         (scope, tool.name.clone())
     }
 
+    /// `mode`, or Ask once the person has left Agent mode.
+    pub fn effective_mode(&self, mode: AgentMode) -> AgentMode {
+        if mode == AgentMode::Agent && self.lock.is_engaged() {
+            AgentMode::Ask
+        } else {
+            mode
+        }
+    }
+
     pub fn decide(&self, tool: &ToolDef, mode: AgentMode) -> Verdict {
+        let mode = self.effective_mode(mode);
         match self.rules.get(&tool.name) {
             Some(Rule::Deny) => return Verdict::Deny("denied by permission rule".into()),
             // An explicit allow never overrides the read-only modes.
@@ -118,6 +153,22 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn leaving_agent_mode_revokes_every_write() {
+        let mut p = PermissionPolicy::new([("ruled".to_string(), Rule::Allow)].into());
+        let write = def("w", false);
+        p.allow_for_session(&write);
+        assert_eq!(p.decide(&write, AgentMode::Agent), Verdict::Allow);
+        p.lock.engage();
+        for tool in [write, def("ruled", false)] {
+            assert!(matches!(
+                p.decide(&tool, AgentMode::Agent),
+                Verdict::Deny(_)
+            ));
+        }
+        assert_eq!(p.decide(&def("r", true), AgentMode::Agent), Verdict::Allow);
+    }
 
     fn def(name: &str, read_only: bool) -> ToolDef {
         ToolDef {

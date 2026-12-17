@@ -8,6 +8,7 @@ mod ai_setup;
 mod ai_thread;
 mod ai_view;
 mod appearance;
+mod backup_view;
 mod bot_marks;
 mod chat_links;
 mod chat_sql;
@@ -18,16 +19,21 @@ mod connect;
 mod connection_editor;
 mod connection_form;
 mod control;
+mod cron_view;
 mod dashboard_view;
+mod data_compare_view;
+mod data_search_view;
 mod database_folds;
 mod dba_view;
 mod ddl_dialog;
+mod ddl_more_dialog;
 mod erd_view;
 mod explain_view;
 mod explorer;
 #[cfg(feature = "test-support")]
 pub mod harness;
 mod history_view;
+mod key_nav;
 mod layout;
 mod maint_view;
 mod named;
@@ -42,10 +48,13 @@ mod query;
 mod quit_guard;
 mod result_view;
 mod reveal;
+mod row_edit;
 mod schema_diff_view;
+mod params_prompt;
 #[cfg(test)]
 mod screenshots;
 mod search_view;
+mod server_log_view;
 mod server_tree;
 mod sessions_view;
 mod settings_pages;
@@ -57,6 +66,7 @@ mod table_tree;
 #[cfg(test)]
 mod tests;
 mod toast;
+mod transfer_view;
 mod ui;
 mod update_ui;
 mod vim_view;
@@ -67,7 +77,7 @@ mod windows;
 mod workspace_view;
 
 pub(crate) use control::{ControlBackend, ControlCall, ControlClient};
-pub(crate) use windows::serve_control;
+pub(crate) use windows::{serve_control, serve_files, window_options};
 
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
@@ -139,6 +149,8 @@ struct QueryTab {
     sql: String,
     /// The connection it runs on. `None` until there is one to take.
     conn: Option<WorkspaceKey>,
+    /// The file on disk it was opened from, which saving writes back to.
+    file: Option<crate::open_files::SqlFile>,
     /// Higher for the tab chosen more recently.
     used: u64,
 }
@@ -227,6 +239,12 @@ enum UiEvent {
         sql: String,
         target: Result<EditTarget, String>,
     },
+    /// The foreign keys of the tables behind a result.
+    KeyLinks {
+        workspace: WorkspaceId,
+        request: key_nav::LinkRequest,
+        found: key_nav::ResultLinks,
+    },
     EditsApplied {
         workspace: WorkspaceId,
         statements: Vec<String>,
@@ -314,6 +332,7 @@ impl UiEvent {
             | Self::Query { workspace, .. }
             | Self::QueryDone { workspace, .. }
             | Self::EditTarget { workspace, .. }
+            | Self::KeyLinks { workspace, .. }
             | Self::EditsApplied { workspace, .. }
             | Self::Dba { workspace, .. }
             | Self::TableParts { workspace, .. }
@@ -413,10 +432,14 @@ pub struct NexqlDesktopApp {
     palette_scroll: ScrollHandle,
     sidebar_scroll: ScrollHandle,
     pins: pins::Pins,
-    /// Open databases folded away in the explorer, by `profile/database`.
-    folded_dbs: std::collections::HashSet<String>,
+    /// Databases unfolded in the explorer, by `profile/database`.
+    unfolded_dbs: std::collections::HashSet<String>,
+    /// Open connections folded away in the explorer.
+    folded_conns: std::collections::HashSet<String>,
     /// Trees of the other open databases, built for the explorer being drawn.
     other_trees: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
+    /// The same for what hangs off the other open connections.
+    other_connections: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
     /// Saved catalogs, read when a search starts.
     search_cache: std::cell::RefCell<Option<Vec<crate::search::Catalog>>>,
     /// Servers already read for search, and whether they were connected then.
@@ -439,6 +462,14 @@ pub struct NexqlDesktopApp {
 
     explain_raw_mode: bool,
     messages: Vec<String>,
+    /// Error-jump metadata parallel to `messages` (`None` for non-positioned lines).
+    message_marks: Vec<Option<params_prompt::ErrorMark>>,
+    /// Last parameter values used in each SQL tab. Memory only; never persisted.
+    tab_params: HashMap<Uuid, crate::sql_params::Values>,
+    /// Open parameter prompt modal, if any.
+    params_prompt: Option<params_prompt::ParamsPrompt>,
+    /// Active server error mark shown in the SQL editor, cleared on edit or run.
+    query_error: Option<params_prompt::ErrorMark>,
     history_rows: Vec<HistoryEntry>,
     history_ui: history_view::HistoryUi,
     history_focus: FocusHandle,
@@ -454,6 +485,8 @@ pub struct NexqlDesktopApp {
     notebook_text_editor: Entity<EditorState>,
     notebook_ui: notebook_view::NotebookUi,
     notebook_focus: FocusHandle,
+    /// Holds focus when nothing on screen has it, so shortcuts still work.
+    workspace_focus: FocusHandle,
     /// Filters the rows of the result whose filter box is open.
     result_filter_input: Entity<InputState>,
     notebook_scroll: ScrollHandle,
@@ -571,6 +604,7 @@ impl NexqlDesktopApp {
                 title: "query_1.sql".into(),
                 sql: String::new(),
                 conn: None,
+                file: None,
                 used: 0,
             }]
         };
@@ -706,7 +740,10 @@ impl NexqlDesktopApp {
                     if let Some(tab) = this.tabs.get_mut(this.active_tab) {
                         tab.sql = sql.clone();
                     }
+                    this.query_error = None;
                     this.workspace_dirty = true;
+                    // Completion needs it.
+                    this.want_schema();
                     this.check_syntax(&sql, cx);
                     cx.notify();
                 }
@@ -719,6 +756,7 @@ impl NexqlDesktopApp {
                     let active = this.notebook.active_cell;
                     this.notebook.update_cell_value(active, sql);
                     this.workspace_dirty = true;
+                    this.want_schema();
                     cx.notify();
                 }
             }),
@@ -738,6 +776,7 @@ impl NexqlDesktopApp {
                     let text = editor.read(cx).value().to_string();
                     this.notebook.apply_text(&text);
                     this.workspace_dirty = true;
+                    this.want_schema();
                     cx.notify();
                 }
             }),
@@ -967,8 +1006,10 @@ impl NexqlDesktopApp {
             palette_scroll: ScrollHandle::new(),
             sidebar_scroll: ScrollHandle::new(),
             pins: Default::default(),
-            folded_dbs: Default::default(),
+            unfolded_dbs: Default::default(),
+            folded_conns: Default::default(),
             other_trees: Default::default(),
+            other_connections: Default::default(),
             search_cache: Default::default(),
             search_indexed: Default::default(),
             reveal_row: Default::default(),
@@ -980,7 +1021,11 @@ impl NexqlDesktopApp {
             table_filter: String::new(),
             saved_queries,
             explain_raw_mode: false,
+            message_marks: vec![None; messages.len()],
             messages,
+            tab_params: HashMap::new(),
+            params_prompt: None,
+            query_error: None,
             history_rows,
             history_ui: Default::default(),
             history_focus: cx.focus_handle(),
@@ -993,6 +1038,7 @@ impl NexqlDesktopApp {
             notebook_ui: notebook_view::NotebookUi::default(),
             result_filter_input,
             notebook_focus: cx.focus_handle(),
+            workspace_focus: cx.focus_handle(),
             notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),
             ai,
@@ -1142,7 +1188,7 @@ impl NexqlDesktopApp {
     fn apply_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             UiEvent::Connected { opened, .. } => {
-                self.on_connected(*opened);
+                self.on_connected(*opened, cx);
                 // A parked one opens its tool when it comes on screen.
                 if !self.background {
                     self.open_pending_tool(window, cx);
@@ -1153,7 +1199,7 @@ impl NexqlDesktopApp {
             }
             UiEvent::Server { event, .. } => {
                 let run = self.ws.running.as_ref().map(|r| (r.origin, r.started));
-                self.on_server_event(event);
+                self.on_server_event(event, cx);
                 // A lost connection ends the run without a result.
                 if self.ws.running.is_none()
                     && let Some((origin, started)) = run
@@ -1203,6 +1249,7 @@ impl NexqlDesktopApp {
                 target,
                 ..
             } => self.on_edit_target(result_index, &sql, target, cx),
+            UiEvent::KeyLinks { request, found, .. } => self.on_key_links(request, found, cx),
             UiEvent::EditsApplied {
                 statements, result, ..
             } => self.on_edits_applied(statements, result, cx),
@@ -1237,13 +1284,26 @@ impl NexqlDesktopApp {
     }
 
     fn log(&mut self, message: impl Into<String>) {
+        self.log_with_mark(message, None);
+    }
+
+    fn log_with_mark(
+        &mut self,
+        message: impl Into<String>,
+        mark: Option<params_prompt::ErrorMark>,
+    ) {
         let mut message = message.into();
         if self.background {
             message = format!("[{}] {message}", self.target_name(&self.ws.key()));
         }
+        if self.message_marks.len() != self.messages.len() {
+            self.message_marks.resize(self.messages.len(), None);
+        }
         self.messages.push(message);
+        self.message_marks.push(mark);
         if self.messages.len() > 500 {
             self.messages.drain(..100);
+            self.message_marks.drain(..100);
         }
     }
 
@@ -1278,12 +1338,14 @@ impl NexqlDesktopApp {
     }
 
     fn check_syntax(&mut self, sql: &str, cx: &mut Context<Self>) {
-        self.syntax = syntax_problem(sql);
-        self.statement_count = pg_query::split_with_scanner(sql).map_or(0, |s| s.len());
-        let problem = self.syntax.clone();
-        self.editor.update(cx, |editor, cx| {
-            workspace_view::show_problem(editor, problem, cx)
-        });
+        let checked = if self.env.settings.ask_parameters {
+            std::borrow::Cow::Owned(crate::sql_params::masked(sql))
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        };
+        self.syntax = syntax_problem(&checked);
+        self.statement_count = pg_query::split_with_scanner(&checked).map_or(0, |s| s.len());
+        self.apply_editor_diagnostics(cx);
     }
 }
 
@@ -1300,6 +1362,15 @@ impl Render for NexqlDesktopApp {
             });
         }
 
+        // Deferred: what has focus is known only once this frame is drawn.
+        let focused = window.focused(cx);
+        cx.defer_in(window, move |app, window, cx| {
+            app.keep_focus(focused, window, cx);
+        });
+        if self.page_needs_schema() {
+            self.want_schema();
+        }
+        self.prepare_params_prompt(window, cx);
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {
             self.shown_rail = self.active_rail;
@@ -1356,14 +1427,17 @@ impl Render for NexqlDesktopApp {
         );
         let drawer = show_drawer.then(|| {
             let drawer = match self.ensure_agent_panel(window, cx) {
-                Some(panel) => panel.view().into_any_element(),
+                Some(panel) => {
+                    self.want_schema();
+                    panel.view().into_any_element()
+                }
                 None => self.render_ai_drawer(cx).into_any_element(),
             };
             self.floating(drawer)
                 .child(self.measure_chat(cx))
                 .into_any_element()
         });
-        self.draw_other_databases(cx);
+        self.draw_other_trees(cx);
         let workspace = self.render_workspace(center.into_any_element(), drawer, cx);
         let corner: Vec<gpui_kit::AnyElement> = self
             .render_update_card(cx)
@@ -1384,6 +1458,9 @@ impl Render for NexqlDesktopApp {
             .bg(self.c(self.palette.bg1))
             .text_color(self.c(self.palette.fg0))
             .text_size(px(13.))
+            // Not on the root: a click on any empty space would then take
+            // focus from the editor.
+            .child(div().absolute().size_0().track_focus(&self.workspace_focus))
             .child(self.render_top_bar(cx))
             .child(div().flex_1().min_h_0().child(workspace))
             .child(self.render_status_bar(cx))
@@ -1398,6 +1475,9 @@ impl Render for NexqlDesktopApp {
             })
             .when(self.shortcuts.open, |el| {
                 el.child(self.render_shortcuts(cx))
+            })
+            .when(self.params_prompt.is_some(), |el| {
+                el.child(self.render_params_prompt(cx))
             })
             .when(self.quit_prompt.is_some(), |el| {
                 el.child(self.render_quit_prompt(cx))

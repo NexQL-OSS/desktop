@@ -96,7 +96,8 @@ NexQL Bot reads your schema, runs read-only queries, explains plans and errors, 
 | | Standard (default) | HIPAA strict |
 |---|---|---|
 | Emails, phone and SSN-like numbers | Redacted | Redacted |
-| Rows the bot reads | Can be sent to the model | Values are masked first |
+| Rows the bot reads | Can be sent to the model | Values in columns that look like identifiers (names, contact details, record numbers) are masked |
+| SQL in the editor, saved queries and plans | Sent, with the redactions above | Values are masked too |
 | Cloud models | Allowed | Blocked until you allow them |
 | Query history | Encrypted | Encrypted, with literals and comments removed |
 

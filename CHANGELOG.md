@@ -2,11 +2,16 @@
 
 ## [0.2.1] - 2026-12-17
 
+- Update checks run every hour instead of every six, also after the computer has slept, and a check that fails is tried again after five minutes. A newer release replaces the one already on the update card.
 - **New SQL file** in a database's right-click menu opens an empty file on that database.
 - SQL files and notebooks show the database they run on, also for a connection's own database: `Falcon DB/postgres` instead of `Falcon DB`. Editing a connection's database no longer moves files written for the old one.
 - Windows: NexQL Bot can drive the app when it runs on an agent CLI (Claude Code, Codex and others), as it already could on Linux. Before, it only had database tools and said it could not open anything.
+- NexQL Bot changes nothing in Ask and Plan mode, also when it runs on an agent CLI: it gets only read tools, on a read-only database session. Leaving Agent mode takes effect at once, also for an answer still running. Switching the theme now asks first.
 - NexQL Bot can open one database of a connection, start an empty notebook, and find and open your saved notebooks by name.
 - Windows: indexing the schema no longer fails with "Access is denied". The index was written to the folder the app was started in; it now goes under your user folder.
+- Windows installer: choose the folder, a desktop shortcut and which files NexQL opens (`.sql` files, notebooks), and start the app from the last page.
+- Windows: the program, its window and the taskbar show the NexQL logo. The top bar shows it on every system.
+- `.sql` files and notebooks open in NexQL from the file manager, in the window that is already open. Saving a `.sql` tab opened this way writes back to the file.
 
 ## [0.2.0] - 2026-12-17
 

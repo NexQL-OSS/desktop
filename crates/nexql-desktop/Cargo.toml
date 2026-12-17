@@ -13,6 +13,10 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 chrono = { workspace = true }
+# Excel files: calamine reads them, rust_xlsxwriter writes them row by row.
+calamine = { version = "=0.38.0", features = ["chrono"] }
+rust_xlsxwriter = { version = "=0.106.0", features = ["chrono", "constant_memory"] }
+fs2 = "0.4"
 gpui-kit = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
@@ -36,7 +40,8 @@ pg_query = { workspace = true }
 regex = "1"
 portable-pty = "=0.9.0"
 serde = { workspace = true }
-serde_json = { workspace = true }
+# raw_value keeps the digits of imported JSON numbers as they were written.
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
@@ -56,6 +61,10 @@ keyring = { workspace = true, features = ["windows-native"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, features = ["apple-native"] }
+
+# The app icon and version details in the Windows program.
+[build-dependencies]
+embed-resource = "3"
 
 [features]
 default = ["telemetry"]

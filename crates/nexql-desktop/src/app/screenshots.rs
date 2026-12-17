@@ -1059,6 +1059,7 @@ fn screenshots() {
             let mut form = ParsedConnectionForm {
                 name: name.into(),
                 password: None,
+                proxy_password: None,
                 profile: Default::default(),
                 desktop: Default::default(),
             };

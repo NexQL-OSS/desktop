@@ -373,8 +373,9 @@ pub fn build_maintenance_sql(
     Ok(format!("{command} {table};"))
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BackupFormat {
+    #[default]
     Custom,
     PlainSql,
     Directory,
@@ -401,13 +402,219 @@ impl BackupFormat {
     }
 }
 
-#[derive(Debug, Clone)]
+/// A table, view or sequence, by its exact schema and name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ObjectRef {
+    pub schema: String,
+    pub name: String,
+}
+
+impl ObjectRef {
+    pub fn new(schema: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            schema: schema.into(),
+            name: name.into(),
+        }
+    }
+}
+
+/// Quotes one name for a `pg_dump` pattern. The tool reads `--schema` and
+/// `--table` values as patterns (`*` and `?` match, case folds, `.` splits);
+/// inside double quotes none of that applies, so only the exact name matches.
+pub fn dump_pattern_part(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+/// The `pg_dump` pattern for exactly this object.
+pub fn dump_table_pattern(object: &ObjectRef) -> String {
+    format!(
+        "{}.{}",
+        dump_pattern_part(&object.schema),
+        dump_pattern_part(&object.name)
+    )
+}
+
+/// A choice on the backup page that can be unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupOpt {
+    Clean,
+    Create,
+    Inserts,
+    Compress,
+    Jobs,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct BackupOptions {
     pub format: BackupFormat,
     pub schema_only: bool,
     pub data_only: bool,
     pub jobs: u16,
     pub output_path: PathBuf,
+    /// Only these schemas. Empty means all.
+    pub schemas: Vec<String>,
+    /// Only these tables. Empty means all.
+    pub tables: Vec<ObjectRef>,
+    pub exclude_tables: Vec<ObjectRef>,
+    pub no_owner: bool,
+    pub no_privileges: bool,
+    /// Drop objects first (`--clean --if-exists`). Plain SQL only.
+    pub clean: bool,
+    /// Add `CREATE DATABASE` (`--create`). Plain SQL only.
+    pub create: bool,
+    /// `INSERT` statements instead of `COPY`.
+    pub inserts: bool,
+    /// Compression level 0 to 9. `None` keeps the tool's default.
+    pub compress: Option<u8>,
+}
+
+impl BackupOptions {
+    /// Why `opt` cannot be used with the other choices, which `pg_dump` would
+    /// refuse. `None` when it can.
+    pub fn blocked(&self, opt: BackupOpt) -> Option<&'static str> {
+        let plain = self.format == BackupFormat::PlainSql;
+        let both = self.schema_only && self.data_only;
+        let (schema_only, data_only) = (self.schema_only && !both, self.data_only && !both);
+        match opt {
+            BackupOpt::Clean if !plain => {
+                Some("Clean is for plain SQL scripts. For other formats, choose it when you restore.")
+            }
+            BackupOpt::Clean if data_only => {
+                Some("Clean drops objects, so it cannot go with data only.")
+            }
+            BackupOpt::Create if !plain => {
+                Some("Create database is for plain SQL scripts. For other formats, choose it when you restore.")
+            }
+            BackupOpt::Create if data_only => {
+                Some("Create database needs the schema, so it cannot go with data only.")
+            }
+            BackupOpt::Inserts if schema_only => {
+                Some("Inserts only matter when data is backed up.")
+            }
+            BackupOpt::Compress if self.format == BackupFormat::Tar => {
+                Some("Tar archives cannot be compressed.")
+            }
+            BackupOpt::Compress if plain => {
+                Some("Plain SQL is written as text. Use Custom or Directory to compress.")
+            }
+            BackupOpt::Jobs if self.format != BackupFormat::Directory => {
+                Some("Parallel jobs need the Directory format.")
+            }
+            _ => None,
+        }
+    }
+
+    /// The options with every blocked choice switched off.
+    pub fn normalized(&self) -> Self {
+        let mut o = self.clone();
+        if o.schema_only && o.data_only {
+            o.schema_only = false;
+            o.data_only = false;
+        }
+        if self.blocked(BackupOpt::Clean).is_some() {
+            o.clean = false;
+        }
+        if self.blocked(BackupOpt::Create).is_some() {
+            o.create = false;
+        }
+        if self.blocked(BackupOpt::Inserts).is_some() {
+            o.inserts = false;
+        }
+        if self.blocked(BackupOpt::Compress).is_some() {
+            o.compress = None;
+        }
+        if self.blocked(BackupOpt::Jobs).is_some() {
+            o.jobs = 1;
+        }
+        o
+    }
+}
+
+/// Options for `pg_restore`.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreOptions {
+    pub no_owner: bool,
+    pub no_privileges: bool,
+    pub single_transaction: bool,
+    pub schema_only: bool,
+    pub data_only: bool,
+    pub jobs: u16,
+    /// Drop objects first (`--clean --if-exists`).
+    pub clean: bool,
+    /// Only these schemas. Empty means all.
+    pub schemas: Vec<String>,
+    /// Only these tables. Empty means all.
+    pub tables: Vec<ObjectRef>,
+}
+
+impl RestoreOptions {
+    /// Why a single transaction and parallel jobs exclude each other.
+    pub const TX_JOBS: &'static str =
+        "A single transaction cannot run in parallel jobs. Set jobs to 1 to use it.";
+
+    pub fn normalized(&self) -> Self {
+        let mut o = self.clone();
+        if o.schema_only && o.data_only {
+            o.schema_only = false;
+            o.data_only = false;
+        }
+        if o.single_transaction && o.jobs > 1 {
+            o.jobs = 1;
+        }
+        if o.data_only {
+            o.clean = false;
+        }
+        o
+    }
+}
+
+/// Creates `path` readable by its owner only, failing if it exists, so a
+/// backup is never world-readable while it is being written.
+pub fn create_private_file(path: &Path) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    options.open(path).map(|_| ())
+}
+
+/// `pg_dumpall` flags for roles and tablespaces only.
+pub fn build_pg_dumpall_globals_args(output_path: &Path, no_role_passwords: bool) -> Vec<String> {
+    let mut args = vec![
+        "--no-password".to_string(),
+        "--globals-only".to_string(),
+        format!("--file={}", output_path.display()),
+    ];
+    if no_role_passwords {
+        args.push("--no-role-passwords".to_string());
+    }
+    args
+}
+
+/// A plain SQL script is restored with `psql`; archives go to `pg_restore`.
+pub fn is_plain_sql_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("sql"))
+}
+
+/// `psql` flags to run a plain SQL backup, stopping at the first error.
+pub fn build_psql_restore_args(
+    database: &str,
+    input_path: &Path,
+    single_transaction: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--no-password".to_string(),
+        format!("--dbname={database}"),
+        "--set=ON_ERROR_STOP=1".to_string(),
+        format!("--file={}", input_path.display()),
+    ];
+    if single_transaction {
+        args.push("--single-transaction".to_string());
+    }
+    args
 }
 
 /// Ephemeral `0600` `.pgpass` credential file removed automatically when dropped.
@@ -521,38 +728,87 @@ pub fn libpq_env(
     env
 }
 
-/// `pg_dump` flags. Connection settings come from [`libpq_env`].
+/// `pg_dump` flags. Connection settings come from [`libpq_env`]. Choices
+/// `pg_dump` would refuse are left out (see [`BackupOptions::blocked`]).
 pub fn build_pg_dump_args(opts: &BackupOptions) -> Vec<String> {
+    let o = opts.normalized();
     let mut args = vec![
         "--no-password".to_string(),
-        format!("--format={}", opts.format.flag_value()),
-        format!("--file={}", opts.output_path.display()),
+        format!("--format={}", o.format.flag_value()),
+        format!("--file={}", o.output_path.display()),
     ];
-    if opts.schema_only && !opts.data_only {
+    if o.schema_only {
         args.push("--schema-only".to_string());
-    } else if opts.data_only && !opts.schema_only {
+    } else if o.data_only {
         args.push("--data-only".to_string());
     }
-    if opts.format == BackupFormat::Directory && opts.jobs > 1 {
-        args.push(format!("--jobs={}", opts.jobs));
+    if o.format == BackupFormat::Directory && o.jobs > 1 {
+        args.push(format!("--jobs={}", o.jobs));
+    }
+    for (flag, on) in [
+        ("--no-owner", o.no_owner),
+        ("--no-privileges", o.no_privileges),
+        ("--clean", o.clean),
+        ("--if-exists", o.clean),
+        ("--create", o.create),
+        ("--inserts", o.inserts),
+    ] {
+        if on {
+            args.push(flag.to_string());
+        }
+    }
+    if let Some(level) = o.compress {
+        args.push(format!("--compress={}", level.min(9)));
+    }
+    for schema in &o.schemas {
+        args.push(format!("--schema={}", dump_pattern_part(schema)));
+    }
+    for table in &o.tables {
+        args.push(format!("--table={}", dump_table_pattern(table)));
+    }
+    for table in &o.exclude_tables {
+        args.push(format!("--exclude-table={}", dump_table_pattern(table)));
     }
     args
 }
 
 /// `pg_restore` flags. `database` is required, or `pg_restore` only prints SQL.
+/// `pg_restore` matches names exactly, so they are passed as they are.
 pub fn build_pg_restore_args(
     database: &str,
     input_path: &Path,
-    clean: bool,
-    jobs: u16,
+    opts: &RestoreOptions,
 ) -> Vec<String> {
+    let o = opts.normalized();
     let mut args = vec!["--no-password".to_string(), format!("--dbname={database}")];
-    if clean {
-        args.push("--clean".to_string());
-        args.push("--if-exists".to_string());
+    for (flag, on) in [
+        ("--clean", o.clean),
+        ("--if-exists", o.clean),
+        ("--no-owner", o.no_owner),
+        ("--no-privileges", o.no_privileges),
+        ("--single-transaction", o.single_transaction),
+        ("--schema-only", o.schema_only),
+        ("--data-only", o.data_only),
+    ] {
+        if on {
+            args.push(flag.to_string());
+        }
     }
-    if jobs > 1 {
-        args.push(format!("--jobs={jobs}"));
+    if o.jobs > 1 {
+        args.push(format!("--jobs={}", o.jobs));
+    }
+    // A table is named without its schema, so its schema narrows the match.
+    let mut schemas: Vec<&str> = o.schemas.iter().map(String::as_str).collect();
+    for table in &o.tables {
+        if !schemas.contains(&table.schema.as_str()) {
+            schemas.push(&table.schema);
+        }
+    }
+    for schema in schemas {
+        args.push(format!("--schema={schema}"));
+    }
+    for table in &o.tables {
+        args.push(format!("--table={}", table.name));
     }
     args.push(input_path.display().to_string());
     args
@@ -606,23 +862,199 @@ mod tests {
 
         let dump = build_pg_dump_args(&BackupOptions {
             format: BackupFormat::Custom,
-            schema_only: false,
-            data_only: false,
             jobs: 1,
             output_path: PathBuf::from("/tmp/backup.dump"),
+            ..Default::default()
         });
         assert!(dump.contains(&"--format=c".to_string()));
         let restore = build_pg_restore_args(
             &database_name(&params),
             Path::new("/tmp/backup.dump"),
-            true,
-            4,
+            &RestoreOptions {
+                clean: true,
+                jobs: 4,
+                ..Default::default()
+            },
         );
         assert!(restore.contains(&"--dbname=nexql_prod".to_string()));
         assert!(restore.contains(&"--jobs=4".to_string()));
         for arg in dump.iter().chain(&restore) {
             assert!(!arg.contains("ULTRA_SECRET_TOKEN"));
         }
+    }
+
+    fn dump(opts: BackupOptions) -> Vec<String> {
+        build_pg_dump_args(&BackupOptions {
+            output_path: PathBuf::from("/tmp/b"),
+            jobs: 1,
+            ..opts
+        })
+    }
+
+    #[test]
+    fn dump_patterns_match_only_the_exact_name() {
+        assert_eq!(dump_pattern_part("Orders"), "\"Orders\"");
+        assert_eq!(dump_pattern_part("a.b*c?"), "\"a.b*c?\"");
+        assert_eq!(dump_pattern_part("we\"ird"), "\"we\"\"ird\"");
+        let args = dump(BackupOptions {
+            schemas: vec!["Sales".into()],
+            tables: vec![ObjectRef::new("Sales", "t.*")],
+            exclude_tables: vec![ObjectRef::new("public", "log?")],
+            ..Default::default()
+        });
+        assert!(args.contains(&"--schema=\"Sales\"".to_string()));
+        assert!(args.contains(&"--table=\"Sales\".\"t.*\"".to_string()));
+        assert!(args.contains(&"--exclude-table=\"public\".\"log?\"".to_string()));
+    }
+
+    #[test]
+    fn dump_options_become_flags_and_blocked_ones_are_dropped() {
+        let plain = dump(BackupOptions {
+            format: BackupFormat::PlainSql,
+            no_owner: true,
+            no_privileges: true,
+            clean: true,
+            create: true,
+            inserts: true,
+            ..Default::default()
+        });
+        for flag in [
+            "--no-owner",
+            "--no-privileges",
+            "--clean",
+            "--if-exists",
+            "--create",
+            "--inserts",
+        ] {
+            assert!(plain.contains(&flag.to_string()), "{flag}");
+        }
+        assert!(!plain.iter().any(|a| a.starts_with("--compress")));
+
+        let custom = dump(BackupOptions {
+            format: BackupFormat::Custom,
+            clean: true,
+            create: true,
+            compress: Some(12),
+            jobs: 4,
+            ..Default::default()
+        });
+        assert!(custom.contains(&"--compress=9".to_string()));
+        assert!(!custom.contains(&"--clean".to_string()));
+        assert!(!custom.contains(&"--create".to_string()));
+        assert!(!custom.iter().any(|a| a.starts_with("--jobs")));
+
+        let tar = dump(BackupOptions {
+            format: BackupFormat::Tar,
+            compress: Some(5),
+            ..Default::default()
+        });
+        assert!(!tar.iter().any(|a| a.starts_with("--compress")));
+
+        let data = dump(BackupOptions {
+            format: BackupFormat::PlainSql,
+            data_only: true,
+            clean: true,
+            create: true,
+            ..Default::default()
+        });
+        assert!(data.contains(&"--data-only".to_string()));
+        assert!(!data.contains(&"--clean".to_string()) && !data.contains(&"--create".to_string()));
+
+        let both = dump(BackupOptions {
+            schema_only: true,
+            data_only: true,
+            ..Default::default()
+        });
+        assert!(!both.contains(&"--schema-only".to_string()));
+        assert!(!both.contains(&"--data-only".to_string()));
+    }
+
+    #[test]
+    fn blocked_options_say_why() {
+        let tar = BackupOptions {
+            format: BackupFormat::Tar,
+            ..Default::default()
+        };
+        assert!(tar.blocked(BackupOpt::Compress).is_some());
+        assert!(tar.blocked(BackupOpt::Clean).is_some());
+        assert!(tar.blocked(BackupOpt::Jobs).is_some());
+        let dir = BackupOptions {
+            format: BackupFormat::Directory,
+            ..Default::default()
+        };
+        assert!(dir.blocked(BackupOpt::Jobs).is_none());
+        assert!(dir.blocked(BackupOpt::Compress).is_none());
+    }
+
+    #[test]
+    fn restore_args_cover_the_options() {
+        let args = build_pg_restore_args(
+            "app",
+            Path::new("/tmp/a.dump"),
+            &RestoreOptions {
+                no_owner: true,
+                no_privileges: true,
+                single_transaction: true,
+                data_only: true,
+                jobs: 4,
+                schemas: vec!["sales".into()],
+                tables: vec![ObjectRef::new("public", "orders")],
+                ..Default::default()
+            },
+        );
+        for flag in [
+            "--no-owner",
+            "--no-privileges",
+            "--single-transaction",
+            "--data-only",
+            "--schema=sales",
+            "--schema=public",
+            "--table=orders",
+        ] {
+            assert!(args.contains(&flag.to_string()), "{flag}");
+        }
+        // A single transaction cannot be parallel.
+        assert!(!args.iter().any(|a| a.starts_with("--jobs")));
+        assert_eq!(args.last().unwrap(), "/tmp/a.dump");
+        let parallel = build_pg_restore_args(
+            "app",
+            Path::new("/tmp/a.dump"),
+            &RestoreOptions {
+                jobs: 3,
+                ..Default::default()
+            },
+        );
+        assert!(parallel.contains(&"--jobs=3".to_string()));
+    }
+
+    #[test]
+    fn globals_and_psql_args() {
+        let roles = build_pg_dumpall_globals_args(Path::new("/tmp/g.sql"), true);
+        assert!(roles.contains(&"--globals-only".to_string()));
+        assert!(roles.contains(&"--no-role-passwords".to_string()));
+        assert!(roles.contains(&"--file=/tmp/g.sql".to_string()));
+        let with_pw = build_pg_dumpall_globals_args(Path::new("/tmp/g.sql"), false);
+        assert!(!with_pw.contains(&"--no-role-passwords".to_string()));
+        let psql = build_psql_restore_args("app", Path::new("/tmp/a.sql"), true);
+        assert!(psql.contains(&"--no-password".to_string()));
+        assert!(psql.contains(&"--set=ON_ERROR_STOP=1".to_string()));
+        assert!(psql.contains(&"--single-transaction".to_string()));
+        assert!(
+            !psql
+                .iter()
+                .any(|a| a != "--no-password" && a.contains("password"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_files_are_owner_only_and_never_overwrite() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("b.sql");
+        create_private_file(&p).unwrap();
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(create_private_file(&p).is_err());
     }
 
     #[test]

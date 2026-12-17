@@ -1,14 +1,16 @@
 //! Window chrome: top bar, activity rail, status bar, command palette and the
 //! AI drawer.
 
+use std::sync::{Arc, LazyLock};
+
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Escape as InputEscape, MoveDown, MoveUp};
 use gpui_kit::component::{Icon, h_flex, input::Input, tooltip::Tooltip, v_flex};
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
-    relative,
+    Context, Focusable as _, FontWeight, Image, ImageFormat, InteractiveElement as _, IntoElement,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, img,
+    prelude::FluentBuilder as _, relative,
 };
 use nexql_policy::AccessMode;
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, builtin_themes, find_theme};
@@ -23,6 +25,11 @@ use crate::palette::{
     filter_palette_items,
 };
 use crate::profiles::mode_label;
+
+static LOGO: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    let png = include_bytes!("../../../../packaging/icons/nexql-mark.png");
+    Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec()))
+});
 
 /// A built-in or user theme by id.
 pub(super) fn find_palette(id: &str, custom: &[ThemePalette]) -> Option<ThemePalette> {
@@ -44,6 +51,27 @@ impl NexqlDesktopApp {
         self.env.settings.theme = id.to_string();
         self.save_settings();
         cx.notify();
+    }
+
+    /// Keys reach the workspace's shortcuts only from a focused element inside
+    /// it. With no editor on screen (the welcome page) nothing is focused, or
+    /// the hidden editor is, so a stand-in takes focus.
+    pub(super) fn keep_focus(
+        &mut self,
+        drawn_with: Option<gpui_kit::FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A key handled since the frame was drawn may have moved focus to
+        // something the next frame shows; that frame checks again.
+        if window.focused(cx) != drawn_with {
+            return;
+        }
+        // A menu or dialog drawn outside the workspace has contexts of its own.
+        let stack = window.context_stack();
+        if stack.len() <= 1 && !stack.iter().any(|c| c.contains("NexqlWorkspace")) {
+            self.workspace_focus.focus(window, cx);
+        }
     }
 
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -108,6 +136,10 @@ impl NexqlDesktopApp {
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quit_prompt.is_some() {
             self.keep_working(cx);
+            return;
+        }
+        if self.params_prompt.is_some() {
+            self.cancel_params_prompt(window, cx);
             return;
         }
         if self.escape_belongs_to_chat(window, cx) {
@@ -184,6 +216,11 @@ impl NexqlDesktopApp {
             PaletteAction::OpenBackupRestore => self.show_dba(DbaTab::Backup, cx),
             PaletteAction::OpenServerConfig => self.show_dba(DbaTab::Config, cx),
             PaletteAction::OpenSchemaDiff => self.show_dba(DbaTab::SchemaDiff, cx),
+            PaletteAction::OpenServerLog => self.show_dba(DbaTab::ServerLog, cx),
+            PaletteAction::OpenScheduledJobs => self.show_dba(DbaTab::ScheduledJobs, cx),
+            PaletteAction::OpenDataSearch => self.show_dba(DbaTab::DataSearch, cx),
+            PaletteAction::OpenDataCompare => self.show_dba(DbaTab::DataCompare, cx),
+            PaletteAction::OpenTransfer => self.show_dba(DbaTab::Transfer, cx),
             PaletteAction::OpenPsqlPane => {
                 if self.active_rail == RailSection::Settings {
                     self.active_rail = RailSection::Sql;
@@ -192,6 +229,7 @@ impl NexqlDesktopApp {
             }
             PaletteAction::ExportCsv => self.export_results(false, cx),
             PaletteAction::ExportJson => self.export_results(true, cx),
+            PaletteAction::ExportXlsx => self.export_results_xlsx(cx),
             PaletteAction::TogglePalette => self.toggle_palette(window, cx),
             PaletteAction::OpenPalette(scope) => self.open_palette_with(scope, window, cx),
             PaletteAction::OpenShortcuts => self.open_shortcuts(window, cx),
@@ -211,7 +249,11 @@ impl NexqlDesktopApp {
             PaletteAction::NewWindow => self.open_new_window(window, cx),
             PaletteAction::NewNotebook => self.new_notebook(window, cx),
             PaletteAction::NewConnection => self.open_new_connection_form(window, cx),
+            PaletteAction::Reconnect => self.reconnect(cx),
             PaletteAction::CycleAccessMode => self.cycle_access_mode(cx),
+            PaletteAction::ToggleCommitMode => self.toggle_commit_mode(cx),
+            PaletteAction::CommitTransaction => self.commit_transaction(cx),
+            PaletteAction::RollbackTransaction => self.rollback_transaction(cx),
             PaletteAction::ShowPanel(page) => {
                 if self.active_rail == RailSection::Settings {
                     self.active_rail = RailSection::Sql;
@@ -228,7 +270,7 @@ impl NexqlDesktopApp {
             PaletteAction::CommitEdits => self.commit_staging(cx),
             PaletteAction::DiscardEdits => self.discard_staging(cx),
             PaletteAction::SwitchTheme(id) => self.switch_theme(&id, cx),
-            PaletteAction::SelectConnection(name) => self.connect_profile(&name, window, cx),
+            PaletteAction::SelectConnection(name) => self.open_profile(&name, window, cx),
             PaletteAction::OpenHit(hit) => self.open_hit(&hit, window, cx),
             PaletteAction::OpenObject(oid) => {
                 let object = self
@@ -264,14 +306,13 @@ impl NexqlDesktopApp {
     pub(super) fn connection_dot(&self) -> gpui_kit::Hsla {
         match &self.ws.conn {
             ConnState::Live(_) => self.c(self.palette.ok),
-            ConnState::Connecting => self.c(self.palette.warn),
+            ConnState::Connecting | ConnState::Disconnected(_) => self.c(self.palette.warn),
             ConnState::Failed(_) => self.c(self.palette.err),
             ConnState::Offline => self.c(self.palette.fg_muted),
         }
     }
 
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = self.palette.accent;
         let hover = self.hover_bg();
         let fg_muted = self.c(self.palette.fg_muted);
 
@@ -285,20 +326,7 @@ impl NexqlDesktopApp {
         let brand = h_flex()
             .gap_2()
             .items_center()
-            .child(
-                div()
-                    .size(zpx(22.))
-                    .rounded(zpx(7.))
-                    .bg(self.c(accent))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(LucideIcon::Database)
-                            .size(zpx(12.))
-                            .text_color(self.c(self.palette.accent_fg)),
-                    ),
-            )
+            .child(img(Arc::clone(&LOGO)).size(zpx(22.)).flex_none())
             .child(
                 div()
                     .text_ui()
@@ -597,7 +625,17 @@ impl NexqlDesktopApp {
             (Some(_), 0) => "MCP".to_string(),
             (Some(_), n) => format!("MCP · {n} waiting"),
         };
-        let rows = self.ws.table.read(cx).delegate().total_rows();
+        let (rows, truncated_at) = {
+            let delegate = self.ws.table.read(cx).delegate();
+            (
+                delegate.total_rows(),
+                delegate.active().and_then(|r| r.truncated_at),
+            )
+        };
+        let manual_commit = self.ws.commit_mode == nexql_desktop_engine::CommitMode::Manual;
+        let in_tx = self.live().is_some_and(|l| l.session.in_transaction());
+        let tx_aborted = self.live().is_some_and(|l| l.session.tx_aborted());
+        let disconnected = matches!(self.ws.conn, ConnState::Disconnected(_));
         let mode_color = match self.ws.access_mode {
             AccessMode::Read => None,
             AccessMode::Write => Some(self.palette.warn),
@@ -624,10 +662,17 @@ impl NexqlDesktopApp {
                     .child(Icon::new(LucideIcon::Plug).size(zpx(12.)))
                     .child(match (&self.ws.conn, self.live()) {
                         (_, Some(live)) if live.session.is_tunneled() => {
-                            format!("{} · SSH", self.short_connection())
+                            format!(
+                                "{} · {}",
+                                self.short_connection(),
+                                live.session.tunnel_label().unwrap_or_default()
+                            )
                         }
                         (ConnState::Connecting, _) => {
                             format!("{} · connecting…", self.short_connection())
+                        }
+                        (ConnState::Disconnected(_), _) => {
+                            format!("{} · disconnected", self.short_connection())
                         }
                         (ConnState::Failed(_), _) => {
                             format!("{} · failed", self.short_connection())
@@ -635,6 +680,16 @@ impl NexqlDesktopApp {
                         _ => self.short_connection(),
                     }),
             )
+            .when(disconnected, |el| {
+                el.child(
+                    self.status_item("status-reconnect")
+                        .bg(self.c(self.palette.warn))
+                        .text_color(self.c(self.palette.bg0))
+                        .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx)))
+                        .child(Icon::new(LucideIcon::RefreshCw).size(zpx(12.)))
+                        .child("Reconnect"),
+                )
+            })
             .child(
                 self.status_item("status-mode")
                     .when_some(mode_color, |el, color| {
@@ -644,6 +699,43 @@ impl NexqlDesktopApp {
                     .child(Icon::new(LucideIcon::Shield).size(zpx(12.)))
                     .child(mode_label(self.ws.access_mode)),
             )
+            .child(
+                self.status_item("status-commit-mode")
+                    .when(manual_commit, |el| {
+                        el.bg(self.ca(self.palette.warn, 0.2))
+                            .text_color(self.c(self.palette.warn))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_commit_mode(cx)))
+                    .tooltip({
+                        let tip = self.tip("Toggle Auto / Manual commit", "toggle_commit_mode");
+                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                    })
+                    .child(Icon::new(LucideIcon::GitCommitHorizontal).size(zpx(12.)))
+                    .child(if manual_commit { "Manual" } else { "Auto" }),
+            )
+            .when(in_tx, |el| {
+                el.child(
+                    self.status_item("status-tx")
+                        .bg(self.c(if tx_aborted {
+                            self.palette.err
+                        } else {
+                            self.palette.warn
+                        }))
+                        .text_color(self.c(self.palette.bg0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if tx_aborted {
+                                this.rollback_transaction(cx);
+                            } else {
+                                this.commit_transaction(cx);
+                            }
+                        }))
+                        .child(if tx_aborted {
+                            "Tx aborted · Rollback"
+                        } else {
+                            "In tx"
+                        }),
+                )
+            })
             .child(
                 self.status_item("status-problems")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -689,9 +781,11 @@ impl NexqlDesktopApp {
                         this.show_result_tab(ResultTab::Results);
                         cx.notify();
                     }))
-                    .child(match self.ws.last_exec_ms {
-                        Some(ms) => format!("{rows} rows · {ms} ms"),
-                        None => format!("{rows} rows"),
+                    .child(match (truncated_at, self.ws.last_exec_ms) {
+                        (Some(limit), Some(ms)) => format!("{rows} rows (limit {limit}) · {ms} ms"),
+                        (Some(limit), None) => format!("{rows} rows (limit {limit})"),
+                        (None, Some(ms)) => format!("{rows} rows · {ms} ms"),
+                        (None, None) => format!("{rows} rows"),
                     }),
             )
             .child(

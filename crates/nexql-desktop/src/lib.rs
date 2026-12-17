@@ -4,20 +4,30 @@
 mod access_memory;
 mod ai_keys;
 mod app;
+mod cancel;
+mod cloud_login;
 mod commands;
 mod completion;
 mod copy_options;
+mod cron_jobs;
 mod dashboard;
+mod data_compare;
+mod data_search;
+mod data_sync;
 mod dba;
 mod ddl;
 mod ddl_access;
+mod ddl_more;
 mod diagnostics;
+mod erd_svg;
 pub mod ext;
+mod file_import;
 mod grid;
 pub mod kit;
 mod local_state;
 mod notebook;
 mod notebook_text;
+mod open_files;
 mod palette;
 mod pg_tools;
 mod profiles;
@@ -29,16 +39,22 @@ mod schema_compare;
 mod scripts;
 mod search;
 mod server_config;
+mod server_log;
 mod server_objects;
 mod settings;
+mod sent_sql;
 mod sql_format;
+mod sql_params;
 mod sql_pretty;
 mod staging;
+mod table_columns;
 mod telemetry;
+mod transfer;
 pub mod updater;
 mod vim;
 mod win_console;
 mod window_state;
+mod xlsx_export;
 
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -50,7 +66,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::{App, AppContext as _, TaskExt as _, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{App, AppContext as _, TaskExt as _, WindowBounds, px, size};
 use nexql_account::{BootGuard, BootStatus};
 use nexql_conn::ConfigFile;
 use nexql_hub::{
@@ -244,6 +260,19 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     let data_dir = nexql_data_dir();
     let mut startup_messages = Vec::new();
 
+    // A double-clicked file goes to the running app, if there is one.
+    let files = open_files::files_in(&args);
+    let mut inbox = open_files::Inbox::new(&data_dir);
+    if !smoke_mode && !inbox.claim() && !files.is_empty() {
+        win_console::let_others_take_focus();
+        match inbox.send(&files) {
+            Ok(()) => return ExitCode::SUCCESS,
+            Err(why) => {
+                startup_messages.push(format!("Could not reach the running window: {why}"));
+            }
+        }
+    }
+
     let (settings, warning) = Settings::load(&config_dir.join("settings.json"));
     startup_messages.extend(warning);
 
@@ -341,6 +370,9 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
             // Also on macOS, where the default is to stay running.
             cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
             app::serve_control(control_rx, cx);
+            if !smoke_mode {
+                app::serve_files(inbox, files, cx);
+            }
             let mut env = env;
             env.startup_messages.extend(bind_keys(&config_dir, cx));
 
@@ -354,17 +386,10 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
                     ))
                 });
             let mut env = Some(env);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(bounds),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| {
-                    let env = env.take().expect("the window is opened once");
-                    cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
-                },
-            )
+            gpui_kit::open_window(app::window_options(bounds), cx, move |window, cx| {
+                let env = env.take().expect("the window is opened once");
+                cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
+            })
             .detach_and_log_err(cx);
         });
     telemetry::shutdown();
