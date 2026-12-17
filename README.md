@@ -1,88 +1,163 @@
+<div align="center">
+
+<img src="packaging/icons/nexql-desktop.png" width="88" alt="NexQL Desktop icon">
+
 # NexQL Desktop
 
-Fast, native PostgreSQL workbench built in Rust + GPUI. It shares its connection, policy, schema-index and MCP code with `nexql-mcp`, and works with the same files as the NexQL VS Code extension.
+### Postgres at the speed of _your keyboard._
 
-## Status
+A native PostgreSQL workbench, written in Rust and drawn on the GPU.<br>
+It opens every connection in READ mode, keeps your history encrypted, and shares one config with NexQL for VS Code and NexQL MCP.
 
-Phases 0–4 (Workbench MVP, AI Planner & Visual EXPLAIN/ERD, PG CLI resolver, diagnostics bundle, and cross-platform packaging scaffolding) are in place. Developed and tested on Linux; macOS and Windows builds are defined in [release.yml](.github/workflows/release.yml).
+**Public beta · Linux, macOS, Windows**
 
-| Area | What works |
-|---|---|
-| Querying | Multi-statement scripts with one result tab each, every column type, server error details, cancel, EXPLAIN, EXPLAIN ANALYZE for read-only statements |
-| Safety | Starts in READ mode (checked by the shared policy and by a read-only transaction on the server), per-profile access ceiling, audit log for writes |
-| Results | Paged grid that spills to an encrypted file, cell editing with SQL preview and commit, CSV and JSON export |
-| Editor | Tabs restored after restart, autocomplete, syntax diagnostics, saved queries, history, command palette |
-| Explorer & ERD | Live object tree, object properties, foreign-key ERD explorer, guided create/alter dialogs (table, index, view, schema, sequence, function, procedure, type, role, trigger, grant, policy, database) with a SQL preview, CSV export and import of whole tables |
-| Notebooks | Open, edit, run and save `.pgsql` files (outputs are never written to the file) |
-| NexQL Bot | Side panel with streamed answers, steps that fold, cards for results, plans and approvals, and links from names to their tables; `Explain error` / `Fix query` on a failed statement and `Ask AI` on a plan. PrivacyBoundary (SQL literal scrubbing + PHI redaction), cost budget tracker, offline advisor, Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter, Ollama, LM Studio or any OpenAI-compatible endpoint, `hypopg` what-if + approval gate |
-| Visual EXPLAIN | Plan outline tree with bottleneck detection, baseline pinning, and `PlanDiff` metrics |
-| DBA | Dashboard, activity, lock tree, maintenance, backup and restore (`user_dir` -> `cached pg-tools` -> `PATH`) |
-| psql | Built-in terminal running your `psql` |
-| Connections | Add by URL, import from pgAdmin, `pg_service.conf`, DBeaver, `.pgpass` or VS Code settings, SSH tunnels with a jump host, sidebar connection groups (`[profiles.<name>.desktop].group`) |
-| MCP | Local socket server for AI tools: read-only database access for programs you approve, and control of the app for those you allow (Linux; macOS untested) |
-| Diagnostics | `--doctor`, `--gpu-info`, `--diagnostics-bundle` (`0600` secret-free JSON), opt-in telemetry toggle (off by default) |
-| Account & Updater | `nexql-account` Ed25519 license verification, tier gates (`Free` / `Sponsor` / `Singularity`), HKDF-SHA256 + ChaCha20-Poly1305 encrypted sync envelopes, signed staged updater (`Stable`/`Beta`/`Nightly`) with kill switch, package-manager guard, and `.boot-pending` crash-loop rollback |
-| Settings | Nine pages, each also in the palette (`Settings: ...`): General (update channel, telemetry, diagnostics, every config path), Appearance (interface and editor font and size, zoom, theme gallery, custom theme reload), Editor & keys (Vim / Standard, autocomplete, indentation, word wrap, format on save, a searchable shortcuts window that records keys and writes `keymap.json`), Connections (add, import, open), Privacy & data (HIPAA strict / Standard with confirmation, result memory), NexQL Bot (provider, model, base URL, key variable name with set / not-set status, budget, cloud-under-HIPAA consent), Integrations (MCP clients, `pg_tools_dir` with a tool check), Account, Help |
-| Keymaps | `keymap.json` overrides plus `Standard` / `Vim` preset selector in Settings. The Vim preset gives the SQL and notebook editors Normal / Insert / Visual / V-Line modes (shown in the status bar): `hjkl w b e W B E 0 ^ $ gg G f F t T ; ,` with counts, `d c y` with motions and text objects, `dd yy cc D C x X s S r p P`, `i a I A o O` (with counts), `.`, `/ ? n N * #`, marks, named registers, `u` / `Ctrl+R`, and `:w` (save), `:q` (close tab), `:wq`, `:run`, `:explain`, `:<line>`. See [Vim preset](#vim-preset) |
+[Website](https://nexql.astrx.dev/desktop) · [Download](#download-the-beta) · [NexQL Bot](#ask-the-bot-keep-the-data) · [Keys](#keys) · [Changelog](CHANGELOG.md) · [Report an issue](https://github.com/NexQL-OSS/desktop/issues)
 
-Documentation:
+</div>
 
-- [Running Against PHI (HIPAAStrict & PrivacyBoundary)](docs/running-against-phi.md)
-- [Migrating from pgAdmin 4](docs/migrating-from-pgadmin.md)
+![NexQL Desktop: explorer, SQL editor, results and NexQL Bot in one window](docs/images/workbench.webp)
 
-Remaining release hardening:
+<sub>Screenshots show a demo database. The bot conversations are staged samples, with figures taken from that database.</sub>
 
-- Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
-- Screen reader support, translations.
-- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover Vim's common syntax (below) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` is not repeated by `.`.
-- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects.
+## Download the beta
 
-Known limits:
+| | x86_64 | ARM64 |
+|---|---|---|
+| **Linux** | [AppImage](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-x86_64.AppImage) · [deb](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-amd64.deb) · [tar.gz](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-x86_64.tar.gz) | [AppImage](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-aarch64.AppImage) · [deb](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-arm64.deb) · [tar.gz](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-linux-aarch64.tar.gz) |
+| **macOS** | [dmg](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-macos-x86_64.dmg) · [tar.gz](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-macos-x86_64.tar.gz) | [dmg](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-macos-arm64.dmg) · [tar.gz](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-macos-arm64.tar.gz) |
+| **Windows** | [msi](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-windows-x86_64.msi) · [zip](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-windows-x86_64.zip) | [msi](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-windows-arm64.msi) · [zip](https://github.com/NexQL-OSS/desktop/releases/latest/download/nexql-desktop-windows-arm64.zip) |
 
-- Behind a transaction-mode pooler, column types are shown only for SELECT and VALUES. The grid can be edited only when the SELECT reads one table and lists plain columns or `*`. Expressions stay read-only. On servers older than PostgreSQL 14 no column types are shown.
-- A passphrase typed for an SSH key is kept in memory until NexQL quits. It is not saved, so you type it again after a restart, unless the key is in `ssh-agent`.
+Every release ships [`SHA256SUMS.txt`](https://github.com/NexQL-OSS/desktop/releases/latest/download/SHA256SUMS.txt). Linux needs a Vulkan driver and a Wayland or X11 session.
 
-## Build
+> [!NOTE]
+> Beta builds are not code-signed yet. On macOS, allow the app under System Settings › Privacy & Security › Open Anyway. On Windows, choose More info › Run anyway. NexQL Desktop is developed and tested on Linux; macOS and Windows have had less testing.
 
-Check out `mcp/` and `vsc-themes/` next to this directory.
-
-The shared `nexql-*` crates are pinned to an `nexql-oss/mcp` release tag in `Cargo.toml` (ADR-002). A `[patch]` section at the end of `Cargo.toml` builds them from `../mcp/crates/*` instead, so changes there show up here without a release. To build from the pinned tag alone, delete that section. When you bump the tag, change it in `Cargo.toml` and the `ref:` of the `mcp` checkout in both workflows.
-
-Linux needs clang/libclang, OpenSSL headers (for SQLCipher) and the Vulkan, Wayland, xkbcommon, xcb and D-Bus development libraries. The psql terminal and backup/restore use `psql`, `pg_dump` and `pg_restore` from your `PATH`.
+**Check it before you connect anything.** The doctor prints where NexQL keeps its files, how many profiles it found, and which PostgreSQL tools it will use.
 
 ```bash
-cargo run --release -p nexql-desktop
+nexql-desktop --doctor
 ```
 
-```bash
-./target/release/nexql-desktop --doctor
-```
+### From open to first plan
 
-## Files
+| | | |
+|---|---|---|
+| `+` | **Add a connection** | Paste a URL, or import from another tool. |
+| `READ` | **It opens read-only** | Every connection starts in READ. A profile's ceiling can keep it there. |
+| `Ctrl` `Enter` | **Run** | Runs the selection, or the statement at the cursor. |
+| `Ctrl` `Shift` `Enter` | **Explain** | The plan as a tree, with the costly steps marked. |
 
-| Path | Contents |
+## READ by default. See the SQL first.
+
+Two locks, not one: NexQL's shared policy checks each statement in the app, and a read-only transaction enforces it on the server.
+
+- **Per-profile ceiling.** With `access_mode = "read"` in a profile, a session on it cannot switch to WRITE.
+- **Edit a cell, see the statement.** Grid edits are staged, shown as SQL, then committed.
+- **Writes are audited** on your machine, in an encrypted database.
+
+When READ mode stops a statement, nothing has changed. You can run it once in WRITE, or switch.
+
+![READ mode blocks an UPDATE and offers Run once in WRITE](docs/images/read-mode.webp)
+
+## See why it's slow
+
+Visual EXPLAIN draws the plan as a tree and marks the steps worth looking at. Pin a baseline and compare the next plan with it, or test an index with [`hypopg`](https://github.com/HypoPG/hypopg): the index is hypothetical, so nothing is built on disk.
+
+![Visual EXPLAIN of a join, with the sequential scan marked](docs/images/explain.webp)
+
+## Ask the bot. Keep the data.
+
+NexQL Bot reads your schema, runs read-only queries, explains plans and errors, and draws charts. SQL that changes something waits for your approval, and then still goes through READ mode, the access ceiling, the policy and the audit log.
+
+<table>
+<tr>
+<th width="50%">Ask a question, get the query and a chart</th>
+<th width="50%">Find the cause, approve the fix</th>
+</tr>
+<tr>
+<td valign="top"><img src="docs/images/bot-answer.webp" alt="Sample chat: the bot queries paid revenue by country and answers with a bar chart"></td>
+<td valign="top"><img src="docs/images/bot-approval.webp" alt="Sample chat: the bot finds a missing index and waits for approval to create it"></td>
+</tr>
+</table>
+
+- **Start from where you are.** `Explain error` and `Fix query` appear on a failed statement, and `Ask AI` on a plan. Type `/` for commands and `@` to add tables, files or queries.
+- **Follow the names.** Tables and columns in an answer link to the object in the explorer.
+- **Bring your own model.**
+
+| Where | Models |
 |---|---|
-| `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
-| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, notifications for long queries (on, over 10 s), `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
-| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place, and changes made there apply at once; edits made to the file by hand apply on the next launch |
-| `~/.config/nexql/themes/` | Custom themes |
-| `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
-| `~/.local/share/nexql/` | Encrypted state database (history, saved queries, open tabs, audit log) |
+| On your machine | Ollama, LM Studio, or the built-in offline advisor |
+| Cloud | Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter |
+| Your own endpoint | Any OpenAI-compatible server |
+| An agent CLI you have installed | Claude Code, Codex, OpenCode, Copilot, Cursor, Gemini CLI |
 
-The state database is encrypted with a random key kept in your OS keyring (or an encrypted file if there is none). With the default `hipaa_strict` privacy mode, history is stored with literals and comments removed. Open tabs and saved queries hold your SQL as you wrote it, inside the encrypted database.
+**What the model sees** depends on the privacy mode, in Settings › Privacy & data:
 
-Desktop-only profile settings:
+| | Standard (default) | HIPAA strict |
+|---|---|---|
+| Emails, phone and SSN-like numbers | Redacted | Redacted |
+| Rows the bot reads | Can be sent to the model | Values are masked first |
+| Cloud models | Allowed | Blocked until you allow them |
+| Query history | Encrypted | Encrypted, with literals and comments removed |
 
-```toml
-[profiles.prod.desktop]
-pooler_mode = "auto"          # auto | session | transaction
+API keys are kept in your OS keyring or read from an environment variable, never written to `settings.json`. Telemetry is opt-in.
 
-[profiles.prod.desktop.ssh]
-host = "bastion.example.com"
-user = "deploy"
-identity_file = "~/.ssh/id_ed25519"   # omit to use ssh-agent
-jump = "user@jump.example.com:22"     # optional
-```
+## One config. Three ways in.
+
+Add a connection once and the VS Code extension, the MCP server and the desktop app all see it. Passwords stay in your OS keyring.
+
+| | |
+|---|---|
+| **[NexQL for VS Code](https://nexql.astrx.dev/vscode)** | Opens the same `.pgsql` notebooks. Results are never written into the file. |
+| **NexQL Desktop** | You are here. SSH tunnels with a jump host, and a pooler mode per connection. |
+| **[NexQL MCP](https://nexql.astrx.dev/mcp)** | Gives AI tools access to your databases. |
+
+### Let your AI tools attach
+
+While the app is running, point your AI tool at the command `nexql-desktop` with the argument `attach`. A new program is refused until you approve it in Settings.
+
+- **Approved** programs can read your databases.
+- **`Allow control`** also lets a program drive the window: open pages and objects, use the editor, run SQL. These tools start with `app_`; reconnect the program to see them.
+- **Every change asks.** A card shows the full SQL and waits for `Allow once`. Control ends when the app closes, and is not available in HIPAA strict mode ([ADR-012](docs/adr/012-agent-control-of-the-app.md)).
+
+This works on Linux. macOS is untested, and Windows is not supported yet.
+
+<img src="docs/images/agent-approval.webp" width="460" alt="A card asking whether to allow claude to run an UPDATE, with Decline and Allow once">
+
+## Bring your connections. Leave the passwords.
+
+Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS Code settings** or a **`.env` file** in Settings › Connections. Passwords are never imported; you are asked on first connect. Coming from pgAdmin? Read the [migration guide](docs/migrating-from-pgadmin.md).
+
+## The rest of the workbench, one palette away
+
+`Ctrl` `K` finds every command, object, connection and theme.
+
+![The command palette](docs/images/palette.webp)
+
+| | |
+|---|---|
+| **Editor** | Autocomplete, syntax diagnostics, formatting, saved queries, history, tabs restored after a restart |
+| **Results** | One result tab per statement, every column type, cancel, charts, statistics, pivot and transpose, CSV and JSON export |
+| **Connections** | Several servers and databases open at once, each with its own access mode, results and psql session |
+| **ERD** | Walk the schema by its foreign keys, from any table |
+| **DBA** | Dashboard, activity, lock tree, server configuration, schema diff |
+| **Maintenance and backup** | `VACUUM`, `ANALYZE`, `REINDEX`, and backup and restore with your own `pg_dump` and `pg_restore` |
+| **psql** | Your own `psql`, in a pane beside the editor |
+| **Guided dialogs** | Create and alter tables, views, indexes, functions, roles, triggers, grants, policies and more, always with the SQL shown first |
+| **Notebooks** | Open, run and save `.pgsql` files. Outputs are never written to the file |
+| **Keys** | Standard or Vim, and every shortcut can be changed (`F1`) |
+
+**ERD explorer**
+
+![Entity relationship diagram of the demo shop](docs/images/erd.webp)
+
+**Server dashboard**
+
+![Server dashboard with live sessions, transactions and table sizes](docs/images/dashboard.webp)
+
+**Notebooks with charts**
+
+![A notebook cell with its result drawn as a bar chart](docs/images/notebook.webp)
 
 ## Keys
 
@@ -91,14 +166,21 @@ jump = "user@jump.example.com:22"     # optional
 | `Ctrl+K` | Command palette |
 | `Ctrl+Enter` | Run the selection, or the statement at the cursor |
 | `Ctrl+Shift+Enter` | Explain |
+| `Ctrl+Alt+Enter` | Explain analyze (read-only statements) |
+| `Ctrl+Shift+X` | Cancel the running query |
+| `Ctrl+P` | Find an object |
 | `Ctrl+S` | Save query |
 | `Ctrl+Shift+F` | Format SQL (selection or tab) |
-| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `Ctrl+/` | Toggle comment |
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Shift+W` | New window |
+| `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `F1` | Search, record and reset shortcuts |
 | `Esc` | Close overlay |
 
-### Vim preset
+<a id="vim-preset"></a>
+<details>
+<summary><b>Vim preset</b>: motions, text objects, registers, marks and commands</summary>
 
 With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal. The status bar shows the mode and any keys still waiting for more (`"a`, `2d`, `f`, `/pattern`).
 
@@ -118,19 +200,85 @@ With the `Vim` keymap preset (Settings), the SQL and notebook editors are modal.
 | `v V`, then `o` | Visual and line-visual selection; `o` swaps the ends |
 | `:w :q :wq :run :explain :{line}` | Save, close the tab, run, explain, go to a line |
 
-## Create and alter dialogs
+</details>
+
+<details>
+<summary><b>Create and alter dialogs</b>: how the SQL is built and checked</summary>
 
 The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function`, `+ Procedure`, `+ Type` and `+ Schema` chips above the object tree, the `Alter table` and `Create index` buttons on a table's properties, the `Alter sequence` button on a sequence's properties, and the pencil on a schema row open guided dialogs. Each one shows the SQL it will write. `Open in editor` puts it in a new tab; `Run` does the same and then runs that tab, so READ mode, the access ceiling, the shared policy and the audit log apply exactly as for SQL you type. Names are quoted for you; type them plainly (a name already in double quotes is read as a quoted identifier). Data types, defaults, conditions and view queries are checked with the PostgreSQL parser and cannot add a statement. Sequence numbers are checked against the chosen type's range. A function or procedure body is put in a dollar quote whose tag does not occur in it, and is checked with the PostgreSQL parser (SQL) or the PL/pgSQL parser (`plpgsql`). A type is an enum (labels), a composite (attributes with checked data types) or a range (a checked subtype).
 
-## MCP
+</details>
 
-Point your AI tool at the command `nexql-desktop` with the argument `attach` while the app is running. The first connection from a new program is refused until you approve it in Settings.
+## Files
 
-Approval gives read-only access to your databases. `Allow control`, next to an approved program, also lets it drive the window: open pages and objects, read and write the editor, run SQL. Those tools start with `app_`; reconnect the program to see them. Anything that changes something shows a card with the full SQL and waits for `Allow once`. Control ends when the app closes and is not available in HIPAA strict mode (ADR-012).
+| Path | Contents |
+|---|---|
+| `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
+| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, notifications for long queries (on, over 10 s), `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
+| `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place, and changes made there apply at once; edits made to the file by hand apply on the next launch |
+| `~/.config/nexql/themes/` | Custom themes |
+| `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
+| `~/.local/share/nexql/` | Encrypted state database (history, saved queries, open tabs, audit log) |
 
-## NexQL Bot
+The state database is encrypted with a random key kept in your OS keyring (or an encrypted file if there is none). In HIPAA strict mode, history is stored with literals and comments removed. Open tabs and saved queries hold your SQL as you wrote it, inside the encrypted database.
 
-The chat panel opens from the title bar, the activity bar or the command palette. `Explain error` and `Fix query` appear in the Messages tab when a statement fails, and the Explain tab has `Ask AI` and `Test hypopg`. Prompts leave the machine only through the privacy boundary, and SQL the bot proposes runs only after you approve it, through the normal run path (READ mode, access ceiling, policy and audit log all apply).
+Desktop-only profile settings:
+
+```toml
+[profiles.prod.desktop]
+pooler_mode = "auto"          # auto | session | transaction
+
+[profiles.prod.desktop.ssh]
+host = "bastion.example.com"
+user = "deploy"
+identity_file = "~/.ssh/id_ed25519"   # omit to use ssh-agent
+jump = "user@jump.example.com:22"     # optional
+```
+
+## Known limits, said plainly
+
+Remaining release hardening:
+
+- Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
+- Screen reader support, translations.
+- Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover the common syntax listed under [Vim preset](#vim-preset) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` is not repeated by `.`.
+- Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects.
+
+Known limits:
+
+- Behind a transaction-mode pooler, column types are shown only for SELECT and VALUES. The grid can be edited only when the SELECT reads one table and lists plain columns or `*`. Expressions stay read-only. On servers older than PostgreSQL 14 no column types are shown.
+- A passphrase typed for an SSH key is kept in memory until NexQL quits. It is not saved, so you type it again after a restart, unless the key is in `ssh-agent`.
+
+**If something is off:**
+
+| Problem | Try |
+|---|---|
+| The window is blank or looks wrong | Update your graphics driver and check Vulkan, then share the output of `nexql-desktop --gpu-info` |
+| psql or backup cannot find PostgreSQL tools | Install the client tools, or set `pg_tools_dir` in Settings. `nexql-desktop --doctor` shows what it found |
+| Cells cannot be edited behind PgBouncer | Set `pooler_mode = "transaction"` under `[profiles.<name>.desktop]` if detection guesses wrong |
+| Reporting an issue | `nexql-desktop --diagnostics-bundle` writes a JSON report with no passwords and no SQL |
+
+## Free to use
+
+The workbench is free, including EXPLAIN, NexQL Bot, the DBA tools and MCP. Paid plans are being finalised during the beta; see the [website](https://nexql.astrx.dev/desktop).
+
+## Build
+
+Check out `mcp/` and `vsc-themes/` next to this directory.
+
+The shared `nexql-*` crates are pinned to an `nexql-oss/mcp` release tag in `Cargo.toml` (ADR-002). A `[patch]` section at the end of `Cargo.toml` builds them from `../mcp/crates/*` instead, so changes there show up here without a release. To build from the pinned tag alone, delete that section. When you bump the tag, change it in `Cargo.toml` and the `ref:` of the `mcp` checkout in both workflows.
+
+Linux needs clang/libclang, OpenSSL headers (for SQLCipher) and the Vulkan, Wayland, xkbcommon, xcb and D-Bus development libraries. The psql terminal and backup/restore use `psql`, `pg_dump` and `pg_restore` from your `PATH`.
+
+```bash
+cargo run --release -p nexql-desktop
+```
+
+```bash
+./target/release/nexql-desktop --doctor
+```
+
+### Extending the app
 
 Other builds can replace the panel through `nexql_desktop::ext` (ADR-001): the app is also a library, `nexql_desktop::run(Extensions)` starts it, and an `AgentExtension` gets an `AgentHost` with the window's state, a read-only tool session, and `run_approved` for SQL the person approves. Panels draw with `nexql_desktop::kit` so they match the window. The `test-support` feature adds an offscreen window (`nexql_desktop::testing`) for their screenshot tests.
 
@@ -166,6 +314,6 @@ The SSH tunnel test starts a throwaway `sshd` as your user:
 NEXQL_TEST_PG_URL='postgres://postgres@127.0.0.1:55439/postgres?sslmode=disable' scripts/test-ssh.sh
 ```
 
-## Design
+## Design and license
 
-Architecture decision records are in [`docs/adr/`](docs/adr/).
+Architecture decision records are in [`docs/adr/`](docs/adr/). The crates are licensed `Apache-2.0 OR GPL-3.0-only`.
