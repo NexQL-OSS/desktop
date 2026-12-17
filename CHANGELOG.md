@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+- **New SQL file** in a database's right-click menu opens an empty file on that database.
+- SQL files and notebooks show the database they run on, also for a connection's own database: `Falcon DB/postgres` instead of `Falcon DB`. Editing a connection's database no longer moves files written for the old one.
+- Windows: NexQL Bot can drive the app when it runs on an agent CLI (Claude Code, Codex and others), as it already could on Linux. Before, it only had database tools and said it could not open anything.
+- NexQL Bot can open one database of a connection, start an empty notebook, and find and open your saved notebooks by name.
+- Windows: indexing the schema no longer fails with "Access is denied". The index was written to the folder the app was started in; it now goes under your user folder.
+
 ## [0.2.0] - 2026-12-17
 
 ### Connections, databases and windows

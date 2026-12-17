@@ -180,7 +180,8 @@ fn bind_keys(config_dir: &Path, cx: &mut App) -> Vec<String> {
 /// Starts NexQL Desktop: command-line modes first, then the window.
 pub fn run(extensions: ext::Extensions) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if !args.is_empty() {
+    // The bridge talks over the pipes it was given, never a console.
+    if args.first().is_some_and(|a| a != "attach") {
         win_console::attach_parent();
     }
     if args.iter().any(|a| a == "--gpu-info") {

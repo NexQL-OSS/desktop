@@ -1290,6 +1290,27 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.open_database_tool("ui_db_tmp2", DatabaseTool::Notebook, window, cx);
         assert_eq!(app.active_rail, RailSection::Notebooks);
         assert_eq!(app.notebook.path, None);
+        // A new file belongs to the database it was asked for on.
+        app.open_database_tool("ui_db_tmp2", DatabaseTool::SqlFile, window, cx);
+        assert_eq!(app.active_rail, RailSection::Sql);
+        let tab = &app.tabs[app.active_tab];
+        assert!(tab.sql.is_empty());
+        let on = tab.conn.clone().unwrap();
+        assert_eq!(app.target_name(&on), "local/ui_db_tmp2");
+        // The assistant opens databases the same way.
+        let mut ask = |app: &mut NexqlDesktopApp, name: &str, args: serde_json::Value| {
+            ask_app(app, window, cx, name, args)
+        };
+        let listed = ask(app, "list_databases", serde_json::json!({}));
+        assert!(listed.content.contains("ui_db_tmp2"), "{}", listed.content);
+        let open = |database: &str| serde_json::json!({"name": "local", "database": database});
+        assert!(ask(app, "connect_connection", open("no_such_db")).is_error);
+        assert_eq!(app.ws.key(), key("local", Some("ui_db_tmp2")));
+        assert!(!ask(app, "connect_connection", open(&home)).is_error);
+        assert_eq!(app.ws.key(), key("local", None));
+        let back = ask(app, "connect_connection", open("UI_DB_TMP2"));
+        assert!(!back.is_error, "{}", back.content);
+        assert_eq!(app.ws.key(), key("local", Some("ui_db_tmp2")));
         app.open_database_tool(&home, DatabaseTool::Psql, window, cx);
         // It was left open, so there is nothing to wait for.
         assert!(app.live().is_some());
@@ -2118,6 +2139,36 @@ fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
             json!({"name": "nope"}),
         );
         assert!(r.is_error);
+
+        // Notebooks open by name, and only from the app's own folder.
+        let folder = app.env.data_dir.join("notebooks");
+        std::fs::create_dir_all(&folder).unwrap();
+        let saved = crate::notebook::NotebookDocument::new_scratch()
+            .to_pgsql_string_sanitized()
+            .unwrap();
+        std::fs::write(folder.join("Monthly claims.pgsql"), &saved).unwrap();
+        std::fs::write(app.env.data_dir.join("outside.pgsql"), &saved).unwrap();
+        let r = ask_app(app, window, cx, "list_notebooks", json!({}));
+        assert!(r.content.contains("Monthly claims.pgsql"), "{}", r.content);
+        let name = json!({"name": "monthly claims"});
+        let r = ask_app(app, window, cx, "open_notebook", name);
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.active_rail, RailSection::Notebooks);
+        assert!(app.notebook.path.is_some());
+        let name = json!({"name": "../outside.pgsql"});
+        assert!(ask_app(app, window, cx, "open_notebook", name).is_error);
+        app.active_rail = RailSection::Sql;
+        let r = ask_app(
+            app,
+            window,
+            cx,
+            "app_navigate",
+            json!({"id": "new_notebook"}),
+        );
+        assert!(!r.is_error, "{}", r.content);
+        assert_eq!(app.active_rail, RailSection::Notebooks);
+        assert_eq!(app.notebook.path, None);
+        assert!(ask_app(app, window, cx, "list_databases", json!({})).is_error);
 
         // The summary has columns and counts, never rows.
         let r = ask_app(app, window, cx, "result_summary", json!({}));
@@ -3288,6 +3339,41 @@ fn key(profile: &str, database: Option<&str>) -> WorkspaceKey {
         profile: Some(profile.into()),
         database: database.map(str::to_string),
     }
+}
+
+#[gpui_kit::test]
+fn files_belong_to_a_database_not_to_a_connection(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = |db: &str| {
+        format!(
+            "default_profile = \"Falcon DB\"\n\n[profiles.\"Falcon DB\"]\nhost = \"127.0.0.1\"\nport = 1\ndbname = \"{db}\"\n"
+        )
+    };
+    let (app, mut cx) = open_app(cx, dir.path(), &config("main"), false, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        // The connection's own database is named like any other.
+        assert_eq!(app.target_name(&key("Falcon DB", None)), "Falcon DB/main");
+        assert_eq!(
+            app.target_name(&key("Falcon DB", Some("dev"))),
+            "Falcon DB/dev"
+        );
+        app.open_tab(None, "SELECT 1".into(), window, cx);
+        app.tabs[app.active_tab].conn = Some(key("Falcon DB", None));
+        app.open_tab(None, "SELECT 2".into(), window, cx);
+        app.tabs[app.active_tab].conn = Some(key("Falcon DB", Some("dev")));
+
+        // Pointing the connection at another database moves no file.
+        std::fs::write(&app.env.config_path, config("dev")).unwrap();
+        app.reload_profiles();
+        let on: Vec<String> = app
+            .tabs
+            .iter()
+            .filter(|t| t.sql.starts_with("SELECT ") && t.sql.len() == 8)
+            .map(|t| app.target_name(t.conn.as_ref().unwrap()))
+            .collect();
+        assert_eq!(on, ["Falcon DB/main", "Falcon DB/dev"]);
+        assert_eq!(app.tabs[app.active_tab].conn, Some(key("Falcon DB", None)));
+    });
 }
 
 fn wait_live(cx: &mut VisualTestContext, app: &App) {

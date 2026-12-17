@@ -11,6 +11,8 @@ pub mod jsonc;
 pub mod paths;
 #[cfg(unix)]
 mod peer;
+#[cfg(windows)]
+mod pipe;
 pub mod scoped;
 
 pub use attach::attach_stream;
@@ -26,9 +28,13 @@ pub use interop::{
     load_and_update_profile_lossless, read_desktop_profile, write_atomic_keeping_mode,
     write_private_atomic,
 };
+#[cfg(unix)]
+pub use ipc::ChildServer;
 pub use ipc::{
-    BackendFactory, ChildServer, ClientAllowlist, HubClient, McpHubServer, PendingClient,
+    BackendFactory, ClientAllowlist, HubClient, McpHubServer, PendingClient, child_address,
     current_uid,
 };
 pub use jsonc::{patch_jsonc, strip_jsonc};
+#[cfg(windows)]
+pub use pipe::ChildServer;
 pub use scoped::{McpSessionContext, ScopedToolBackend};

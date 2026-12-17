@@ -30,7 +30,7 @@ impl NexqlDesktopApp {
                 let what = ws.unsaved().or(psql.then_some(
                     "a psql session running (a transaction open in it would be rolled back)",
                 ))?;
-                Some((ws.key().label(), what))
+                Some((self.target_name(&ws.key()), what))
             })
             .collect();
         held.sort();

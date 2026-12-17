@@ -1239,7 +1239,7 @@ impl NexqlDesktopApp {
     fn log(&mut self, message: impl Into<String>) {
         let mut message = message.into();
         if self.background {
-            message = format!("[{}] {message}", self.ws.key().label());
+            message = format!("[{}] {message}", self.target_name(&self.ws.key()));
         }
         self.messages.push(message);
         if self.messages.len() > 500 {

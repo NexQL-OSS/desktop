@@ -42,7 +42,10 @@ impl NexqlDesktopApp {
         // An open one still works when its profile was since removed.
         let open = self.workspaces().any(|ws| ws.key() == *conn);
         if !open && !self.config.profiles.contains_key(profile) {
-            let why = format!("The connection {} no longer exists.", conn.label());
+            let why = format!(
+                "The connection {} no longer exists.",
+                self.target_name(conn)
+            );
             self.warn(why, cx);
             return;
         }
@@ -76,7 +79,7 @@ impl NexqlDesktopApp {
         } else if let Some(target) = self.pending_reveal.take() {
             let why = format!(
                 "Could not read the schema of {}, so {} was not opened.",
-                self.ws.key().label(),
+                self.target_name(&self.ws.key()),
                 target.label()
             );
             self.warn(why, cx);
@@ -109,7 +112,7 @@ impl NexqlDesktopApp {
             let why = format!(
                 "{} no longer exists in {}.",
                 target.label(),
-                self.ws.key().label()
+                self.target_name(&self.ws.key())
             );
             self.warn(why, cx);
         }

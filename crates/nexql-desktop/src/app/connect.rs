@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::conn_workspace::WorkspaceKey;
 use super::server_tree::ServerList;
-use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
+use super::{CatalogSnapshot, NexqlDesktopApp, RailSection, UiEvent};
 use crate::completion::SchemaIndex;
 use crate::profiles::{
     self, ConnectError, ConnectRequest, Opened, limit_mode, mode_label, next_mode,
@@ -28,6 +28,7 @@ pub(super) struct Live {
 /// What the explorer can open on a database.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum DatabaseTool {
+    SqlFile,
     Notebook,
     Psql,
 }
@@ -101,6 +102,21 @@ pub(super) fn load_profile_envs(path: &Path, names: &[String]) -> BTreeMap<Strin
         .collect()
 }
 
+/// The database a profile connects to unless told another.
+pub(super) fn own_database(profile: &nexql_conn::ProfileConfig) -> String {
+    profile
+        .dbname
+        .clone()
+        .or_else(|| {
+            profile
+                .url
+                .as_deref()
+                .and_then(|url| nexql_conn::params_from_url(url).ok())
+                .and_then(|p| p.dbname)
+        })
+        .unwrap_or_else(|| "postgres".into())
+}
+
 impl NexqlDesktopApp {
     pub(super) fn live(&self) -> Option<&Live> {
         match &self.ws.conn {
@@ -110,10 +126,9 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn connection_label(&self) -> String {
-        let name = match (&self.ws.profile, &self.ws.database_override) {
-            (Some(name), Some(db)) => format!("{name}/{db}"),
-            (Some(name), None) => name.clone(),
-            (None, _) => "no profile".into(),
+        let name = match &self.ws.profile {
+            Some(_) => self.target_name(&self.ws.key()),
+            None => "no profile".into(),
         };
         match &self.ws.conn {
             ConnState::Offline if self.profile_names.is_empty() => "No connections yet".into(),
@@ -302,10 +317,26 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         match tool {
+            DatabaseTool::SqlFile => self.new_sql_file(window, cx),
             DatabaseTool::Notebook => self.new_notebook(window, cx),
             DatabaseTool::Psql => self.open_psql(window, cx),
         }
         cx.notify();
+    }
+
+    /// Shows an empty SQL file on the database on screen. Switching to a
+    /// database may have just opened one, which is then used.
+    fn new_sql_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.ws.key();
+        let empty = self
+            .tabs
+            .iter()
+            .position(|t| t.conn.as_ref() == Some(&key) && t.sql.trim().is_empty());
+        match empty {
+            Some(index) => self.select_tab(index, window, cx),
+            None => self.open_tab(None, String::new(), window, cx),
+        }
+        self.active_rail = RailSection::Sql;
     }
 
     /// The database the explorer shows as connected: the live one, or the one
@@ -325,20 +356,11 @@ impl NexqlDesktopApp {
 
     /// The database a profile names, before any switch.
     pub(super) fn profile_database(&self, name: &str) -> String {
-        let Some(profile) = self.config.profiles.get(name) else {
-            return String::new();
-        };
-        profile
-            .dbname
-            .clone()
-            .or_else(|| {
-                profile
-                    .url
-                    .as_deref()
-                    .and_then(|url| nexql_conn::params_from_url(url).ok())
-                    .and_then(|p| p.dbname)
-            })
-            .unwrap_or_else(|| "postgres".into())
+        self.config
+            .profiles
+            .get(name)
+            .map(own_database)
+            .unwrap_or_default()
     }
 
     /// Connects the workspace on screen. `same_server` keeps the explorer's

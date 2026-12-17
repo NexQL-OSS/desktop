@@ -1521,6 +1521,12 @@ pub(super) fn server_database_menu(
             menu = menu
                 .item(entry(
                     &weak,
+                    "New SQL file",
+                    Some(LucideIcon::FileCode),
+                    MenuCommand::DatabaseTool(name.clone(), DatabaseTool::SqlFile),
+                ))
+                .item(entry(
+                    &weak,
                     "New SQL notebook",
                     Some(LucideIcon::NotebookPen),
                     MenuCommand::DatabaseTool(name.clone(), DatabaseTool::Notebook),

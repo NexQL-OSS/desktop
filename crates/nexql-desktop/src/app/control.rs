@@ -556,7 +556,7 @@ impl NexqlDesktopApp {
         .replace('_', " ");
         let on = format!(
             "On {} in {} mode.",
-            ask.shown.key.label(),
+            self.target_name(&ask.shown.key),
             mode_label(ask.shown.mode)
         );
         let tab = ask

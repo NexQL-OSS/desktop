@@ -8,7 +8,7 @@
 
 use crate::kit::zpx;
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::EditorState;
@@ -214,7 +214,7 @@ impl NexqlDesktopApp {
             Some(conn) if *conn != key => {
                 let why = format!(
                     "The notebook runs on {}. Open the notebook page to switch to it.",
-                    conn.label()
+                    self.target_name(conn)
                 );
                 self.warn(why, cx);
                 return false;
@@ -537,6 +537,28 @@ impl NexqlDesktopApp {
             }
             Err(why) => self.warn(format!("Could not open the notebook: {why}"), cx),
         }
+    }
+
+    /// The notebooks in the app's own folder, newest first.
+    pub(super) fn notebook_files(&self) -> Vec<(String, PathBuf)> {
+        let Ok(entries) = std::fs::read_dir(self.env.data_dir.join("notebooks")) else {
+            return Vec::new();
+        };
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|x| x == "pgsql"))
+            .filter(|e| e.path().is_file())
+            .map(|e| {
+                let changed = e.metadata().and_then(|m| m.modified()).ok();
+                let name = e.file_name().to_string_lossy().into_owned();
+                (changed, name, e.path())
+            })
+            .collect();
+        files.sort_by(|a, b| b.cmp(a));
+        files
+            .into_iter()
+            .map(|(_, name, path)| (name, path))
+            .collect()
     }
 
     pub(super) fn pick_notebook(&mut self, window: &mut Window, cx: &mut Context<Self>) {

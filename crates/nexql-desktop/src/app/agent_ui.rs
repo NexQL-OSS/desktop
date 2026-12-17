@@ -115,6 +115,12 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "new_notebook",
+            PaletteAction::OpenNotebooks,
+            "Start an empty notebook on the active connection",
+            true,
+        ),
+        a(
             "open_notebook_file",
             PaletteAction::OpenNotebookFile,
             "Ask the person to pick a .pgsql notebook file",
@@ -253,6 +259,8 @@ const QUIET: &[&str] = &[
     "app_state",
     "app_list_actions",
     "list_connections",
+    "list_databases",
+    "list_notebooks",
     "list_saved_queries",
     "editor_get_sql",
     "result_summary",
@@ -408,6 +416,27 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
             true,
         ),
         tool(
+            "list_databases",
+            "The databases on the server of the active connection, and which are open. Open one with connect_connection.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "list_notebooks",
+            "The notebooks in the app's notebook folder, newest first.",
+            json!({}),
+            &[],
+            true,
+        ),
+        tool(
+            "open_notebook",
+            "Opens a notebook from list_notebooks on the active connection. Runs nothing. Unsaved changes in the open one are kept in a file.",
+            json!({"name": {"type": "string"}}),
+            &["name"],
+            true,
+        ),
+        tool(
             "list_saved_queries",
             "Titles of saved queries.",
             json!({}),
@@ -474,8 +503,11 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
         ),
         tool(
             "connect_connection",
-            "Connects to a saved connection and makes it the active one.",
-            name.clone(),
+            "Opens a saved connection, or one database on its server, and shows it in the explorer. What was open stays open.",
+            json!({
+                "name": {"type": "string", "description": "Connection name"},
+                "database": {"type": "string", "description": "Optional: another database on the same server. Without it, the connection's own."},
+            }),
             &["name"],
             false,
         ),
@@ -618,7 +650,10 @@ fn note_for(name: &str, args: &Value) -> String {
         "edit_connection_form" => "opened a connection to edit".into(),
         "run_sql" | "run_readonly_sql" => "ran a query in a new tab".into(),
         "editor_set_sql" => "wrote SQL into the editor".into(),
-        "connect_connection" => format!("connecting to {}", text(args, "name").unwrap_or("…")),
+        "connect_connection" => match (text(args, "name"), text(args, "database")) {
+            (Some(name), Some(database)) => format!("opened {name}/{database}"),
+            (name, _) => format!("opened {}", name.unwrap_or("…")),
+        },
         "set_theme" => format!("switched theme to {}", text(args, "id").unwrap_or("…")),
         other => pretty(other),
     }
@@ -908,6 +943,43 @@ impl NexqlDesktopApp {
         })
     }
 
+    /// `database` on the server of `profile`. Refuses one the server is known
+    /// not to have.
+    fn database_key(&self, profile: &str, database: &str) -> Result<WorkspaceKey, String> {
+        // Every open database of the server has its own copy of the list, and
+        // one read before a CREATE DATABASE lacks the new one.
+        let lists: Vec<_> = self
+            .workspaces()
+            .filter(|ws| ws.profile.as_deref() == Some(profile))
+            .filter_map(|ws| ws.server_tree.databases.as_ref()?.as_ref().ok())
+            .collect();
+        let usable = || {
+            lists
+                .iter()
+                .copied()
+                .flatten()
+                .filter(|d| d.allow_connections)
+        };
+        let name = usable()
+            .find(|d| d.name == database)
+            .or_else(|| usable().find(|d| d.name.eq_ignore_ascii_case(database)))
+            .map(|d| d.name.clone());
+        let name = match name {
+            Some(name) => name,
+            // Nothing read yet: the server decides.
+            None if lists.is_empty() => database.to_string(),
+            None => {
+                return Err(format!(
+                    "no database \"{database}\" on {profile}. Use list_databases, or app_navigate refresh_schema first if it is new."
+                ));
+            }
+        };
+        Ok(WorkspaceKey {
+            profile: Some(profile.to_string()),
+            database: (name != self.profile_database(profile)).then_some(name),
+        })
+    }
+
     pub(super) fn require_connection_name(&self, args: &Value) -> Result<String, String> {
         let name = text(args, "name").ok_or("name is required.")?;
         self.profile_names
@@ -1027,7 +1099,11 @@ impl NexqlDesktopApp {
                         None => Err("the query did not start; see the Messages tab.".into()),
                     };
                 }
-                self.perform_action(spec.action, window, cx);
+                if spec.id == "new_notebook" {
+                    self.new_notebook(window, cx);
+                } else {
+                    self.perform_action(spec.action, window, cx);
+                }
                 Ok(Reply::Text(format!("done: {}", spec.about)))
             }
             "open_settings_page" => {
@@ -1183,6 +1259,70 @@ impl NexqlDesktopApp {
                     .collect();
                 Ok(Reply::Text(json!({"connections": rows}).to_string()))
             }
+            "list_databases" => {
+                let Some(profile) = self.ws.profile.clone() else {
+                    return Err("no connection is open. Use connect_connection first.".into());
+                };
+                let databases = match &self.ws.server_tree.databases {
+                    Some(Ok(databases)) => databases,
+                    Some(Err(why)) => {
+                        return Err(format!("could not read the databases: {}", clip(why, 200)));
+                    }
+                    None => return Err("the databases are not read yet. Try again shortly.".into()),
+                };
+                let active = self.active_database();
+                let open: Vec<String> = self
+                    .open_connections()
+                    .iter()
+                    .filter(|ws| ws.profile.as_ref() == Some(&profile))
+                    .map(|ws| {
+                        ws.database_override
+                            .clone()
+                            .unwrap_or_else(|| self.profile_database(&profile))
+                    })
+                    .collect();
+                let rows: Vec<Value> = databases
+                    .iter()
+                    .filter(|d| d.allow_connections)
+                    .map(|d| {
+                        json!({
+                            "name": d.name,
+                            "open": open.contains(&d.name),
+                            "active": active.as_ref() == Some(&d.name),
+                        })
+                    })
+                    .collect();
+                Ok(Reply::Text(
+                    json!({"connection": profile, "databases": rows}).to_string(),
+                ))
+            }
+            "list_notebooks" => Ok(Reply::Text(
+                json!({
+                    "notebooks": self.notebook_files().iter().map(|(n, _)| n).collect::<Vec<_>>()
+                })
+                .to_string(),
+            )),
+            "open_notebook" => {
+                let name = text(args, "name").ok_or("name is required.")?;
+                // Only what the list holds: a path from outside is not read.
+                let stem = |n: &str| n.trim_end_matches(".pgsql").to_lowercase();
+                let path = self
+                    .notebook_files()
+                    .into_iter()
+                    .find(|(n, _)| stem(n) == stem(name))
+                    .map(|(_, path)| path)
+                    .ok_or_else(|| {
+                        format!(
+                            "no notebook called \"{name}\". Use list_notebooks, or app_navigate open_notebook_file to let the person pick a file."
+                        )
+                    })?;
+                self.open_notebook_file(&path, window, cx);
+                if self.notebook.path.as_ref() != Some(&path) {
+                    return Err("the notebook could not be read; see the Messages tab.".into());
+                }
+                self.active_rail = RailSection::Notebooks;
+                done("opened")
+            }
             "list_saved_queries" => Ok(Reply::Text(
                 json!({
                     "saved_queries": self.saved_queries.iter().map(|q| &q.title).collect::<Vec<_>>()
@@ -1247,9 +1387,20 @@ impl NexqlDesktopApp {
             }
             "connect_connection" => {
                 let name = self.require_connection_name(args)?;
+                let key = match text(args, "database") {
+                    Some(database) => self.database_key(&name, database)?,
+                    None => WorkspaceKey {
+                        profile: Some(name),
+                        database: None,
+                    },
+                };
                 self.sidebar_open = true;
-                self.connect_profile(&name, window, cx);
-                done("connecting; check app_state for the result")
+                self.open_connection(key.clone(), window, cx);
+                self.unfold_database(&key);
+                Ok(Reply::Text(format!(
+                    "opening {}; check app_state for the result",
+                    self.target_name(&key)
+                )))
             }
             "disconnect" => {
                 if !self.disconnect(cx) {
@@ -1377,7 +1528,7 @@ impl NexqlDesktopApp {
         (*conn != self.ws.key() && !self.notebook_is_blank()).then(|| {
             format!(
                 "the notebook runs on {}, not the connection on screen. Open it with app_navigate open_notebooks first.",
-                conn.label()
+                self.target_name(conn)
             )
         })
     }

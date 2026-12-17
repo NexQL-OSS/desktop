@@ -92,6 +92,12 @@ impl NexqlDesktopApp {
         for problem in problems {
             self.log(problem);
         }
+        let databases: Vec<(String, String)> = before
+            .profiles
+            .iter()
+            .map(|(name, old)| (name.clone(), super::connect::own_database(old)))
+            .collect();
+        self.keep_files_on_their_database(&databases);
         self.profile_names = sorted_profile_names(&self.config);
         self.profile_groups = load_profile_groups(&self.env.config_path, &self.profile_names);
         self.profile_envs =

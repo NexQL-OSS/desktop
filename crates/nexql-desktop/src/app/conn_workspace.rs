@@ -54,6 +54,8 @@ pub(super) struct WorkspaceKey {
 }
 
 impl WorkspaceKey {
+    /// An id for maps and colours. What people read is
+    /// `NexqlDesktopApp::target_name`, which always names the database.
     pub(super) fn label(&self) -> String {
         match (&self.profile, &self.database) {
             (Some(profile), Some(database)) => format!("{profile}/{database}"),
@@ -295,6 +297,50 @@ pub(super) fn new_result_table(
 }
 
 impl NexqlDesktopApp {
+    /// Where a file runs, as shown to people: always a database, never only
+    /// the connection it is reached through.
+    pub(super) fn target_name(&self, key: &WorkspaceKey) -> String {
+        match (&key.profile, &key.database) {
+            (Some(profile), None) if self.config.profiles.contains_key(profile) => {
+                format!("{profile}/{}", self.profile_database(profile))
+            }
+            _ => key.label(),
+        }
+    }
+
+    /// Files stay on their database when a connection's own database is
+    /// edited. `before` has each connection's database until now.
+    pub(super) fn keep_files_on_their_database(&mut self, before: &[(String, String)]) {
+        for (profile, old) in before {
+            if !self.config.profiles.contains_key(profile) {
+                continue;
+            }
+            let new = self.profile_database(profile);
+            if new == *old {
+                continue;
+            }
+            let repin = |conn: &mut Option<WorkspaceKey>| {
+                let Some(key) = conn else { return };
+                if key.profile.as_ref() != Some(profile) {
+                    return;
+                }
+                if key.database.is_none() {
+                    key.database = Some(old.clone());
+                } else if key.database.as_ref() == Some(&new) {
+                    key.database = None;
+                }
+            };
+            self.tabs
+                .iter_mut()
+                .filter(|t| !t.sql.trim().is_empty())
+                .for_each(|t| repin(&mut t.conn));
+            if !self.notebook_is_blank() {
+                repin(&mut self.notebook_conn);
+            }
+            self.workspace_dirty = true;
+        }
+    }
+
     /// An id no connection attempt has had.
     pub(super) fn new_workspace_id(&mut self) -> WorkspaceId {
         self.last_workspace_id = self.last_workspace_id.next();
@@ -577,7 +623,7 @@ impl NexqlDesktopApp {
                 let why = format!(
                     "\"{}\" runs on {}. Choose the tab to switch to it.",
                     tab.title,
-                    conn.label()
+                    self.target_name(conn)
                 );
                 self.warn(why, cx);
                 false
@@ -726,7 +772,7 @@ impl NexqlDesktopApp {
         let held = self
             .workspaces()
             .filter(|ws| close(ws))
-            .find_map(|ws| Some((ws.key().label(), ws.unsaved()?)));
+            .find_map(|ws| Some((self.target_name(&ws.key()), ws.unsaved()?)));
         let Some((label, what)) = held else {
             return false;
         };
@@ -749,7 +795,7 @@ impl NexqlDesktopApp {
             .filter_map(|key| {
                 let mut ws = self.parked.remove(key)?;
                 self.release(&mut ws);
-                Some(key.label())
+                Some(self.target_name(key))
             })
             .collect()
     }

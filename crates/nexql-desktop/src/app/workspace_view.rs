@@ -269,6 +269,7 @@ impl NexqlDesktopApp {
             let active = idx == self.active_tab;
             let conn = tab.conn.clone().unwrap_or_default();
             let conn_color = self.connection_color(&conn);
+            let runs_on = format!("Runs on {}", self.target_name(&conn));
             let group: SharedString = format!("tab-{idx}").into();
             tabs = tabs.child(
                 h_flex()
@@ -312,9 +313,7 @@ impl NexqlDesktopApp {
                             this.close_tab(idx, window, cx);
                         }),
                     )
-                    .tooltip(move |window, cx| {
-                        Tooltip::new(format!("Runs on {}", conn.label())).build(window, cx)
-                    })
+                    .tooltip(move |window, cx| Tooltip::new(runs_on.clone()).build(window, cx))
                     .child(
                         Icon::new(LucideIcon::FileCode)
                             .size(zpx(14.))

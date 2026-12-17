@@ -252,12 +252,12 @@ impl NexqlDesktopApp {
         self.open_dba_tab(tab, cx);
     }
 
-    /// Shell of the connection name for the title bar and status bar.
+    /// The connection and database on screen, for the title bar and status bar.
     fn short_connection(&self) -> String {
         match (&self.ws.conn, self.ws.profile.as_deref()) {
             (_, None) if self.profile_names.is_empty() => "No connection".into(),
             (_, None) => "Not connected".into(),
-            (_, Some(name)) => name.to_string(),
+            (_, Some(_)) => self.target_name(&self.ws.key()),
         }
     }
 

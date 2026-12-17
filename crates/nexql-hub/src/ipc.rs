@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use nexql_proto::ToolBackend;
+use nexql_proto::{McpHandler, StdioServer};
 #[cfg(unix)]
-use nexql_proto::{McpHandler, StdioServer, ToolCallResult, ToolDescriptor};
+use nexql_proto::{ToolCallResult, ToolDescriptor};
+use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(unix)]
 use tokio::net::UnixListener;
 #[cfg(unix)]
 use tokio::task::JoinHandle;
-#[cfg(unix)]
 use uuid::Uuid;
 
 use crate::error::HubError;
@@ -159,6 +160,7 @@ impl ClientAllowlist {
         self.with(|s| s.pending.clone())
     }
 
+    #[cfg(unix)]
     fn request(&self, client: PendingClient) {
         self.with(|s| {
             if !s.pending.iter().any(|p| p.key == client.key) && s.pending.len() < 8 {
@@ -231,15 +233,18 @@ impl HubClient {
 pub type BackendFactory = Arc<dyn Fn(&HubClient) -> Arc<dyn ToolBackend> + Send + Sync>;
 
 /// Serves one client until it hangs up.
-#[cfg(unix)]
-async fn serve_client(stream: tokio::net::UnixStream, backend: Arc<dyn ToolBackend>, id: &str) {
-    let (reader, writer) = stream.into_split();
+pub(crate) async fn serve_client(
+    reader: impl AsyncRead + Unpin + Send + 'static,
+    writer: impl AsyncWrite + Unpin + Send + 'static,
+    backend: Arc<dyn ToolBackend>,
+    id: &str,
+) {
     let handler = McpHandler::new(backend).with_server_title("NexQL Desktop MCP Hub");
     if let Err(err) = StdioServer::from_handler(handler)
         .serve(reader, writer)
         .await
     {
-        tracing::debug!(client_id = id, "UDS MCP client disconnected: {err}");
+        tracing::debug!(client_id = id, "MCP client disconnected: {err}");
     }
 }
 
@@ -329,7 +334,10 @@ impl ChildServer {
                     continue;
                 }
                 let backend = Arc::clone(&backend);
-                clients.spawn(async move { serve_client(stream, backend, "child").await });
+                clients.spawn(async move {
+                    let (reader, writer) = stream.into_split();
+                    serve_client(reader, writer, backend, "child").await;
+                });
             }
         });
         Ok(Self {
@@ -347,19 +355,16 @@ impl Drop for ChildServer {
     }
 }
 
-#[cfg(not(unix))]
-pub struct ChildServer;
-
-#[cfg(not(unix))]
-impl ChildServer {
-    pub fn bind(
-        _socket_path: impl AsRef<Path>,
-        _backend: Arc<dyn ToolBackend>,
-    ) -> Result<Self, HubError> {
-        Err(HubError::Config(
-            "the MCP hub is not available on Windows yet".into(),
-        ))
+/// Where a [`ChildServer`] listens: a socket in `dir`, which must be private
+/// to this user, or on Windows a pipe with a name of its own.
+pub fn child_address(dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        PathBuf::from(format!(r"\\.\pipe\nexql-agent-{}", Uuid::new_v4()))
     }
+    #[cfg(not(windows))]
+    dir.join("app.sock")
 }
 
 /// Unix Domain Socket MCP Hub listener (`0600` perms, `SO_PEERCRED` UID check,
@@ -469,7 +474,10 @@ impl McpHubServer {
                     allowlist: allowlist.clone(),
                     key: client.key.clone(),
                 });
-                tokio::spawn(async move { serve_client(stream, backend, &client.id).await });
+                tokio::spawn(async move {
+                    let (reader, writer) = stream.into_split();
+                    serve_client(reader, writer, backend, &client.id).await;
+                });
             }
         });
 

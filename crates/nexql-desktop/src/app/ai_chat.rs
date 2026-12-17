@@ -1363,7 +1363,10 @@ impl NexqlDesktopApp {
             && let Some((_, Some(target))) = self.ai.approvals.get(call_id)
             && *target != self.ws.key()
         {
-            let why = format!("This runs on {}. Switch to it to allow.", target.label());
+            let why = format!(
+                "This runs on {}. Switch to it to allow.",
+                self.target_name(target)
+            );
             self.warn(why, cx);
             return;
         }
@@ -1762,7 +1765,7 @@ impl NexqlDesktopApp {
         if let Some(target) = elsewhere {
             let why = format!(
                 "This was proposed for {}. Switch to it to test.",
-                target.label()
+                self.target_name(&target)
             );
             self.warn(why, cx);
             return;
@@ -1901,7 +1904,7 @@ impl NexqlDesktopApp {
         {
             let why = format!(
                 "This was proposed for {}. Switch to it to approve.",
-                target.label()
+                self.target_name(target)
             );
             self.warn(why, cx);
             return;
@@ -2163,7 +2166,7 @@ async fn serve_turn(
     if turn.session.mode != AgentMode::Agent {
         backend = backend.free_only();
     }
-    let socket = dir.join("app.sock");
+    let socket = nexql_hub::child_address(dir);
     let server =
         nexql_hub::ChildServer::bind(&socket, Arc::new(backend)).map_err(|e| e.to_string())?;
     Ok((
@@ -2237,7 +2240,9 @@ async fn run_external(mut turn: ExternalTurn<'_>) -> Result<StopReason, String> 
         system.push_str(
             " The tools whose names start with `app_` drive the NexQL window the person is \
              looking at: open pages and objects, write SQL into the editor, run it. Use them when \
-             the person asks for something to be done in the app. The ones that change something \
+             the person asks for something to be done in the app, such as opening a connection, a \
+             database, a table or a notebook: look the name up with app_list_connections, \
+             app_list_databases or app_list_notebooks first. The ones that change something \
              ask the person first, and app_run_sql is the way to run a change.",
         );
     }
