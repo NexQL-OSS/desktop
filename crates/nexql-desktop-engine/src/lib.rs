@@ -11,8 +11,8 @@ pub mod splitter;
 pub mod ssh;
 
 pub use catalog::{
-    CatalogColumn, ColumnInfo, DbObject, ForeignKeyEdge, ObjectKind, TableInfo, quote_ident,
-    quote_literal,
+    CatalogColumn, CatalogName, CatalogPart, ColumnInfo, DbObject, ForeignKeyEdge, NamedKind,
+    ObjectKind, PartKind, TableInfo, quote_ident, quote_literal,
 };
 pub use columnar::{ColumnBuffer, ColumnSchema, PAGE_SIZE, ResultPage, SpillStore};
 pub use edit::{
@@ -22,7 +22,7 @@ pub use edit::{
 pub use error::{DbErrorInfo, EngineError};
 pub use pooler::{PoolerCapabilities, PoolerMode, detect_pooler_mode, resolve_pooler_capabilities};
 pub use session::{ActiveQueryRegistry, PinnedSession, QueryEvent, ServerEvent, ensure_read_only};
-pub use splitter::{SqlStatement, split_statements};
+pub use splitter::{SqlStatement, split_statements, statement_at};
 pub use ssh::{
     HostFieldMatch, HostKeyCheck, SshAuthMethod, SshHop, SshPassphrase, SshTunnelConfig,
     TunnelHandle, default_known_hosts_path, match_host_field, open_ssh_tunnel,

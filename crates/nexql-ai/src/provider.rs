@@ -32,6 +32,19 @@ pub enum AiProviderKind {
     OpenRouter,
     /// Any OpenAI-compatible endpoint.
     Custom,
+    /// The person's own agent CLIs, on their own login; see `agent::external`.
+    #[serde(rename = "claude-code")]
+    ClaudeCode,
+    #[serde(rename = "codex")]
+    Codex,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    #[serde(rename = "copilot")]
+    CopilotCli,
+    #[serde(rename = "cursor")]
+    Cursor,
+    #[serde(rename = "gemini-cli")]
+    GeminiCli,
 }
 
 /// How a provider's HTTP API is spoken.
@@ -43,10 +56,18 @@ pub enum Wire {
     OpenAiChat,
     Anthropic,
     Gemini,
+    /// A local agent CLI, spoken to over its standard streams.
+    Cli,
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 17] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::OpenCode,
+        Self::CopilotCli,
+        Self::Cursor,
+        Self::GeminiCli,
         Self::Anthropic,
         Self::OpenAi,
         Self::Gemini,
@@ -74,6 +95,12 @@ impl AiProviderKind {
             Self::Mistral => "mistral",
             Self::OpenRouter => "openrouter",
             Self::Custom => "custom",
+            Self::ClaudeCode => "claude-code",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::CopilotCli => "copilot",
+            Self::Cursor => "cursor",
+            Self::GeminiCli => "gemini-cli",
         }
     }
 
@@ -86,8 +113,22 @@ impl AiProviderKind {
             Self::Offline => Wire::None,
             Self::Anthropic => Wire::Anthropic,
             Self::Gemini => Wire::Gemini,
+            k if k.is_cli() => Wire::Cli,
             _ => Wire::OpenAiChat,
         }
+    }
+
+    /// Answers come from an agent CLI installed on this machine.
+    pub fn is_cli(self) -> bool {
+        matches!(
+            self,
+            Self::ClaudeCode
+                | Self::Codex
+                | Self::OpenCode
+                | Self::CopilotCli
+                | Self::Cursor
+                | Self::GeminiCli
+        )
     }
 
     /// No data leaves this machine (or, for `Custom`, the user's own server on loopback).
@@ -97,15 +138,16 @@ impl AiProviderKind {
 
     /// An API key is required to call the provider.
     pub fn needs_key(self) -> bool {
-        !matches!(
-            self,
-            Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom
-        )
+        !(self.is_cli()
+            || matches!(
+                self,
+                Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom
+            ))
     }
 
     /// The base URL is the user's to choose.
     pub fn url_editable(self) -> bool {
-        matches!(self, Self::Custom | Self::LocalOllama | Self::LmStudio)
+        self.is_cli() || matches!(self, Self::Custom | Self::LocalOllama | Self::LmStudio)
     }
 
     pub fn label(self) -> &'static str {
@@ -121,6 +163,12 @@ impl AiProviderKind {
             Self::Mistral => "Mistral",
             Self::OpenRouter => "OpenRouter",
             Self::Custom => "Custom (OpenAI-compatible)",
+            Self::ClaudeCode => "Claude Code (CLI)",
+            Self::Codex => "Codex (CLI)",
+            Self::OpenCode => "OpenCode (CLI)",
+            Self::CopilotCli => "GitHub Copilot (CLI)",
+            Self::Cursor => "Cursor (CLI)",
+            Self::GeminiCli => "Gemini (CLI)",
         }
     }
 
@@ -144,6 +192,12 @@ impl AiProviderKind {
             Self::Mistral => "Mistral models. Needs a key from console.mistral.ai.",
             Self::OpenRouter => "Hundreds of models behind one key from openrouter.ai.",
             Self::Custom => "Any server that speaks the OpenAI chat API.",
+            Self::ClaudeCode => "Your Claude Code login, with NexQL's database tools.",
+            Self::Codex => "Your Codex login, with NexQL's database tools.",
+            Self::OpenCode => "OpenCode and its providers, with NexQL's database tools.",
+            Self::CopilotCli => "Your Copilot plan, with NexQL's database tools.",
+            Self::Cursor => "The cursor-agent CLI, with NexQL's database tools.",
+            Self::GeminiCli => "Your Gemini CLI login, with NexQL's database tools.",
         }
     }
 
@@ -174,6 +228,7 @@ impl AiProviderKind {
             Self::Mistral => "mistral-large-latest",
             Self::OpenRouter => "anthropic/claude-sonnet-4",
             Self::Custom => "gpt-3.5-turbo",
+            _ => "auto",
         }
     }
 
@@ -181,6 +236,9 @@ impl AiProviderKind {
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
             Self::Offline | Self::Custom | Self::LmStudio => &[],
+            Self::ClaudeCode => &["auto", "sonnet", "opus", "haiku", "fable"],
+            Self::Codex | Self::OpenCode | Self::CopilotCli | Self::Cursor => &["auto"],
+            Self::GeminiCli => &["auto"],
             Self::LocalOllama => &["qwen2.5-coder:14b", "llama3.1:8b", "mistral:7b"],
             Self::OpenAi => &["gpt-4o-mini", "gpt-4o", "gpt-4.1"],
             Self::Anthropic => &[
@@ -203,6 +261,13 @@ impl AiProviderKind {
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Offline | Self::Custom => "",
+            // For agent CLIs this field holds the executable.
+            Self::ClaudeCode => "claude",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::CopilotCli => "copilot",
+            Self::Cursor => "cursor-agent",
+            Self::GeminiCli => "gemini",
             Self::LocalOllama => "http://127.0.0.1:11434/v1/chat/completions",
             Self::LmStudio => "http://127.0.0.1:1234/v1/chat/completions",
             Self::OpenAi => "https://api.openai.com/v1/chat/completions",
@@ -225,6 +290,7 @@ impl AiProviderKind {
             Self::Moonshot => "MOONSHOT_API_KEY",
             Self::Mistral => "MISTRAL_API_KEY",
             Self::OpenRouter => "OPENROUTER_API_KEY",
+            _ => "",
         }
     }
 }
@@ -289,6 +355,14 @@ impl AiProviderConfig {
         next
     }
 
+    /// The agent CLI to start: the configured path, or the usual name.
+    pub fn program(&self) -> &str {
+        match self.base_url.trim() {
+            "" => self.kind.default_base_url(),
+            set => set,
+        }
+    }
+
     /// The model to send: the configured one, or the provider's default.
     pub fn effective_model(&self) -> String {
         if self.model.trim().is_empty() {
@@ -319,7 +393,7 @@ impl AiProviderConfig {
     pub fn models_url(&self, api_key: Option<&str>) -> Option<String> {
         let endpoint = self.endpoint();
         match self.kind.wire() {
-            Wire::None => None,
+            Wire::None | Wire::Cli => None,
             Wire::OpenAiChat => endpoint
                 .strip_suffix("/chat/completions")
                 .map(|base| format!("{base}/models")),
@@ -370,7 +444,7 @@ pub fn auth_headers(
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     let key = api_key.map(str::trim).filter(|k| !k.is_empty());
     match cfg.kind.wire() {
-        Wire::None => {}
+        Wire::None | Wire::Cli => {}
         Wire::OpenAiChat => match key {
             Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
             None if cfg.kind.needs_key() => return Err(missing_key(cfg)),
@@ -403,7 +477,7 @@ pub fn build_request_json(
     let base = cfg.endpoint();
 
     match cfg.kind.wire() {
-        Wire::None => Err(AiError::ProviderNotConfigured(
+        Wire::None | Wire::Cli => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "Offline mode does not make HTTP requests".into(),
         )),
@@ -470,7 +544,7 @@ pub fn build_request_json(
 pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
     match kind.wire() {
-        Wire::None => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::None | Wire::Cli => Err(AiError::UnsupportedProvider("offline".into())),
         Wire::OpenAiChat => {
             let content = v["choices"][0]["message"]["content"]
                 .as_str()
@@ -584,6 +658,9 @@ impl AiClient {
         messages: &[AiMessage],
         key: Option<&str>,
     ) -> Result<AiResponse, AiError> {
+        if cfg.kind.is_cli() {
+            return crate::agent::external::complete_text(cfg, system_prompt, messages).await;
+        }
         let api_key = resolve_effective_api_key(cfg, key);
         let built = build_request_json(cfg, system_prompt, messages, api_key.as_deref())?;
         let text = self
@@ -733,6 +810,9 @@ impl AiClient {
         cfg: &AiProviderConfig,
         api_key: Option<&str>,
     ) -> Result<Vec<String>, AiError> {
+        if cfg.kind.is_cli() {
+            return crate::agent::external::cli_models(cfg.kind, cfg.program()).await;
+        }
         let url = cfg.models_url(api_key).ok_or_else(|| {
             AiError::ProviderNotConfigured(
                 cfg.kind.label().into(),
@@ -750,6 +830,12 @@ impl AiClient {
         cfg: &AiProviderConfig,
         api_key: Option<&str>,
     ) -> Result<String, AiError> {
+        if cfg.kind.is_cli() {
+            // Starting it is enough: a real question would spend the plan.
+            return crate::agent::external::probe_version(cfg.program())
+                .await
+                .map_err(|e| AiError::ProviderNotConfigured(cfg.kind.label().into(), e));
+        }
         let built = build_request_json(
             cfg,
             "Reply with the single word: ok",
@@ -841,7 +927,7 @@ pub fn status_message(status: StatusCode, body: &str) -> String {
 pub fn parse_model_list(kind: AiProviderKind, raw: &str) -> Result<Vec<String>, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
     let mut ids: Vec<String> = match kind.wire() {
-        Wire::None => Vec::new(),
+        Wire::None | Wire::Cli => Vec::new(),
         Wire::Gemini => v["models"]
             .as_array()
             .map(|a| {

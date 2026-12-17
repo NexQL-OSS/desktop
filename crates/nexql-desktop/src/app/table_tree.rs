@@ -2,6 +2,7 @@
 //! indexes, constraints and triggers, each with a right-click menu of
 //! scripts.
 
+use crate::kit::zpx;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,10 +11,11 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
+use super::explorer::{gives_way, row_name, row_text};
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent, object_menu};
 use crate::scripts::ChildKind;
@@ -66,12 +68,12 @@ impl NexqlDesktopApp {
     /// time.
     pub(super) fn toggle_table(&mut self, object: &DbObject, cx: &mut Context<Self>) {
         let oid = object.oid;
-        if self.table_tree.open.remove(&oid) {
+        if self.ws.table_tree.open.remove(&oid) {
             cx.notify();
             return;
         }
-        self.table_tree.open.insert(oid);
-        if !matches!(self.table_tree.parts.get(&oid), Some(Ok(_))) {
+        self.ws.table_tree.open.insert(oid);
+        if !matches!(self.ws.table_tree.parts.get(&oid), Some(Ok(_))) {
             self.load_table_parts(oid);
         }
         cx.notify();
@@ -81,16 +83,16 @@ impl NexqlDesktopApp {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        if matches!(self.table_tree.parts.get(&oid), Some(Err(_))) {
-            self.table_tree.parts.remove(&oid);
+        if matches!(self.ws.table_tree.parts.get(&oid), Some(Err(_))) {
+            self.ws.table_tree.parts.remove(&oid);
         }
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let result = catalog::table_info(&meta, oid)
                 .await
                 .map_err(|e| e.to_string());
             let _ = events.send(UiEvent::TableParts {
-                generation,
+                workspace,
                 oid,
                 result: Box::new(result),
             });
@@ -107,17 +109,17 @@ impl NexqlDesktopApp {
         let muted = self.c(p.fg_muted);
         let hover = self.hover_bg();
         let oid = object.oid;
-        let info = match self.table_tree.parts.get(&oid) {
+        let info = match self.ws.table_tree.parts.get(&oid) {
             None => {
                 return div()
-                    .pl(px(22.))
-                    .h(px(22.))
+                    .pl(zpx(22.))
+                    .h(zpx(22.))
                     .child(self.muted("Reading…"))
                     .into_any_element();
             }
             Some(Err(err)) => {
                 return div()
-                    .pl(px(22.))
+                    .pl(zpx(22.))
                     .text_ui()
                     .text_color(self.c(p.err))
                     .child(err.clone())
@@ -212,19 +214,19 @@ impl NexqlDesktopApp {
             } else {
                 kind.label().to_string()
             };
-            let open = self.table_tree.group_open(oid, kind);
+            let open = self.ws.table_tree.group_open(oid, kind);
             out = out.child(
                 h_flex()
                     .id(("tbl-group", oid as usize * 8 + kind as usize))
-                    .h(px(24.))
-                    .pl(px(4.))
+                    .h(zpx(24.))
+                    .pl(zpx(4.))
                     .gap_1()
                     .items_center()
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.table_tree.toggled.remove(&(oid, kind)) {
-                            this.table_tree.toggled.insert((oid, kind));
+                        if !this.ws.table_tree.toggled.remove(&(oid, kind)) {
+                            this.ws.table_tree.toggled.insert((oid, kind));
                         }
                         cx.notify();
                     }))
@@ -234,62 +236,73 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ChevronRight
                         })
-                        .size(px(14.))
+                        .size(zpx(14.))
                         .text_color(muted),
                     )
-                    .child(div().flex_1().text_ui().text_color(muted).child(label))
-                    .child(self.muted(items.len().to_string()).pr_2()),
+                    .child(row_name(label).text_ui().text_color(muted))
+                    .child(self.muted(items.len().to_string()).pr_2().flex_shrink_0()),
             );
             if !open {
                 continue;
             }
             let mut list = self.nest();
             for (i, (name, detail, icon, enabled)) in items.into_iter().enumerate() {
-                // Columns show their type; the rest show their definition on
-                // hover.
-                let shown = if kind == ChildKind::Column {
-                    Some(detail.clone())
-                } else {
-                    None
+                // Columns show their type beside the name. On hover a row
+                // gives the whole name, then the type or definition.
+                let shown = (kind == ChildKind::Column).then(|| detail.clone());
+                let tip: gpui_kit::SharedString = format!("{name}\n{detail}").into();
+                let part = super::chat_links::Part {
+                    kind,
+                    name: name.clone(),
                 };
-                let tip = (kind != ChildKind::Column).then(|| detail.clone());
+                let focus = self
+                    .ws
+                    .focus
+                    .as_ref()
+                    .filter(|f| f.oid == oid && f.part.as_ref() == Some(&part));
+                let (picked, by_bot) = (focus.is_some(), focus.is_some_and(|f| f.by_bot));
+                let clicked = (object.clone(), part.clone());
                 let row = h_flex()
                     .id((
                         gpui_kit::SharedString::from(format!("tbl-part-{oid}-{}", kind as usize)),
                         i,
                     ))
-                    .h(px(24.))
-                    .pl(px(22.))
+                    .h(zpx(24.))
+                    .pl(zpx(22.))
                     .pr_2()
                     .gap_1()
                     .items_center()
                     .hover(move |s| s.bg(hover))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let (object, part) = clicked.clone();
+                        let oid = object.oid;
+                        this.select_object(object, window, cx);
+                        this.ws.focus = Some(super::reveal::Focus {
+                            oid,
+                            part: Some(part),
+                            by_bot: false,
+                        });
+                    }))
+                    .when(picked, |el| el.bg(self.selected_bg()))
                     .when(!enabled, |el| el.opacity(0.5))
-                    .child(Icon::new(icon).size(px(14.)).text_color(muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ui()
-                            .child(name.clone()),
-                    )
+                    .child(Icon::new(icon).size(zpx(14.)).text_color(muted))
+                    .child(row_text(name.clone()).text_ui())
                     .when_some(shown, |el, ty| {
                         el.child(
-                            div()
-                                .max_w(px(120.))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .child(self.muted(ty)),
+                            gives_way(ty)
+                                .max_w(zpx(120.))
+                                .text_small()
+                                .text_color(muted),
                         )
                     })
-                    .when_some(tip, |el, tip| {
-                        el.tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                .build(window, cx)
-                        })
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                     })
+                    .when_some(self.scroll_to_part(&part), |el, scroll| {
+                        el.relative().child(scroll)
+                    })
+                    .when(by_bot, |el| self.bot_highlight(el))
                     .context_menu(object_menu::child_menu(
                         weak.clone(),
                         object.clone(),

@@ -1,11 +1,12 @@
 //! The welcome page: what the centre shows when no query tab is open, so
 //! closing the last tab leaves a calm start screen instead of an empty editor.
 
+use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div,
 };
 
 use super::NexqlDesktopApp;
@@ -26,21 +27,21 @@ impl NexqlDesktopApp {
             .gap_2()
             .child(
                 div()
-                    .size(px(56.))
-                    .rounded(px(18.))
+                    .size(zpx(56.))
+                    .rounded(zpx(18.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(self.ca(self.palette.accent, 0.14))
                     .child(
                         Icon::new(LucideIcon::Database)
-                            .size(px(28.))
+                            .size(zpx(28.))
                             .text_color(accent),
                     ),
             )
             .child(
                 div()
-                    .text_size(px(26.))
+                    .text_size(tpx(26.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(fg0)
                     .child("Welcome to NexQL"),
@@ -101,14 +102,14 @@ impl NexqlDesktopApp {
         let row = |id: (&'static str, usize), icon: LucideIcon, title: String, detail: String| {
             h_flex()
                 .id(id)
-                .h(px(34.))
+                .h(zpx(34.))
                 .px_3()
                 .gap_2p5()
                 .items_center()
-                .rounded(px(10.))
+                .rounded(zpx(10.))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover))
-                .child(Icon::new(icon).size(px(14.)).text_color(fg_muted))
+                .child(Icon::new(icon).size(zpx(14.)).text_color(fg_muted))
                 .child(div().text_ui().text_color(fg0).child(title))
                 .child(div().flex_1())
                 .child(self.muted(detail))
@@ -120,10 +121,10 @@ impl NexqlDesktopApp {
         }
         for (idx, name) in self.profile_names.iter().take(LIST_ROWS).enumerate() {
             let target = name.clone();
-            let detail = if self.active_profile.as_deref() == Some(name.as_str()) {
-                match &self.conn {
-                    super::ConnState::Live(_) => "connected".to_string(),
-                    super::ConnState::Connecting => "connecting".to_string(),
+            let detail = if self.ws.profile.as_deref() == Some(name.as_str()) {
+                match &self.ws.conn {
+                    super::connect::ConnState::Live(_) => "connected".to_string(),
+                    super::connect::ConnState::Connecting => "connecting".to_string(),
                     _ => String::new(),
                 }
             } else {
@@ -136,9 +137,9 @@ impl NexqlDesktopApp {
                     name.clone(),
                     detail,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     this.sidebar_open = true;
-                    this.connect_profile(&target, cx);
+                    this.connect_profile(&target, window, cx);
                 })),
             );
         }
@@ -199,7 +200,7 @@ impl NexqlDesktopApp {
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(640.))
+                    .max_w(zpx(640.))
                     .mx_auto()
                     .px_6()
                     .py_10()

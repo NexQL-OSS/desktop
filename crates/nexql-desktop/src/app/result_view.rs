@@ -2,6 +2,7 @@
 //! summed per column, or pivoted. Notebook cell outputs and the results
 //! panel draw the same views from a [`CellOutput`].
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::chart::{AreaChart, BarChart, PieChart};
 use gpui_kit::component::{
@@ -10,7 +11,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 use uuid::Uuid;
 
@@ -221,7 +222,11 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 impl NexqlDesktopApp {
     pub(super) fn result_view_state(&self, target: ViewTarget) -> ResultViewState {
-        self.result_views.get(&target).cloned().unwrap_or_default()
+        self.ws
+            .result_views
+            .get(&target)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn update_view(
@@ -230,7 +235,7 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut ResultViewState),
     ) {
-        f(self.result_views.entry(target).or_default());
+        f(self.ws.result_views.entry(target).or_default());
         cx.notify();
     }
 
@@ -306,7 +311,7 @@ impl NexqlDesktopApp {
                 format!("{} more", MORE_ROWS.min(order.len() - state.shown)),
                 Btn::Ghost,
             )
-            .h(px(22.))
+            .h(zpx(22.))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.update_view(target, cx, |v| v.shown += MORE_ROWS);
             }))
@@ -378,17 +383,17 @@ impl NexqlDesktopApp {
                 })),
             );
         }
-        let filtering = self.result_filter_target == Some(target);
+        let filtering = self.ws.result_filter_target == Some(target);
         let filter: AnyElement = if filtering {
             div()
-                .w(px(200.))
+                .w(zpx(200.))
                 .child(
                     Input::new(&self.result_filter_input)
                         .small()
                         .cleanable(true)
                         .prefix(
                             Icon::new(LucideIcon::ListFilter)
-                                .size(px(12.))
+                                .size(zpx(12.))
                                 .text_color(self.c(p.fg_muted)),
                         ),
                 )
@@ -403,7 +408,7 @@ impl NexqlDesktopApp {
                     el.child(
                         div()
                             .px_1p5()
-                            .rounded(px(4.))
+                            .rounded(zpx(4.))
                             .bg(self.ca(p.accent, 0.12))
                             .text_small()
                             .child(short(&text)),
@@ -420,7 +425,7 @@ impl NexqlDesktopApp {
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let text = this.result_view_state(target).filter;
-                        this.result_filter_target = Some(target);
+                        this.ws.result_filter_target = Some(target);
                         this.result_filter_input.update(cx, |input, cx| {
                             input.set_value(text, window, cx);
                             input.focus(window, cx);
@@ -495,7 +500,7 @@ impl NexqlDesktopApp {
             let tip = format.label();
             row = row.child(
                 self.button(("rv-format", i), label, Btn::Normal)
-                    .h(px(22.))
+                    .h(zpx(22.))
                     .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.export_view_rows(target, format, strip, cx);
@@ -569,7 +574,7 @@ impl NexqlDesktopApp {
 
     fn header_cell(&self, name: &str, ty: &str, numeric: bool) -> gpui_kit::Div {
         div()
-            .w(px(COLUMN_W))
+            .w(zpx(COLUMN_W))
             .flex_shrink_0()
             .px_2()
             .py_1()
@@ -594,7 +599,7 @@ impl NexqlDesktopApp {
 
     fn value_cell(&self, value: Option<&str>, numeric: bool) -> gpui_kit::Div {
         let cell = div()
-            .w(px(COLUMN_W))
+            .w(zpx(COLUMN_W))
             .flex_shrink_0()
             .px_2()
             .py_0p5()
@@ -641,8 +646,8 @@ impl NexqlDesktopApp {
                         .child(self.header_cell(name, ty, numeric))
                         .when_some(icon, |el, icon| {
                             el.child(
-                                div().absolute().right(px(4.)).top(px(5.)).child(
-                                    Icon::new(icon).size(px(12.)).text_color(self.c(p.accent)),
+                                div().absolute().right(zpx(4.)).top(zpx(5.)).child(
+                                    Icon::new(icon).size(zpx(12.)).text_color(self.c(p.accent)),
                                 ),
                             )
                         })
@@ -731,7 +736,7 @@ impl NexqlDesktopApp {
         on: bool,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         self.button(id, label, if on { Btn::Active } else { Btn::Normal })
-            .h(px(22.))
+            .h(zpx(22.))
     }
 
     fn chart_view(
@@ -781,7 +786,7 @@ impl NexqlDesktopApp {
         }
         let columns = out.columns.len();
         let base = spec.clone();
-        controls = controls.child(div().w(px(6.))).child(
+        controls = controls.child(div().w(zpx(6.))).child(
             self.chip(
                 ("rv-chart-x", slot),
                 format!("X: {}", short(&out.columns[spec.x])),
@@ -810,7 +815,7 @@ impl NexqlDesktopApp {
                         el.child(
                             div()
                                 .ml_1()
-                                .size(px(8.))
+                                .size(zpx(8.))
                                 .rounded_full()
                                 .bg(self.series_color(s)),
                         )
@@ -874,7 +879,7 @@ impl NexqlDesktopApp {
                 ChartKind::Bar => {
                     let color = self.series_color(0);
                     div()
-                        .h(px(CHART_H))
+                        .h(zpx(CHART_H))
                         .child(
                             BarChart::new(data.points.clone())
                                 .id(("rv-bar", slot))
@@ -895,7 +900,7 @@ impl NexqlDesktopApp {
                     let points: Vec<(usize, crate::result_analysis::ChartPoint)> =
                         data.points.iter().cloned().enumerate().collect();
                     div()
-                        .h(px(CHART_H))
+                        .h(zpx(CHART_H))
                         .child(
                             PieChart::new(points)
                                 .id(("rv-pie", slot))
@@ -933,7 +938,7 @@ impl NexqlDesktopApp {
                             .fill(color.opacity(fill))
                             .name(name.clone());
                     }
-                    div().h(px(CHART_H)).child(chart).into_any_element()
+                    div().h(zpx(CHART_H)).child(chart).into_any_element()
                 }
             }
         };
@@ -986,10 +991,10 @@ impl NexqlDesktopApp {
             };
             let share = s.null_share();
             let mut card = v_flex()
-                .w(px(250.))
+                .w(zpx(250.))
                 .gap_0p5()
                 .p_2()
-                .rounded(px(6.))
+                .rounded(zpx(6.))
                 .border_1()
                 .border_color(self.ca(p.border, 0.7))
                 .bg(self.c(p.bg1))
@@ -1011,7 +1016,7 @@ impl NexqlDesktopApp {
                 ))
                 .child(
                     div()
-                        .h(px(3.))
+                        .h(zpx(3.))
                         .w_full()
                         .rounded_full()
                         .bg(self.ca(p.ok, 0.35))
@@ -1042,7 +1047,7 @@ impl NexqlDesktopApp {
                 if bins.len() > 1 {
                     let color = self.ca(p.accent, 0.7);
                     card = card.child(
-                        div().h(px(60.)).mt_1().child(
+                        div().h(zpx(60.)).mt_1().child(
                             BarChart::new(bins)
                                 .id(("rv-hist", c))
                                 .band(|b| format!("{}–{}", fmt_number(b.low), fmt_number(b.high)))
@@ -1179,7 +1184,7 @@ impl NexqlDesktopApp {
             .flex_wrap()
             .child(
                 Icon::new(LucideIcon::Grid3x3)
-                    .size(px(13.))
+                    .size(zpx(13.))
                     .text_color(self.c(p.fg_muted)),
             )
             .child(rows_chip)
@@ -1221,7 +1226,7 @@ impl NexqlDesktopApp {
                 row = row.child(match (value, shade) {
                     (Some(_), Some(a)) => cell.bg(self.ca(p.accent, a)),
                     (None, _) => div()
-                        .w(px(COLUMN_W))
+                        .w(zpx(COLUMN_W))
                         .flex_shrink_0()
                         .px_2()
                         .py_0p5()

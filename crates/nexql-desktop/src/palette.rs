@@ -18,6 +18,7 @@ pub enum PaletteAction {
     ExplainAnalyze,
     CancelQuery,
     NewTab,
+    NewWindow,
     SaveQuery,
     RefreshSchema,
     OpenSettings,
@@ -45,6 +46,8 @@ pub enum PaletteAction {
     SwitchTheme(String),
     SelectConnection(String),
     OpenObject(u32),
+    /// A search result on any connection.
+    OpenHit(Box<crate::search::Hit>),
     TogglePalette,
     /// The palette with a scope prefix typed in.
     OpenPalette(&'static str),
@@ -60,6 +63,11 @@ pub enum PaletteAction {
     ShowPanel(PanelPage),
     CommitEdits,
     DiscardEdits,
+    FormatSql,
+    ToggleComment,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 /// A page of the bottom panel.

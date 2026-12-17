@@ -146,7 +146,7 @@ impl StreamAccumulator {
             return None;
         }
         match self.kind.wire() {
-            Wire::None => None,
+            Wire::None | Wire::Cli => None,
             Wire::OpenAiChat => {
                 if let Some(m) = v["model"].as_str() {
                     self.model = m.to_string();

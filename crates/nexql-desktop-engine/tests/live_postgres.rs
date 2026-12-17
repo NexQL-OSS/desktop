@@ -311,6 +311,30 @@ async fn catalog_lists_objects_columns_and_definitions() {
     let view = mine.iter().find(|o| o.name == "v").unwrap();
     let definition = catalog::object_definition(&s, view).await.unwrap().unwrap();
     assert!(definition.to_lowercase().contains("select"));
+    let parts = catalog::list_parts(&s).await.unwrap();
+    let kinds: Vec<_> = parts
+        .iter()
+        .filter(|p| p.schema == schema && p.name == "t_pkey")
+        .map(|p| p.kind)
+        .collect();
+    // The constraint first, then the index behind it.
+    assert_eq!(
+        kinds,
+        [catalog::PartKind::Constraint, catalog::PartKind::Index]
+    );
+    let names = catalog::list_names(&s).await;
+    for (kind, found) in [
+        (catalog::NamedKind::Schema, schema.as_str()),
+        (catalog::NamedKind::Role, "postgres"),
+        (catalog::NamedKind::Database, "postgres"),
+        (catalog::NamedKind::Extension, "plpgsql"),
+        (catalog::NamedKind::SystemRelation, "pg_class"),
+    ] {
+        assert!(
+            names.iter().any(|n| n.kind == kind && n.name == found),
+            "{kind:?} {found}"
+        );
+    }
     let columns = catalog::list_columns(&s).await.unwrap();
     assert!(
         columns
@@ -775,4 +799,27 @@ async fn catalog_separates_extension_and_system_objects() {
         AccessMode::Write,
     )
     .await;
+}
+
+#[tokio::test]
+async fn search_extras_reads_indexes_and_routine_fields() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.a (id int PRIMARY KEY); \
+             CREATE FUNCTION {schema}.f(order_id int, OUT grand_sum int) \
+             LANGUAGE sql AS 'SELECT 1'"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let (indexes, routines) = catalog::search_extras(&s).await.unwrap();
+    assert!(indexes.iter().any(|(n, t, _)| *n == schema && t == "a"));
+    let found = routines
+        .iter()
+        .find(|r| r.0 == schema)
+        .expect("the function is listed");
+    assert!(found.2.contains("order_id") && found.2.contains("OUT grand_sum"));
 }

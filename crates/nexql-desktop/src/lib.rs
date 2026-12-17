@@ -27,9 +27,11 @@ mod row_filter;
 mod row_text;
 mod schema_compare;
 mod scripts;
+mod search;
 mod server_config;
 mod server_objects;
 mod settings;
+mod sql_format;
 mod sql_pretty;
 mod staging;
 mod telemetry;
@@ -59,8 +61,9 @@ use nexql_policy::{AccessMode, PolicyCaps};
 use nexql_state::StateStore;
 use nexql_tools::{ConnectionInfo, ToolRouter, ToolSession, policy_from_profile};
 use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
 
-use crate::app::{AppEnv, NexqlDesktopApp};
+use crate::app::{AppEnv, ControlBackend, ControlCall, ControlClient, NexqlDesktopApp};
 use crate::diagnostics::{
     nexql_config_path, nexql_data_dir, nexql_hub_socket_path, print_doctor, print_gpu_info,
     write_diagnostics_bundle,
@@ -96,18 +99,28 @@ fn start_hub(
     runtime: &Runtime,
     config: &ConfigFile,
     allowlist: &ClientAllowlist,
+    control: mpsc::UnboundedSender<ControlCall>,
 ) -> Result<Arc<McpHubServer>, String> {
     let _guard = runtime.enter();
     let session = runtime
         .block_on(build_tool_session(config))
         .ok_or("MCP is off: add a connection, then restart.")?;
-    let factory: BackendFactory = Arc::new(move |client_id| {
-        let context = McpSessionContext::new(client_id, None, None);
+    let grants = allowlist.clone();
+    let factory: BackendFactory = Arc::new(move |client| {
+        let context = McpSessionContext::new(client.id.clone(), None, None);
         let router = ToolRouter::new(Arc::clone(&session));
-        Arc::new(ScopedToolBackend::new(
-            Arc::clone(&session),
-            router,
-            context,
+        let database = ScopedToolBackend::new(Arc::clone(&session), router, context);
+        let label = Path::new(&client.key)
+            .file_name()
+            .map_or_else(|| client.key.clone(), |n| n.to_string_lossy().into_owned());
+        let (client, grants) = (client.clone(), grants.clone());
+        let calls = control.clone();
+        Arc::new(ControlBackend::new(
+            ControlClient::new(label, move || {
+                grants.may_control(&client.key) && client.is_running()
+            }),
+            Some(Arc::new(database)),
+            move |call| calls.send(call).is_ok(),
         ))
     });
     McpHubServer::bind(
@@ -121,10 +134,14 @@ fn start_hub(
 }
 
 /// `nexql-desktop attach`: the stdio server an MCP client launches. It forwards
-/// to the running app.
-fn attach(runtime: &Runtime) -> ExitCode {
+/// to the running app. `--socket` names the one of a single chat answer.
+fn attach(runtime: &Runtime, args: &[String]) -> ExitCode {
+    let socket = match args {
+        [flag, path, ..] if flag == "--socket" => path.into(),
+        _ => nexql_hub_socket_path(),
+    };
     let stdio = tokio::io::join(tokio::io::stdin(), tokio::io::stdout());
-    match runtime.block_on(attach_stream(nexql_hub_socket_path(), stdio)) {
+    match runtime.block_on(attach_stream(socket, stdio)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("nexql-desktop attach: {err}. Is NexQL Desktop running?");
@@ -215,7 +232,7 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         }
     };
     if args.first().is_some_and(|a| a == "attach") {
-        return attach(&runtime);
+        return attach(&runtime, &args[1..]);
     }
     let smoke_mode = args.iter().any(|a| a == "--smoke-exit-after-first-frame");
 
@@ -267,6 +284,7 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     let _ = state_store.purge_expired(chrono::Utc::now().timestamp());
 
     let allowlist = ClientAllowlist::load(config_dir.join("mcp-clients.json"));
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (hub, hub_note) = if smoke_mode {
         (None, "MCP is off in smoke mode.".to_string())
     } else {
@@ -277,7 +295,7 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         } else {
             ConfigFile::default()
         };
-        match start_hub(&runtime, &config, &allowlist) {
+        match start_hub(&runtime, &config, &allowlist, control_tx) {
             Ok(hub) => (Some(hub), String::new()),
             Err(why) => (None, why),
         }
@@ -316,6 +334,12 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         .with_assets(AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            // Names the app on system notifications; Windows needs it to show
+            // them at all.
+            cx.set_app_identity("dev.nexql.desktop", "NexQL Desktop");
+            // Also on macOS, where the default is to stay running.
+            cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+            app::serve_control(control_rx, cx);
             let mut env = env;
             env.startup_messages.extend(bind_keys(&config_dir, cx));
 

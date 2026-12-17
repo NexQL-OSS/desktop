@@ -1,5 +1,6 @@
 //! The DBA panel: dashboard, activity, lock tree, maintenance and backup.
 
+use crate::kit::zpx;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::component::{h_flex, input::InputState, v_flex};
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::{PinnedSession, QueryEvent};
 use nexql_policy::AccessMode;
@@ -16,6 +17,8 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::conn_workspace::WorkspaceId;
+use super::notify::{Finished, Job};
 use super::query::Origin;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
@@ -157,11 +160,13 @@ fn stream_lines(
     stream: impl AsyncRead + Unpin + Send + 'static,
     tool: &'static str,
     events: mpsc::UnboundedSender<UiEvent>,
+    workspace: WorkspaceId,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stream).lines();
         while let Ok(Some(line)) = lines.next_line().await {
-            let _ = events.send(UiEvent::ToolLog(format!("[{tool}] {line}")));
+            let line = format!("[{tool}] {line}");
+            let _ = events.send(UiEvent::ToolLog { workspace, line });
         }
     })
 }
@@ -173,14 +178,14 @@ impl NexqlDesktopApp {
         reply: fn(Result<Rows, String>) -> DbaReply,
     ) {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
-            self.dba.log("Not connected.".into());
+            self.ws.dba.log("Not connected.".into());
             return;
         };
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let result = meta.query_rows(sql).await.map_err(|e| e.to_string());
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: reply(result),
             });
         });
@@ -191,10 +196,10 @@ impl NexqlDesktopApp {
             "feature_used",
             &[("feature", format!("dba_{tab:?}").to_lowercase().into())],
         );
-        self.dba.tab = tab;
+        self.ws.dba.tab = tab;
         // If another tab's read is still running, the ticker reads this
         // one as soon as it lands.
-        self.dba.sessions.last_read = None;
+        self.ws.dba.sessions.last_read = None;
         self.refresh_dba_tab();
         cx.notify();
     }
@@ -203,10 +208,10 @@ impl NexqlDesktopApp {
         if self.live().is_none() {
             return;
         }
-        match self.dba.tab {
+        match self.ws.dba.tab {
             DbaTab::Dashboard => self.refresh_dashboard(),
             DbaTab::Activity | DbaTab::Locks => {
-                self.dba.sessions.terminate_armed = None;
+                self.ws.dba.sessions.terminate_armed = None;
                 self.refresh_sessions();
             }
             DbaTab::Maintenance => self.refresh_vacuum_progress(),
@@ -227,91 +232,97 @@ impl NexqlDesktopApp {
             DbaReply::Activity(result) => self.on_sessions_reply(false, result),
             DbaReply::Locks(result) => self.on_sessions_reply(true, result),
             DbaReply::Progress(result) => {
-                self.dba.progress_in_flight = false;
+                self.ws.dba.progress_in_flight = false;
                 match result {
-                    Ok(rows) => self.dba.progress = Some(crate::dba::parse_vacuum_progress(&rows)),
-                    Err(e) => self.dba.log(e),
+                    Ok(rows) => {
+                        self.ws.dba.progress = Some(crate::dba::parse_vacuum_progress(&rows))
+                    }
+                    Err(e) => self.ws.dba.log(e),
                 }
             }
             DbaReply::Settings(result) => self.on_settings(result),
             DbaReply::SchemaDiff(request, result) => self.on_schema_diff(request, *result),
             DbaReply::Signal { sql, result } => {
                 match result {
-                    Ok(()) => self.dba.log(format!("Done: {sql}")),
-                    Err(e) => self.dba.log(format!("Failed: {sql}: {e}")),
+                    Ok(()) => self.ws.dba.log(format!("Done: {sql}")),
+                    Err(e) => self.ws.dba.log(format!("Failed: {sql}: {e}")),
                 }
                 // Read again even if a refresh is already on its way: it
                 // may have started before the signal landed.
-                self.dba.sessions.last_read = None;
+                self.ws.dba.sessions.last_read = None;
                 self.refresh_dba_tab();
             }
         }
     }
 
     pub(super) fn run_maintenance(&mut self, cx: &mut Context<Self>) {
-        if self.access_mode == AccessMode::Read {
-            self.dba
+        if self.ws.access_mode == AccessMode::Read {
+            self.ws
+                .dba
                 .log("Switch from READ to WRITE to run maintenance.".into());
             self.offer_mode(AccessMode::Write, "Maintenance needs WRITE mode.", None, cx);
             return;
         }
-        let table = self.dba.maint_table_input.read(cx).value().to_string();
-        match build_maintenance_sql(self.dba.maint_op, &table, self.dba.maint_verbose) {
+        let table = self.ws.dba.maint_table_input.read(cx).value().to_string();
+        match build_maintenance_sql(self.ws.dba.maint_op, &table, self.ws.dba.maint_verbose) {
             Ok(sql) => {
-                self.dba.log(sql.clone());
-                if self.run(sql, self.access_mode, Origin::Maintenance, cx) {
+                self.ws.dba.log(sql.clone());
+                if self.run(sql, self.ws.access_mode, Origin::Maintenance, cx) {
                     // Server NOTICEs (VERBOSE output) land in Messages.
                     self.show_result_tab(ResultTab::Messages);
                 }
             }
-            Err(why) => self.dba.log(why),
+            Err(why) => self.ws.dba.log(why),
         }
         cx.notify();
     }
 
     pub(super) fn run_backup_tool(&mut self, restore: bool, cx: &mut Context<Self>) {
         let Some(session) = self.live().map(|l| Arc::clone(&l.session)) else {
-            self.dba.log("Not connected.".into());
+            self.ws.dba.log("Not connected.".into());
             cx.notify();
             return;
         };
-        if self.dba.tool_running {
-            self.dba
+        if self.ws.dba.tool_running {
+            self.ws
+                .dba
                 .log("A backup or restore is already running.".into());
             cx.notify();
             return;
         }
-        let path = PathBuf::from(self.dba.backup_path_input.read(cx).value().trim());
+        let path = PathBuf::from(self.ws.dba.backup_path_input.read(cx).value().trim());
         let params = session.params().clone();
         let (tool, args) = if restore {
-            if self.access_mode != AccessMode::Admin {
-                self.dba.log("Restore needs ADMIN mode.".into());
+            if self.ws.access_mode != AccessMode::Admin {
+                self.ws.dba.log("Restore needs ADMIN mode.".into());
                 cx.notify();
                 return;
             }
             if !path.exists() {
-                self.dba.log(format!("{} does not exist.", path.display()));
+                self.ws
+                    .dba
+                    .log(format!("{} does not exist.", path.display()));
                 cx.notify();
                 return;
             }
             let database = database_name(&params);
-            if !self.dba.restore_armed {
-                self.dba.restore_armed = true;
-                self.dba.log(format!(
+            if !self.ws.dba.restore_armed {
+                self.ws.dba.restore_armed = true;
+                self.ws.dba.log(format!(
                     "Press Restore again to load {} into database \"{database}\".",
                     path.display()
                 ));
                 cx.notify();
                 return;
             }
-            self.dba.restore_armed = false;
+            self.ws.dba.restore_armed = false;
             (
                 "pg_restore",
                 build_pg_restore_args(&database, &path, false, 1),
             )
         } else {
             if path.exists() {
-                self.dba.log(format!(
+                self.ws.dba.log(format!(
                     "{} already exists. Choose a new file name.",
                     path.display()
                 ));
@@ -321,13 +332,14 @@ impl NexqlDesktopApp {
             if let Some(parent) = path.parent()
                 && let Err(err) = std::fs::create_dir_all(parent)
             {
-                self.dba
+                self.ws
+                    .dba
                     .log(format!("Cannot create {}: {err}", parent.display()));
                 cx.notify();
                 return;
             }
             let options = BackupOptions {
-                format: self.dba.backup_format,
+                format: self.ws.dba.backup_format,
                 schema_only: false,
                 data_only: false,
                 jobs: 1,
@@ -345,6 +357,7 @@ impl NexqlDesktopApp {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
         let server_ver = self
+            .ws
             .dba
             .dash
             .kpis
@@ -356,7 +369,7 @@ impl NexqlDesktopApp {
         if let Some(ref r) = resolved
             && let Err(err) = crate::pg_tools::ensure_tool_for_server(r, server_ver)
         {
-            self.dba.log(err);
+            self.ws.dba.log(err);
             cx.notify();
             return;
         }
@@ -365,9 +378,14 @@ impl NexqlDesktopApp {
             .map(|r| r.binary.clone())
             .unwrap_or_else(|| PathBuf::from(tool));
 
-        let events = self.events.clone();
-        self.dba.tool_running = true;
-        self.dba
+        let (events, workspace) = (self.events.clone(), self.ws.id);
+        let job = if restore { Job::Restore } else { Job::Backup };
+        let connection = self.ws.profile.clone().unwrap_or_default();
+        let started = std::time::Instant::now();
+        self.ws.dba.tool_running = true;
+        self.ws.tool_id = Some(workspace);
+        self.ws
+            .dba
             .log(format!("{} {}", binary.display(), args.join(" ")));
         self.env.runtime.spawn(async move {
             // The session is kept alive so an SSH tunnel stays open.
@@ -390,11 +408,11 @@ impl NexqlDesktopApp {
                     child
                         .stdout
                         .take()
-                        .map(|s| stream_lines(s, tool, events.clone())),
+                        .map(|s| stream_lines(s, tool, events.clone(), workspace)),
                     child
                         .stderr
                         .take()
-                        .map(|s| stream_lines(s, tool, events.clone())),
+                        .map(|s| stream_lines(s, tool, events.clone(), workspace)),
                 ];
                 let status = child.wait().await?;
                 for reader in readers.into_iter().flatten() {
@@ -403,13 +421,19 @@ impl NexqlDesktopApp {
                 Ok::<_, std::io::Error>(status)
             }
             .await;
+            let done = Finished {
+                job,
+                connection,
+                ok: outcome.as_ref().is_ok_and(|status| status.success()),
+                took: started.elapsed(),
+            };
             let line = match outcome {
                 Ok(status) if status.success() => format!("{tool} finished."),
                 Ok(status) => format!("{tool} failed: {status}"),
                 Err(err) => format!("Could not run {tool}: {err}"),
             };
-            let _ = events.send(UiEvent::ToolLog(line));
-            let _ = events.send(UiEvent::ToolFinished);
+            let _ = events.send(UiEvent::ToolLog { workspace, line });
+            let _ = events.send(UiEvent::ToolFinished { workspace, done });
         });
         cx.notify();
     }
@@ -421,7 +445,7 @@ impl NexqlDesktopApp {
         let fg_muted = self.c(self.palette.fg_muted);
         let accent = self.c(self.palette.accent);
         let mut strip = h_flex()
-            .h(px(super::ui::TAB_BAR_H))
+            .h(zpx(super::ui::TAB_BAR_H))
             .flex_shrink_0()
             .px_2()
             .gap_1()
@@ -431,7 +455,7 @@ impl NexqlDesktopApp {
             .border_color(border);
         for (idx, (tab, label)) in TABS.iter().enumerate() {
             let tab = *tab;
-            let active = self.dba.tab == tab;
+            let active = self.ws.dba.tab == tab;
             strip = strip.child(
                 div()
                     .id(("dba-tab", idx))
@@ -451,7 +475,7 @@ impl NexqlDesktopApp {
                                 .bottom_0()
                                 .left_2()
                                 .right_2()
-                                .h(px(2.))
+                                .h(zpx(2.))
                                 .bg(accent),
                         )
                     })
@@ -460,7 +484,7 @@ impl NexqlDesktopApp {
             );
         }
 
-        let body = match self.dba.tab {
+        let body = match self.ws.dba.tab {
             DbaTab::Dashboard => self.render_dashboard(cx).into_any_element(),
             DbaTab::Activity => self.render_activity(cx).into_any_element(),
             DbaTab::Locks => self.render_locks(cx).into_any_element(),
@@ -476,7 +500,7 @@ impl NexqlDesktopApp {
             .border_t_1()
             .border_color(border)
             .flex_shrink_0();
-        for line in self.dba.log.iter().rev().take(4).rev() {
+        for line in self.ws.dba.log.iter().rev().take(4).rev() {
             let (icon, tone) = super::maint_view::log_tone(line);
             log = log.child(
                 h_flex()
@@ -484,7 +508,7 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         gpui_kit::component::Icon::new(icon)
-                            .size(px(12.))
+                            .size(zpx(12.))
                             .text_color(self.tone(tone)),
                     )
                     .child(self.muted(line.clone()).truncate()),

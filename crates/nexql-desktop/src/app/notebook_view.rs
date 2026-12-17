@@ -6,6 +6,7 @@
 //! selected in command mode (Esc), where single keys add, delete, move and
 //! convert cells.
 
+use crate::kit::zpx;
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -15,7 +16,7 @@ use gpui_kit::component::{ActiveTheme as _, h_flex, input::Editor, text::TextVie
 use gpui_kit::{
     AnyElement, ClickEvent, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     KeyDownEvent, Keystroke, ParentElement as _, PathPromptOptions, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
     relative,
 };
 use nexql_hub::PgsqlCell;
@@ -53,10 +54,6 @@ pub(super) struct NotebookUi {
     pub editing: bool,
     /// `D` was pressed once in command mode; a second `D` deletes.
     pub pending_delete: bool,
-    /// The cell whose rows the results panel holds.
-    pub last_run: Option<Uuid>,
-    /// Open the rows of this cell for editing once its run finishes.
-    pub edit_after: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,7 +180,8 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn run_notebook_cell(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.notebook_queue.clear();
+        self.ws.notebook_queue.clear();
+        self.ws.notebook_run = None;
         self.start_notebook_cell(index, cx);
     }
 
@@ -197,7 +195,7 @@ impl NexqlDesktopApp {
         else {
             return false;
         };
-        self.run_notebook_sql(id, sql, self.access_mode, cx)
+        self.run_notebook_sql(id, sql, self.ws.access_mode, cx)
     }
 
     /// Runs `sql` as cell `id` and marks the cell running.
@@ -211,6 +209,19 @@ impl NexqlDesktopApp {
         let Some(index) = self.notebook.index_of(id) else {
             return false;
         };
+        let key = self.ws.key();
+        match &self.notebook_conn {
+            Some(conn) if *conn != key => {
+                let why = format!(
+                    "The notebook runs on {}. Open the notebook page to switch to it.",
+                    conn.label()
+                );
+                self.warn(why, cx);
+                return false;
+            }
+            None if key.profile.is_some() => self.notebook_conn = Some(key),
+            _ => {}
+        }
         if !self.run(sql, mode, Origin::Notebook(id), cx) {
             return false;
         }
@@ -219,13 +230,13 @@ impl NexqlDesktopApp {
         let cell = &mut self.notebook.cells[index];
         cell.status = CellRunStatus::Running;
         cell.exec = Some(runs);
-        self.notebook_ui.last_run = Some(id);
+        self.ws.results_cell = Some(id);
         self.show_result_tab(ResultTab::Results);
         true
     }
 
     pub(super) fn run_all_notebook_cells(&mut self, cx: &mut Context<Self>) {
-        if self.running.is_some() {
+        if self.ws.running.is_some() {
             self.warn("A query is already running.", cx);
             return;
         }
@@ -233,24 +244,25 @@ impl NexqlDesktopApp {
         for cell in &mut self.notebook.cells {
             cell.status = CellRunStatus::Idle;
         }
-        self.notebook_queue = self
+        self.ws.notebook_queue = self
             .notebook
             .sql_cells_in_order()
             .into_iter()
             .map(|(index, _)| self.notebook.cells[index].id)
             .collect::<VecDeque<_>>();
+        self.ws.notebook_run = Some(std::time::Instant::now());
         self.run_next_notebook_cell(cx);
     }
 
     /// Cells run one at a time; a failure empties the queue. A cell deleted
     /// while it waited is skipped.
     pub(super) fn run_next_notebook_cell(&mut self, cx: &mut Context<Self>) {
-        while let Some(id) = self.notebook_queue.pop_front() {
+        while let Some(id) = self.ws.notebook_queue.pop_front() {
             let Some(index) = self.notebook.index_of(id) else {
                 continue;
             };
             if !self.start_notebook_cell(index, cx) {
-                self.notebook_queue.clear();
+                self.ws.notebook_queue.clear();
             }
             return;
         }
@@ -416,7 +428,7 @@ impl NexqlDesktopApp {
     }
 
     /// Takes the plain-SQL view's text into the cells, when it is shown.
-    fn sync_notebook_text(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn sync_notebook_text(&mut self, cx: &mut Context<Self>) {
         if !self.notebook_ui.text_view {
             return;
         }
@@ -494,10 +506,14 @@ impl NexqlDesktopApp {
                 .join(format!("unsaved_{stamp}.pgsql"));
             self.write_notebook(&path);
         }
-        self.notebook_queue.clear();
+        self.ws.notebook_queue.clear();
+        self.parked
+            .values_mut()
+            .for_each(|ws| ws.notebook_queue.clear());
+        self.notebook_conn = self.ws.profile.is_some().then(|| self.ws.key());
         self.notebook = notebook;
         self.notebook_ui.editing = false;
-        self.notebook_ui.last_run = None;
+        self.ws.results_cell = None;
         self.workspace_dirty = true;
         self.select_notebook_cell(self.notebook.active_cell, window, cx);
         if self.notebook_ui.text_view {
@@ -565,8 +581,13 @@ impl NexqlDesktopApp {
         }
     }
 
-    pub(super) fn save_notebook(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_notebook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_notebook_text(cx);
+        if self.env.settings.format_on_save
+            && let Some(why) = self.format_cells(window, cx)
+        {
+            self.log(format!("Saved without formatting. {why}"));
+        }
         if let Some(path) = self.notebook.path.clone() {
             self.write_notebook(&path);
             cx.notify();
@@ -608,7 +629,7 @@ impl NexqlDesktopApp {
         let err = self.c(p.err);
         let muted = self.c(p.fg_muted);
         let text_view = self.notebook_ui.text_view;
-        let busy = self.running.is_some();
+        let busy = self.ws.running.is_some();
 
         let ran = self
             .notebook
@@ -628,7 +649,7 @@ impl NexqlDesktopApp {
         };
 
         let header = h_flex()
-            .h(px(36.))
+            .h(zpx(36.))
             .flex_shrink_0()
             .px_3()
             .gap_1p5()
@@ -638,6 +659,7 @@ impl NexqlDesktopApp {
             .border_color(border)
             .child(self.hint_icon("nb-title-icon", LucideIcon::NotebookPen, saved_tip, accent))
             .child(div().text_ui().child(self.notebook.title.clone()))
+            .child(self.render_connection_picker("notebook-connection", true, cx))
             .child(self.icon_chip(
                 "nb-cells-chip",
                 LucideIcon::Rows3,
@@ -663,7 +685,7 @@ impl NexqlDesktopApp {
                     err,
                 ))
             })
-            .child(div().w(px(6.)))
+            .child(div().w(zpx(6.)))
             .when(!text_view, |el| {
                 el.child(
                     self.icon_button(
@@ -740,7 +762,7 @@ impl NexqlDesktopApp {
                     self.tip("Save", "save_query"),
                     false,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.save_notebook(cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.save_notebook(window, cx))),
             )
             .child(
                 self.icon_label_button(
@@ -805,8 +827,8 @@ impl NexqlDesktopApp {
         h_flex()
             .id(("nb-insert", at))
             .group(group.clone())
-            .h(px(28.))
-            .pl(px(48.))
+            .h(zpx(28.))
+            .pl(zpx(48.))
             .gap_1()
             .items_center()
             .child(
@@ -870,7 +892,7 @@ impl NexqlDesktopApp {
             (false, None) => "[ ]".to_string(),
         };
         let gutter = v_flex()
-            .w(px(44.))
+            .w(zpx(44.))
             .flex_shrink_0()
             .items_center()
             .gap_0p5()
@@ -918,7 +940,7 @@ impl NexqlDesktopApp {
             let rows = lines.clamp(1, EDITOR_MAX_ROWS) as f32;
             div()
                 .py_0p5()
-                .child(Editor::new(editor).h(px(rows * line + 8.)).bordered(false))
+                .child(Editor::new(editor).h(zpx(rows * line + 8.)).bordered(false))
                 .into_any_element()
         } else if value.trim().is_empty() {
             div()
@@ -942,8 +964,9 @@ impl NexqlDesktopApp {
             self.code_lines(value.trim_end_matches(['\n', '\r']), true)
                 .px_1()
                 .font_family(mono.clone())
-                .text_small()
-                .line_height(px(18.))
+                // The size the cell has while it is being edited.
+                .text_size(cx.theme().mono_font_size)
+                .line_height(gpui_kit::relative(1.5))
                 .into_any_element()
         };
         let content = div()
@@ -985,24 +1008,18 @@ impl NexqlDesktopApp {
         };
         let output = match (&cell.status, &cell.output) {
             (CellRunStatus::Ok { .. }, Some(out)) if !out.columns.is_empty() => {
-                Some(self.output_view(
-                    key,
-                    cell.id,
-                    out,
-                    self.notebook_ui.last_run == Some(cell.id),
-                    cx,
-                ))
+                Some(self.output_view(key, cell.id, out, self.ws.results_cell == Some(cell.id), cx))
             }
             _ => None,
         };
 
         let toolbar = h_flex()
             .absolute()
-            .top(px(-13.))
-            .right(px(10.))
+            .top(zpx(-13.))
+            .right(zpx(10.))
             .gap_0p5()
             .px_0p5()
-            .rounded(px(4.))
+            .rounded(zpx(4.))
             .bg(bg1)
             .border_1()
             .border_color(border)
@@ -1093,7 +1110,7 @@ impl NexqlDesktopApp {
             .relative()
             .flex_1()
             .min_w_0()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .border_1()
             .border_color(if pending_delete {
                 err
@@ -1191,13 +1208,13 @@ impl NexqlDesktopApp {
         });
         let mut extra = vec![edit];
         extra.extend(open);
-        self.result_view(Some(id), key, out, Some(px(380.)), extra, cx)
+        self.result_view(Some(id), key, out, Some(zpx(380.)), extra, cx)
     }
 
     /// Opens the rows of cell `id` for editing in the results panel, running
     /// the cell first when the panel holds another result.
     pub(super) fn edit_notebook_rows(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.notebook_ui.last_run == Some(id) && self.running.is_none() {
+        if self.ws.results_cell == Some(id) && self.ws.running.is_none() {
             self.open_rows_for_edit(cx);
             return;
         }
@@ -1205,17 +1222,19 @@ impl NexqlDesktopApp {
             return;
         };
         if self.start_notebook_cell(index, cx) {
-            self.notebook_queue.clear();
-            self.notebook_ui.edit_after = Some(id);
+            self.ws.notebook_queue.clear();
+            self.ws.edit_after = Some(id);
         }
         cx.notify();
     }
 
     pub(super) fn open_rows_for_edit(&mut self, cx: &mut Context<Self>) {
-        self.panel_open = true;
-        self.edit_mode = true;
+        if !self.background {
+            self.panel_open = true;
+        }
+        self.ws.edit_mode = true;
         self.show_result_tab(ResultTab::Results);
-        if let Some(view) = self.result_views.get_mut(&None) {
+        if let Some(view) = self.ws.result_views.get_mut(&None) {
             view.mode = super::result_view::ResultMode::Table;
         }
         cx.notify();

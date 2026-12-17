@@ -5,7 +5,7 @@ WIN_TARGET ?= x86_64-pc-windows-msvc
 NEXQL_TEST_PG_URL ?= postgres://postgres@127.0.0.1:$(PG_PORT)/postgres?sslmode=disable
 
 .PHONY: help build build-release run run-debug doctor diagnostics smoke gpu-info \
-	fmt fmt-check clippy test check pg-up pg-down test-live test-ssh test-all package-appdir build-windows package-windows clean-ci
+	fmt fmt-check clippy test check agent-check pg-up pg-down test-live test-ssh test-all package-appdir build-windows package-windows clean-ci
 
 help:
 	@echo "NexQL Desktop targets:"
@@ -22,6 +22,7 @@ help:
 	@echo "  clippy         Lint workspace with -D warnings"
 	@echo "  test           Run unit tests (cargo test --workspace)"
 	@echo "  check          Run fmt-check + clippy + test"
+	@echo "  agent-check    Fresh test database, then fmt + quiet clippy + tests"
 	@echo "  pg-up          Start disposable Docker Postgres ($(PG_IMAGE) on 127.0.0.1:$(PG_PORT))"
 	@echo "  pg-down        Stop and remove disposable Postgres container"
 	@echo "  test-live      Run workspace tests against NEXQL_TEST_PG_URL"
@@ -69,6 +70,14 @@ test:
 	cargo test --workspace
 
 check: fmt-check clippy test
+
+# One command for the whole gate. It formats in place, empties the disposable
+# test database, and always uses it, whatever NEXQL_TEST_PG_URL says.
+agent-check: pg-up
+	@docker exec $(PG_CONTAINER) psql -U postgres -q -v ON_ERROR_STOP=1 -c 'SET client_min_messages = warning; DROP SCHEMA public CASCADE; CREATE SCHEMA public; DROP SCHEMA IF EXISTS billing CASCADE;'
+	cargo fmt --all
+	cargo clippy -q --workspace --all-targets -- -D warnings
+	NEXQL_TEST_PG_URL='postgres://postgres@127.0.0.1:$(PG_PORT)/postgres?sslmode=disable' cargo test -q --workspace
 
 pg-up:
 	@if [ -z "$$(docker ps -q -f name=^/$(PG_CONTAINER)$$)" ]; then \

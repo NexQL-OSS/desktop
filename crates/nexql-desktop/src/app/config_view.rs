@@ -1,6 +1,7 @@
 //! The Configuration tab: `pg_settings` grouped by category, searchable,
 //! with scripts to change a setting and a button to reload the config.
 
+use crate::kit::zpx;
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -13,7 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_policy::AccessMode;
 
@@ -51,7 +52,7 @@ impl ConfigState {
         });
         cx.subscribe(&search, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
-                this.dba.config.needle = input.read(cx).value().to_string();
+                this.ws.dba.config.needle = input.read(cx).value().to_string();
                 cx.notify();
             }
         })
@@ -83,15 +84,15 @@ impl ConfigState {
 
 impl NexqlDesktopApp {
     pub(super) fn refresh_settings(&mut self) {
-        if self.dba.config.in_flight {
+        if self.ws.dba.config.in_flight {
             return;
         }
-        self.dba.config.in_flight = true;
+        self.ws.dba.config.in_flight = true;
         self.read_on_meta(SETTINGS_SQL, DbaReply::Settings);
     }
 
     pub(super) fn on_settings(&mut self, result: Result<Vec<Vec<Option<String>>>, String>) {
-        let c = &mut self.dba.config;
+        let c = &mut self.ws.dba.config;
         c.in_flight = false;
         c.data.loaded = true;
         match result {
@@ -105,8 +106,9 @@ impl NexqlDesktopApp {
 
     /// Runs `pg_reload_conf()` and reads the settings again.
     pub(super) fn reload_config(&mut self, cx: &mut Context<Self>) {
-        if self.access_mode == AccessMode::Read {
-            self.dba
+        if self.ws.access_mode == AccessMode::Read {
+            self.ws
+                .dba
                 .log("Switch from READ to WRITE to reload the configuration.".into());
             self.offer_mode(
                 AccessMode::Write,
@@ -119,13 +121,13 @@ impl NexqlDesktopApp {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
-        let mode = self.access_mode;
-        let (events, generation) = (self.events.clone(), self.generation);
+        let mode = self.ws.access_mode;
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let sql = RELOAD_SQL.to_string();
             let result = execute(&meta, &sql, mode).await;
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: DbaReply::Signal { sql, result },
             });
         });
@@ -141,6 +143,7 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let Some(setting) = self
+            .ws
             .dba
             .config
             .data
@@ -162,7 +165,7 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_config(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let c = &self.dba.config;
+        let c = &self.ws.dba.config;
         let (changed, pending) = counts(&c.data.settings);
 
         let mut filters = h_flex().gap_1();
@@ -186,7 +189,7 @@ impl NexqlDesktopApp {
             filters = filters.child(
                 self.icon_label_button(("config-filter", idx), icon, label, kind)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dba.config.filter = f;
+                        this.ws.dba.config.filter = f;
                         cx.notify();
                     })),
             );
@@ -196,7 +199,7 @@ impl NexqlDesktopApp {
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(div().w(px(320.)).child(Input::new(&c.search).small()))
+            .child(div().w(zpx(320.)).child(Input::new(&c.search).small()))
             .child(filters)
             .child(div().flex_1())
             .child(self.icon_chip(
@@ -281,7 +284,7 @@ impl NexqlDesktopApp {
         let cell = |w: Option<f32>| {
             let el = div().min_w_0().px_1().truncate();
             match w {
-                Some(w) => el.w(px(w)).flex_shrink_0(),
+                Some(w) => el.w(zpx(w)).flex_shrink_0(),
                 None => el.flex_1(),
             }
         };
@@ -293,7 +296,7 @@ impl NexqlDesktopApp {
         {
             header = header.child(cell(*w).text_xs().text_color(fg_muted).child(title));
         }
-        let mut table = v_flex().min_w(px(1020.)).child(header);
+        let mut table = v_flex().min_w(zpx(1020.)).child(header);
         let mut category = "";
         for (r, s) in shown.iter().enumerate() {
             if s.category != category {
@@ -329,7 +332,7 @@ impl NexqlDesktopApp {
                 .on_click(cx.listener({
                     let name = name.clone();
                     move |this, _, _, cx| {
-                        let c = &mut this.dba.config;
+                        let c = &mut this.ws.dba.config;
                         c.expanded = if c.expanded.as_deref() == Some(&name) {
                             None
                         } else {
@@ -361,7 +364,7 @@ impl NexqlDesktopApp {
                             } else {
                                 LucideIcon::ChevronRight
                             })
-                            .size(px(12.))
+                            .size(zpx(12.))
                             .text_color(fg_muted),
                         )
                         .child(name.clone()),
@@ -377,7 +380,7 @@ impl NexqlDesktopApp {
                     cell(widths[3]).flex().child(
                         div()
                             .px_1p5()
-                            .rounded(px(4.))
+                            .rounded(zpx(4.))
                             .text_xs()
                             .bg(self.ca(tone, 0.15))
                             .text_color(self.c(tone))
@@ -409,7 +412,7 @@ impl NexqlDesktopApp {
                 .gap_2()
                 .child(
                     div()
-                        .w(px(110.))
+                        .w(zpx(110.))
                         .text_color(self.c(p.fg_muted))
                         .child(label),
                 )
@@ -455,7 +458,7 @@ impl NexqlDesktopApp {
             .my_1()
             .p_2()
             .gap_2()
-            .rounded(px(6.))
+            .rounded(zpx(6.))
             .bg(self.c(p.bg1))
             .border_1()
             .border_color(self.c(p.border))
@@ -465,5 +468,5 @@ impl NexqlDesktopApp {
 }
 
 fn c_open(app: &NexqlDesktopApp, name: &str) -> bool {
-    app.dba.config.expanded.as_deref() == Some(name)
+    app.ws.dba.config.expanded.as_deref() == Some(name)
 }

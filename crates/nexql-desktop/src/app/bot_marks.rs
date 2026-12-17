@@ -2,6 +2,7 @@
 //! a ring and a tag, so a person can tell them from what they opened
 //! themselves. A dialog from the bot also leaves the chat uncovered.
 
+use crate::kit::zpx;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -9,7 +10,7 @@ use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, Context, Div, Focusable as _,
     InteractiveElement as _, IntoElement as _, ParentElement as _, Pixels, Stateful, Styled as _,
-    Window, canvas, div, px,
+    Window, canvas, div,
 };
 use uuid::Uuid;
 
@@ -101,7 +102,7 @@ impl NexqlDesktopApp {
             palette: self.palette_open,
             rail: self.active_rail,
             settings_page: self.settings_page,
-            dba_tab: self.dba.tab,
+            dba_tab: self.ws.dba.tab,
             result_tab: self.active_result_tab,
             panel_open: self.panel_open,
             tabs: self.tabs.iter().map(|t| t.id).collect(),
@@ -127,7 +128,7 @@ impl NexqlDesktopApp {
         if self.active_rail != RailSection::Sql
             && (self.active_rail != before.rail
                 || self.settings_page != before.settings_page
-                || self.dba.tab != before.dba_tab)
+                || self.ws.dba.tab != before.dba_tab)
         {
             self.bot_marks.add(BotSurface::Page(self.active_rail));
         }
@@ -241,15 +242,15 @@ impl NexqlDesktopApp {
         Some(
             h_flex()
                 .flex_shrink_0()
-                .h(px(20.))
+                .h(zpx(20.))
                 .px_2()
                 .gap_1()
                 .items_center()
-                .rounded(px(10.))
+                .rounded(zpx(10.))
                 .bg(self.ca(self.palette.accent, 0.14))
                 .text_small()
                 .text_color(self.c(self.palette.accent))
-                .child(Icon::new(LucideIcon::Bot).size(px(12.)))
+                .child(Icon::new(LucideIcon::Bot).size(zpx(12.)))
                 .child("Opened by NexQL Bot"),
         )
     }
@@ -300,7 +301,7 @@ impl NexqlDesktopApp {
         canvas(
             move |bounds, window, cx| {
                 let now: Pixels = window.viewport_size().width - bounds.left();
-                if (inset.get() - now).abs() > px(0.5) {
+                if (inset.get() - now).abs() > zpx(0.5) {
                     inset.set(now);
                     let weak = weak.clone();
                     cx.defer(move |cx| {
@@ -324,6 +325,46 @@ impl NexqlDesktopApp {
                 .read(cx)
                 .focus_handle(cx)
                 .is_focused(window)
+    }
+}
+
+impl NexqlDesktopApp {
+    /// Marks an explorer row the bot's chat picked, so it does not read as
+    /// the person's own selection.
+    pub(super) fn bot_highlight<E>(&self, row: E) -> E
+    where
+        E: gpui_kit::Styled + gpui_kit::ParentElement,
+    {
+        row.rounded(crate::kit::zpx(5.))
+            .border_1()
+            .border_color(self.c(self.palette.accent))
+            .bg(self.ca(self.palette.accent, 0.18))
+            .child(self.bot_icon())
+    }
+
+    /// The mark of a tree row: the icon alone, so the row's name keeps its
+    /// room.
+    fn bot_icon(&self) -> gpui_kit::component::Icon {
+        gpui_kit::component::Icon::new(gpui_kit::assets::IconName::Bot)
+            .size(crate::kit::zpx(11.))
+            .text_color(self.c(self.palette.accent))
+    }
+
+    /// The small "NexQL Bot" label.
+    pub(super) fn bot_chip(&self) -> gpui_kit::Div {
+        use gpui_kit::{ParentElement as _, Styled as _};
+        let accent = self.c(self.palette.accent);
+        gpui_kit::div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .px_1()
+            .rounded(crate::kit::zpx(4.))
+            .text_size(crate::kit::tpx(10.))
+            .text_color(accent)
+            .child(self.bot_icon())
+            .child("Bot")
     }
 }
 

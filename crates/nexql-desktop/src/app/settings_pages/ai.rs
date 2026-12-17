@@ -1,12 +1,14 @@
 //! The AI assistant settings page: pick a provider, add its key, choose a
 //! model, test it. The flow is the VS Code extension's AI Settings.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_ai::{AiProviderKind, Wire};
 use nexql_state::PrivacyMode;
@@ -15,16 +17,6 @@ use super::{parse_budget, valid_env_name};
 use crate::app::NexqlDesktopApp;
 use crate::app::ai_setup::key_status;
 use crate::app::ui::{Btn, TextScale as _};
-
-fn provider_icon(kind: AiProviderKind) -> LucideIcon {
-    match kind {
-        AiProviderKind::Offline => LucideIcon::WifiOff,
-        AiProviderKind::LocalOllama | AiProviderKind::LmStudio => LucideIcon::HardDrive,
-        AiProviderKind::Custom => LucideIcon::Settings2,
-        AiProviderKind::OpenRouter => LucideIcon::Route,
-        _ => LucideIcon::Sparkles,
-    }
-}
 
 impl NexqlDesktopApp {
     /// Switches provider, keeping the model last used with each one.
@@ -97,11 +89,13 @@ impl NexqlDesktopApp {
         } else if kind == AiProviderKind::Custom && base_url.is_empty() {
             self.settings_note =
                 "Enter the server's URL, for example http://localhost:8000/v1.".into();
-        } else if !base_url.is_empty()
+        } else if !kind.is_cli()
+            && !base_url.is_empty()
             && !(base_url.starts_with("https://") || base_url.starts_with("http://"))
         {
             self.settings_note = "The URL must start with https:// or http://.".into();
-        } else if !kind.is_local()
+        } else if !kind.is_cli()
+            && !kind.is_local()
             && kind != AiProviderKind::Custom
             && base_url.starts_with("http://")
         {
@@ -150,13 +144,13 @@ impl NexqlDesktopApp {
                 .gap_1p5()
                 .items_start()
                 .child(
-                    div().pt(px(2.)).child(
+                    div().pt(zpx(2.)).child(
                         Icon::new(if *good {
                             LucideIcon::Check
                         } else {
                             LucideIcon::CircleX
                         })
-                        .size(px(13.))
+                        .size(zpx(13.))
                         .text_color(self.c(if *good {
                             self.palette.ok
                         } else {
@@ -191,7 +185,7 @@ impl NexqlDesktopApp {
             .items_start()
             .child(
                 v_flex()
-                    .w(px(170.))
+                    .w(zpx(170.))
                     .flex_shrink_0()
                     .gap_0p5()
                     .child(
@@ -206,77 +200,83 @@ impl NexqlDesktopApp {
             .child(div().flex_1().min_w_0().child(Input::new(input).small()))
     }
 
-    fn render_provider_cards(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+    /// Every provider as a pill, grouped by where it runs. The dot says
+    /// whether it can answer now; hovering says why.
+    fn render_provider_picker(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let ai = &self.env.settings.ai;
-        let mut grid = h_flex().w_full().flex_wrap().gap_2();
-        for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
-            let selected = ai.kind == kind;
-            let (status, ready) = key_status(&self.ai_setup, ai, kind);
-            let hover = self.hover_bg();
-            let card = div()
-                .id(("ai-prov", idx))
-                .w(px(214.))
-                .min_h(px(78.))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .px_3()
-                .py_2p5()
-                .rounded(px(8.))
-                .border_1()
-                .cursor_pointer()
-                .when(selected, |el| {
-                    el.border_color(self.ca(self.palette.accent, 0.7))
-                        .bg(self.ca(self.palette.accent, 0.1))
-                })
-                .when(!selected, |el| {
-                    el.border_color(self.c(self.palette.border))
-                        .bg(self.c(self.palette.bg0))
-                        .hover(move |s| s.bg(hover))
-                })
-                .child(
+        let group_of = |k: AiProviderKind| match k {
+            k if k.is_cli() => 0,
+            k if k.needs_key() => 1,
+            _ => 2,
+        };
+        let mut out = v_flex().w_full().gap_2();
+        for (group, title) in ["Command line agents", "Cloud APIs", "Local and other"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut pills = h_flex().flex_1().min_w_0().flex_wrap().gap_1p5();
+            for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
+                if group_of(kind) != group {
+                    continue;
+                }
+                let selected = ai.kind == kind;
+                let (status, ready) = key_status(&self.ai_setup, ai, kind);
+                let hover = self.hover_bg();
+                pills = pills.child(
                     h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            Icon::new(provider_icon(kind))
-                                .size(px(15.))
-                                .text_color(self.c(if selected {
-                                    self.palette.accent
-                                } else {
-                                    self.palette.fg_muted
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_ui()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(self.c(self.palette.fg0))
-                                .child(kind.short_label()),
-                        ),
-                )
-                .child(
-                    h_flex()
+                        .id(("ai-prov", idx))
                         .gap_1p5()
                         .items_center()
+                        .px_2()
+                        .h(zpx(24.))
+                        .rounded(zpx(12.))
+                        .border_1()
+                        .text_small()
+                        .cursor_pointer()
+                        .when(selected, |el| {
+                            el.border_color(self.ca(self.palette.accent, 0.7))
+                                .bg(self.ca(self.palette.accent, 0.14))
+                                .text_color(self.c(self.palette.accent))
+                        })
+                        .when(!selected, |el| {
+                            el.border_color(self.c(self.palette.border))
+                                .text_color(self.c(if ready {
+                                    self.palette.fg0
+                                } else {
+                                    self.palette.fg_muted
+                                }))
+                                .hover(move |s| s.bg(hover))
+                        })
                         .child(self.dot(
                             self.c(if ready {
                                 self.palette.ok
                             } else {
-                                self.palette.warn
+                                self.palette.fg_muted
                             }),
                             6.,
                         ))
-                        .child(self.muted(status)),
-                )
-                .on_click(
-                    cx.listener(move |this, _, window, cx| this.pick_ai_provider(kind, window, cx)),
+                        .child(kind.short_label())
+                        .tooltip(move |window, cx| Tooltip::new(status).build(window, cx))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.pick_ai_provider(kind, window, cx)
+                        })),
                 );
-            grid = grid.child(card);
+            }
+            out = out.child(
+                h_flex()
+                    .gap_3()
+                    .items_start()
+                    .child(
+                        div()
+                            .w(zpx(170.))
+                            .flex_shrink_0()
+                            .pt(zpx(3.))
+                            .child(self.muted(title)),
+                    )
+                    .child(pills),
+            );
         }
-        grid
+        out
     }
 
     fn render_key_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
@@ -312,7 +312,7 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         div()
-                            .w(px(170.))
+                            .w(zpx(170.))
                             .flex_shrink_0()
                             .text_small()
                             .font_weight(FontWeight::MEDIUM)
@@ -346,7 +346,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_3()
                     .items_start()
-                    .child(div().w(px(170.)).flex_shrink_0())
+                    .child(div().w(zpx(170.)).flex_shrink_0())
                     .child(
                         v_flex()
                             .flex_1()
@@ -407,7 +407,7 @@ impl NexqlDesktopApp {
                     .id(("ai-model-chip", idx))
                     .px_2()
                     .py_0p5()
-                    .rounded(px(10.))
+                    .rounded(zpx(10.))
                     .border_1()
                     .text_small()
                     .cursor_pointer()
@@ -435,7 +435,7 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         div()
-                            .w(px(170.))
+                            .w(zpx(170.))
                             .flex_shrink_0()
                             .text_small()
                             .font_weight(FontWeight::MEDIUM)
@@ -466,7 +466,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_3()
                     .items_start()
-                    .child(div().w(px(170.)).flex_shrink_0().child(self.muted(
+                    .child(div().w(zpx(170.)).flex_shrink_0().child(self.muted(
                         if fetched.is_some() {
                             "From the provider"
                         } else {
@@ -494,58 +494,12 @@ impl NexqlDesktopApp {
         let setup = &self.ai_setup;
 
         let spent = self.ai.budget.spent_usd;
-        let ratio = if ai.monthly_budget_usd > 0.0 {
-            (spent / ai.monthly_budget_usd).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        };
-        let tiles = h_flex()
-            .gap_3()
-            .flex_wrap()
-            .child(self.stat_tile("Provider", kind.label(), Some(self.palette.accent), cx))
-            .child(self.stat_tile(
-                "Model",
-                if kind == AiProviderKind::Offline {
-                    "Local rules".to_string()
-                } else {
-                    ai.effective_model()
-                },
-                None,
-                cx,
-            ))
-            .child(
-                self.stat_tile(
-                    "This month",
-                    format!("${spent:.2} of ${:.2}", ai.monthly_budget_usd),
-                    None,
-                    cx,
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.))
-                        .rounded(px(2.))
-                        .bg(self.ca(self.palette.fg0, 0.08))
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui_kit::relative(ratio))
-                                .rounded(px(2.))
-                                .bg(self.c(if ratio > 0.9 {
-                                    self.palette.warn
-                                } else {
-                                    self.palette.accent
-                                })),
-                        ),
-                ),
-            );
-
         let choose = self
             .section(
-                "Choose a provider",
-                "Pick where NexQL Bot's answers come from. You can change this any time; each provider keeps its own key and model.",
+                "Provider",
+                "Where NexQL Bot's answers come from. Each keeps its own key and model.",
             )
-            .child(self.render_provider_cards(cx));
+            .child(self.render_provider_picker(cx));
 
         let mut setup_card = self.section(
             "Set up the provider",
@@ -594,7 +548,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ChevronRight
                         })
-                        .size(px(13.))
+                        .size(zpx(13.))
                         .text_color(self.c(self.palette.fg_muted)),
                     )
                     .child(
@@ -602,7 +556,9 @@ impl NexqlDesktopApp {
                             .text_small()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(self.c(self.palette.fg1))
-                            .child(if kind.url_editable() {
+                            .child(if kind.is_cli() {
+                                "CLI path and advanced"
+                            } else if kind.url_editable() {
                                 "Server URL and advanced"
                             } else {
                                 "Advanced"
@@ -616,8 +572,13 @@ impl NexqlDesktopApp {
             if setup.show_advanced || kind == AiProviderKind::Custom {
                 setup_card = setup_card
                     .child(self.field_row(
-                        "Server URL",
+                        if kind.is_cli() {
+                            "Path to the CLI"
+                        } else {
+                            "Server URL"
+                        },
                         Some(match kind.wire() {
+                            Wire::Cli => "The command name, or its full path.",
                             Wire::OpenAiChat => "The base URL or the full /chat/completions URL.",
                             _ => "Change only for a proxy or gateway.",
                         }),
@@ -639,6 +600,10 @@ impl NexqlDesktopApp {
                 Some("Cloud calls stop when it is spent."),
                 &self.settings_form.ai_budget,
             ))
+            .child(self.muted(format!(
+                "Spent this month: ${spent:.2} of ${:.2}.",
+                ai.monthly_budget_usd
+            )))
             .child(self.render_save_bar(
                 "ai",
                 self.ai_form_dirty(cx),
@@ -691,7 +656,7 @@ impl NexqlDesktopApp {
                     )
                     .child(
                         div()
-                            .w(px(34.))
+                            .w(zpx(34.))
                             .flex()
                             .justify_center()
                             .text_ui()
@@ -725,7 +690,6 @@ impl NexqlDesktopApp {
             ),
         ));
         vec![
-            tiles.into_any_element(),
             choose.into_any_element(),
             setup_card.into_any_element(),
             behavior.into_any_element(),

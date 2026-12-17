@@ -4,6 +4,7 @@
 //! connected database, so the script opens in an editor tab already pointed
 //! at it and runs with the usual mode, policy and audit log.
 
+use crate::kit::zpx;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AppContext as _, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::ActiveQueryRegistry;
 use nexql_hub::read_desktop_profile;
@@ -106,9 +107,10 @@ fn value(input: &Entity<InputState>, cx: &gpui_kit::App) -> String {
 impl NexqlDesktopApp {
     /// The database the editor is connected to.
     pub(super) fn connected_database(&self) -> Option<String> {
-        let name = self.active_profile.as_ref()?;
+        let name = self.ws.profile.as_ref()?;
         Some(
-            self.database_override
+            self.ws
+                .database_override
                 .clone()
                 .unwrap_or_else(|| self.profile_database(name)),
         )
@@ -117,21 +119,21 @@ impl NexqlDesktopApp {
     /// Reads both schemas and compares them.
     pub(super) fn run_schema_diff(&mut self, cx: &mut Context<Self>) {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
-            self.dba
+            self.ws
+                .dba
                 .log("Connect first: the target is the connected database.".into());
             cx.notify();
             return;
         };
-        let (Some(active), Some(database)) =
-            (self.active_profile.clone(), self.connected_database())
+        let (Some(active), Some(database)) = (self.ws.profile.clone(), self.connected_database())
         else {
             return;
         };
-        let d = &self.dba.diff;
+        let d = &self.ws.dba.diff;
         let source_schema = value(&d.source_schema, cx);
         let target_schema = value(&d.target_schema, cx);
         if source_schema.is_empty() || target_schema.is_empty() {
-            self.dba.diff.result = Some(Err("Name a schema on both sides.".into()));
+            self.ws.dba.diff.result = Some(Err("Name a schema on both sides.".into()));
             cx.notify();
             return;
         }
@@ -146,7 +148,7 @@ impl NexqlDesktopApp {
         };
         let same_place = source_profile == active && source_database == database;
         if same_place && source_schema == target_schema {
-            self.dba.diff.result = Some(Err(
+            self.ws.dba.diff.result = Some(Err(
                 "Source and target are the same schema. Pick another schema or database.".into(),
             ));
             cx.notify();
@@ -158,7 +160,7 @@ impl NexqlDesktopApp {
             None
         } else {
             let Some(profile) = self.config.profiles.get(&source_profile).cloned() else {
-                self.dba.diff.result = Some(Err(format!(
+                self.ws.dba.diff.result = Some(Err(format!(
                     "Connection \"{source_profile}\" was not found."
                 )));
                 cx.notify();
@@ -167,7 +169,7 @@ impl NexqlDesktopApp {
             let desktop = match read_desktop_profile(&self.env.config_path, &source_profile) {
                 Ok(desktop) => desktop,
                 Err(err) => {
-                    self.dba.diff.result = Some(Err(format!(
+                    self.ws.dba.diff.result = Some(Err(format!(
                         "Could not read the settings of \"{source_profile}\": {err}"
                     )));
                     cx.notify();
@@ -191,11 +193,11 @@ impl NexqlDesktopApp {
             place: format!("{active} / {database}"),
             schema: target_schema,
         };
-        let d = &mut self.dba.diff;
+        let d = &mut self.ws.dba.diff;
         d.running = true;
         d.request += 1;
         let request_id = d.request;
-        let (events, generation) = (self.events.clone(), self.generation);
+        let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
             let result = async {
                 let target_snap = meta
@@ -224,7 +226,7 @@ impl NexqlDesktopApp {
             }
             .await;
             let _ = events.send(UiEvent::Dba {
-                generation,
+                workspace,
                 reply: DbaReply::SchemaDiff(request_id, Box::new(result)),
             });
         });
@@ -232,7 +234,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn on_schema_diff(&mut self, request: u64, result: Result<Comparison, String>) {
-        let d = &mut self.dba.diff;
+        let d = &mut self.ws.dba.diff;
         if request != d.request {
             return;
         }
@@ -252,7 +254,7 @@ impl NexqlDesktopApp {
 
     /// Opens the script that makes the target match, in a new tab.
     pub(super) fn open_schema_diff_script(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Ok(c)) = &self.dba.diff.result else {
+        let Some(Ok(c)) = &self.ws.dba.diff.result else {
             return;
         };
         crate::telemetry::track("feature_used", &[("feature", "schema_diff_script".into())]);
@@ -282,9 +284,9 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_schema_diff(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let d = &self.dba.diff;
+        let d = &self.ws.dba.diff;
         let border = self.c(p.border);
-        let active = self.active_profile.clone().unwrap_or_default();
+        let active = self.ws.profile.clone().unwrap_or_default();
         let database = self.connected_database().unwrap_or_default();
 
         // The source's connection: the connected one, or another saved one.
@@ -300,9 +302,9 @@ impl NexqlDesktopApp {
             profiles_row = profiles_row.child(
                 self.toggle_chip(("diff-profile", idx), label, on)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let d = &mut this.dba.diff;
+                        let d = &mut this.ws.dba.diff;
                         d.source_profile =
-                            (Some(&name) != this.active_profile.as_ref()).then(|| name.clone());
+                            (Some(&name) != this.ws.profile.as_ref()).then(|| name.clone());
                         cx.notify();
                     })),
             );
@@ -310,6 +312,7 @@ impl NexqlDesktopApp {
 
         // Schemas of the connected database, to fill either side quickly.
         let mut schemas: Vec<String> = self
+            .ws
             .schema_index
             .borrow()
             .objects
@@ -341,7 +344,7 @@ impl NexqlDesktopApp {
                 .min_w_0()
                 .gap_2()
                 .p_3()
-                .rounded(px(8.))
+                .rounded(zpx(8.))
                 .border_1()
                 .border_color(border)
                 .bg(self.c(p.bg1))
@@ -389,7 +392,7 @@ impl NexqlDesktopApp {
                     .gap_1()
                     .items_center()
                     .text_ui()
-                    .child(Icon::new(LucideIcon::Database).size(px(13.)))
+                    .child(Icon::new(LucideIcon::Database).size(zpx(13.)))
                     .child(format!("{active} / {database}")),
             )
             .child(
@@ -413,7 +416,7 @@ impl NexqlDesktopApp {
                 )
                 .when(d.running || self.live().is_none(), |el| el.opacity(0.5))
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.dba.diff.running {
+                    if !this.ws.dba.diff.running {
                         this.run_schema_diff(cx);
                     }
                 })),
@@ -438,7 +441,7 @@ impl NexqlDesktopApp {
             .child(
                 div().flex().items_center().child(
                     Icon::new(LucideIcon::MoveRight)
-                        .size(px(18.))
+                        .size(zpx(18.))
                         .text_color(self.c(p.fg_muted)),
                 ),
             )
@@ -469,7 +472,7 @@ impl NexqlDesktopApp {
 
     fn diff_results(&self, c: &Comparison, cx: &mut Context<Self>) -> impl IntoElement {
         let p = &self.palette;
-        let d = &self.dba.diff;
+        let d = &self.ws.dba.diff;
         let counts = c.counts();
         let mut filters = h_flex().gap_1().items_center();
         for (idx, presence) in Presence::ALL.into_iter().enumerate() {
@@ -483,11 +486,11 @@ impl NexqlDesktopApp {
                 )
                 .child(
                     Icon::new(Self::presence_icon(presence))
-                        .size(px(12.))
+                        .size(zpx(12.))
                         .text_color(color),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    let shown = &mut this.dba.diff.shown;
+                    let shown = &mut this.ws.dba.diff.shown;
                     if !shown.remove(&presence) {
                         shown.insert(presence);
                     }
@@ -503,7 +506,7 @@ impl NexqlDesktopApp {
             .child(self.muted(format!("{} → {}", c.source.label(), c.target.label())));
 
         let mut list = v_flex()
-            .rounded(px(8.))
+            .rounded(zpx(8.))
             .border_1()
             .border_color(self.c(p.border))
             .overflow_hidden();
@@ -541,7 +544,7 @@ impl NexqlDesktopApp {
                     .when(idx > 0, |el| el.border_t_1().border_color(self.c(p.border)))
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let open = &mut this.dba.diff.open;
+                        let open = &mut this.ws.dba.diff.open;
                         if !open.remove(&name) {
                             open.insert(name.clone());
                         }
@@ -553,19 +556,19 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ChevronRight
                         })
-                        .size(px(12.))
+                        .size(zpx(12.))
                         .text_color(self.c(p.fg_muted)),
                     )
                     .child(
                         Icon::new(Self::presence_icon(presence))
-                            .size(px(14.))
+                            .size(zpx(14.))
                             .text_color(color),
                     )
-                    .child(div().w(px(260.)).truncate().child(table.name.clone()))
+                    .child(div().w(zpx(260.)).truncate().child(table.name.clone()))
                     .child(
                         div()
                             .px_1p5()
-                            .rounded(px(4.))
+                            .rounded(zpx(4.))
                             .text_xs()
                             .bg(color.opacity(0.15))
                             .text_color(color)
@@ -594,7 +597,7 @@ impl NexqlDesktopApp {
         let head = |t: &'static str, w: Option<f32>| {
             let el = div().text_xs().text_color(muted).child(t);
             match w {
-                Some(w) => el.w(px(w)).flex_shrink_0(),
+                Some(w) => el.w(zpx(w)).flex_shrink_0(),
                 None => el.flex_1().min_w_0(),
             }
         };
@@ -608,7 +611,7 @@ impl NexqlDesktopApp {
             .child(
                 h_flex()
                     .gap_2()
-                    .pl(px(20.))
+                    .pl(zpx(20.))
                     .child(head("Part", Some(90.)))
                     .child(head("Name", Some(200.)))
                     .child(head("Source", None))
@@ -645,19 +648,19 @@ impl NexqlDesktopApp {
                     .text_ui()
                     .child(
                         Icon::new(Self::presence_icon(part.presence))
-                            .size(px(12.))
+                            .size(zpx(12.))
                             .text_color(color),
                     )
                     .child(
                         div()
-                            .w(px(90.))
+                            .w(zpx(90.))
                             .flex_shrink_0()
                             .text_color(muted)
                             .child(part.kind),
                     )
                     .child(
                         div()
-                            .w(px(200.))
+                            .w(zpx(200.))
                             .flex_shrink_0()
                             .truncate()
                             .child(part.name.clone()),
@@ -669,7 +672,7 @@ impl NexqlDesktopApp {
         if identical > 0 {
             rows = rows.child(
                 div()
-                    .pl(px(20.))
+                    .pl(zpx(20.))
                     .child(self.muted(format!("{identical} identical parts not shown"))),
             );
         }

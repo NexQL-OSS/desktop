@@ -5182,7 +5182,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexql-account"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5201,7 +5201,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-ai"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5246,7 +5246,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5268,6 +5268,7 @@ dependencies = [
  "nexql-hub",
  "nexql-planner",
  "nexql-policy",
+ "nexql-proto",
  "nexql-state",
  "nexql-theme",
  "nexql-tools",
@@ -5280,6 +5281,7 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "uuid",
  "vt100",
@@ -5287,7 +5289,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop-engine"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5316,10 +5318,11 @@ dependencies = [
 
 [[package]]
 name = "nexql-hub"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "fs2",
+ "libc",
  "nexql-conn",
  "nexql-index",
  "nexql-policy",
@@ -5353,7 +5356,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-planner"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "nexql-desktop-engine",
  "nexql-policy",
@@ -5393,7 +5396,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-spike"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "nexql-conn",
@@ -5405,7 +5408,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-state"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "chrono",
  "pg_query",
@@ -5419,7 +5422,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-theme"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "serde",
@@ -5453,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-viz"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "serde_json",
 ]

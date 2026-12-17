@@ -5,10 +5,11 @@
 //! become fractions of the plot, so the chart follows the width of the chat.
 //! Lines, areas and pies are painted on a canvas over the same plot.
 
+use crate::kit::{tpx, zpx};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Styled as _, canvas, div, point, prelude::FluentBuilder as _, px, relative,
+    PathBuilder, Styled as _, canvas, div, point, prelude::FluentBuilder as _, relative,
 };
 use nexql_viz::{
     Block, Cell, Chart, ChartKind, DataTable, Mark, Rule, Stat, Ticks, Tone, fmt_axis, fmt_num,
@@ -88,7 +89,7 @@ impl NexqlDesktopApp {
             .w_full()
             .gap_2()
             .p_3()
-            .rounded(px(CARD_RADIUS))
+            .rounded(zpx(CARD_RADIUS))
             .bg(self.ca(self.palette.fg0, 0.035))
             .border_1()
             .border_color(self.ca(self.palette.fg0, 0.09))
@@ -130,13 +131,13 @@ impl NexqlDesktopApp {
                     .gap_0p5()
                     .px_3()
                     .py_2()
-                    .rounded(px(12.))
+                    .rounded(zpx(12.))
                     .bg(self.ca(self.palette.fg0, 0.035))
                     .border_1()
                     .border_color(self.ca(self.palette.fg0, 0.09))
                     .child(
                         div()
-                            .text_size(px(19.))
+                            .text_size(tpx(19.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(color)
                             .overflow_hidden()
@@ -167,7 +168,7 @@ impl NexqlDesktopApp {
         let border = self.ca(self.palette.fg0, 0.09);
         let mut out = v_flex()
             .w_full()
-            .rounded(px(12.))
+            .rounded(zpx(12.))
             .border_1()
             .border_color(border)
             .overflow_hidden()
@@ -263,8 +264,8 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         div()
-                            .w(px(14.))
-                            .h(px(3.))
+                            .w(zpx(14.))
+                            .h(zpx(3.))
                             .rounded_full()
                             .bg(self.viz_tone_color(s.tone)),
                     )
@@ -320,8 +321,8 @@ impl NexqlDesktopApp {
         // ----- grid and bands (full width)
         let mut grid_layer = div()
             .absolute()
-            .top(px(PLOT_PAD_Y))
-            .bottom(px(PLOT_PAD_Y))
+            .top(zpx(PLOT_PAD_Y))
+            .bottom(zpx(PLOT_PAD_Y))
             .left_0()
             .right_0();
         for t in &t1.values {
@@ -332,7 +333,7 @@ impl NexqlDesktopApp {
                     .left_0()
                     .right_0()
                     .top(relative(1.0 - f))
-                    .h(px(1.))
+                    .h(zpx(1.))
                     .bg(grid),
             );
         }
@@ -340,10 +341,10 @@ impl NexqlDesktopApp {
         // ----- data layer (inset for lines)
         let mut data = div()
             .absolute()
-            .top(px(PLOT_PAD_Y))
-            .bottom(px(PLOT_PAD_Y))
-            .left(px(pad_x))
-            .right(px(pad_x));
+            .top(zpx(PLOT_PAD_Y))
+            .bottom(zpx(PLOT_PAD_Y))
+            .left(zpx(pad_x))
+            .right(zpx(pad_x));
 
         for mark in &chart.marks {
             let (a, b) = if bars {
@@ -362,17 +363,17 @@ impl NexqlDesktopApp {
                     .bottom_0()
                     .left(relative(a))
                     .w(relative((b - a).max(0.0)))
-                    .min_w(px(2.))
+                    .min_w(zpx(2.))
                     .bg(color.opacity(0.13)),
             );
             if let Some(label) = &mark.label {
                 data = data.child(
                     div()
                         .absolute()
-                        .top(px(2.))
+                        .top(zpx(2.))
                         .left(relative(a))
                         .w(relative((b - a).max(0.0)))
-                        .min_w(px(2.))
+                        .min_w(zpx(2.))
                         .flex()
                         .justify_center()
                         .child(
@@ -455,7 +456,7 @@ impl NexqlDesktopApp {
                                 if run.len() < 2 {
                                     continue;
                                 }
-                                let mut b = PathBuilder::stroke(px(2.));
+                                let mut b = PathBuilder::stroke(zpx(2.));
                                 b.move_to(at(run[0].0, run[0].1));
                                 for (x, y) in &run[1..] {
                                     b.line_to(at(*x, *y));
@@ -478,14 +479,14 @@ impl NexqlDesktopApp {
                         .absolute()
                         .left(relative(x))
                         .top(relative(1.0 - y))
-                        .w(px(0.))
-                        .h(px(0.))
+                        .w(zpx(0.))
+                        .h(zpx(0.))
                         .child(
                             div()
                                 .absolute()
-                                .left(px(-3.5))
-                                .top(px(-3.5))
-                                .size(px(7.))
+                                .left(zpx(-3.5))
+                                .top(zpx(-3.5))
+                                .size(zpx(7.))
                                 .rounded_full()
                                 .bg(color),
                         ),
@@ -498,13 +499,13 @@ impl NexqlDesktopApp {
             let mut g = div()
                 .relative()
                 .flex_shrink_0()
-                .w(px(GUTTER_W))
+                .w(zpx(GUTTER_W))
                 .h_full()
                 .child({
                     let mut inner = div()
                         .absolute()
-                        .top(px(PLOT_PAD_Y))
-                        .bottom(px(PLOT_PAD_Y))
+                        .top(zpx(PLOT_PAD_Y))
+                        .bottom(zpx(PLOT_PAD_Y))
                         .left_0()
                         .right_0();
                     for t in &ticks.values {
@@ -515,7 +516,7 @@ impl NexqlDesktopApp {
                                 .left_0()
                                 .right_0()
                                 .top(relative(1.0 - f))
-                                .h(px(0.))
+                                .h(zpx(0.))
                                 .flex()
                                 .items_center()
                                 .when(right, |el| el.justify_start().pl_2())
@@ -537,7 +538,7 @@ impl NexqlDesktopApp {
 
         let plot_row = h_flex()
             .w_full()
-            .h(px(chart.height))
+            .h(zpx(chart.height))
             .child(gutter(&t1, false))
             .child(
                 div()
@@ -573,8 +574,8 @@ impl NexqlDesktopApp {
             .absolute()
             .top_0()
             .bottom_0()
-            .left(px(pad_x))
-            .right(px(pad_x));
+            .left(zpx(pad_x))
+            .right(zpx(pad_x));
         for (i, label) in chart.x.labels.iter().enumerate() {
             if i % step != 0 && i != n - 1 {
                 continue;
@@ -588,7 +589,7 @@ impl NexqlDesktopApp {
                     .absolute()
                     .top_0()
                     .left(relative(Self::fx(chart, chart.x.pos(i))))
-                    .w(px(0.))
+                    .w(zpx(0.))
                     .flex()
                     .justify_center()
                     .child(
@@ -602,11 +603,11 @@ impl NexqlDesktopApp {
         }
         let x_row = h_flex()
             .w_full()
-            .h(px(18.))
-            .child(div().w(px(GUTTER_W)).flex_shrink_0())
+            .h(zpx(18.))
+            .child(div().w(zpx(GUTTER_W)).flex_shrink_0())
             .child(div().relative().flex_1().min_w_0().h_full().child(labels))
             .when(t2.is_some(), |el| {
-                el.child(div().w(px(GUTTER_W)).flex_shrink_0())
+                el.child(div().w(zpx(GUTTER_W)).flex_shrink_0())
             });
 
         v_flex()
@@ -625,7 +626,7 @@ impl NexqlDesktopApp {
                 .left_0()
                 .right_0()
                 .top(relative(1.0 - f))
-                .h(px(0.))
+                .h(zpx(0.))
                 .border_t_1()
                 .border_dashed()
                 .border_color(color)
@@ -634,7 +635,7 @@ impl NexqlDesktopApp {
                         div()
                             .absolute()
                             .right_0()
-                            .bottom(px(2.))
+                            .bottom(zpx(2.))
                             .text_small()
                             .whitespace_nowrap()
                             .text_color(color)
@@ -648,7 +649,7 @@ impl NexqlDesktopApp {
             .top_0()
             .bottom_0()
             .left(relative(f))
-            .w(px(0.))
+            .w(zpx(0.))
             .border_l_1()
             .border_dashed()
             .border_color(color)
@@ -656,8 +657,8 @@ impl NexqlDesktopApp {
                 el.child(
                     div()
                         .absolute()
-                        .top(px(-PLOT_PAD_Y - 2.0))
-                        .left(px(4.))
+                        .top(zpx(-PLOT_PAD_Y - 2.0))
+                        .left(zpx(4.))
                         .text_small()
                         .whitespace_nowrap()
                         .text_color(color)
@@ -707,8 +708,8 @@ impl NexqlDesktopApp {
                         .w(relative(if chart.stack { slot * 0.72 } else { bar_w }))
                         .bottom(relative(f_lo))
                         .h(relative((f_hi - f_lo).max(0.0)))
-                        .min_h(px(2.))
-                        .rounded_t(px(4.))
+                        .min_h(zpx(2.))
+                        .rounded_t(zpx(4.))
                         .bg(color),
                 );
                 if label_bars && (!chart.stack || si + 1 == chart.series.len()) {
@@ -725,7 +726,7 @@ impl NexqlDesktopApp {
                             .left(relative(i as f32 * slot))
                             .w(relative(slot))
                             .bottom(relative(f_hi))
-                            .mb(px(3.))
+                            .mb(zpx(3.))
                             .flex()
                             .justify_center()
                             .child(
@@ -785,18 +786,18 @@ impl NexqlDesktopApp {
                             .child(label.clone()),
                     )
                     .child(
-                        div().flex_1().min_w_0().h(px(14.)).child(
+                        div().flex_1().min_w_0().h(zpx(14.)).child(
                             div()
                                 .h_full()
                                 .w(relative((v / max).clamp(0.0, 1.0) as f32))
-                                .min_w(px(4.))
-                                .rounded(px(7.))
+                                .min_w(zpx(4.))
+                                .rounded(zpx(7.))
                                 .bg(color),
                         ),
                     )
                     .child(
                         div()
-                            .w(px(64.))
+                            .w(zpx(64.))
                             .flex_shrink_0()
                             .flex()
                             .justify_end()
@@ -845,7 +846,7 @@ impl NexqlDesktopApp {
                 let cx0 = bounds.origin.x + bounds.size.width * 0.5;
                 let cy0 = bounds.origin.y + bounds.size.height * 0.5;
                 let r = bounds.size.width.min(bounds.size.height) * 0.5;
-                let inner = if donut { r * 0.58 } else { px(0.) };
+                let inner = if donut { r * 0.58 } else { zpx(0.) };
                 for (a0, a1, color) in &slices {
                     if a1 - a0 < 1e-4 {
                         continue;
@@ -874,7 +875,7 @@ impl NexqlDesktopApp {
                 }
             },
         )
-        .size(px(size));
+        .size(zpx(size));
         let mut legend = v_flex().flex_1().min_w_0().gap_1p5();
         for (i, label) in chart.x.labels.iter().enumerate() {
             let pct = values.get(i).copied().unwrap_or(0.0) / total * 100.0;
@@ -882,7 +883,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().size(px(9.)).rounded_full().bg(colors[i]))
+                    .child(div().size(zpx(9.)).rounded_full().bg(colors[i]))
                     .child(
                         div()
                             .flex_1()

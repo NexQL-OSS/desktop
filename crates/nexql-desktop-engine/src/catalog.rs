@@ -206,6 +206,38 @@ async fn list_objects_in(
         .collect())
 }
 
+/// `(schema, table, name)` of every index, and `(schema, name, signature)`
+/// of every routine, both outside the system schemas. For search.
+pub async fn search_extras(
+    session: &PinnedSession,
+) -> Result<(Vec<(String, String, String)>, Vec<(String, String, String)>), EngineError> {
+    let triples = |rows: Vec<Vec<Option<String>>>| {
+        rows.iter()
+            .map(|r| (text(r, 0), text(r, 1), text(r, 2)))
+            .collect()
+    };
+    let indexes = session
+        .query_rows(&format!(
+            "SELECT n.nspname, t.relname, i.relname \
+             FROM pg_catalog.pg_index x \
+             JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid \
+             JOIN pg_catalog.pg_class t ON t.oid = x.indrelid \
+             JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace \
+             WHERE {USER_SCHEMA_FILTER} LIMIT 20000"
+        ))
+        .await?;
+    let routines = session
+        .query_rows(&format!(
+            "SELECT n.nspname, p.proname, '(' || pg_catalog.pg_get_function_arguments(p.oid) || ')' \
+                    || coalesce(' returns ' || pg_catalog.pg_get_function_result(p.oid), '') \
+             FROM pg_catalog.pg_proc p \
+             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
+             WHERE p.prokind IN ('f','p') AND {USER_SCHEMA_FILTER} LIMIT 20000"
+        ))
+        .await?;
+    Ok((triples(indexes), triples(routines)))
+}
+
 /// Columns of every user relation.
 pub async fn list_columns(session: &PinnedSession) -> Result<Vec<CatalogColumn>, EngineError> {
     let sql = format!(
@@ -229,6 +261,133 @@ pub async fn list_columns(session: &PinnedSession) -> Result<Vec<CatalogColumn>,
             type_name: text(row, 3),
         })
         .collect())
+}
+
+/// What kind of named part of a relation a [`CatalogPart`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PartKind {
+    Constraint,
+    Index,
+    Trigger,
+    Policy,
+}
+
+/// An index, constraint, trigger or policy and the relation it belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogPart {
+    pub schema: String,
+    pub table: String,
+    pub name: String,
+    pub kind: PartKind,
+}
+
+/// Indexes, constraints, triggers and policies of every user relation. A name that is
+/// both a constraint and its index comes as the constraint first.
+pub async fn list_parts(session: &PinnedSession) -> Result<Vec<CatalogPart>, EngineError> {
+    let sql = format!(
+        "SELECT n.nspname, c.relname, p.name, p.kind \
+         FROM ( \
+           SELECT conrelid AS rel, conname::text AS name, 'k'::text AS kind \
+             FROM pg_catalog.pg_constraint WHERE conrelid <> 0 AND contype <> 'n' \
+           UNION ALL \
+           SELECT i.indrelid, x.relname::text, 'i' FROM pg_catalog.pg_index i \
+             JOIN pg_catalog.pg_class x ON x.oid = i.indexrelid \
+           UNION ALL \
+           SELECT tgrelid, tgname::text, 't' FROM pg_catalog.pg_trigger WHERE NOT tgisinternal \
+           UNION ALL \
+           SELECT polrelid, polname::text, 'p' FROM pg_catalog.pg_policy \
+         ) p \
+         JOIN pg_catalog.pg_class c ON c.oid = p.rel \
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+         WHERE {USER_SCHEMA_FILTER} \
+         ORDER BY position(p.kind IN 'kitp'), 1, 2, 3 \
+         LIMIT 100000"
+    );
+    let rows = session.query_rows(&sql).await?;
+    Ok(rows
+        .iter()
+        .map(|row| CatalogPart {
+            schema: text(row, 0),
+            table: text(row, 1),
+            name: text(row, 2),
+            kind: match text(row, 3).as_str() {
+                "i" => PartKind::Index,
+                "t" => PartKind::Trigger,
+                "p" => PartKind::Policy,
+                _ => PartKind::Constraint,
+            },
+        })
+        .collect())
+}
+
+/// Something a text can name that is not a relation or routine of the
+/// loaded schema, nor a part of one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamedKind {
+    Schema,
+    Database,
+    Type,
+    Extension,
+    Role,
+    /// A table or view of `pg_catalog` or `information_schema`.
+    SystemRelation,
+    Server(ServerObjectKind),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogName {
+    pub kind: NamedKind,
+    /// Empty when it lives in no schema.
+    pub schema: String,
+    pub name: String,
+}
+
+/// The names of everything [`NamedKind`] covers. A kind that cannot be read
+/// (some need privileges) is left out.
+pub async fn list_names(session: &PinnedSession) -> Vec<CatalogName> {
+    let sql = "SELECT 's', '', nspname::text FROM pg_catalog.pg_namespace \
+                 WHERE nspname !~ '^pg_(toast|temp)' \
+               UNION ALL SELECT 'd', '', datname::text FROM pg_catalog.pg_database \
+               UNION ALL SELECT 'r', '', rolname::text FROM pg_catalog.pg_roles \
+               UNION ALL SELECT 'e', '', name::text FROM pg_catalog.pg_available_extensions \
+               UNION ALL SELECT 'v', n.nspname::text, c.relname::text FROM pg_catalog.pg_class c \
+                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+                 WHERE n.nspname IN ('pg_catalog','information_schema') \
+                   AND c.relkind IN ('r','v','m')";
+    let mut names: Vec<CatalogName> = session
+        .query_rows(sql)
+        .await
+        .unwrap_or_default()
+        .iter()
+        .map(|row| CatalogName {
+            kind: match text(row, 0).as_str() {
+                "s" => NamedKind::Schema,
+                "d" => NamedKind::Database,
+                "r" => NamedKind::Role,
+                "e" => NamedKind::Extension,
+                _ => NamedKind::SystemRelation,
+            },
+            schema: text(row, 1),
+            name: text(row, 2),
+        })
+        .collect();
+    for t in list_types(session).await.unwrap_or_default() {
+        names.push(CatalogName {
+            kind: NamedKind::Type,
+            schema: t.schema,
+            name: t.name,
+        });
+    }
+    for kind in ServerObjectKind::ALL {
+        for o in list_server_objects(session, kind).await.unwrap_or_default() {
+            names.push(CatalogName {
+                kind: NamedKind::Server(kind),
+                schema: o.schema,
+                name: o.name,
+            });
+        }
+    }
+    names
 }
 
 /// Foreign-key edge between two user relations, used by the ERD view.
@@ -497,6 +656,28 @@ pub fn table_ddl(info: &TableInfo) -> String {
         ));
     }
     out
+}
+
+/// Whether `object` is still there under the same name.
+pub async fn object_exists(
+    session: &PinnedSession,
+    object: &DbObject,
+) -> Result<bool, EngineError> {
+    let (table, name, schema) = match object.kind {
+        ObjectKind::Function | ObjectKind::Procedure => ("pg_proc", "proname", "pronamespace"),
+        _ => ("pg_class", "relname", "relnamespace"),
+    };
+    let rows = session
+        .query_rows(&format!(
+            "SELECT 1 FROM pg_catalog.{table} o \
+             JOIN pg_catalog.pg_namespace n ON n.oid = o.{schema} \
+             WHERE o.oid = {} AND o.{name} = {} AND n.nspname = {}",
+            object.oid,
+            quote_literal(&object.name),
+            quote_literal(&object.schema)
+        ))
+        .await?;
+    Ok(!rows.is_empty())
 }
 
 /// Source of a table, sequence, view, materialized view or routine. Views

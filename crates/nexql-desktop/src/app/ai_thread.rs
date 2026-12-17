@@ -1,6 +1,7 @@
 //! The conversation with NexQL Bot: messages, the steps it took, and cards
 //! for results, plans and approvals. `ai_view.rs` has the frame around it.
 
+use crate::kit::zpx;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
@@ -12,14 +13,16 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, ClipboardItem, Div, ElementId, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, StatefulInteractiveElement as _,
-    Styled as _, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _, px,
+    Styled as _, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
     relative,
 };
 use nexql_ai::agent::Decision;
 use nexql_planner::ApprovalCard;
 
 use super::ai_chat::{ChatItem, ResultPreview, THOUGHT, ToolStatus, truncate_chars};
-use super::chat_links::{LinkIndex, OBJECT_LINK, link_key};
+use super::chat_links::{self, LinkIndex, OBJECT_LINK, ObjectRef, link_key};
+use super::chat_sql::{excerpt, is_sql, sql_text};
+use super::conn_workspace::WorkspaceKey;
 use super::ui::{Btn, RADIUS, TextScale as _};
 use super::{Context, NexqlDesktopApp, RailSection, ResultTab};
 use crate::kit::{RIBBON, TextBlock, reduce_motion, split_fenced_blocks};
@@ -62,6 +65,11 @@ fn took(ms: u64) -> String {
 /// What a tool does, in words: while it runs and once it has.
 fn tool_words(name: &str, running: bool) -> String {
     let bare = name.rsplit("__").next().unwrap_or(name);
+    // Agent CLIs see the window's commands under this prefix.
+    let bare = match bare.strip_prefix("app_") {
+        Some("state" | "list_actions" | "navigate" | "action") | None => bare,
+        Some(command) => command,
+    };
     let (now, done) = match bare {
         "run_select" | "run_readonly_sql" | "run_sql" | "execute_sql" => {
             ("Running a query", "Ran a query")
@@ -113,12 +121,12 @@ impl NexqlDesktopApp {
     pub(super) fn bot_avatar(&self, size: f32) -> Div {
         let high_contrast = self.palette.kind.is_high_contrast();
         div()
-            .size(px(size))
+            .size(zpx(size))
             .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(size * 0.36))
+            .rounded(zpx(size * 0.36))
             .when(high_contrast, |el| el.bg(self.c(self.palette.accent)))
             .when(!high_contrast, |el| {
                 el.bg(linear_gradient(
@@ -129,7 +137,7 @@ impl NexqlDesktopApp {
             })
             .child(
                 Icon::new(LucideIcon::Bot)
-                    .size(px(size * 0.6))
+                    .size(zpx(size * 0.6))
                     .text_color(if high_contrast {
                         self.c(self.palette.accent_fg)
                     } else {
@@ -141,67 +149,111 @@ impl NexqlDesktopApp {
     fn step_spinner(&self) -> AnyElement {
         if reduce_motion() {
             return Icon::new(LucideIcon::LoaderCircle)
-                .size(px(13.))
+                .size(zpx(13.))
                 .text_color(self.c(self.palette.accent))
                 .into_any_element();
         }
         Spinner::new()
-            .with_size(px(13.))
+            .with_size(zpx(13.))
             .color(self.c(self.palette.accent))
             .into_any_element()
     }
 
-    /// Names in the loaded schema, indexed once per schema.
-    fn link_index(&self) -> Rc<LinkIndex> {
-        let schema = self.schema_index.borrow();
-        let key = link_key(&schema.objects, &schema.columns);
+    /// Names in the schema of `conn`, indexed once per schema. It is kept
+    /// after the connection closes, so its answers stay linked.
+    pub(super) fn link_index(&self, conn: &WorkspaceKey) -> Option<Rc<LinkIndex>> {
         let mut cached = self.ai.links.borrow_mut();
-        if let Some((have, index)) = cached.as_ref()
-            && *have == key
-        {
-            return Rc::clone(index);
+        let open = self.workspaces().find(|ws| ws.key() == *conn);
+        if let Some(ws) = open {
+            let schema = ws.schema_index.borrow();
+            if !schema.objects.is_empty() {
+                let key = link_key(&schema.objects, &schema.columns, &ws.parts, &ws.names);
+                if cached.get(conn).is_none_or(|(have, _)| *have != key) {
+                    let index = Rc::new(LinkIndex::new(
+                        &schema.objects,
+                        &schema.columns,
+                        &ws.parts,
+                        &ws.names,
+                    ));
+                    cached.insert(conn.clone(), (key, index));
+                }
+            }
         }
-        let index = Rc::new(LinkIndex::new(&schema.objects, &schema.columns));
-        *cached = Some((key, Rc::clone(&index)));
-        index
+        cached.get(conn).map(|(_, index)| Rc::clone(index))
     }
 
-    /// A link in an answer: an object opens here, a web page in the browser.
-    /// Nothing else is followed, since the model writes these.
+    /// Writes down what each answer names, so a chat read back later is
+    /// linked before its connection is open.
+    pub(super) fn note_chat_links(&mut self) {
+        for idx in 0..self.ai.items.len() {
+            let ChatItem::Assistant {
+                text,
+                conn: Some(conn),
+                links,
+                streaming: false,
+                ..
+            } = &self.ai.items[idx]
+            else {
+                continue;
+            };
+            if !links.is_empty() {
+                continue;
+            }
+            let Some(index) = self.link_index(conn) else {
+                continue;
+            };
+            let found: Vec<_> = split_fenced_blocks(text)
+                .iter()
+                .filter_map(|block| match block {
+                    TextBlock::Prose(prose) => Some(index.targets(prose)),
+                    TextBlock::Code { .. } => None,
+                })
+                .flatten()
+                .collect();
+            if let ChatItem::Assistant { links, .. } = &mut self.ai.items[idx] {
+                *links = found;
+            }
+        }
+    }
+
+    /// A link in an answer: an object is revealed on the connection the
+    /// answer came from, a web page opens in the browser. Nothing else is
+    /// followed, since the model writes these.
     pub(super) fn open_chat_link(
         &mut self,
+        conn: Option<&WorkspaceKey>,
         url: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(oid) = url.strip_prefix(OBJECT_LINK) {
-            let found = oid.parse::<u32>().ok().and_then(|oid| {
-                let schema = self.schema_index.borrow();
-                schema.objects.iter().find(|o| o.oid == oid).cloned()
-            });
-            if let Some(object) = found {
-                self.select_object(object, window, cx);
+        if url.starts_with(OBJECT_LINK) {
+            if let Some(target) = ObjectRef::parse(url) {
+                self.reveal_from_chat(conn, target, true, window, cx);
             }
         } else if url.starts_with("https://") || url.starts_with("http://") {
             cx.open_url(url);
         }
     }
 
-    /// The object a reference like `public.orders` names.
-    fn referenced_object(&self, label: &str) -> Option<nexql_desktop_engine::DbObject> {
-        let (schema, name) = label.split_once('.')?;
-        self.schema_index
-            .borrow()
-            .objects
-            .iter()
-            .find(|o| o.schema == schema && o.name == name)
-            .cloned()
+    /// The object a reference like `public.orders` names on `conn`.
+    fn referenced_object(&self, conn: Option<&WorkspaceKey>, label: &str) -> Option<ObjectRef> {
+        if !label.contains('.') || label.starts_with("query:") {
+            return None;
+        }
+        ObjectRef::parse(&self.link_index(conn?)?.target(label)?)
     }
 
     /// A chip for something that went along with a message. It opens what it
     /// names, when the window can show that.
-    fn reference_chip(&self, id: ElementId, label: &str, cx: &mut Context<Self>) -> AnyElement {
-        let object = self.referenced_object(label);
+    fn reference_chip(
+        &self,
+        id: ElementId,
+        label: &str,
+        conn: Option<&WorkspaceKey>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let object = self.referenced_object(conn, label);
+        let conn = conn.cloned();
         let saved = label.strip_prefix("query:").and_then(|title| {
             self.saved_queries
                 .iter()
@@ -224,7 +276,7 @@ impl NexqlDesktopApp {
                     .hover(move |s| s.bg(hover))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         if let Some(object) = object.clone() {
-                            this.select_object(object, window, cx);
+                            this.reveal_from_chat(conn.as_ref(), object, true, window, cx);
                             return;
                         }
                         this.active_rail = RailSection::Sql;
@@ -251,18 +303,18 @@ impl NexqlDesktopApp {
     ) -> gpui_kit::Stateful<Div> {
         h_flex()
             .id(id.into())
-            .h(px(22.))
-            .max_w(px(220.))
+            .h(zpx(22.))
+            .max_w(zpx(220.))
             .px_1p5()
             .gap_1()
             .items_center()
-            .rounded(px(7.))
+            .rounded(zpx(7.))
             .bg(self.ca(self.palette.accent, 0.1))
             .text_small()
             .text_color(self.c(self.palette.fg1))
             .child(
                 Icon::new(icon)
-                    .size(px(12.))
+                    .size(zpx(12.))
                     .text_color(self.c(self.palette.accent)),
             )
             .child(
@@ -318,18 +370,23 @@ impl NexqlDesktopApp {
 
     fn render_item(&self, idx: usize, cx: &mut Context<Self>) -> AnyElement {
         match &self.ai.items[idx] {
-            ChatItem::User { text, refs } => self.render_user(idx, text, refs, cx),
+            ChatItem::User { text, refs, conn } => {
+                self.render_user(idx, text, refs, conn.as_ref(), cx)
+            }
             ChatItem::Assistant {
                 text,
                 streaming,
                 meta,
                 candidate_index,
+                conn,
+                links,
             } => self.render_answer(
                 idx,
                 text,
                 *streaming,
                 meta.as_deref(),
                 candidate_index.clone(),
+                (conn.as_ref(), links),
                 cx,
             ),
             // Only a step that waits for an answer gets here.
@@ -355,8 +412,8 @@ impl NexqlDesktopApp {
     fn hairline(&self) -> Div {
         div()
             .flex_1()
-            .min_w(px(12.))
-            .h(px(1.))
+            .min_w(zpx(12.))
+            .h(zpx(1.))
             .bg(self.ca(self.palette.fg0, 0.08))
     }
 
@@ -364,8 +421,8 @@ impl NexqlDesktopApp {
     fn render_thinking(&self) -> impl IntoElement {
         let dot = |i: usize| {
             let el = div()
-                .size(px(6.))
-                .rounded(px(3.))
+                .size(zpx(6.))
+                .rounded(zpx(3.))
                 .bg(self.c(self.palette.accent));
             if reduce_motion() {
                 return el.opacity(0.6).into_any_element();
@@ -401,6 +458,7 @@ impl NexqlDesktopApp {
         idx: usize,
         text: &str,
         refs: &[String],
+        conn: Option<&WorkspaceKey>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let group = gpui_kit::SharedString::from(format!("ai-user-{idx}"));
@@ -421,7 +479,7 @@ impl NexqlDesktopApp {
                     .max_w(relative(0.88))
                     .px_3()
                     .py_2()
-                    .rounded(px(16.))
+                    .rounded(zpx(16.))
                     .bg(self.ca(self.palette.accent, 0.14))
                     .text_ui()
                     .text_color(self.c(self.palette.fg0))
@@ -435,15 +493,15 @@ impl NexqlDesktopApp {
                         .justify_end()
                         .gap_1()
                         .children(refs.iter().enumerate().map(|(i, label)| {
-                            self.reference_chip(("ai-ref", idx * 100 + i).into(), label, cx)
+                            self.reference_chip(("ai-ref", idx * 100 + i).into(), label, conn, cx)
                         })),
                 )
             })
             .child(
                 h_flex()
-                    .h(px(22.))
+                    .h(zpx(22.))
                     // Uses the space between messages.
-                    .mb(px(-18.))
+                    .mb(zpx(-18.))
                     .opacity(0.)
                     .group_hover(group, |s| s.opacity(1.))
                     .child(
@@ -492,12 +550,12 @@ impl NexqlDesktopApp {
             .py_2p5()
             .gap_2()
             .items_start()
-            .rounded(px(12.))
+            .rounded(zpx(12.))
             .bg(self.ca(self.palette.err, 0.08))
             .child(
-                div().pt(px(1.)).child(
+                div().pt(zpx(1.)).child(
                     Icon::new(LucideIcon::CircleX)
-                        .size(px(14.))
+                        .size(zpx(14.))
                         .text_color(self.c(self.palette.err)),
                 ),
             )
@@ -525,6 +583,7 @@ impl NexqlDesktopApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_answer(
         &self,
         idx: usize,
@@ -532,9 +591,13 @@ impl NexqlDesktopApp {
         streaming: bool,
         meta: Option<&str>,
         candidate_index: Option<String>,
+        (conn, links): (Option<&WorkspaceKey>, &[(String, String)]),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let links = self.link_index();
+        // Without a connection there is nothing a name could safely open.
+        let index = conn
+            .filter(|_| links.is_empty())
+            .and_then(|c| self.link_index(c));
         let parts = split_fenced_blocks(text);
         let last = parts.len().saturating_sub(1);
         let mut body = v_flex().gap_2p5();
@@ -544,11 +607,16 @@ impl NexqlDesktopApp {
             body = body.child(match block {
                 TextBlock::Prose(prose) if prose.trim().is_empty() => div().into_any_element(),
                 TextBlock::Prose(prose) => {
-                    let mut prose = links.annotate(prose.trim());
+                    let prose = prose.trim();
+                    let mut prose = match &index {
+                        Some(index) => chat_links::link(prose, &index.targets(prose)),
+                        None => chat_links::link(prose, links),
+                    };
                     if cursor {
                         prose.push_str(" ▍");
                     }
                     let weak = cx.weak_entity();
+                    let conn = conn.cloned();
                     div()
                         .text_ui()
                         .line_height(relative(1.55))
@@ -559,7 +627,7 @@ impl NexqlDesktopApp {
                                 .on_link_click(move |url, _, window, cx| {
                                     let url = url.to_string();
                                     let _ = weak.update(cx, |app, cx| {
-                                        app.open_chat_link(&url, window, cx);
+                                        app.open_chat_link(conn.as_ref(), &url, window, cx);
                                     });
                                 }),
                         )
@@ -568,11 +636,8 @@ impl NexqlDesktopApp {
                 TextBlock::Code { lang, body } if lang == "viz" => {
                     self.render_viz(id, &body, streaming, cx)
                 }
-                TextBlock::Code { lang, mut body } => {
-                    if cursor {
-                        body.push('▍');
-                    }
-                    self.render_ai_code_block(id, lang, body, cx)
+                TextBlock::Code { lang, body } => {
+                    self.render_ai_code_block(id, lang, body, cursor, cx)
                 }
             });
         }
@@ -610,7 +675,7 @@ impl NexqlDesktopApp {
                     .when(!streaming, |el| {
                         el.child(
                             h_flex()
-                                .h(px(22.))
+                                .h(zpx(22.))
                                 .gap_1()
                                 .items_center()
                                 .opacity(0.)
@@ -699,13 +764,13 @@ impl NexqlDesktopApp {
         let header = h_flex()
             .id(("ai-steps", start))
             .w_full()
-            .h(px(28.))
+            .h(zpx(28.))
             .gap_2()
             .items_center()
             .cursor_pointer()
             .child(
                 div()
-                    .w(px(20.))
+                    .w(zpx(20.))
                     .flex()
                     .flex_shrink_0()
                     .justify_center()
@@ -717,7 +782,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ListChecks
                         })
-                        .size(px(14.))
+                        .size(zpx(14.))
                         .text_color(self.c(self.palette.fg_muted))
                         .into_any_element()
                     }),
@@ -726,10 +791,10 @@ impl NexqlDesktopApp {
                 h_flex()
                     .min_w_0()
                     .px_1p5()
-                    .h(px(24.))
+                    .h(zpx(24.))
                     .gap_1p5()
                     .items_center()
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .hover(move |s| s.bg(hover))
                     .child(
                         div()
@@ -754,7 +819,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::ChevronRight
                         })
-                        .size(px(12.))
+                        .size(zpx(12.))
                         .text_color(self.c(self.palette.fg_muted)),
                     ),
             )
@@ -769,9 +834,22 @@ impl NexqlDesktopApp {
                 cx.notify();
             }));
 
+        // A fixed height under the title, so the title stays at hand to fold
+        // the steps away. A running group follows its newest step until the
+        // reader scrolls up.
+        let follow = running.then(|| self.ai.steps_scroll.clone());
+        if let Some(scroll) = &follow
+            && scroll.max_offset().y + scroll.offset().y < zpx(24.)
+        {
+            scroll.scroll_to_bottom();
+        }
         let steps = open.then(|| {
             v_flex()
-                .ml(px(9.5))
+                .id(("ai-steps-body", start))
+                .max_h(zpx(320.))
+                .overflow_y_scroll()
+                .when_some(follow.as_ref(), |el, scroll| el.track_scroll(scroll))
+                .ml(zpx(9.5))
                 .pl_3()
                 .border_l_1()
                 .border_color(self.ca(self.palette.fg0, 0.12))
@@ -861,18 +939,18 @@ impl NexqlDesktopApp {
         let row = h_flex()
             .id(("ai-step", idx))
             .w_full()
-            .h(px(26.))
+            .h(zpx(26.))
             .px_1p5()
             .gap_1p5()
             .items_center()
-            .rounded(px(RADIUS))
+            .rounded(zpx(RADIUS))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .child(if running {
                 self.step_spinner()
             } else {
                 Icon::new(icon)
-                    .size(px(13.))
+                    .size(zpx(13.))
                     .text_color(self.c(color))
                     .into_any_element()
             })
@@ -899,11 +977,11 @@ impl NexqlDesktopApp {
                 }
                 cx.notify();
             }));
-        let block = |text: String| {
+        let block = |text: AnyElement| {
             div()
                 .px_2()
                 .py_1p5()
-                .rounded(px(RADIUS))
+                .rounded(zpx(RADIUS))
                 .bg(self.ca(self.palette.fg0, 0.04))
                 .text_small()
                 .font_family(mono.clone())
@@ -921,13 +999,13 @@ impl NexqlDesktopApp {
                 .pb_2()
                 .gap_1()
                 .child(self.muted(name.clone()))
-                .child(block(truncate_chars(
-                    sql.as_deref().unwrap_or(input.as_str()),
-                    1500,
-                )))
+                .child(block(match sql {
+                    Some(sql) => sql_text(&truncate_chars(sql, 1500), "", cx).into_any_element(),
+                    None => truncate_chars(input, 1500).into_any_element(),
+                }))
                 .when(!output.is_empty(), |el| {
                     el.child(self.muted("Result"))
-                        .child(block(truncate_chars(output, 1500)))
+                        .child(block(truncate_chars(output, 1500).into_any_element()))
                 }),
             ChatItem::Reasoning { text, .. } => v_flex().px_1p5().pb_2().child(
                 div()
@@ -950,7 +1028,7 @@ impl NexqlDesktopApp {
     fn chat_card(&self, icon: LucideIcon, color: u32, title: String, side: Option<String>) -> Div {
         v_flex()
             .w_full()
-            .rounded(px(12.))
+            .rounded(zpx(12.))
             .border_1()
             .border_color(self.ca(self.palette.fg0, 0.1))
             .bg(self.ca(self.palette.fg0, 0.025))
@@ -958,10 +1036,10 @@ impl NexqlDesktopApp {
             .child(
                 h_flex()
                     .px_3()
-                    .h(px(34.))
+                    .h(zpx(34.))
                     .gap_2()
                     .items_center()
-                    .child(Icon::new(icon).size(px(14.)).text_color(self.c(color)))
+                    .child(Icon::new(icon).size(zpx(14.)).text_color(self.c(color)))
                     .child(
                         div()
                             .flex_1()
@@ -975,6 +1053,19 @@ impl NexqlDesktopApp {
                     )
                     .children(side.map(|side| self.muted(side))),
             )
+    }
+
+    /// The start of the SQL behind a result or a plan.
+    fn card_sql(&self, sql: &str, cx: &Context<Self>) -> Div {
+        div()
+            .px_3()
+            .py_1p5()
+            .border_t_1()
+            .border_color(self.ca(self.palette.fg0, 0.07))
+            .text_small()
+            .line_height(relative(1.5))
+            .font_family(cx.theme().mono_font_family.clone())
+            .child(sql_text(&excerpt(sql, 6, 400), "", cx))
     }
 
     /// Copy and Open in editor, for the SQL behind a card.
@@ -1023,7 +1114,7 @@ impl NexqlDesktopApp {
         let line = |cells: Vec<String>, head: bool| {
             h_flex()
                 .px_3()
-                .h(px(24.))
+                .h(zpx(24.))
                 .gap_3()
                 .items_center()
                 .border_t_1()
@@ -1057,6 +1148,7 @@ impl NexqlDesktopApp {
             "Result".into(),
             Some(plural(preview.total, "row")),
         )
+        .child(self.card_sql(sql, cx))
         .child(line(preview.columns.clone(), true))
         .children(rows.map(|row| line(row, false)))
         .when(!left_out.is_empty(), |el| {
@@ -1086,6 +1178,7 @@ impl NexqlDesktopApp {
             "Query plan".into(),
             (more > 0).then(|| format!("first {} lines", preview.rows.len())),
         )
+        .child(self.card_sql(sql, cx))
         .child(
             v_flex()
                 .id(("ai-plan", id))
@@ -1111,21 +1204,27 @@ impl NexqlDesktopApp {
         &self,
         id: usize,
         lang: String,
-        body: String,
+        text: String,
+        streaming: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mono = cx.theme().mono_font_family.clone();
-        let text = body.trim_end_matches('▍').to_string();
+        let tail = if streaming { "▍" } else { "" };
+        let code = if is_sql(&lang) {
+            sql_text(&text, tail, cx).into_any_element()
+        } else {
+            format!("{text}{tail}").into_any_element()
+        };
         let copy = text.clone();
         v_flex()
-            .rounded(px(12.))
+            .rounded(zpx(12.))
             .border_1()
             .border_color(self.ca(self.palette.fg0, 0.1))
             .bg(self.ca(self.palette.fg0, 0.035))
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(30.))
+                    .h(zpx(30.))
                     .pl_3()
                     .pr_1()
                     .items_center()
@@ -1161,13 +1260,21 @@ impl NexqlDesktopApp {
                     .text_small()
                     .line_height(relative(1.5))
                     .font_family(mono)
-                    .child(body),
+                    .child(code),
             )
             .into_any_element()
     }
 
-    /// The frame of a card that asks: a title, why, and the SQL.
-    fn ask_card(&self, title: String, why: String, sql: String, cx: &Context<Self>) -> Div {
+    /// The frame of a card that asks: a title, why, and the SQL, or the
+    /// arguments of a step that has none (`is_sql` off).
+    pub(super) fn ask_card(
+        &self,
+        title: String,
+        why: String,
+        sql: String,
+        is_sql: bool,
+        cx: &Context<Self>,
+    ) -> Div {
         let color = if looks_destructive(&sql) {
             self.palette.err
         } else {
@@ -1177,7 +1284,7 @@ impl NexqlDesktopApp {
             .w_full()
             .p_3()
             .gap_2()
-            .rounded(px(14.))
+            .rounded(zpx(14.))
             .border_1()
             .border_color(self.ca(color, 0.5))
             .bg(self.ca(color, 0.06))
@@ -1187,7 +1294,7 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         Icon::new(LucideIcon::ShieldAlert)
-                            .size(px(15.))
+                            .size(zpx(15.))
                             .text_color(self.c(color)),
                     )
                     .child(
@@ -1204,11 +1311,15 @@ impl NexqlDesktopApp {
                 div()
                     .px_2p5()
                     .py_2()
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .bg(self.c(self.palette.bg0))
                     .text_small()
                     .font_family(cx.theme().mono_font_family.clone())
-                    .child(sql),
+                    .child(if is_sql {
+                        sql_text(&sql, "", cx).into_any_element()
+                    } else {
+                        sql.into_any_element()
+                    }),
             )
     }
 
@@ -1240,6 +1351,7 @@ impl NexqlDesktopApp {
             what,
             "NexQL Bot waits for your answer.".into(),
             sql.clone().unwrap_or_else(|| input.clone()),
+            sql.is_some(),
             cx,
         )
         .child(
@@ -1273,11 +1385,12 @@ impl NexqlDesktopApp {
     }
 
     fn render_ai_approval(&self, card: &ApprovalCard, cx: &mut Context<Self>) -> AnyElement {
-        let read_mode = self.access_mode == nexql_policy::AccessMode::Read;
+        let read_mode = self.ws.access_mode == nexql_policy::AccessMode::Read;
         self.ask_card(
             card.title.clone(),
             card.rationale.clone(),
             card.sql.clone(),
+            true,
             cx,
         )
         .child(

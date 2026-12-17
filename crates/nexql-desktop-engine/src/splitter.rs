@@ -94,7 +94,52 @@ fn split_by_tokens(script: &str) -> Vec<&str> {
     out
 }
 
+/// The statement a caret at byte `offset` is on: the one it is inside, else
+/// one on the caret's line, else the one before it, else the first.
+///
+/// The parser counts a comment after `;` as part of the next statement, but
+/// `SELECT 1; -- note` still belongs to `SELECT 1` when the caret is on that
+/// line.
+pub fn statement_at(script: &str, offset: usize) -> Result<Option<SqlStatement>, EngineError> {
+    let mut statements = split_statements(script)?;
+    let offset = (0..=offset.min(script.len()))
+        .rev()
+        .find(|&at| script.is_char_boundary(at))
+        .unwrap_or(0);
+    let line_start = script[..offset].rfind('\n').map_or(0, |at| at + 1);
+    let line_end = script[offset..]
+        .find('\n')
+        .map_or(script.len(), |at| offset + at);
+    let before = statements.iter().rposition(|s| s.end_byte <= offset);
+    let before_on_line = before.filter(|&i| statements[i].end_byte >= line_start);
+    let inside = statements
+        .iter()
+        .position(|s| s.start_byte <= offset && offset <= s.end_byte);
+    let in_leading_comment = inside.is_some_and(|i| {
+        let s = &statements[i];
+        offset < s.start_byte + leading_comments_len(&s.sql)
+    });
+    let next_on_line = statements
+        .iter()
+        .position(|s| s.start_byte >= offset && s.start_byte <= line_end);
+    let found = if in_leading_comment {
+        before_on_line.or(inside)
+    } else {
+        inside
+    }
+    .or(before_on_line)
+    .or(next_on_line)
+    .or(before)
+    .unwrap_or(0);
+    Ok((found < statements.len()).then(|| statements.swap_remove(found)))
+}
+
 fn is_only_sql_comments(s: &str) -> bool {
+    leading_comments_len(s) == s.len()
+}
+
+/// Bytes of whitespace and comments before the first token.
+fn leading_comments_len(s: &str) -> usize {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -119,10 +164,10 @@ fn is_only_sql_comments(s: &str) -> bool {
                 }
             }
         } else {
-            return false;
+            return i;
         }
     }
-    true
+    i
 }
 
 #[cfg(test)]
@@ -192,5 +237,39 @@ SELECT 'semi;colon' AS val;
         // An unterminated quote leaves the script whole.
         let stmts = split_statements("SELECT 'oops; SELECT 2").expect("split");
         assert_eq!(stmts.len(), 1);
+    }
+
+    #[test]
+    fn statement_at_finds_the_one_under_the_caret() {
+        // `|` marks the caret.
+        let at = |marked: &str| {
+            let offset = marked.find('|').expect("a caret");
+            statement_at(&marked.replace('|', ""), offset)
+                .expect("split")
+                .map(|s| s.sql)
+        };
+        for (marked, expected) in [
+            ("SELECT 1;\n\nUPDATE t SET a = 2|", "UPDATE t SET a = 2"),
+            ("SEL|ECT 1;\n\nUPDATE t SET a = 2", "SELECT 1"),
+            ("SELECT 1;|\n\nUPDATE t SET a = 2", "SELECT 1"),
+            ("SELECT 1;\n|\nUPDATE t SET a = 2", "SELECT 1"),
+            ("SELECT 1;\n\n|UPDATE t SET a = 2", "UPDATE t SET a = 2"),
+            ("SELECT 1;\n | UPDATE t SET a = 2", "UPDATE t SET a = 2"),
+            ("SELECT 1; |SELECT 2", "SELECT 2"),
+            ("SELECT 1; SELECT 2;\n|", "SELECT 2"),
+            ("|\n\nSELECT 1; SELECT 2", "SELECT 1"),
+            // A note after `;` must not run the statement below it.
+            ("SELECT 1; -- note|\nDELETE FROM t", "SELECT 1"),
+            (
+                "SELECT 1;\n-- note|\nDELETE FROM t",
+                "-- note\nDELETE FROM t",
+            ),
+            // One that does not parse, and text that is not ASCII.
+            ("SELECT 'é';\nSELEC| 2;\nSELECT 3", "SELEC 2"),
+        ] {
+            assert_eq!(at(marked).as_deref(), Some(expected), "{marked}");
+        }
+        assert_eq!(at("|"), None);
+        assert_eq!(at("-- only a note|"), None);
     }
 }

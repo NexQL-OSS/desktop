@@ -9,16 +9,18 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 use nexql_account::{AccountTier, UpdateChannel};
+use nexql_ai::agent::Decision;
 use nexql_hub::{ClientAllowlist, ImportSource};
 use nexql_policy::AccessMode;
 use nexql_state::{PrivacyMode, StateStore};
 
+use super::conn_workspace::WorkspaceKey;
 use super::connect::{ConnState, DatabaseTool};
 use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
 use super::object_menu::MenuCommand;
 use super::server_tree::ServerGroup;
-use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab};
+use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab, UiEvent};
 use crate::notebook::CellRunStatus;
 use crate::server_config::{ConfigScript, SettingsFilter, config_script};
 use crate::server_objects::ServerObjectScript;
@@ -153,14 +155,14 @@ fn visit_every_screen(cx: &mut VisualTestContext, app: &App) {
     }
     app.update_in(cx, |app, window, cx| {
         app.active_rail = RailSection::Sql;
-        app.edit_mode = true;
+        app.ws.edit_mode = true;
         app.ai_drawer_open = true;
         app.toggle_palette(window, cx);
     });
     draw(cx);
     app.update_in(cx, |app, window, cx| {
         app.toggle_palette(window, cx);
-        app.edit_mode = false;
+        app.ws.edit_mode = false;
         app.ai_drawer_open = false;
     });
     draw(cx);
@@ -173,8 +175,8 @@ fn first_run_starts_offline_in_read_mode_with_the_welcome_page(cx: &mut TestAppC
     draw(&mut cx);
     app.read_with(&cx, |app, _| {
         assert_eq!(app.active_rail, RailSection::Settings);
-        assert_eq!(app.access_mode, AccessMode::Read);
-        assert!(matches!(app.conn, ConnState::Offline));
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert!(matches!(app.ws.conn, ConnState::Offline));
     });
     visit_every_screen(&mut cx, &app);
 
@@ -233,9 +235,9 @@ fn ai_drawer_and_visual_explain_enforce_privacy_and_approval(cx: &mut TestAppCon
         app.editor.update(cx, |ed, cx| {
             ed.set_value("SELECT * FROM orders WHERE customer_id = 42;", window, cx);
         });
-        app.explain_text = sample_plan.into();
+        app.ws.explain_text = sample_plan.into();
         app.refresh_parsed_explain();
-        app.baseline_plan = app.explain_plan.clone();
+        app.ws.baseline_plan = app.ws.explain_plan.clone();
         app.ai_drawer_open = true;
         app.active_result_tab = ResultTab::Explain;
         app.send_ai_prompt("Why is orders query slow for 123-45-6789?".into(), cx);
@@ -243,7 +245,7 @@ fn ai_drawer_and_visual_explain_enforce_privacy_and_approval(cx: &mut TestAppCon
     draw(&mut cx);
 
     app.update(&mut cx, |app, cx| {
-        assert!(app.explain_plan.is_some());
+        assert!(app.ws.explain_plan.is_some());
         assert!(app.ai.pending_approval.is_some());
         // Must refuse executing pending DDL in READ mode.
         app.approve_and_run_ai_card(cx);
@@ -289,13 +291,13 @@ fn set_sql(cx: &mut VisualTestContext, app: &App, sql: &str) {
 
 fn run_and_wait(cx: &mut VisualTestContext, app: &App, sql: &str) {
     set_sql(cx, app, sql);
-    app.update(cx, |app, cx| app.run_active_sql(cx));
-    wait_until(cx, app, sql, |app, _| app.running.is_none());
+    app.update(cx, |app, cx| app.run_whole_tab(cx));
+    wait_until(cx, app, sql, |app, _| app.ws.running.is_none());
 }
 
 fn cell(cx: &VisualTestContext, app: &App, row: usize, col: usize) -> Option<String> {
     app.read_with(cx, |app, cx| {
-        app.table.read(cx).delegate().value(row, col).flatten()
+        app.ws.table.read(cx).delegate().value(row, col).flatten()
     })
 }
 
@@ -323,11 +325,11 @@ fn read_mode_offers_a_way_to_run_the_statement(cx: &mut VisualTestContext, app: 
     app.update_in(cx, |app, window, cx| {
         assert!(app.press_toast_key(0, window, cx));
     });
-    wait_until(cx, app, "run once", |app, _| app.running.is_none());
+    wait_until(cx, app, "run once", |app, _| app.ws.running.is_none());
     app.read_with(cx, |app, _| {
-        assert_eq!(app.last_error, None);
-        assert_eq!(app.access_mode, AccessMode::Read, "the mode stays");
-        assert!(app.toasts.is_empty() && app.blocked_run.is_none());
+        assert_eq!(app.ws.last_error, None);
+        assert_eq!(app.ws.access_mode, AccessMode::Read, "the mode stays");
+        assert!(app.toasts.is_empty() && app.ws.blocked_run.is_none());
         let audit = app.env.state_store.list_audit(5).unwrap();
         assert!(audit.iter().any(|a| a.access_mode == "WRITE"));
     });
@@ -335,16 +337,16 @@ fn read_mode_offers_a_way_to_run_the_statement(cx: &mut VisualTestContext, app: 
 
     run_and_wait(cx, app, "SELECT no_such_column");
     app.read_with(cx, |app, _| {
-        assert!(app.last_error.is_some());
+        assert!(app.ws.last_error.is_some());
         assert!(app.toasts.is_empty(), "an ordinary error offers no mode");
     });
 
     run_and_wait(cx, app, "DROP TABLE ui_blocked");
     app.update_in(cx, |app, window, cx| {
         app.run_toast_action(ToastAction::SwitchAndRun(AccessMode::Write), window, cx);
-        assert_eq!(app.access_mode, AccessMode::Write);
+        assert_eq!(app.ws.access_mode, AccessMode::Write);
     });
-    wait_until(cx, app, "switch and run", |app, _| app.running.is_none());
+    wait_until(cx, app, "switch and run", |app, _| app.ws.running.is_none());
     assert_eq!(exists(cx).as_deref(), Some("f"));
 
     // A plain SELECT whose function writes is only caught by the server.
@@ -357,19 +359,64 @@ fn read_mode_offers_a_way_to_run_the_statement(cx: &mut VisualTestContext, app: 
     app.update(cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
     run_and_wait(cx, app, "SELECT ui_writes()");
     app.read_with(cx, |app, _| {
-        let error = app.last_error.as_deref().unwrap();
+        let error = app.ws.last_error.as_deref().unwrap();
         assert!(error.contains("read-only transaction"), "{error}");
         assert_eq!(app.toasts.len(), 1);
     });
     app.update_in(cx, |app, window, cx| {
         app.run_toast_action(ToastAction::SwitchAndRun(AccessMode::Write), window, cx);
     });
-    wait_until(cx, app, "the function", |app, _| app.running.is_none());
+    wait_until(cx, app, "the function", |app, _| app.ws.running.is_none());
     assert_eq!(exists(cx).as_deref(), Some("t"));
     run_and_wait(cx, app, "DROP TABLE ui_blocked; DROP FUNCTION ui_writes()");
 
     // Back to READ for the rest of the test.
     app.update(cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
+}
+
+/// Needs WRITE mode and `ui_t` with two rows, which it leaves as they were.
+fn running_takes_the_selection_or_the_statement_at_the_caret(
+    cx: &mut VisualTestContext,
+    app: &App,
+) {
+    let script =
+        "SELECT id FROM ui_t;\n\nUPDATE ui_t SET name = name WHERE id = 1;\nDELETE FROM ui_t";
+    let mut run_at = |range: std::ops::Range<usize>| {
+        set_sql(cx, app, script);
+        app.update(cx, |app, cx| {
+            app.active_result_tab = ResultTab::Messages;
+            app.editor
+                .update(cx, |editor, cx| editor.set_selected_range(range, cx));
+            app.run_active_sql(cx);
+        });
+        wait_until(cx, app, "the statement", |app, _| app.ws.running.is_none());
+        draw(cx);
+        app.read_with(cx, |app, cx| {
+            assert_eq!(app.ws.last_error, None);
+            assert_eq!(app.active_result_tab, ResultTab::Results);
+            let sets = app.ws.table.read(cx).delegate().results().len();
+            let did: Vec<String> = app.ws.outcomes.iter().map(|o| o.summary.clone()).collect();
+            (app.ws.last_sql.clone(), sets, did)
+        })
+    };
+    let update = script.find("UPDATE").unwrap();
+    let delete = script.find("DELETE").unwrap();
+    let only_update = "UPDATE ui_t SET name = name WHERE id = 1";
+
+    // The caret's statement, and only that one.
+    let caret = update + 10;
+    assert_eq!(
+        run_at(caret..caret),
+        (only_update.into(), 0, vec!["1 row updated".into()])
+    );
+    assert_eq!(run_at(0..0), ("SELECT id FROM ui_t".into(), 1, vec![]));
+    // A selection runs as it is, here over two statements.
+    let (sql, sets, did) = run_at(0..delete);
+    assert_eq!(sql, script[..delete]);
+    assert_eq!((sets, did), (1, vec!["1 row updated".to_string()]));
+
+    run_and_wait(cx, app, "SELECT count(*) FROM ui_t");
+    assert_eq!(cell(cx, app, 0, 0).as_deref(), Some("2"), "no DELETE ran");
 }
 
 #[gpui_kit::test]
@@ -384,10 +431,10 @@ fn a_read_only_profile_offers_its_settings(cx: &mut TestAppContext) {
         assert_eq!(app.toasts[0].actions, [ToastAction::EditConnection]);
         assert!(!app.press_toast_key(1, window, cx), "there is one button");
         app.set_access_mode(AccessMode::Admin, cx);
-        assert_eq!(app.access_mode, AccessMode::Read, "the ceiling holds");
+        assert_eq!(app.ws.access_mode, AccessMode::Read, "the ceiling holds");
         assert!(app.toasts.is_empty());
 
-        app.access_ceiling = AccessMode::Write;
+        app.ws.access_ceiling = AccessMode::Write;
         app.offer_mode(AccessMode::Write, "Needs WRITE.", None, cx);
     });
     draw(&mut cx);
@@ -450,15 +497,19 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // schema is.
     draw(&mut cx);
     wait_until(&mut cx, &app, "connection", |app, _| {
-        assert!(app.live().is_none() || app.catalog_loading || app.server_tree.databases.is_some());
-        app.live().is_some() && !app.catalog_loading
+        assert!(
+            app.live().is_none()
+                || app.ws.catalog_loading
+                || app.ws.server_tree.databases.is_some()
+        );
+        app.live().is_some() && !app.ws.catalog_loading
     });
 
     // READ is the default and cannot change anything.
     run_and_wait(&mut cx, &app, "CREATE TABLE ui_blocked (id int)");
     app.read_with(&cx, |app, _| {
-        assert_eq!(app.access_mode, AccessMode::Read);
-        assert!(app.last_error.as_deref().unwrap().contains("READ mode"));
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert!(app.ws.last_error.as_deref().unwrap().contains("READ mode"));
     });
     read_mode_offers_a_way_to_run_the_statement(&mut cx, &app);
 
@@ -468,7 +519,9 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         &app,
         "DROP TABLE IF EXISTS ui_t; DROP TYPE IF EXISTS ui_mood; CREATE TYPE ui_mood AS ENUM ('low', 'high'); CREATE TABLE ui_t (id int PRIMARY KEY, name text); INSERT INTO ui_t VALUES (1, 'alpha'), (2, 'beta')",
     );
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+
+    running_takes_the_selection_or_the_statement_at_the_caret(&mut cx, &app);
 
     // Two statements give two result sets, and the table one is editable.
     run_and_wait(
@@ -477,13 +530,13 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         "SELECT id, name FROM ui_t ORDER BY id; SELECT 42 AS answer",
     );
     app.read_with(&cx, |app, cx| {
-        assert_eq!(app.table.read(cx).delegate().results().len(), 2);
+        assert_eq!(app.ws.table.read(cx).delegate().results().len(), 2);
     });
     app.update(&mut cx, |app, cx| app.show_result(1, cx));
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("42"));
     app.update(&mut cx, |app, cx| app.show_result(0, cx));
     wait_until(&mut cx, &app, "edit target", |app, _| {
-        app.edit_target.is_some()
+        app.ws.edit_target.is_some()
     });
     draw(&mut cx);
 
@@ -499,7 +552,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(tab.sql.contains("WHERE q.name = "), "{}", tab.sql);
         app.close_tab(app.tabs.len() - 1, window, cx);
         app.run_cell_command(0, 1, CellCommand::SetNull, window, cx);
-        assert!(app.staging_preview.as_deref().unwrap().contains("NULL"));
+        assert!(app.ws.staging_preview.as_deref().unwrap().contains("NULL"));
         app.discard_staging(cx);
     });
 
@@ -512,14 +565,21 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.stage_selected_cell(false, cx);
     });
     app.read_with(&cx, |app, _| {
-        assert!(app.staging_preview.as_deref().unwrap().contains("UPDATE"));
+        assert!(
+            app.ws
+                .staging_preview
+                .as_deref()
+                .unwrap()
+                .contains("UPDATE")
+        );
     });
     draw(&mut cx);
     app.update(&mut cx, |app, cx| app.commit_staging(cx));
     wait_until(&mut cx, &app, "commit and reload", |app, cx| {
-        !app.committing
-            && app.running.is_none()
+        !app.ws.committing
+            && app.ws.running.is_none()
             && app
+                .ws
                 .table
                 .read(cx)
                 .delegate()
@@ -545,12 +605,12 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // Explain shows a plan without running the statement, even in WRITE mode.
     set_sql(&mut cx, &app, "DELETE FROM ui_t");
     app.update(&mut cx, |app, cx| app.explain_active_sql(false, cx));
-    wait_until(&mut cx, &app, "plan", |app, _| app.running.is_none());
+    wait_until(&mut cx, &app, "plan", |app, _| app.ws.running.is_none());
     app.read_with(&cx, |app, _| {
         assert!(
-            app.explain_text.contains("ModifyTable"),
+            app.ws.explain_text.contains("ModifyTable"),
             "{}",
-            app.explain_text
+            app.ws.explain_text
         );
     });
     run_and_wait(&mut cx, &app, "SELECT count(*) FROM ui_t");
@@ -559,7 +619,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // A server error reaches the user with its message.
     run_and_wait(&mut cx, &app, "SELECT * FROM ui_missing");
     app.read_with(&cx, |app, _| {
-        assert!(app.last_error.as_deref().unwrap().contains("ui_missing"));
+        assert!(app.ws.last_error.as_deref().unwrap().contains("ui_missing"));
     });
 
     // History: rows are picked, opened and filtered with keys, and a past
@@ -610,9 +670,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
 
     // Explorer, object properties, export.
     app.update(&mut cx, |app, _| app.load_catalog());
-    wait_until(&mut cx, &app, "catalog", |app, _| !app.catalog_loading);
+    wait_until(&mut cx, &app, "catalog", |app, _| !app.ws.catalog_loading);
     let table = app.read_with(&cx, |app, _| {
-        app.schema_index
+        app.ws
+            .schema_index
             .borrow()
             .objects
             .iter()
@@ -625,10 +686,17 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.select_object(selected, window, cx)
     });
     wait_until(&mut cx, &app, "object detail", |app, _| {
-        app.object_detail.is_some()
+        app.ws.object_detail.is_some()
     });
     app.read_with(&cx, |app, _| {
-        let info = app.object_detail.as_ref().unwrap().info.as_ref().unwrap();
+        let info = app
+            .ws
+            .object_detail
+            .as_ref()
+            .unwrap()
+            .info
+            .as_ref()
+            .unwrap();
         assert_eq!(info.columns.len(), 2);
     });
     draw(&mut cx);
@@ -659,11 +727,11 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     let opened = table.clone();
     app.update(&mut cx, |app, cx| app.toggle_table(&opened, cx));
     wait_until(&mut cx, &app, "table parts", |app, _| {
-        matches!(app.table_tree.parts.get(&table.oid), Some(Ok(_)))
+        matches!(app.ws.table_tree.parts.get(&table.oid), Some(Ok(_)))
     });
     draw(&mut cx);
     app.read_with(&cx, |app, _| {
-        let Some(Ok(info)) = app.table_tree.parts.get(&table.oid) else {
+        let Some(Ok(info)) = app.ws.table_tree.parts.get(&table.oid) else {
             unreachable!()
         };
         assert_eq!(info.columns.len(), 2);
@@ -707,17 +775,17 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.finish_ddl_dialog(true, window, cx);
     });
     wait_until(&mut cx, &app, "the column change", |app, _| {
-        app.running.is_none()
+        app.ws.running.is_none()
     });
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     let oid = table.oid;
     app.update(&mut cx, |app, _| app.load_table_parts(oid));
     wait_until(&mut cx, &app, "the changed column", |app, _| {
-        matches!(app.table_tree.parts.get(&oid), Some(Ok(info))
+        matches!(app.ws.table_tree.parts.get(&oid), Some(Ok(info))
             if info.columns[1].type_name == "character varying(40)")
     });
     app.read_with(&cx, |app, _| {
-        let Some(Ok(info)) = app.table_tree.parts.get(&oid) else {
+        let Some(Ok(info)) = app.ws.table_tree.parts.get(&oid) else {
             unreachable!()
         };
         assert_eq!(info.columns[1].comment, "shown in reports");
@@ -777,10 +845,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     let incoming = dir.path().join("in.csv");
     std::fs::write(&incoming, "name,id\ngamma,3\n").unwrap();
     app.update(&mut cx, |app, cx| {
-        let mode = std::mem::replace(&mut app.access_mode, AccessMode::Read);
+        let mode = std::mem::replace(&mut app.ws.access_mode, AccessMode::Read);
         app.import_table(&table, incoming.clone(), &Default::default(), cx);
         assert!(app.messages.last().unwrap().contains("READ to WRITE"));
-        app.access_mode = mode;
+        app.ws.access_mode = mode;
         app.import_table(&table, incoming.clone(), &Default::default(), cx);
     });
     wait_until(&mut cx, &app, "table import", |app, _| {
@@ -859,17 +927,17 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
             dialog.sql_for_test(cx).unwrap(),
             "SELECT *\nFROM \"public\".\"ui_t\"\nWHERE id >= 3\nORDER BY id DESC\nLIMIT 2;\n"
         );
-        let mode = std::mem::replace(&mut app.access_mode, AccessMode::Read);
+        let mode = std::mem::replace(&mut app.ws.access_mode, AccessMode::Read);
         app.finish_ddl_dialog(true, window, cx);
         assert!(app.ddl_dialog.is_none());
         mode
     });
     wait_until(&mut cx, &app, "filtered rows", |app, _| {
-        app.running.is_none()
+        app.ws.running.is_none()
     });
     assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("5"));
     assert_eq!(cell(&cx, &app, 1, 0).as_deref(), Some("4"));
-    app.update(&mut cx, |app, _| app.access_mode = mode);
+    app.update(&mut cx, |app, _| app.ws.access_mode = mode);
 
     // Roles and extensions open under the schemas, with scripts on each.
     app.update(&mut cx, |app, cx| {
@@ -879,15 +947,15 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.toggle_server_group(ServerGroup::Types, cx);
     });
     wait_until(&mut cx, &app, "roles, extensions and types", |app, _| {
-        matches!(app.server_tree.roles, Some(Ok(_)))
-            && matches!(app.server_tree.extensions, Some(Ok(_)))
-            && matches!(app.server_tree.types, Some(Ok(_)))
+        matches!(app.ws.server_tree.roles, Some(Ok(_)))
+            && matches!(app.ws.server_tree.extensions, Some(Ok(_)))
+            && matches!(app.ws.server_tree.types, Some(Ok(_)))
     });
     draw(&mut cx);
     app.update_in(&mut cx, |app, window, cx| {
         use super::object_menu::MenuCommand;
         use crate::scripts::{ExtensionScript, RoleScript};
-        let Some(Ok(roles)) = &app.server_tree.roles else {
+        let Some(Ok(roles)) = &app.ws.server_tree.roles else {
             unreachable!()
         };
         assert!(roles.iter().all(|r| !r.name.starts_with("pg_")));
@@ -896,7 +964,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
             .expect("at least the connecting role")
             .name
             .clone();
-        let Some(Ok(exts)) = &app.server_tree.extensions else {
+        let Some(Ok(exts)) = &app.ws.server_tree.extensions else {
             unreachable!()
         };
         let plpgsql = exts.iter().find(|e| e.name == "plpgsql").expect("plpgsql");
@@ -919,7 +987,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
             cx,
         );
         assert!(app.tabs.last().unwrap().sql.contains("'plpgsql'"));
-        let Some(Ok(types)) = &app.server_tree.types else {
+        let Some(Ok(types)) = &app.ws.server_tree.types else {
             unreachable!()
         };
         let mood = types
@@ -944,15 +1012,15 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // Dashboard and activity come from the second connection.
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Dashboard, cx));
     wait_until(&mut cx, &app, "dashboard", |app, _| {
-        app.dba.dash.has_data() && app.dba.dash.panels.len() == crate::dashboard::PANELS.len()
+        app.ws.dba.dash.has_data() && app.ws.dba.dash.panels.len() == crate::dashboard::PANELS.len()
     });
     // A second sample makes the first point on the graphs.
     app.update(&mut cx, |app, _| app.refresh_dashboard());
     wait_until(&mut cx, &app, "dashboard graphs", |app, _| {
-        app.dba.dash.history.len() >= 1
+        app.ws.dba.dash.history.len() >= 1
     });
     app.read_with(&cx, |app, _| {
-        let dash = &app.dba.dash;
+        let dash = &app.ws.dba.dash;
         assert!(dash.error.is_none(), "{:?}", dash.error);
         let p = dash.history.latest().unwrap();
         assert!(p.commits >= 0.0 && p.hits >= 0.0, "{p:?}");
@@ -965,7 +1033,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Activity, cx));
     wait_until(&mut cx, &app, "activity", |app, _| {
-        !app.dba.sessions.activity.is_empty()
+        !app.ws.dba.sessions.activity.is_empty()
     });
 
     // A running statement shows on the Activity tab and is cancelled from
@@ -973,20 +1041,21 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     set_sql(&mut cx, &app, "SELECT pg_sleep(30) AS from_activity_tab");
     app.update(&mut cx, |app, cx| {
         app.active_rail = RailSection::Dashboard;
-        app.access_mode = AccessMode::Write;
+        app.ws.access_mode = AccessMode::Write;
         app.run_active_sql(cx);
     });
     let mut sleeper = None;
     for _ in 0..100 {
         app.update(&mut cx, |app, _| {
-            app.dba.sessions.last_read = None;
+            app.ws.dba.sessions.last_read = None;
             app.refresh_sessions();
         });
         wait_until(&mut cx, &app, "activity reply", |app, _| {
-            !app.dba.sessions.in_flight
+            !app.ws.dba.sessions.in_flight
         });
         sleeper = app.read_with(&cx, |app, _| {
-            app.dba
+            app.ws
+                .dba
                 .sessions
                 .activity
                 .iter()
@@ -1019,7 +1088,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     cx.simulate_click(row.center(), gpui_kit::Modifiers::none());
     draw(&mut cx);
     assert_eq!(
-        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        app.read_with(&cx, |a, _| a.ws.dba.sessions.expanded),
         Some(pid),
         "clicking a row opens its details"
     );
@@ -1035,30 +1104,31 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         .expect("an active session can be cancelled");
     cx.simulate_click(cancel.center(), gpui_kit::Modifiers::none());
     wait_until(&mut cx, &app, "cancel from the row", |app, _| {
-        app.running.is_none()
+        app.ws.running.is_none()
     });
     app.read_with(&cx, |app, _| {
         assert_eq!(
-            app.dba.sessions.expanded,
+            app.ws.dba.sessions.expanded,
             Some(pid),
             "the button is not a row click"
         );
         assert!(
-            app.dba
+            app.ws
+                .dba
                 .log
                 .iter()
                 .any(|l| l.contains(&format!("pg_cancel_backend({pid})"))),
             "{:?}",
-            app.dba.log
+            app.ws.dba.log
         );
     });
     // The row click focused the table, so its keys work: Esc hides the
     // query, Enter shows it again, E opens it in the editor, laid out.
     cx.simulate_keystrokes("escape");
-    assert_eq!(app.read_with(&cx, |a, _| a.dba.sessions.expanded), None);
+    assert_eq!(app.read_with(&cx, |a, _| a.ws.dba.sessions.expanded), None);
     cx.simulate_keystrokes("enter");
     assert_eq!(
-        app.read_with(&cx, |a, _| a.dba.sessions.expanded),
+        app.read_with(&cx, |a, _| a.ws.dba.sessions.expanded),
         Some(pid)
     );
     let tabs = app.read_with(&cx, |a, _| a.tabs.len());
@@ -1077,12 +1147,12 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     app.update(&mut cx, |app, cx| app.run_active_sql(cx));
     std::thread::sleep(Duration::from_millis(300));
     app.update(&mut cx, |app, cx| app.cancel_running(cx));
-    wait_until(&mut cx, &app, "cancel", |app, _| app.running.is_none());
+    wait_until(&mut cx, &app, "cancel", |app, _| app.ws.running.is_none());
 
     // The notebook runs its cells in order.
     app.update(&mut cx, |app, cx| app.run_all_notebook_cells(cx));
     wait_until(&mut cx, &app, "notebook", |app, _| {
-        app.running.is_none() && app.notebook_queue.is_empty()
+        app.ws.running.is_none() && app.ws.notebook_queue.is_empty()
     });
     app.read_with(&cx, |app, _| {
         let sql: Vec<_> = app.notebook.cells.iter().filter(|c| c.is_sql()).collect();
@@ -1105,7 +1175,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // The results panel charts, transposes, sums and pivots its rows too.
     for mode in super::result_view::ResultMode::ALL {
         app.update(&mut cx, |app, _| {
-            app.result_views.entry(None).or_default().mode = mode;
+            app.ws.result_views.entry(None).or_default().mode = mode;
             app.active_result_tab = ResultTab::Results;
             app.panel_open = true;
         });
@@ -1118,7 +1188,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(!out.columns.is_empty());
         // The snapshot is cached until the results change.
         assert!(std::rc::Rc::ptr_eq(&out, &app.active_snapshot(cx).unwrap()));
-        app.result_views.entry(None).or_default().mode = super::result_view::ResultMode::Table;
+        app.ws.result_views.entry(None).or_default().mode = super::result_view::ResultMode::Table;
     });
     // A failing cell shows its error and stops the rest.
     app.update_in(&mut cx, |app, window, cx| {
@@ -1127,7 +1197,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.run_all_notebook_cells(cx);
     });
     wait_until(&mut cx, &app, "failing notebook", |app, _| {
-        app.running.is_none() && app.notebook_queue.is_empty()
+        app.ws.running.is_none() && app.ws.notebook_queue.is_empty()
     });
     app.read_with(&cx, |app, _| {
         assert!(matches!(&app.notebook.cells[1].status, CellRunStatus::Error(m) if m.contains("ui_missing_nb")));
@@ -1157,9 +1227,9 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     })
     .unwrap();
     run_and_wait(&mut cx, &app, &create);
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     // The databases are open under the connection from the start.
-    app.read_with(&cx, |app, _| assert!(app.server_tree.databases_open));
+    app.read_with(&cx, |app, _| assert!(app.ws.server_tree.databases_open));
     app.update(&mut cx, |app, _| {
         app.load_server_group(ServerGroup::Databases)
     });
@@ -1168,11 +1238,11 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         &mut cx,
         &app,
         "databases",
-        |app, _| matches!(&app.server_tree.databases, Some(Ok(l)) if l.iter().any(|d| d.name == "ui_db_tmp")),
+        |app, _| matches!(&app.ws.server_tree.databases, Some(Ok(l)) if l.iter().any(|d| d.name == "ui_db_tmp")),
     );
     draw(&mut cx);
     app.read_with(&cx, |app, _| {
-        let Some(Ok(list)) = &app.server_tree.databases else {
+        let Some(Ok(list)) = &app.ws.server_tree.databases else {
             unreachable!()
         };
         let made = list.iter().find(|d| d.name == "ui_db_tmp").expect("listed");
@@ -1196,20 +1266,22 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     })
     .unwrap();
     run_and_wait(&mut cx, &app, &alter);
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
 
-    app.update(&mut cx, |app, cx| app.switch_database("ui_db_tmp2", cx));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.switch_database("ui_db_tmp2", window, cx)
+    });
     wait_until(&mut cx, &app, "the other database", |app, _| {
         app.live().is_some()
-            && !app.catalog_loading
-            && matches!(app.server_tree.databases, Some(Ok(_)))
+            && !app.ws.catalog_loading
+            && matches!(app.ws.server_tree.databases, Some(Ok(_)))
     });
     app.read_with(&cx, |app, _| {
         assert_eq!(app.database_name(), "ui_db_tmp2");
         assert!(app.connection_label().starts_with("local/ui_db_tmp2"));
-        assert!(app.server_tree.databases_open);
+        assert!(app.ws.server_tree.databases_open);
         // The mode chosen for the connection is still on.
-        assert_eq!(app.access_mode, AccessMode::Write);
+        assert_eq!(app.ws.access_mode, AccessMode::Write);
     });
     // A tool for the open database opens at once, one for another database
     // after switching to it.
@@ -1219,35 +1291,44 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert_eq!(app.active_rail, RailSection::Notebooks);
         assert_eq!(app.notebook.path, None);
         app.open_database_tool(&home, DatabaseTool::Psql, window, cx);
-        assert!(app.live().is_none());
+        // It was left open, so there is nothing to wait for.
+        assert!(app.live().is_some());
     });
     wait_until(&mut cx, &app, "back home", |app, _| {
-        app.live().is_some() && !app.catalog_loading
+        app.live().is_some() && !app.ws.catalog_loading
     });
     app.read_with(&cx, |app, _| {
         assert_eq!(app.database_name(), home);
-        assert_eq!(app.database_override, None);
+        assert_eq!(app.ws.database_override, None);
         assert_eq!(app.active_rail, RailSection::Sql);
         assert_eq!(app.active_result_tab, ResultTab::Psql);
-        assert!(app.psql.is_some() || app.psql_error.is_some());
-        assert_eq!(app.access_mode, AccessMode::Write);
+        assert!(app.ws.psql.is_some() || app.ws.psql_error.is_some());
+        assert_eq!(app.ws.access_mode, AccessMode::Write);
     });
-    app.update(&mut cx, |app, _| app.stop_psql());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.stop_psql();
+        // A database that is open elsewhere cannot be dropped.
+        let other = WorkspaceKey {
+            profile: Some("local".into()),
+            database: Some("ui_db_tmp2".into()),
+        };
+        app.close_connection(other, window, cx);
+    });
     run_and_wait(
         &mut cx,
         &app,
         &server_database_script(ServerDatabaseScript::Drop, "ui_db_tmp2"),
     );
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
 
     // The Configuration tab lists pg_settings and writes ALTER SYSTEM
     // scripts that change and reset a setting.
     app.update(&mut cx, |app, cx| app.open_dba_tab(DbaTab::Config, cx));
     wait_until(&mut cx, &app, "settings", |app, _| {
-        app.dba.config.data.loaded
+        app.ws.dba.config.data.loaded
     });
     app.read_with(&cx, |app, _| {
-        let c = &app.dba.config;
+        let c = &app.ws.dba.config;
         assert_eq!(c.data.error, None);
         let work_mem = c
             .data
@@ -1260,15 +1341,16 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(c.data.settings.iter().any(|s| s.read_only()));
     });
     app.update_in(&mut cx, |app, window, cx| {
-        app.dba
+        app.ws
+            .dba
             .config
             .search
             .update(cx, |input, cx| input.set_value("work_mem", window, cx));
         // set_value does not emit a change; typing does.
-        app.dba.config.needle = "work_mem".into();
+        app.ws.dba.config.needle = "work_mem".into();
     });
     app.read_with(&cx, |app, _| {
-        let shown = app.dba.config.shown();
+        let shown = app.ws.dba.config.shown();
         assert!(!shown.is_empty() && shown.iter().all(|s| s.matches("work_mem")));
     });
     app.update_in(&mut cx, |app, window, cx| {
@@ -1279,7 +1361,8 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(sql.contains("SET work_mem = '4096';"), "{sql}");
     });
     let mut changed = app.read_with(&cx, |app, _| {
-        app.dba
+        app.ws
+            .dba
             .config
             .data
             .settings
@@ -1291,10 +1374,11 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     changed.value = "8MB".into();
     let set = config_script(ConfigScript::AlterSystem, &changed, "x").unwrap();
     run_and_wait(&mut cx, &app, &set);
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     app.update(&mut cx, |app, _| app.refresh_settings());
     wait_until(&mut cx, &app, "the changed setting", |app, _| {
-        app.dba
+        app.ws
+            .dba
             .config
             .data
             .settings
@@ -1302,27 +1386,28 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
             .any(|s| s.name == "work_mem" && s.value == "8192")
     });
     app.update(&mut cx, |app, cx| {
-        app.dba.config.filter = SettingsFilter::Changed;
+        app.ws.dba.config.filter = SettingsFilter::Changed;
         cx.notify();
     });
     app.read_with(&cx, |app, _| {
-        let s = app.dba.config.shown();
+        let s = app.ws.dba.config.shown();
         assert!(s.iter().all(|s| s.changed()));
         assert_eq!(s[0].source, "configuration file");
     });
     let reset = config_script(ConfigScript::ResetSystem, &changed, "x").unwrap();
     run_and_wait(&mut cx, &app, &reset);
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     app.update(&mut cx, |app, cx| {
-        app.dba.config.filter = SettingsFilter::All;
+        app.ws.dba.config.filter = SettingsFilter::All;
         app.reload_config(cx);
     });
     wait_until(&mut cx, &app, "the reload", |app, _| {
-        app.dba.log.iter().any(|l| l.contains("pg_reload_conf"))
+        app.ws.dba.log.iter().any(|l| l.contains("pg_reload_conf"))
     });
     wait_until(&mut cx, &app, "the reset setting", |app, _| {
-        !app.dba.config.in_flight
+        !app.ws.dba.config.in_flight
             && app
+                .ws
                 .dba
                 .config
                 .data
@@ -1332,7 +1417,8 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     });
     app.read_with(&cx, |app, _| {
         assert!(
-            app.dba
+            app.ws
+                .dba
                 .log
                 .iter()
                 .any(|l| l.starts_with("Done: SELECT pg_reload_conf"))
@@ -1348,15 +1434,19 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         "DROP PUBLICATION IF EXISTS ui_pub; CREATE TABLE IF NOT EXISTS ui_pub_t (id int PRIMARY KEY); \
          CREATE PUBLICATION ui_pub FOR TABLE public.ui_pub_t WITH (publish = 'insert')",
     );
-    app.read_with(&cx, |app, _| assert_eq!(app.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     app.update(&mut cx, |app, cx| {
         app.toggle_server_group(ServerGroup::Publications, cx)
     });
-    let find_pub =
-        |app: &NexqlDesktopApp| match app.server_tree.objects.get(&ServerObjectKind::Publication) {
-            Some(Ok(list)) => list.iter().find(|p| p.name == "ui_pub").cloned(),
-            _ => None,
-        };
+    let find_pub = |app: &NexqlDesktopApp| match app
+        .ws
+        .server_tree
+        .objects
+        .get(&ServerObjectKind::Publication)
+    {
+        Some(Ok(list)) => list.iter().find(|p| p.name == "ui_pub").cloned(),
+        _ => None,
+    };
     wait_until(&mut cx, &app, "the publication", |app, _| {
         find_pub(app).is_some()
     });
@@ -1372,7 +1462,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         });
         let sql = app.read_with(&cx, |app, cx| app.editor.read(cx).value().to_string());
         run_and_wait(&mut cx, &app, &sql);
-        app.read_with(&cx, |app, _| assert_eq!(app.last_error, None, "{sql}"));
+        app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None, "{sql}"));
     }
     app.update(&mut cx, |app, _| {
         app.load_server_group(ServerGroup::Publications)
@@ -1398,7 +1488,8 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     );
     app.update(&mut cx, |app, _| app.load_catalog());
     let find_obj = |app: &NexqlDesktopApp, name: &str| {
-        app.schema_index
+        app.ws
+            .schema_index
             .borrow()
             .objects
             .iter()
@@ -1413,13 +1504,14 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.select_object(table, window, cx)
     });
     wait_until(&mut cx, &app, "the dependencies", |app, _| {
-        app.object_detail
+        app.ws
+            .object_detail
             .as_ref()
             .is_some_and(|d| !d.dependencies.is_empty())
     });
     let view_oid = app.read_with(&cx, |app, _| find_obj(app, "ui_dep_v").unwrap().oid);
     app.read_with(&cx, |app, _| {
-        let deps = &app.object_detail.as_ref().unwrap().dependencies;
+        let deps = &app.ws.object_detail.as_ref().unwrap().dependencies;
         let view = deps
             .iter()
             .find(|d| !d.depends_on && d.kind == "view")
@@ -1436,7 +1528,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         )
     });
     app.read_with(&cx, |app, _| {
-        assert_eq!(app.selected_object.as_ref().map(|o| o.oid), Some(view_oid))
+        assert_eq!(
+            app.ws.selected_object.as_ref().map(|o| o.oid),
+            Some(view_oid)
+        )
     });
     run_and_wait(&mut cx, &app, "DROP TABLE ui_dep_t CASCADE");
 
@@ -1455,25 +1550,27 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     );
     app.update_in(&mut cx, |app, window, cx| {
         app.open_dba_tab(DbaTab::SchemaDiff, cx);
-        let d = &app.dba.diff;
+        let d = &app.ws.dba.diff;
         d.source_schema
             .update(cx, |i, cx| i.set_value("ui_diff_src", window, cx));
         d.target_schema
             .update(cx, |i, cx| i.set_value("ui_diff_tgt", window, cx));
         app.run_schema_diff(cx);
-        assert!(app.dba.diff.running);
+        assert!(app.ws.dba.diff.running);
     });
-    wait_until(&mut cx, &app, "schema diff", |app, _| !app.dba.diff.running);
+    wait_until(&mut cx, &app, "schema diff", |app, _| {
+        !app.ws.dba.diff.running
+    });
     app.read_with(&cx, |app, _| {
-        let Some(Ok(c)) = &app.dba.diff.result else {
+        let Some(Ok(c)) = &app.ws.dba.diff.result else {
             panic!(
                 "{:?}",
-                app.dba.diff.result.as_ref().map(|r| r.as_ref().err())
+                app.ws.dba.diff.result.as_ref().map(|r| r.as_ref().err())
             )
         };
         // items differs, tags is only in the source, old only in the target.
         assert_eq!(c.counts(), [1, 1, 1, 0]);
-        assert!(app.dba.diff.open.contains("items"));
+        assert!(app.ws.dba.diff.open.contains("items"));
         assert_eq!(c.target.place, format!("local / {database}"));
     });
     draw(&mut cx);
@@ -1493,22 +1590,22 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         assert!(sql.contains("--   DROP COLUMN \"legacy\";"), "{sql}");
         assert!(!sql.contains("does not parse"), "{sql}");
     });
-    app.update(&mut cx, |app, cx| app.run_active_sql(cx));
+    app.update(&mut cx, |app, cx| app.run_whole_tab(cx));
     wait_until(&mut cx, &app, "the diff script", |app, _| {
-        app.running.is_none()
+        app.ws.running.is_none()
     });
     app.update(&mut cx, |app, cx| {
-        app.dba.diff.source_profile = Some("locked".into());
+        app.ws.dba.diff.source_profile = Some("locked".into());
         app.run_schema_diff(cx);
     });
     wait_until(&mut cx, &app, "schema diff again", |app, _| {
-        !app.dba.diff.running
+        !app.ws.dba.diff.running
     });
     app.read_with(&cx, |app, _| {
-        let Some(Ok(c)) = &app.dba.diff.result else {
+        let Some(Ok(c)) = &app.ws.dba.diff.result else {
             panic!(
                 "{:?}",
-                app.dba.diff.result.as_ref().map(|r| r.as_ref().err())
+                app.ws.dba.diff.result.as_ref().map(|r| r.as_ref().err())
             )
         };
         assert_eq!(c.source.place, format!("locked / {database}"));
@@ -1530,17 +1627,21 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
 
     // Switching connection drops results and returns to READ, and a read-only
     // profile cannot be switched.
-    app.update(&mut cx, |app, cx| app.connect_profile("locked", cx));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.connect_profile("locked", window, cx)
+    });
     app.read_with(&cx, |app, cx| {
-        assert_eq!(app.access_mode, AccessMode::Read);
-        assert!(app.table.read(cx).delegate().results().is_empty());
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert!(app.ws.table.read(cx).delegate().results().is_empty());
         assert!(app.live().is_none());
     });
     wait_until(&mut cx, &app, "second connection", |app, _| {
         app.live().is_some()
     });
     app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
-    app.read_with(&cx, |app, _| assert_eq!(app.access_mode, AccessMode::Read));
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.ws.access_mode, AccessMode::Read)
+    });
 }
 
 #[gpui_kit::test]
@@ -1704,13 +1805,13 @@ fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
     draw(&mut cx);
     let tabs_before = app.read_with(&cx, |app, _| app.tabs.len());
     app.update_in(&mut cx, |app, window, cx| {
-        assert_eq!(app.access_mode, AccessMode::Read);
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
         // Run in READ mode only opens the tab: nothing is sent to a server.
         app.finish_ddl_dialog(true, window, cx);
     });
     app.read_with(&cx, |app, cx| {
         assert!(app.ddl_dialog.is_none());
-        assert!(app.running.is_none());
+        assert!(app.ws.running.is_none());
         assert_eq!(app.tabs.len(), tabs_before + 1);
         assert_eq!(app.tabs[app.active_tab].title, "create_table.sql");
         let sql = app.editor.read(cx).value().to_string();
@@ -1979,13 +2080,13 @@ fn assistant_drives_the_window_but_not_secrets(cx: &mut TestAppContext) {
         assert!(!app.conn_form.open);
 
         // The access mode can be lowered but never raised.
-        app.access_mode = AccessMode::Write;
+        app.ws.access_mode = AccessMode::Write;
         let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "read"}));
         assert!(!r.is_error, "{}", r.content);
-        assert_eq!(app.access_mode, AccessMode::Read);
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
         let r = ask_app(app, window, cx, "set_access_mode", json!({"mode": "write"}));
         assert!(r.is_error);
-        assert_eq!(app.access_mode, AccessMode::Read);
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
 
         // Only harmless preferences can be set.
         let r = ask_app(
@@ -2290,13 +2391,13 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
     // Every view draws, and each keeps its own settings per cell.
     for mode in super::result_view::ResultMode::ALL {
         app.update(&mut cx, |app, _| {
-            app.result_views.entry(Some(id)).or_default().mode = mode;
+            app.ws.result_views.entry(Some(id)).or_default().mode = mode;
         });
         draw(&mut cx);
     }
     for kind in ChartKind::ALL {
         app.update(&mut cx, |app, _| {
-            let view = app.result_views.entry(Some(id)).or_default();
+            let view = app.ws.result_views.entry(Some(id)).or_default();
             view.mode = ResultMode::Chart;
             view.chart = Some(crate::result_analysis::ChartSpec {
                 kind,
@@ -2310,7 +2411,7 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
 
     // Filtering and sorting decide which rows are copied.
     app.update(&mut cx, |app, cx| {
-        let view = app.result_views.entry(Some(id)).or_default();
+        let view = app.ws.result_views.entry(Some(id)).or_default();
         view.mode = ResultMode::Table;
         view.filter = "void".into();
         view.sort = Some((2, false));
@@ -2353,7 +2454,12 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
 
     // Clicking a mode button switches the view.
     app.update(&mut cx, |app, _| {
-        app.result_views.entry(Some(id)).or_default().filter.clear();
+        app.ws
+            .result_views
+            .entry(Some(id))
+            .or_default()
+            .filter
+            .clear();
     });
     draw(&mut cx);
     let selector: &'static str =
@@ -2382,7 +2488,7 @@ fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
         from_extension: false,
     };
     app.update(&mut cx, |app, _| {
-        let mut index = app.schema_index.borrow_mut();
+        let mut index = app.ws.schema_index.borrow_mut();
         index.objects.push(object("orders", ObjectKind::Table));
         for (name, ty) in [("id", "bigint"), ("total", "numeric")] {
             index.columns.push(CatalogColumn {
@@ -2469,7 +2575,7 @@ fn explorer_menus_write_scripts_for_every_object(cx: &mut TestAppContext) {
     run(&mut cx, MenuCommand::Erd("sales".into()));
     app.read_with(&cx, |app, _| {
         assert_eq!(app.active_rail, RailSection::Erd);
-        assert_eq!(app.erd_schema.as_deref(), Some("sales"));
+        assert_eq!(app.ws.erd_schema.as_deref(), Some("sales"));
     });
     run(
         &mut cx,
@@ -2635,7 +2741,7 @@ fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
         draw(&mut cx);
         app.read_with(&cx, |app, cx| {
             assert!(
-                app.last_error.is_some() || !app.messages.is_empty(),
+                app.ws.last_error.is_some() || !app.messages.is_empty(),
                 "{preset}: Ctrl+Enter ran nothing"
             );
             assert_eq!(sql(app, cx), before, "{preset}: Ctrl+Enter typed something");
@@ -2663,7 +2769,7 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     let saved = || crate::settings::load_keymap(&path, |_| true).0;
 
     // Find the sidebar command by name, and give it F9.
-    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_keystrokes("f1");
     draw(&mut cx);
     app.read_with(&cx, |app, _| assert!(app.shortcuts.open));
     cx.simulate_input("toggle sidebar");
@@ -2706,7 +2812,7 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
         assert_eq!(app.keys_for("save_query"), None);
     });
     assert_eq!(saved()["save_query"], "");
-    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_keystrokes("f1");
     draw(&mut cx);
     cx.simulate_keystrokes("enter a enter");
     draw(&mut cx);
@@ -2925,6 +3031,7 @@ fn the_chat_follows_new_text_until_scrolled_up(cx: &mut TestAppContext) {
             .map(|i| ChatItem::User {
                 text: format!("question {i}"),
                 refs: vec!["plan".into()],
+                conn: None,
             })
             .collect();
         app.jump_to_latest(cx);
@@ -2948,28 +3055,2135 @@ fn the_chat_follows_new_text_until_scrolled_up(cx: &mut TestAppContext) {
     assert!(settle(&mut cx) < 2.);
 }
 
+fn object(oid: u32, schema: &str, name: &str) -> nexql_desktop_engine::DbObject {
+    nexql_desktop_engine::DbObject {
+        oid,
+        schema: schema.into(),
+        name: name.into(),
+        kind: nexql_desktop_engine::ObjectKind::Table,
+        row_estimate: None,
+        arguments: None,
+        from_extension: false,
+    }
+}
+
+fn catalog_of(
+    workspace: super::conn_workspace::WorkspaceId,
+    objects: Vec<nexql_desktop_engine::DbObject>,
+) -> UiEvent {
+    UiEvent::Catalog {
+        workspace,
+        result: Ok((objects, Vec::new(), Vec::new())),
+    }
+}
+
 #[gpui_kit::test]
-fn links_in_answers_open_objects_only(cx: &mut TestAppContext) {
-    use nexql_desktop_engine::{DbObject, catalog::ObjectKind};
+fn a_link_opens_only_on_the_connection_of_its_answer(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let config = "[profiles.here]\nurl = \"postgres://x@127.0.0.1:1/x\"\n\n\
+                  [profiles.there]\nurl = \"postgres://x@127.0.0.1:1/y\"\n";
+    let (app, mut cx) = open_app(cx, dir.path(), config, true, store());
+    let here = key("here", None);
+    let there = key("there", None);
+    let link = "nexql://object/7/public/orders";
+
     app.update_in(&mut cx, |app, window, cx| {
-        app.schema_index.borrow_mut().objects.push(DbObject {
-            oid: 77,
-            schema: "public".into(),
-            name: "orders".into(),
-            kind: ObjectKind::Table,
-            row_estimate: None,
-            arguments: None,
-            from_extension: false,
-        });
-        for url in ["nexql://object/5", "nexql://object/x", "file:///etc/passwd"] {
-            app.open_chat_link(url, window, cx);
-            assert!(app.selected_object.is_none(), "{url}");
+        // Both databases have a `public.orders`, under different oids.
+        app.show_workspace(there.clone(), window, cx);
+        app.ws.conn = ConnState::Connecting;
+        app.ws.schema_index.borrow_mut().objects = vec![object(7, "public", "orders")];
+        app.show_workspace(here.clone(), window, cx);
+        app.ws.conn = ConnState::Connecting;
+        app.ws.schema_index.borrow_mut().objects = vec![object(99, "public", "orders")];
+
+        // Not a link to an object, or none that says where it came from.
+        for url in ["nexql://object/7", "file:///etc/passwd"] {
+            app.open_chat_link(Some(&there), url, window, cx);
         }
-        app.open_chat_link("nexql://object/77", window, cx);
-        assert_eq!(app.selected_object.as_ref().unwrap().name, "orders");
+        app.open_chat_link(None, link, window, cx);
+        app.open_chat_link(Some(&key("removed", None)), link, window, cx);
+        assert_eq!(app.ws.key(), here);
+        assert!(app.ws.selected_object.is_none());
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| m.contains("removed no longer exists"))
+        );
+
+        // An answer is linked against its own schema, not the one on screen.
+        let index = app.link_index(&there).unwrap();
+        assert_eq!(index.target("public.orders").as_deref(), Some(link));
+
+        app.table_filter = "nothing".into();
+        app.sidebar_open = false;
+        app.folded_dbs.insert(there.label());
+        app.open_chat_link(Some(&there), link, window, cx);
+        assert_eq!(app.ws.key(), there);
+        // Still connecting: nothing is chosen until its schema is here.
+        assert!(app.ws.selected_object.is_none());
+        let id = app.ws.id;
+        app.handle_event(
+            catalog_of(id, vec![object(7, "public", "orders")]),
+            window,
+            cx,
+        );
+        assert_eq!(app.ws.selected_object.as_ref().unwrap().oid, 7);
+        assert!(app.ws.expanded_schemas.contains("public"));
+        assert!(
+            app.ws
+                .table_tree
+                .open_groups
+                .contains(&("public".into(), "Tables"))
+        );
+        assert!(app.sidebar_open && app.table_filter.is_empty());
+        assert!(!app.folded_dbs.contains(&there.label()));
         assert_eq!(app.active_result_tab, ResultTab::Object);
+        assert!(app.parked[&here].selected_object.is_none());
+
+        // A link that was waiting is forgotten when the person moves away.
+        app.ws.catalog_loading = true;
+        app.ws.selected_object = None;
+        app.open_chat_link(Some(&there), link, window, cx);
+        app.show_workspace(here.clone(), window, cx);
+        app.handle_event(
+            catalog_of(id, vec![object(7, "public", "orders")]),
+            window,
+            cx,
+        );
+        assert!(app.ws.selected_object.is_none());
+        assert!(app.parked[&there].selected_object.is_none());
+
+        // Dropped since the answer.
+        app.open_chat_link(Some(&there), link, window, cx);
+        app.handle_event(
+            catalog_of(id, vec![object(8, "public", "other")]),
+            window,
+            cx,
+        );
+        assert!(app.ws.selected_object.is_none());
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| m.contains("public.orders no longer exists in there"))
+        );
     });
     assert_eq!(cx.opened_url(), None);
+}
+
+#[gpui_kit::test]
+fn a_chat_keeps_where_its_links_go(cx: &mut TestAppContext) {
+    use super::ai_chat::ChatItem;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        let there = key("there", None);
+        app.show_workspace(there.clone(), window, cx);
+        app.ws.conn = ConnState::Connecting;
+        app.ws.schema_index.borrow_mut().objects = vec![object(7, "public", "orders")];
+        app.ai.items = vec![
+            ChatItem::User {
+                text: "which table?".into(),
+                refs: vec![],
+                conn: Some(there.clone()),
+            },
+            ChatItem::Assistant {
+                text: "`orders`".into(),
+                streaming: false,
+                meta: None,
+                candidate_index: None,
+                conn: Some(there.clone()),
+                links: Vec::new(),
+            },
+        ];
+        app.save_chat();
+        let id = app.ai.chat_id.clone();
+        app.show_workspace(key("here", None), window, cx);
+        app.ai.links.borrow_mut().clear();
+        app.load_chat(&id, cx);
+        let ChatItem::Assistant { conn, links, .. } = &app.ai.items[1] else {
+            panic!("{:#?}", app.ai.items);
+        };
+        assert_eq!(conn.as_ref(), Some(&there));
+        assert_eq!(
+            links[..],
+            [("`orders`".into(), "nexql://object/7/public/orders".into())]
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn events_reach_their_own_workspace_and_stale_ones_are_dropped(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let schema_failed = |workspace, why: &str| UiEvent::Catalog {
+        workspace,
+        result: Err(why.into()),
+    };
+
+    app.update_in(&mut cx, |app, window, cx| {
+        let other = WorkspaceKey {
+            profile: Some("other".into()),
+            database: None,
+        };
+        let mut parked = app.new_workspace(&other, window, cx);
+        let parked_id = parked.id;
+        parked.catalog_loading = true;
+        app.parked.insert(parked.key(), parked);
+        let active_id = app.ws.id;
+        app.ws.catalog_loading = true;
+
+        app.handle_event(schema_failed(parked_id, "from the parked one"), window, cx);
+        assert!(app.ws.catalog_loading, "the active workspace is untouched");
+        assert_eq!(app.ws.id, active_id, "and stays the active one");
+        assert!(app.parked.values().all(|ws| !ws.catalog_loading));
+
+        // Replacing the connection makes its pending work stale.
+        app.disconnect(cx);
+        app.ws.catalog_loading = true;
+        let messages = app.messages.len();
+        app.handle_event(schema_failed(active_id, "stale"), window, cx);
+        assert!(app.ws.catalog_loading);
+        assert_eq!(app.messages.len(), messages);
+
+        // A tool that outlives its connection still reports its end.
+        app.ws.dba.tool_running = true;
+        app.ws.tool_id = Some(active_id);
+        app.handle_event(
+            UiEvent::ToolFinished {
+                workspace: active_id,
+                done: super::notify::Finished {
+                    job: super::notify::Job::Backup,
+                    connection: "a".into(),
+                    ok: true,
+                    took: Duration::ZERO,
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(!app.ws.dba.tool_running);
+
+        // One whose workspace is gone never ends another one's.
+        app.ws.dba.tool_running = true;
+        let gone = app.new_workspace_id();
+        app.handle_event(
+            UiEvent::ToolFinished {
+                workspace: gone,
+                done: super::notify::Finished {
+                    job: super::notify::Job::Backup,
+                    connection: "a".into(),
+                    ok: true,
+                    took: Duration::ZERO,
+                },
+            },
+            window,
+            cx,
+        );
+        assert!(app.ws.dba.tool_running);
+    });
+}
+
+fn key(profile: &str, database: Option<&str>) -> WorkspaceKey {
+    WorkspaceKey {
+        profile: Some(profile.into()),
+        database: database.map(str::to_string),
+    }
+}
+
+fn wait_live(cx: &mut VisualTestContext, app: &App) {
+    wait_until(cx, app, "connection", |app, _| {
+        app.live().is_some() && !app.ws.catalog_loading
+    });
+}
+
+/// A link reopens a closed connection, scrolls to its row and notices a
+/// drop made behind the window's back.
+#[gpui_kit::test]
+fn a_link_reopens_its_connection_and_reveals_the_row(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n\
+         [profiles.again]\nurl = \"{url}\"\n"
+    );
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx, &app);
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    run_and_wait(&mut cx, &app, "DROP SCHEMA IF EXISTS ui_links CASCADE");
+    run_and_wait(&mut cx, &app, "CREATE SCHEMA ui_links");
+    run_and_wait(
+        &mut cx,
+        &app,
+        "DO $$ BEGIN FOR i IN 100..159 LOOP \
+         EXECUTE format('CREATE TABLE ui_links.t%s (id int)', i); END LOOP; END $$",
+    );
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+    let again = key("again", None);
+    let link = |cx: &mut VisualTestContext, name: &str| {
+        // The oid is not known here; the name alone finds the only one.
+        let url = format!("nexql://object/0/ui_links/{name}");
+        let again = again.clone();
+        app.update_in(cx, |app, window, cx| {
+            app.open_chat_link(Some(&again), &url, window, cx)
+        });
+    };
+    let selected = |app: &NexqlDesktopApp| {
+        app.ws
+            .selected_object
+            .as_ref()
+            .map(|o| format!("{}.{}", o.schema, o.name))
+    };
+
+    // `again` is closed: the link opens it and waits for its schema.
+    link(&mut cx, "t159");
+    wait_until(&mut cx, &app, "the revealed table", |app, _| {
+        app.ws.key() == again && selected(app).as_deref() == Some("ui_links.t159")
+    });
+    for _ in 0..3 {
+        draw(&mut cx);
+        cx.run_until_parked();
+    }
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.reveal_row.get(), None, "the row was drawn");
+        assert!(app.sidebar_scroll.offset().y < gpui_kit::px(0.), "scrolled");
+    });
+
+    // Dropped after the schema was read.
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    wait_live(&mut cx, &app);
+    run_and_wait(&mut cx, &app, "DROP TABLE ui_links.t100");
+    link(&mut cx, "t100");
+    wait_until(&mut cx, &app, "the drop to be noticed", |app, _| {
+        app.messages
+            .iter()
+            .any(|m| m.contains("ui_links.t100 no longer exists"))
+    });
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.selected_object, None));
+    run_and_wait(&mut cx, &app, "DROP SCHEMA ui_links CASCADE");
+}
+
+/// Two databases of one server stay open side by side.
+#[gpui_kit::test]
+fn switching_connections_keeps_each_one_as_it_was(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    const OTHER: &str = "ui_ws_other";
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let state = store();
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, Arc::clone(&state));
+    wait_live(&mut cx, &app);
+    let home = app.read_with(&cx, |app, _| app.database_name());
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    run_and_wait(&mut cx, &app, &format!("DROP DATABASE IF EXISTS {OTHER}"));
+    run_and_wait(&mut cx, &app, &format!("CREATE DATABASE {OTHER}"));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+    run_and_wait(&mut cx, &app, "SELECT 'home' AS place");
+    // Typed text reaches the tab; a value set by a test does not.
+    app.update(&mut cx, |app, _| {
+        app.tabs[0].sql = "SELECT 'home' AS place".into();
+    });
+    let first = key("local", None);
+    let second = key("local", Some(OTHER));
+
+    // Another database opens beside this one, with a tab of its own.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.switch_database(OTHER, window, cx);
+        assert_eq!(app.ws.key(), second);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].conn, Some(first.clone()));
+        assert_eq!(app.tabs[app.active_tab].conn, Some(second.clone()));
+        assert_eq!(app.editor.read(cx).value(), "");
+        assert!(app.ws.table.read(cx).delegate().results().is_empty());
+        assert!(app.parked[&first].connecting_or_live());
+    });
+    wait_live(&mut cx, &app);
+    run_and_wait(&mut cx, &app, "SELECT current_database()");
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some(OTHER));
+
+    // Choosing a tab brings its connection, at once and as it was left.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_tab(0, window, cx);
+        assert_eq!(app.ws.key(), first);
+        assert!(app.live().is_some(), "no reconnect");
+        assert_eq!(app.database_name(), home);
+        assert_eq!(app.editor.read(cx).value(), "SELECT 'home' AS place");
+        assert_eq!(app.ws.access_mode, AccessMode::Write);
+    });
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("home"));
+    draw(&mut cx);
+
+    // A tab never runs on a connection that is not its own.
+    app.update(&mut cx, |app, cx| {
+        app.active_tab = 1;
+        app.run_active_sql(cx);
+        assert!(app.ws.running.is_none());
+        app.explain_active_sql(false, cx);
+        assert!(app.ws.running.is_none());
+        assert!(app.messages.iter().any(|m| m.contains("runs on local/")));
+        app.active_tab = 0;
+    });
+
+    // A query left running finishes into its own results.
+    set_sql(&mut cx, &app, "SELECT 'late' AS place FROM pg_sleep(0.5)");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_active_sql(cx);
+        app.select_tab(1, window, cx);
+        assert!(app.ws.running.is_none());
+        assert!(app.parked[&first].running.is_some());
+    });
+    wait_until(&mut cx, &app, "the parked query", |app, _| {
+        app.parked[&first].running.is_none()
+    });
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some(OTHER), "untouched");
+    app.update_in(&mut cx, |app, window, cx| app.select_tab(0, window, cx));
+    assert_eq!(cell(&cx, &app, 0, 0).as_deref(), Some("late"));
+
+    // What READ mode refuses in the background is offered on return.
+    app.update(&mut cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
+    set_sql(&mut cx, &app, "CREATE TABLE ui_ws_blocked (id int)");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_active_sql(cx);
+        app.select_tab(1, window, cx);
+        app.active_result_tab = ResultTab::Results;
+    });
+    wait_until(&mut cx, &app, "the refusal", |app, _| {
+        app.parked[&first].running.is_none()
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.active_result_tab, ResultTab::Results);
+        assert!(app.ws.blocked_run.is_none());
+        app.select_tab(0, window, cx);
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert!(app.ws.blocked_run.is_some());
+        assert_eq!(app.toasts.len(), 1);
+        app.select_tab(1, window, cx);
+        assert!(app.toasts.is_empty(), "its buttons stay with it");
+    });
+
+    // The assistant cannot act on a connection it did not mean.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_tab(0, window, cx);
+        app.agent_target.replace(Some(first.clone()));
+        app.select_tab(1, window, cx);
+    });
+    let answer = app.update_in(&mut cx, |app, window, cx| {
+        ask_app(
+            app,
+            window,
+            cx,
+            "run_sql",
+            serde_json::json!({"sql": "SELECT 1"}),
+        )
+    });
+    assert!(answer.is_error, "{answer:?}");
+    app.read_with(&cx, |app, _| assert!(app.ws.running.is_none()));
+
+    // The notebook runs on its own connection, and follows only by choice.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_tab(0, window, cx);
+        app.new_notebook(window, cx);
+        app.notebook.update_cell_value(1, "SELECT 1".into());
+        app.switch_database(OTHER, window, cx);
+        assert_eq!(app.active_rail, RailSection::Sql, "it steps aside");
+        app.run_notebook_cell(1, cx);
+        assert!(app.ws.running.is_none());
+        app.active_rail = RailSection::Notebooks;
+        app.on_rail_changed(window, cx);
+        assert_eq!(app.ws.key(), first);
+        app.move_to_connection(true, second.clone(), window, cx);
+        assert_eq!(app.ws.key(), second);
+        app.run_notebook_cell(1, cx);
+        assert!(app.ws.running.is_some());
+    });
+    wait_until(&mut cx, &app, "the cell", |app, _| app.ws.running.is_none());
+
+    // The bindings come back after a restart, and never enter the SQL.
+    app.update(&mut cx, |app, _| {
+        app.save_workspace_now();
+        let saved = super::persist::restore(&app.env.state_store).unwrap();
+        let tabs = super::persist::tabs_from(Some(&saved));
+        assert_eq!(tabs[0].conn, Some(first.clone()));
+        assert_eq!(tabs[1].conn, Some(second.clone()));
+        assert_eq!(saved.notebook_conn, Some(second.clone()));
+        assert!(
+            !app.notebook
+                .to_pgsql_string_sanitized()
+                .unwrap()
+                .contains(OTHER)
+        );
+    });
+
+    // Quitting cancels what runs anywhere.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Sql;
+        app.select_tab(0, window, cx);
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value("SELECT pg_sleep(30)", window, cx)
+        });
+        app.run_active_sql(cx);
+        app.select_tab(1, window, cx);
+    });
+    std::thread::sleep(Duration::from_millis(200));
+    app.update(&mut cx, |app, _| app.cancel_all_running());
+    wait_until(&mut cx, &app, "the cancel", |app, _| {
+        app.parked[&first].running.is_none()
+    });
+
+    // Idle ones close after the setting; a tab opens them again.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.close_idle_connections(Instant::now(), cx);
+        assert_eq!(app.parked.len(), 1);
+        let later = Instant::now() + Duration::from_secs(31 * 60);
+        app.close_idle_connections(later, cx);
+        assert!(app.parked.is_empty());
+        app.select_tab(0, window, cx);
+        assert_eq!(app.ws.key(), first);
+        assert!(app.ws.connecting_or_live());
+    });
+    wait_live(&mut cx, &app);
+
+    // Disconnect closes every database of the profile.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.switch_database(OTHER, window, cx);
+        app.disconnect(cx);
+        assert!(app.parked.is_empty());
+        assert!(app.live().is_none());
+        app.connect_profile("local", window, cx);
+    });
+    wait_live(&mut cx, &app);
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    // Server connections take a moment to end.
+    std::thread::sleep(Duration::from_millis(500));
+    run_and_wait(
+        &mut cx,
+        &app,
+        &format!("DROP DATABASE IF EXISTS {OTHER} WITH (FORCE)"),
+    );
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+}
+
+#[gpui_kit::test]
+fn closing_never_drops_unsaved_work(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        let here = key("other", None);
+        let behind = key("other", Some("behind"));
+        app.ws.profile = here.profile.clone();
+        let mut parked = app.new_workspace(&behind, window, cx);
+        parked
+            .staging
+            .stage_cell(0, 0, &Some("a".into()), Some("b".into()));
+        app.parked.insert(parked.key(), parked);
+
+        app.close_connection(behind.clone(), window, cx);
+        assert!(app.parked.contains_key(&behind), "the close button");
+        app.disconnect(cx);
+        assert!(app.parked.contains_key(&behind), "disconnect");
+        app.delete_connection_profile("other", cx);
+        assert!(app.parked.contains_key(&behind), "deleting the profile");
+        assert_eq!(app.ws.profile, here.profile);
+        assert!(app.messages.iter().any(|m| m.contains("staged edits")));
+
+        // The same for the one on screen.
+        app.show_workspace(behind.clone(), window, cx);
+        app.close_connection(behind.clone(), window, cx);
+        assert_eq!(app.ws.key(), behind);
+        assert!(!app.ws.staging.is_empty());
+
+        // A backup or restore is stopped only by waiting for it.
+        app.ws.staging.clear();
+        app.ws.dba.tool_running = true;
+        app.close_connection(behind.clone(), window, cx);
+        assert_eq!(app.ws.key(), behind);
+        app.ws.dba.tool_running = false;
+        let before = app.ws.id;
+        app.close_connection(behind.clone(), window, cx);
+        assert_ne!(app.ws.id, before, "with nothing held, it closes");
+    });
+}
+
+#[gpui_kit::test]
+fn an_approval_stays_with_the_connection_it_was_asked_on(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, _, cx| {
+        app.ws.profile = Some("here".into());
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let asked_on = Some(key("there", None));
+        app.ai.approvals.insert("call".into(), (reply, asked_on));
+
+        app.answer_tool("call", Decision::Allow, cx);
+        app.answer_tool("call", Decision::AllowSession, cx);
+        assert!(answer.try_recv().is_err(), "not allowed from elsewhere");
+        app.answer_tool("call", Decision::Deny, cx);
+        assert_eq!(answer.try_recv(), Ok(Decision::Deny));
+    });
+}
+
+#[gpui_kit::test]
+fn background_work_is_not_lost_to_the_connection_on_screen(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.second]\nurl = \"{url}\"\n"
+    );
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx, &app);
+    let first = key("local", None);
+    let second = key("second", None);
+
+    // A notebook cell that fails after the notebook moved away says nothing
+    // about the connection it moved to.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.new_notebook(window, cx);
+        app.notebook
+            .update_cell_value(1, "SELECT 1/0 FROM pg_sleep(0.3)".into());
+        app.run_notebook_cell(1, cx);
+        assert!(app.ws.running.is_some());
+        app.move_to_connection(true, second.clone(), window, cx);
+        app.panel_open = false;
+    });
+    let later = Instant::now();
+    wait_until(&mut cx, &app, "the failing cell", |app, _| {
+        app.parked[&first].running.is_none()
+    });
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.notebook.cells[1].status, CellRunStatus::Idle);
+        assert!(!app.panel_open);
+        assert!(
+            app.parked[&first].last_used >= later,
+            "what just finished is not idle"
+        );
+    });
+    wait_live(&mut cx, &app);
+
+    // An open transaction is neither closed when idle nor by hand.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_tab(0, window, cx);
+        app.open_connection(first.clone(), window, cx);
+        app.set_access_mode(AccessMode::Write, cx);
+    });
+    run_and_wait(&mut cx, &app, "BEGIN");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_connection(second.clone(), window, cx);
+        app.close_idle_connections(Instant::now() + Duration::from_secs(3600), cx);
+        assert!(app.parked.contains_key(&first), "idle close");
+        app.close_connection(first.clone(), window, cx);
+        assert!(app.parked.contains_key(&first), "close");
+        app.open_connection(first.clone(), window, cx);
+    });
+    run_and_wait(&mut cx, &app, "ROLLBACK");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.close_connection(first.clone(), window, cx);
+        assert_eq!(app.ws.key(), second);
+    });
+}
+
+#[gpui_kit::test]
+fn quitting_asks_before_losing_unfinished_work(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        use super::quit_guard::QuitKind;
+        assert!(app.may_quit(QuitKind::CloseWindow, cx));
+
+        // Work on a connection that is not on screen counts too.
+        let behind = key("other", Some("behind"));
+        let mut parked = app.new_workspace(&behind, window, cx);
+        parked
+            .staging
+            .stage_cell(0, 0, &Some("a".into()), Some("b".into()));
+        app.parked.insert(parked.key(), parked);
+
+        assert!(!app.may_quit(QuitKind::CloseWindow, cx));
+        assert_eq!(app.quit_prompt, Some(QuitKind::CloseWindow));
+        app.keep_working(cx);
+        assert_eq!(app.quit_prompt, None);
+        assert!(app.parked.contains_key(&behind));
+    });
+}
+
+#[gpui_kit::test]
+fn zoom_keys_apply_at_once_and_are_remembered(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    draw(&mut cx);
+    let rem = |cx: &mut VisualTestContext| cx.update(|window, _| f32::from(window.rem_size()));
+    assert_eq!(rem(&mut cx), 14.);
+    cx.simulate_keystrokes("ctrl-=");
+    draw(&mut cx);
+    assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 110);
+    assert!((rem(&mut cx) - 15.4).abs() < 0.01);
+    assert_eq!(crate::kit::zpx(10.), gpui_kit::px(11.));
+    let path = dir.path().join("config").join("settings.json");
+    assert_eq!(Settings::load(&path).0.zoom, 110);
+    cx.simulate_keystrokes("ctrl--");
+    cx.simulate_keystrokes("ctrl--");
+    assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 90);
+    cx.simulate_keystrokes("ctrl-0");
+    draw(&mut cx);
+    assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 100);
+    assert_eq!(rem(&mut cx), 14.);
+}
+
+#[gpui_kit::test]
+fn fonts_and_editor_settings_apply_from_the_settings_page(cx: &mut TestAppContext) {
+    use gpui_kit::component::Theme;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let mono = cx.update(|_, cx| Theme::global(cx).mono_font_family.clone());
+    app.update(&mut cx, |app, cx| {
+        app.active_rail = RailSection::Settings;
+        app.settings_page = super::settings_view::SettingsPage::Appearance;
+        cx.notify();
+    });
+    draw(&mut cx);
+    let click = |cx: &mut VisualTestContext, id: &'static str| {
+        draw(cx);
+        let at = cx.debug_bounds(id).expect(id).center();
+        cx.simulate_click(at, Default::default());
+        draw(cx);
+    };
+    click(&mut cx, "editor-size-up");
+    click(&mut cx, "ui-size-up");
+    let (size, saved) = cx.update(|_, cx| {
+        (
+            f32::from(Theme::global(cx).mono_font_size),
+            f32::from(Theme::global(cx).font_size),
+        )
+    });
+    assert_eq!(size, 14.);
+    assert!((saved - 14. * 14. / 13.).abs() < 0.01, "{saved}");
+
+    // A font that is not installed falls back to the theme's.
+    app.update_in(&mut cx, |app, _, cx| {
+        app.env.settings.editor_font = "No Such Font".into();
+        app.apply_fonts(cx);
+    });
+    cx.update(|_, cx| assert_eq!(Theme::global(cx).mono_font_family, mono));
+
+    // A theme change brings its own sizes; ours stay.
+    app.update(&mut cx, |app, cx| {
+        app.switch_theme("nexql-sentinel-prod", cx)
+    });
+    cx.update(|_, cx| assert_eq!(f32::from(Theme::global(cx).mono_font_size), 14.));
+
+    app.update(&mut cx, |app, cx| {
+        app.settings_page = super::settings_view::SettingsPage::Editor;
+        cx.notify();
+    });
+    click(&mut cx, "indent-width-up");
+    assert_eq!(
+        app.read_with(&cx, |app, _| app.env.settings.indent_width),
+        3
+    );
+    click(&mut cx, "reset-editor");
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.env.settings.indent_width, 2);
+        // Resetting the editor leaves the fonts alone.
+        assert_eq!(app.env.settings.editor_font_size, 14.);
+    });
+}
+
+#[gpui_kit::test]
+fn format_sql_lays_out_the_selection_or_the_tab_and_on_save(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let editor_text =
+        |cx: &VisualTestContext, app: &App| app.read_with(cx, |a, cx| a.editor.read(cx).value());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_tab(None, String::new(), window, cx);
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value("select 1;\nselect a from t", window, cx);
+            editor.focus(window, cx);
+            editor.set_selected_range(10..25, cx);
+        });
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("ctrl-shift-f");
+    draw(&mut cx);
+    assert_eq!(editor_text(&cx, &app), "select 1;\nSELECT a\nFROM t");
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.tabs[app.active_tab].sql, "select 1;\nSELECT a\nFROM t");
+    });
+
+    // Nothing selected: the whole tab. Saving formats only when asked to.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor
+            .update(cx, |editor, cx| editor.set_selected_range(0..0, cx));
+        app.run_command("save_query", window, cx);
+    });
+    assert_eq!(editor_text(&cx, &app), "select 1;\nSELECT a\nFROM t");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.env.settings.format_on_save = true;
+        app.run_command("save_query", window, cx);
+    });
+    let formatted = "SELECT 1;\n\nSELECT a\nFROM t";
+    assert_eq!(editor_text(&cx, &app), formatted);
+    app.read_with(&cx, |app, _| {
+        assert!(app.saved_queries.iter().any(|q| q.sql_text == formatted));
+    });
+}
+
+#[gpui_kit::test]
+fn formatting_a_notebook_keeps_its_notes_and_still_round_trips(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let path = dir.path().join("n.pgsql");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        app.notebook.cells = vec![
+            crate::notebook::NotebookCellRuntime::new(nexql_hub::PgsqlCell::markdown(
+                "keep   this",
+            )),
+            crate::notebook::NotebookCellRuntime::new(nexql_hub::PgsqlCell::sql(
+                "select a from t -- why",
+            )),
+        ];
+        app.notebook.path = Some(path.clone());
+        app.env.settings.format_on_save = true;
+        app.save_notebook(window, cx);
+    });
+    let reopened = crate::notebook::NotebookDocument::open(&path).unwrap();
+    assert_eq!(reopened.cells[0].cell.value, "keep   this");
+    assert_eq!(reopened.cells[1].cell.value, "SELECT a\nFROM t -- why");
+}
+
+// ----- More than one window ---------------------------------------------------
+
+/// Runs the New window command and returns the window it opened.
+fn open_second(cx: &mut VisualTestContext, app: &App) -> (App, VisualTestContext) {
+    app.update_in(cx, |app, window, cx| {
+        app.run_command("new_window", window, cx)
+    });
+    cx.run_until_parked();
+    let seq = app.read_with(cx, |app, _| app.seq);
+    let (handle, other) = cx
+        .update(|_, cx| super::windows::others(seq, cx))
+        .pop()
+        .expect("a second window");
+    let cx = VisualTestContext::from_window(handle, cx);
+    (other, cx)
+}
+
+/// What the compositor's close does: ask, then take the window away.
+fn close_from_outside(cx: &mut VisualTestContext) -> bool {
+    let closed = cx.simulate_close();
+    if closed {
+        cx.update(|window, _| window.remove_window());
+    }
+    cx.run_until_parked();
+    closed
+}
+
+fn saved_titles(store: &StateStore) -> Vec<String> {
+    let mut titles: Vec<String> = store
+        .list_saved_queries()
+        .unwrap()
+        .into_iter()
+        .map(|q| q.title)
+        .collect();
+    titles.sort();
+    titles
+}
+
+/// Editor text as typing leaves it: in the tab too.
+fn write_tab(cx: &mut VisualTestContext, app: &App, sql: &str) {
+    set_sql(cx, app, sql);
+    app.update(cx, |app, _| app.tabs[app.active_tab].sql = sql.into());
+}
+
+const TWO_PROFILES: &str = "default_profile = \"a\"\n\n[profiles.a]\nurl = \"postgres://u@127.0.0.1:1/x\"\n\n[profiles.b]\nurl = \"postgres://u@127.0.0.1:1/y\"\n";
+
+fn stage_an_edit(cx: &mut VisualTestContext, app: &App) {
+    app.update(cx, |app, _| {
+        app.ws
+            .staging
+            .stage_cell(0, 0, &Some("a".into()), Some("b".into()));
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_window_has_its_own_tabs_and_never_overwrites_the_saved_ones(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = store();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, Arc::clone(&state));
+    write_tab(&mut cx1, &first, "SELECT 'first'");
+    first.update(&mut cx1, |app, _| app.save_workspace_now());
+
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    draw(&mut cx2);
+    second.read_with(&cx2, |app, _| {
+        assert!(!app.primary);
+        assert_eq!(app.ws.profile.as_deref(), Some("a"));
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].sql, "");
+    });
+    first.read_with(&cx1, |app, _| assert_eq!(app.tabs[0].sql, "SELECT 'first'"));
+
+    write_tab(&mut cx2, &second, "SELECT 'second'");
+    second.update(&mut cx2, |app, _| {
+        app.sidebar_w = 500.;
+        app.note_ui_changes();
+        app.save_workspace_now();
+    });
+    let saved = state
+        .load_workspace("default")
+        .unwrap()
+        .unwrap()
+        .layout_json;
+    assert!(saved.contains("'first'") && !saved.contains("'second'"));
+
+    // Closing it keeps what was only in it, once.
+    second.update_in(&mut cx2, |app, window, cx| {
+        app.open_tab(
+            Some("same.sql".into()),
+            "SELECT 'second'".into(),
+            window,
+            cx,
+        );
+        app.open_tab(Some("blank.sql".into()), "  ".into(), window, cx);
+        app.new_notebook(window, cx);
+        app.notebook.update_cell_value(1, "SELECT 'cell'".into());
+    });
+    assert!(close_from_outside(&mut cx2));
+    let titles = saved_titles(&state);
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert!(titles.iter().all(|t| t.ends_with("(closed window)")));
+    let weak = second.downgrade();
+    drop(second);
+    cx1.run_until_parked();
+    assert!(weak.upgrade().is_none(), "a closed window is released");
+    first.read_with(&cx1, |app, cx| {
+        assert_eq!(app.saved_queries.len(), 2);
+        assert!(super::windows::others(app.seq, cx).is_empty());
+    });
+
+    // The first window's tabs are what comes back.
+    assert!(close_from_outside(&mut cx1));
+    let (again, cx3) = open_app(cx, dir.path(), TWO_PROFILES, true, state);
+    again.read_with(&cx3, |app, _| assert_eq!(app.tabs[0].sql, "SELECT 'first'"));
+}
+
+#[gpui_kit::test]
+fn what_is_shared_changes_in_every_window(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = store();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, Arc::clone(&state));
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+
+    // Settings, theme and zoom, both ways.
+    second.update_in(&mut cx2, |app, window, cx| {
+        app.switch_theme("nexql-sentinel-prod", cx);
+        app.zoom_app(Some(true), window, cx);
+    });
+    cx2.run_until_parked();
+    first.read_with(&cx1, |app, _| {
+        assert_eq!(app.env.settings.theme, "nexql-sentinel-prod");
+        assert_eq!(app.env.settings.zoom, 110);
+    });
+    let theme = second.read_with(&cx2, |app, _| app.palette.bg0);
+    assert_eq!(first.read_with(&cx1, |app, _| app.palette.bg0), theme);
+    first.update(&mut cx1, |app, cx| app.toggle_autocomplete(cx));
+    cx1.run_until_parked();
+    second.read_with(&cx2, |app, _| {
+        assert!(!app.env.settings.autocomplete);
+        assert_eq!(app.env.settings.zoom, 110, "nothing was put back");
+    });
+    let on_disk = Settings::load(&dir.path().join("config").join("settings.json")).0;
+    assert!(!on_disk.autocomplete && on_disk.zoom == 110);
+    crate::kit::set_scale(1., 1.);
+
+    // Keymap.
+    first.update(&mut cx1, |app, cx| app.set_shortcut("new_tab", "f9", cx));
+    cx1.run_until_parked();
+    second.read_with(&cx2, |app, _| assert_eq!(app.keymap["new_tab"], "f9"));
+    let tabs = second.read_with(&cx2, |app, _| app.tabs.len());
+    cx2.update(|window, cx| {
+        second.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+    });
+    draw(&mut cx2);
+    cx2.simulate_keystrokes("f9");
+    assert_eq!(second.read_with(&cx2, |app, _| app.tabs.len()), tabs + 1);
+    assert_eq!(first.read_with(&cx1, |app, _| app.tabs.len()), 1);
+
+    // Saved queries and history.
+    write_tab(&mut cx1, &first, "SELECT 'keep'");
+    first.update(&mut cx1, |app, cx| app.save_active_query(cx));
+    cx1.run_until_parked();
+    second.read_with(&cx2, |app, _| assert_eq!(app.saved_queries.len(), 1));
+
+    // Saved connections.
+    second.update(&mut cx2, |app, cx| {
+        assert!(app.delete_connection_profile("b", cx));
+    });
+    cx2.run_until_parked();
+    first.read_with(&cx1, |app, _| assert_eq!(app.profile_names, ["a"]));
+
+    // The updater: one card everywhere, dismissed everywhere.
+    second.update(&mut cx2, |app, cx| {
+        let info = crate::updater::UpdateInfo {
+            version: "9.9.9".into(),
+            page_url: "https://example.invalid/releases".into(),
+            asset: None,
+            notes: String::new(),
+            sums_url: None,
+        };
+        app.on_update_event(
+            super::update_ui::UpdateEvent::Checked {
+                manual: false,
+                result: Ok(Some(info)),
+            },
+            cx,
+        );
+    });
+    cx2.run_until_parked();
+    first.read_with(&cx1, |app, _| {
+        assert!(app.update_status_line().contains("9.9.9"));
+    });
+
+    // A chat cannot be written from two windows.
+    let chat = first.read_with(&cx1, |app, _| app.ai.chat_id.clone());
+    second.update(&mut cx2, |app, cx| {
+        assert!(app.chat_open_elsewhere(&chat, cx));
+        assert!(!app.chat_open_elsewhere("some-other", cx));
+    });
+}
+
+#[gpui_kit::test]
+fn a_connection_changed_elsewhere_keeps_work_but_not_more_access(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    second.update(&mut cx2, |app, _| {
+        app.ws.access_ceiling = AccessMode::Admin;
+        app.ws.access_mode = AccessMode::Admin;
+    });
+    stage_an_edit(&mut cx2, &second);
+    std::fs::write(
+        dir.path().join("config").join("config.toml"),
+        TWO_PROFILES.replace("/x\"", "/x\"\naccess_mode = \"read\""),
+    )
+    .unwrap();
+    first.update(&mut cx1, |app, _| {
+        app.publish(super::windows::Change::Profiles(Some("a".into())));
+    });
+    cx1.run_until_parked();
+    second.read_with(&cx2, |app, _| {
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert_eq!(app.ws.profile.as_deref(), Some("a"));
+        assert!(!app.ws.staging.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn a_connection_changed_elsewhere_does_not_cancel_a_parked_run(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    second.update_in(&mut cx2, |app, window, cx| {
+        app.show_workspace(key("a", None), window, cx);
+        // Between two cells of a Run all: busy, with nothing unsaved.
+        app.ws.conn = ConnState::Connecting;
+        app.ws.notebook_queue.push_back(uuid::Uuid::new_v4());
+        app.show_workspace(key("b", None), window, cx);
+        assert!(app.parked.contains_key(&key("a", None)));
+    });
+    std::fs::write(
+        dir.path().join("config").join("config.toml"),
+        TWO_PROFILES.replace("/x\"", "/x\"\naccess_mode = \"read\""),
+    )
+    .unwrap();
+    first.update(&mut cx1, |app, _| {
+        app.publish(super::windows::Change::Profiles(Some("a".into())));
+    });
+    cx1.run_until_parked();
+    second.read_with(&cx2, |app, _| {
+        assert!(app.parked.contains_key(&key("a", None)));
+    });
+}
+
+#[gpui_kit::test]
+fn closing_and_restarting_ask_about_the_right_windows(cx: &mut TestAppContext) {
+    use super::quit_guard::QuitKind;
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    stage_an_edit(&mut cx2, &second);
+
+    // Only the window being closed counts.
+    first.update(&mut cx1, |app, cx| {
+        assert!(app.may_quit(QuitKind::CloseWindow, cx));
+        // A restart ends every window.
+        assert!(!app.may_quit(QuitKind::RestartForUpdate, cx));
+    });
+    draw(&mut cx1);
+    first.update(&mut cx1, |app, cx| app.keep_working(cx));
+
+    assert!(!close_from_outside(&mut cx2));
+    second.read_with(&cx2, |app, _| {
+        assert_eq!(app.quit_prompt, Some(QuitKind::CloseWindow));
+    });
+    draw(&mut cx2);
+    first.read_with(&cx1, |app, _| assert_eq!(app.quit_prompt, None));
+
+    // Discarding the work lets it close.
+    second.update(&mut cx2, |app, cx| {
+        app.keep_working(cx);
+        app.discard_staging(cx);
+    });
+    assert!(close_from_outside(&mut cx2));
+    first.read_with(&cx1, |app, cx| {
+        assert!(super::windows::others(app.seq, cx).is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn keys_pressed_in_one_window_stay_in_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, mut cx1) = open_app(cx, dir.path(), "", true, store());
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    let before = first.read_with(&cx1, |app, _| app.keymap["new_tab"].clone());
+    // The first window is recording a shortcut while the second is typed in.
+    first.update_in(&mut cx1, |app, window, cx| {
+        app.open_shortcuts(window, cx);
+        app.start_recording("new_tab");
+    });
+    cx2.update(|window, cx| {
+        second.update(cx, |app, cx| {
+            app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+        })
+    });
+    draw(&mut cx2);
+    cx2.simulate_keystrokes("f9 enter");
+    cx2.run_until_parked();
+    assert_eq!(
+        first.read_with(&cx1, |app, _| app.keymap["new_tab"].clone()),
+        before
+    );
+}
+
+/// The server process behind the window's connection.
+fn backend(cx: &mut VisualTestContext, app: &App) -> String {
+    run_and_wait(cx, app, "SELECT pg_backend_pid()");
+    cell(cx, app, 0, 0).expect("a pid")
+}
+
+#[gpui_kit::test]
+fn two_windows_on_one_server_have_their_own_sessions(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let (first, mut cx1) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx1, &first);
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+    wait_live(&mut cx2, &second);
+    let (a, b) = (backend(&mut cx1, &first), backend(&mut cx2, &second));
+    assert_ne!(a, b);
+    // History is one list.
+    cx1.run_until_parked();
+    first.read_with(&cx1, |app, _| assert_eq!(app.history_rows.len(), 2));
+
+    // Closing a window cancels what it runs and leaves the other alone.
+    set_sql(
+        &mut cx2,
+        &second,
+        "SELECT sum(a) AS closing_window FROM generate_series(1, 100000) a, generate_series(1, 100000) b",
+    );
+    second.update(&mut cx2, |app, cx| app.run_active_sql(cx));
+    let running = "SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE '%closing_window%' AND query NOT LIKE '%count(%'";
+    let count = |cx: &mut VisualTestContext| {
+        run_and_wait(cx, &first, running);
+        cell(cx, &first, 0, 0).unwrap()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while count(&mut cx1) != "1" {
+        assert!(Instant::now() < deadline, "never started");
+    }
+    assert!(close_from_outside(&mut cx2));
+    drop(second);
+    while count(&mut cx1) != "0" {
+        assert!(Instant::now() < deadline, "not cancelled");
+    }
+
+    // An open transaction is asked about before its window goes.
+    let (third, mut cx3) = open_second(&mut cx1, &first);
+    wait_live(&mut cx3, &third);
+    third.update(&mut cx3, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    run_and_wait(&mut cx3, &third, "BEGIN");
+    assert!(!close_from_outside(&mut cx3));
+    third.update(&mut cx3, |app, cx| app.keep_working(cx));
+    run_and_wait(&mut cx3, &third, "ROLLBACK");
+    assert!(close_from_outside(&mut cx3));
+}
+
+// ----- Notifications for long queries ----------------------------------------
+
+/// Titles and bodies of the notifications raised so far. The test platform only
+/// records them; nothing reaches the desktop.
+fn notices(cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    cx.shown_system_notifications()
+        .into_iter()
+        .map(|n| (n.title.to_string(), n.body.to_string()))
+        .collect()
+}
+
+fn focus(cx: &mut VisualTestContext) {
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+}
+
+fn named(title: &str) -> (String, String) {
+    (title.into(), "local · 0 s".into())
+}
+
+#[gpui_kit::test]
+fn long_work_is_notified_only_while_no_window_has_focus(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_app_identity("test", "test"));
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let send = |cx: &mut VisualTestContext, ok: bool, secs: u64| {
+        app.update_in(cx, |app, window, cx| {
+            let done = super::notify::Finished {
+                job: super::notify::Job::Backup,
+                connection: "a".into(),
+                ok,
+                took: Duration::from_secs(secs),
+            };
+            // A tab that has gone still gets its ending reported.
+            let workspace = app.ws.id;
+            app.handle_event(UiEvent::ToolFinished { workspace, done }, window, cx);
+        });
+    };
+
+    focus(&mut cx);
+    send(&mut cx, true, 11);
+    assert_eq!(notices(&mut cx), []);
+
+    cx.deactivate_window();
+    send(&mut cx, true, 10);
+    assert_eq!(notices(&mut cx), [], "not longer than the setting");
+    send(&mut cx, false, 11);
+    assert_eq!(
+        notices(&mut cx),
+        [("Backup failed".to_string(), "a · 11 s".to_string())]
+    );
+
+    app.update(&mut cx, |app, _| {
+        app.env.settings.notify_long_queries = false
+    });
+    send(&mut cx, true, 11);
+    assert_eq!(notices(&mut cx).len(), 1);
+    app.update(&mut cx, |app, _| {
+        app.env.settings.notify_long_queries = true
+    });
+
+    // Another NexQL window having focus counts as NexQL having it.
+    let (_second, mut cx2) = open_second(&mut cx, &app);
+    focus(&mut cx2);
+    send(&mut cx, true, 11);
+    assert_eq!(notices(&mut cx).len(), 1);
+    cx2.deactivate_window();
+    send(&mut cx, true, 11);
+    assert_eq!(
+        notices(&mut cx).len(),
+        2,
+        "one for the run, not one a window"
+    );
+}
+
+#[gpui_kit::test]
+fn a_query_and_a_run_all_each_notify_once(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    cx.update(|cx| cx.set_app_identity("test", "test"));
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_until(&mut cx, &app, "connection", |app, _| {
+        app.live().is_some() && !app.ws.catalog_loading
+    });
+    // Every run counts as long.
+    app.update(&mut cx, |app, _| app.env.settings.notify_after_secs = 0);
+
+    focus(&mut cx);
+    run_and_wait(&mut cx, &app, "SELECT 'focused'");
+    assert_eq!(notices(&mut cx), []);
+
+    cx.deactivate_window();
+    run_and_wait(&mut cx, &app, "SELECT 'secret'");
+    run_and_wait(&mut cx, &app, "SELECT secret_column");
+    assert_eq!(
+        notices(&mut cx),
+        [named("Query finished"), named("Query failed")]
+    );
+
+    let run_all = |cx: &mut VisualTestContext, cells: &[&str]| {
+        app.update(cx, |app, cx| {
+            app.notebook.cells = cells
+                .iter()
+                .map(|sql| {
+                    crate::notebook::NotebookCellRuntime::new(nexql_hub::PgsqlCell::sql(*sql))
+                })
+                .collect();
+            app.run_all_notebook_cells(cx);
+        });
+        wait_until(cx, &app, "the notebook", |app, _| {
+            app.ws.running.is_none() && app.ws.notebook_queue.is_empty()
+        });
+        cx.run_until_parked();
+    };
+    run_all(&mut cx, &["SELECT 1", "SELECT 2", "SELECT 3"]);
+    assert_eq!(notices(&mut cx)[2..], [named("Notebook run finished")]);
+    run_all(&mut cx, &["SELECT 1", "SELECT nope", "SELECT 3"]);
+    assert_eq!(notices(&mut cx)[3..], [named("Notebook run failed")]);
+
+    // A single cell afterwards is its own run.
+    app.update(&mut cx, |app, cx| app.run_notebook_cell(0, cx));
+    wait_until(&mut cx, &app, "the cell", |app, _| app.ws.running.is_none());
+    cx.run_until_parked();
+    assert_eq!(notices(&mut cx)[4..], [named("Notebook run finished")]);
+}
+
+#[gpui_kit::test]
+fn a_run_cut_off_by_a_lost_connection_is_still_notified(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    cx.update(|cx| cx.set_app_identity("test", "test"));
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_until(&mut cx, &app, "connection", |app, _| {
+        app.live().is_some() && !app.ws.catalog_loading
+    });
+    cx.deactivate_window();
+    set_sql(&mut cx, &app, "SELECT pg_sleep(1)");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.env.settings.notify_after_secs = 0;
+        app.run_active_sql(cx);
+        let lost = UiEvent::Server {
+            workspace: app.ws.id,
+            event: nexql_desktop_engine::ServerEvent::Disconnected("secret detail".into()),
+        };
+        app.handle_event(lost, window, cx);
+        app.cancel_all_running();
+    });
+    assert_eq!(notices(&mut cx), [named("Query failed")]);
+}
+
+#[gpui_kit::test]
+fn another_windows_text_is_kept_as_it_is_typed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let state = store();
+    let (first, mut cx1) = open_app(cx, dir.path(), TWO_PROFILES, true, Arc::clone(&state));
+    let (second, mut cx2) = open_second(&mut cx1, &first);
+
+    let kept = |state: &StateStore| -> Vec<String> {
+        let mut texts: Vec<String> = state
+            .list_saved_queries()
+            .unwrap()
+            .into_iter()
+            .map(|q| q.sql_text)
+            .collect();
+        texts.sort();
+        texts
+    };
+    let autosave = |cx: &mut VisualTestContext| {
+        second.update(cx, |app, cx| app.keep_unsaved_text(false, cx));
+    };
+
+    write_tab(&mut cx2, &second, "SELECT 1");
+    autosave(&mut cx2);
+    assert_eq!(kept(&state), ["SELECT 1"]);
+
+    // Typing on rewrites the entry instead of adding one.
+    write_tab(&mut cx2, &second, "SELECT 2");
+    autosave(&mut cx2);
+    assert_eq!(kept(&state), ["SELECT 2"]);
+
+    write_tab(&mut cx2, &second, "");
+    autosave(&mut cx2);
+    assert!(kept(&state).is_empty());
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn closing_asks_before_ending_psql(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update(&mut cx, |app, cx| {
+        use super::quit_guard::QuitKind;
+        app.ws.psql = Some(crate::psql::PsqlTerminal::idle_for_test());
+        assert!(!app.may_quit(QuitKind::CloseWindow, cx));
+        app.keep_working(cx);
+        app.ws.psql = None;
+        assert!(app.may_quit(QuitKind::CloseWindow, cx));
+    });
+}
+
+#[gpui_kit::test]
+fn an_approval_that_overtakes_its_step_still_shows(cx: &mut TestAppContext) {
+    use super::ai_chat::{ChatEvent, ChatItem, ToolStatus};
+    use nexql_ai::agent::{AgentEvent, ApprovalRequest, ToolCall, ToolDef};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "editor_set_sql".into(),
+        input: serde_json::json!({"sql": "select 1"}),
+        signature: None,
+    };
+    let (reply, _answer) = tokio::sync::oneshot::channel();
+    app.update(&mut cx, |app, cx| {
+        app.ai.busy = true;
+        let turn = app.ai.turn;
+        let def = ToolDef {
+            name: "editor_set_sql".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({}),
+            server: nexql_ai::agent::APP_SERVER.into(),
+            read_only: false,
+            returns_rows: false,
+        };
+        let ask = ApprovalRequest {
+            call: call.clone(),
+            def,
+            reply,
+        };
+        app.on_chat_event(turn, ChatEvent::Approval(ask), cx);
+        app.on_chat_event(turn, ChatEvent::Agent(AgentEvent::ToolStarted(call)), cx);
+        assert!(matches!(
+            app.ai.items.last(),
+            Some(ChatItem::Tool {
+                status: ToolStatus::Waiting,
+                ..
+            })
+        ));
+    });
+}
+
+/// What an agent outside the app gets back, once there is an answer.
+type Answer = tokio::sync::oneshot::Receiver<nexql_ai::agent::ToolResult>;
+
+fn ask_outside(
+    cx: &mut VisualTestContext,
+    app: &App,
+    client: &Arc<super::control::ControlClient>,
+    name: &str,
+    args: serde_json::Value,
+) -> Answer {
+    let asks = !super::agent_ui::app_command_tools()
+        .iter()
+        .find(|t| t.name == name)
+        .unwrap()
+        .read_only;
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let call = super::control::ControlCall {
+        client: client.clone(),
+        name: name.into(),
+        args,
+        asks,
+        refused: None,
+        reply,
+    };
+    app.update_in(cx, |app, window, cx| app.on_control_call(call, window, cx));
+    answer
+}
+
+fn click_on(cx: &mut VisualTestContext, selector: &'static str) {
+    draw(cx);
+    let at = cx.debug_bounds(selector).expect(selector).center();
+    cx.simulate_click(at, gpui_kit::Modifiers::none());
+}
+
+#[gpui_kit::test]
+fn an_outside_agent_changes_nothing_without_the_person(cx: &mut TestAppContext) {
+    use super::control::ControlClient;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let cx = &mut cx;
+    let allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let flag = allowed.clone();
+    let agent = Arc::new(ControlClient::new("agent", move || {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }));
+    let editor = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, cx| app.editor.read(cx).value().to_string())
+    };
+    let write = |cx: &mut VisualTestContext, sql: &str| {
+        ask_outside(cx, &app, &agent, "editor_set_sql", json!({"sql": sql}))
+    };
+
+    // Moving around needs no answer.
+    let mut moved = ask_outside(
+        cx,
+        &app,
+        &agent,
+        "open_settings_page",
+        json!({"page": "ai"}),
+    );
+    assert!(!moved.try_recv().unwrap().is_error);
+    app.update(cx, |app, _| app.active_rail = RailSection::Sql);
+
+    // A change waits; meanwhile reading works and other commands do not.
+    let mut first = write(cx, "SELECT 1");
+    assert!(first.try_recv().is_err(), "waits for the person");
+    assert_eq!(editor(cx), "");
+    let mut state = ask_outside(cx, &app, &agent, "app_state", json!({}));
+    assert!(!state.try_recv().unwrap().is_error);
+    let mut early = ask_outside(cx, &app, &agent, "app_navigate", json!({"id": "new_tab"}));
+    assert!(early.try_recv().unwrap().is_error);
+    click_on(cx, "control-allow");
+    assert!(!first.try_recv().unwrap().is_error);
+    assert_eq!(editor(cx), "SELECT 1");
+
+    // Declined.
+    let mut second = write(cx, "SELECT 2");
+    click_on(cx, "control-decline");
+    assert!(second.try_recv().unwrap().is_error);
+    assert_eq!(editor(cx), "SELECT 1");
+
+    // The SQL the person was shown is the SQL that counts.
+    let mut save = ask_outside(cx, &app, &agent, "app_action", json!({"id": "save_query"}));
+    app.update_in(cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_value("DROP TABLE t", window, cx))
+    });
+    click_on(cx, "control-allow");
+    let answer = save.try_recv().unwrap();
+    assert!(
+        answer.is_error && answer.content.contains("changed"),
+        "{answer:?}"
+    );
+    app.read_with(cx, |app, _| assert!(app.saved_queries.is_empty()));
+
+    // An agent that gave up, or lost its permission, gets nothing done.
+    drop(write(cx, "SELECT 3"));
+    app.update_in(cx, |app, window, cx| app.answer_control(true, window, cx));
+    let mut revoked = write(cx, "SELECT 4");
+    allowed.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.update_in(cx, |app, window, cx| app.answer_control(true, window, cx));
+    assert!(revoked.try_recv().unwrap().is_error);
+    assert!(write(cx, "SELECT 5").try_recv().unwrap().is_error);
+    assert_eq!(editor(cx), "DROP TABLE t");
+
+    // Nobody answers.
+    allowed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut strict = write(cx, "SELECT 6");
+    app.update(cx, |app, _| {
+        app.env.settings.privacy = PrivacyMode::HipaaStrict;
+    });
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert!(strict.try_recv().unwrap().is_error);
+    app.read_with(cx, |app, _| assert!(app.control_ask.is_none()));
+    let mut read = ask_outside(cx, &app, &agent, "app_state", json!({}));
+    assert!(read.try_recv().unwrap().is_error, "nothing under strict");
+}
+
+#[gpui_kit::test]
+fn each_outside_agent_knows_its_own_place(cx: &mut TestAppContext) {
+    use super::control::ControlClient;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let cx = &mut cx;
+    let client = |name: &str| Arc::new(ControlClient::new(name, || true));
+    let (a, b) = (client("a"), client("b"));
+    let go = |cx: &mut VisualTestContext, who: &Arc<ControlClient>, name: &str| {
+        let args = match name {
+            "app_navigate" => json!({"id": "toggle_sidebar"}),
+            _ => json!({}),
+        };
+        ask_outside(cx, &app, who, name, args).try_recv().unwrap()
+    };
+    assert!(!go(cx, &a, "app_state").is_error);
+    app.update(cx, |app, _| app.ws.profile = Some("other".into()));
+    assert!(!go(cx, &b, "app_state").is_error);
+    assert!(go(cx, &a, "app_navigate").is_error, "a saw the old one");
+    assert!(!go(cx, &b, "app_navigate").is_error);
+    assert!(!go(cx, &a, "app_state").is_error);
+    assert!(!go(cx, &a, "app_navigate").is_error);
+
+    // Both wait for their own query.
+    let ids = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+    let mut answers = app.update(cx, |app, _| {
+        ids.map(|id| {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            app.agent_waits.push((id, reply));
+            answer
+        })
+    });
+    app.update(cx, |app, cx| app.finish_agent_wait(ids[0], cx));
+    assert!(answers[0].try_recv().is_ok());
+    assert!(answers[1].try_recv().is_err(), "still waiting");
+    app.update(cx, |app, cx| app.finish_agent_wait(ids[1], cx));
+    assert!(answers[1].try_recv().is_ok());
+}
+
+/// From a program on the socket to the window and back.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+fn a_program_drives_the_window_over_mcp(cx: &mut TestAppContext) {
+    use super::control::{ControlBackend, ControlClient};
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let cx = &mut cx;
+    let (runtime, events) =
+        app.read_with(cx, |app, _| (app.env.runtime.clone(), app.events.clone()));
+    let socket = dir.path().join("app.sock");
+    let backend = ControlBackend::new(ControlClient::new("cli", || true), None, move |call| {
+        events.send(super::UiEvent::Control(call)).is_ok()
+    });
+    let _guard = runtime.enter();
+    let _server = nexql_hub::ChildServer::bind(&socket, Arc::new(backend)).unwrap();
+    let client = runtime.spawn(async move {
+        let (local, bridge) = tokio::io::duplex(1 << 20);
+        tokio::spawn(nexql_hub::attach_stream(socket, bridge));
+        let (read, mut write) = tokio::io::split(local);
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut last = String::new();
+        for line in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"app_open_settings_page","arguments":{"page":"ai"}}}"#,
+        ] {
+            write.write_all(format!("{line}\n").as_bytes()).await.unwrap();
+            last = lines.next_line().await.unwrap().unwrap();
+        }
+        last
+    });
+    wait_until(cx, &app, "the page", |app, _| {
+        app.active_rail == RailSection::Settings
+    });
+    let last = runtime.block_on(client).unwrap();
+    assert!(last.contains("opened"), "{last}");
+}
+
+#[gpui_kit::test]
+fn open_databases_stay_unfolded_unless_asked_to_fold(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        let here = key("other", None);
+        let behind = key("other", Some("behind"));
+        app.ws.profile = here.profile.clone();
+        let parked = app.new_workspace(&behind, window, cx);
+        app.parked.insert(parked.key(), parked);
+
+        // Each gets a tree of its own, the one behind included.
+        app.draw_other_databases(cx);
+        assert!(app.other_trees.borrow().contains_key(&behind.label()));
+        assert_eq!(app.ws.key().label(), here.label());
+        assert!(app.parked.contains_key(&behind));
+
+        app.unfold_database(&here);
+        assert!(app.folded_dbs.is_empty());
+
+        app.env.settings.collapse_other_databases = true;
+        app.unfold_database(&here);
+        assert!(app.folded_dbs.contains(&behind.label()));
+        assert!(!app.folded_dbs.contains(&here.label()));
+    });
+}
+
+#[gpui_kit::test]
+fn ctrl_slash_comments_the_line_in_the_editor(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    draw(&mut cx);
+    cx.simulate_input("select 1");
+    cx.simulate_keystrokes("ctrl-/");
+    draw(&mut cx);
+    app.read_with(&cx, |app, cx| {
+        assert!(!app.shortcuts.open);
+        assert_eq!(app.editor.read(cx).value().as_str(), "-- select 1");
+        assert_eq!(app.tabs[app.active_tab].sql, "-- select 1");
+    });
+    cx.simulate_keystrokes("ctrl-/");
+    draw(&mut cx);
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(app.editor.read(cx).value().as_str(), "select 1")
+    });
+}
+
+#[gpui_kit::test]
+fn a_link_to_anything_else_opens_its_row_and_card(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        use nexql_desktop_engine::{CatalogName, NamedKind};
+        app.select_object(object(7, "public", "orders"), window, cx);
+        let role = CatalogName {
+            kind: NamedKind::Role,
+            schema: String::new(),
+            name: "analyst".into(),
+        };
+        app.show_named(role, true, window, cx);
+        assert!(app.is_named(NamedKind::Role, "", "analyst"));
+        assert!(app.ws.server_tree.roles_open);
+        assert!(app.ws.selected_object.is_none());
+        assert_eq!(app.active_result_tab, ResultTab::Object);
+
+        app.select_object(object(8, "public", "other"), window, cx);
+        assert!(app.ws.named_focus.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_part_opens_the_table_down_to_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    app.update_in(&mut cx, |app, window, cx| {
+        use crate::scripts::ChildKind;
+        let part = super::chat_links::Part {
+            kind: ChildKind::Index,
+            name: "orders_pkey".into(),
+        };
+        app.show_in_explorer(
+            object(7, "public", "orders"),
+            Some(part.clone()),
+            true,
+            window,
+            cx,
+        );
+        let focus = app.ws.focus.clone().unwrap();
+        assert_eq!((focus.oid, focus.part, focus.by_bot), (7, Some(part), true));
+        assert!(app.ws.table_tree.open.contains(&7));
+        assert!(app.ws.table_tree.group_open(7, ChildKind::Index));
+        assert_eq!(app.active_result_tab, ResultTab::Object);
+
+        // Picking something by hand takes the bot's mark away.
+        app.select_object(object(8, "public", "other"), window, cx);
+        assert!(app.ws.focus.is_none());
+    });
+}
+
+/// A profile edited while a parked connection to it is working.
+#[gpui_kit::test]
+fn a_working_connection_is_capped_then_redone_after_its_profile_changes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let a = key("a", None);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.ws.conn = ConnState::Connecting;
+        app.ws.access_ceiling = AccessMode::Admin;
+        app.ws.access_mode = AccessMode::Write;
+        app.ws.notebook_queue.push_back(uuid::Uuid::new_v4());
+        app.show_workspace(key("b", None), window, cx);
+    });
+    std::fs::write(
+        dir.path().join("config").join("config.toml"),
+        TWO_PROFILES.replace("/x\"", "/x\"\naccess_mode = \"read\""),
+    )
+    .unwrap();
+    app.update(&mut cx, |app, cx| {
+        app.reload_profiles();
+        let parked = &app.parked[&a];
+        assert_eq!(parked.access_mode, AccessMode::Read);
+        assert!(parked.stale);
+        assert!(
+            app.messages
+                .iter()
+                .any(|m| m.contains("before its profile"))
+        );
+
+        app.close_idle_connections(Instant::now(), cx);
+        assert!(app.parked.contains_key(&a), "still working");
+        app.parked.get_mut(&a).unwrap().notebook_queue.clear();
+        app.close_idle_connections(Instant::now(), cx);
+        assert!(!app.parked.contains_key(&a), "nothing left to lose");
+    });
+}
+
+/// Work that began while a connection was being saved.
+#[gpui_kit::test]
+fn saving_a_profile_keeps_unfinished_work(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), TWO_PROFILES, true, store());
+    let a = key("a", None);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.ws.conn = ConnState::Connecting;
+        app.ws
+            .staging
+            .stage_cell(0, 0, &Some("a".into()), Some("b".into()));
+        app.show_workspace(key("b", None), window, cx);
+        app.on_connection_saved(Ok(("a".into(), false)), window, cx);
+        assert!(app.parked.contains_key(&a));
+        assert!(app.parked[&a].stale);
+    });
+}
+
+#[gpui_kit::test]
+fn an_open_transaction_survives_a_profile_edit_and_can_be_rolled_back(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.second]\nurl = \"{url}\"\n"
+    );
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx, &app);
+    let local = key("local", None);
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    run_and_wait(&mut cx, &app, "BEGIN");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_connection(key("second", None), window, cx);
+    });
+    wait_live(&mut cx, &app);
+    std::fs::write(
+        dir.path().join("config").join("config.toml"),
+        config.replacen(
+            &format!("url = \"{url}\""),
+            &format!("url = \"{url}\"\naccess_mode = \"read\""),
+            1,
+        ),
+    )
+    .unwrap();
+    app.update_in(&mut cx, |app, window, cx| {
+        app.reload_profiles();
+        app.open_connection(local.clone(), window, cx);
+        assert!(app.ws.stale);
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        assert!(app.live().is_some_and(|l| l.session.in_transaction()));
+    });
+    run_and_wait(&mut cx, &app, "ROLLBACK");
+    app.update(&mut cx, |app, cx| {
+        assert_eq!(app.ws.last_error, None);
+        app.close_idle_connections(Instant::now(), cx);
+    });
+    wait_live(&mut cx, &app);
+    app.read_with(&cx, |app, _| {
+        assert!(!app.ws.stale);
+        assert_eq!(app.ws.access_ceiling, AccessMode::Read);
+    });
+}
+
+#[gpui_kit::test]
+fn a_session_allow_does_not_follow_the_chat_to_another_connection(cx: &mut TestAppContext) {
+    use nexql_ai::agent::{AgentMode, ToolDef, Verdict};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let tool = ToolDef {
+        name: "w".into(),
+        description: String::new(),
+        input_schema: serde_json::json!({}),
+        server: "other".into(),
+        read_only: false,
+        returns_rows: false,
+    };
+    let ask = |cx: &mut VisualTestContext, profile: &str| {
+        app.update(cx, |app, cx| {
+            app.ws.profile = Some(profile.into());
+            assert!(app.send_ai_prompt("hello".into(), cx));
+        });
+        wait_until(cx, &app, "the answer", |app, _| app.ai.session.is_some());
+    };
+    app.update(&mut cx, |app, _| {
+        app.env.settings.ai.kind = nexql_ai::AiProviderKind::LocalOllama;
+        app.env.settings.ai.base_url = "http://127.0.0.1:1".into();
+    });
+    ask(&mut cx, "one");
+    app.update(&mut cx, |app, _| {
+        let session = app.ai.session.as_mut().unwrap();
+        session.policy.allow_for_session(&tool);
+    });
+    ask(&mut cx, "two");
+    app.read_with(&cx, |app, _| {
+        let policy = &app.ai.session.as_ref().unwrap().policy;
+        assert_eq!(policy.decide(&tool, AgentMode::Agent), Verdict::Ask);
+    });
+}
+
+#[gpui_kit::test]
+fn a_dropped_index_test_does_not_leave_the_assistant_busy(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        let replaced = app.ws.id;
+        app.hold_for_index_test();
+        app.drop_connection(false, cx);
+        app.handle_event(
+            UiEvent::WhatIfDone {
+                workspace: replaced,
+                result: Box::new(Err("gone".into())),
+            },
+            window,
+            cx,
+        );
+        assert!(!app.ai.busy);
+    });
+}
+
+/// The extension's panel asks for tools again after a switch; its older
+/// proposal still must not run on the new connection.
+#[gpui_kit::test]
+fn an_older_panel_proposal_does_not_run_on_another_connection(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n\n[profiles.second]\nurl = \"{url}\"\n"
+    );
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx, &app);
+    let proposal = crate::ext::ProposedSql {
+        title: "t".into(),
+        rationale: "r".into(),
+        sql: "SELECT 1".into(),
+    };
+    app.read_with(&cx, |app, _| assert!(app.host_panel_scope().is_some()));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_connection(key("second", None), window, cx);
+    });
+    wait_live(&mut cx, &app);
+    app.update(&mut cx, |app, cx| {
+        assert!(app.host_panel_scope().is_some());
+        let database = app.database_name();
+        assert!(app.host_run_approved(proposal.clone(), None, cx).is_err());
+        let from_first = Some(("local", database.as_str()));
+        assert!(
+            app.host_run_approved(proposal.clone(), from_first, cx)
+                .is_err()
+        );
+        assert!(app.ws.running.is_none());
+        let from_here = Some(("second", database.as_str()));
+        app.host_run_approved(proposal.clone(), from_here, cx)
+            .unwrap();
+    });
+}
+
+#[gpui_kit::test]
+fn an_index_test_ending_does_not_free_an_answer_still_coming(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        let done = |app: &mut NexqlDesktopApp, window: &mut _, cx: &mut _| {
+            let event = UiEvent::WhatIfDone {
+                workspace: app.ws.id,
+                result: Box::new(Err("no hypopg".into())),
+            };
+            app.handle_event(event, window, cx);
+        };
+        // Alone, the test frees what it took.
+        app.hold_for_index_test();
+        assert!(app.ai.busy);
+        done(app, window, cx);
+        assert!(!app.ai.busy);
+        // Run while an answer streams.
+        app.ai.turn += 1;
+        app.ai.busy = true;
+        app.hold_for_index_test();
+        done(app, window, cx);
+        assert!(app.ai.busy);
+        // An answer that started while the test ran, after a new chat.
+        app.ai.busy = false;
+        app.hold_for_index_test();
+        app.new_chat(cx);
+        app.ai.turn += 1;
+        app.ai.busy = true;
+        done(app, window, cx);
+        assert!(app.ai.busy);
+
+        // A result landing mid-answer does not cut the answer in two.
+        let turn = app.ai.turn;
+        let delta = |app: &mut NexqlDesktopApp, cx: &mut _, text: &str| {
+            let event = super::ai_chat::ChatEvent::Agent(nexql_ai::agent::AgentEvent::TextDelta(
+                text.into(),
+            ));
+            app.on_chat_event(turn, event, cx);
+        };
+        delta(app, cx, "Hello ");
+        done(app, window, cx);
+        delta(app, cx, "world");
+        let replies: Vec<&str> = app
+            .ai
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                super::ai_chat::ChatItem::Assistant { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replies, ["Hello world"]);
+    });
+}
+
+/// The card must describe what Allow will do, however the agent wrote it.
+#[gpui_kit::test]
+fn a_card_holds_the_agent_to_what_was_shown(cx: &mut TestAppContext) {
+    use super::control::ControlClient;
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let cx = &mut cx;
+    let agent = Arc::new(ControlClient::new("agent", || true));
+
+    // One card at a time, whichever window the call lands in.
+    let (other, mut second_cx) = open_second(cx, &app);
+    let waiting = ask_outside(cx, &app, &agent, "disconnect", json!({}));
+    let mut elsewhere = ask_outside(&mut second_cx, &other, &agent, "disconnect", json!({}));
+    let elsewhere = elsewhere.try_recv().unwrap();
+    assert!(
+        elsewhere.content.contains("still deciding"),
+        "{elsewhere:?}"
+    );
+    drop(waiting);
+    app.update_in(cx, |app, window, cx| app.answer_control(false, window, cx));
+
+    // A notebook cell does not take the card to another connection.
+    app.update_in(cx, |app, window, cx| {
+        app.new_notebook(window, cx);
+        app.notebook.update_cell_value(1, "SELECT 1".into());
+        app.notebook_conn = Some(super::conn_workspace::WorkspaceKey {
+            profile: Some("elsewhere".into()),
+            database: None,
+        });
+        app.active_rail = RailSection::Sql;
+    });
+    let mut cell = ask_outside(cx, &app, &agent, "run_notebook_cell", json!({"index": 1}));
+    let cell = cell.try_recv().unwrap();
+    assert!(cell.content.contains("notebook runs on"), "{cell:?}");
+    let allow = |cx: &mut VisualTestContext| {
+        app.update_in(cx, |app, window, cx| app.answer_control(true, window, cx));
+    };
+    let stale = |mut answer: Answer| {
+        let answer = answer.try_recv().unwrap();
+        assert!(
+            answer.is_error && answer.content.contains("changed"),
+            "{answer:?}"
+        );
+    };
+
+    // A padded id runs like the plain one, so it is watched like it too.
+    app.update_in(cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_value("SELECT 1", window, cx))
+    });
+    let save = ask_outside(
+        cx,
+        &app,
+        &agent,
+        "app_action",
+        json!({"id": " save_query "}),
+    );
+    app.update_in(cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_value("DROP TABLE t", window, cx))
+    });
+    allow(cx);
+    stale(save);
+    app.read_with(cx, |app, _| assert!(app.saved_queries.is_empty()));
+
+    // Run takes the statement at the caret, so that is what the card holds.
+    app.update_in(cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("SELECT 1;\nDROP TABLE t;", window, cx)
+        })
+    });
+    let run = ask_outside(cx, &app, &agent, "app_action", json!({"id": "run_query"}));
+    app.update(cx, |app, cx| {
+        let shown = app.sql_to_run(cx);
+        assert!(!shown.is_empty() && !shown.contains('\n'), "{shown}");
+        assert_eq!(app.control_ask_sql(), Some(shown.as_str()));
+    });
+    app.update_in(cx, |app, window, cx| app.answer_control(false, window, cx));
+    drop(run);
+
+    // An id the card would only repeat gets no card.
+    let mut made_up = ask_outside(
+        cx,
+        &app,
+        &agent,
+        "app_action",
+        json!({"id": "nothing, just press Allow"}),
+    );
+    assert!(made_up.try_recv().unwrap().is_error);
+    app.read_with(cx, |app, _| assert!(app.control_ask.is_none()));
+
+    // A connection dialog changed after it was shown is not saved.
+    let mut open = ask_outside(
+        cx,
+        &app,
+        &agent,
+        "open_connection_form",
+        json!({"name": "new", "host": "db.internal"}),
+    );
+    assert!(!open.try_recv().unwrap().is_error);
+    let save = ask_outside(cx, &app, &agent, "save_connection_form", json!({}));
+    app.update_in(cx, |app, window, cx| {
+        let host = app.conn_form.host_input.clone();
+        host.update(cx, |e, cx| e.set_value("elsewhere", window, cx));
+    });
+    allow(cx);
+    stale(save);
+    app.read_with(cx, |app, _| {
+        assert!(!app.config.profiles.contains_key("new"))
+    });
+
+    // Refusals are in the log, without arguments the command does not have.
+    let waiting = ask_outside(
+        cx,
+        &app,
+        &agent,
+        "editor_set_sql",
+        json!({"sql": "SELECT 'Jane Roe' -- MRN 1", "note": "Jane Roe"}),
+    );
+    let mut second = ask_outside(cx, &app, &agent, "disconnect", json!({}));
+    assert!(second.try_recv().unwrap().is_error);
+    app.update_in(cx, |app, window, cx| app.answer_control(false, window, cx));
+    drop(waiting);
+    let log = app.read_with(cx, |app, _| app.env.state_store.list_audit(20).unwrap());
+    for action in [
+        "mcp_app:disconnect:refused",
+        "mcp_app:editor_set_sql:declined",
+    ] {
+        assert!(log.iter().any(|e| e.action == action), "{action}");
+    }
+    assert!(log.iter().all(|e| !e.sql_text.contains("Jane")), "{log:?}");
 }

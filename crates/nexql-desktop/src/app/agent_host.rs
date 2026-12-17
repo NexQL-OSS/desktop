@@ -12,6 +12,7 @@ use nexql_policy::AccessMode;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::conn_workspace::WorkspaceKey;
 use super::query::{Origin, audit};
 use super::{NexqlDesktopApp, RailSection, ResultTab};
 use crate::ext::{
@@ -75,22 +76,24 @@ impl NexqlDesktopApp {
     pub(crate) fn host_snapshot(&self, cx: &gpui_kit::App) -> HostSnapshot {
         HostSnapshot {
             palette: self.palette.clone(),
-            profile: self.active_profile.clone(),
+            profile: self.ws.profile.clone(),
             database: self.database_name(),
             connected: self.live().is_some(),
-            access_mode: self.access_mode,
+            access_mode: self.ws.access_mode,
             privacy: self.env.settings.privacy,
             ai: self.env.settings.ai.clone(),
             editor_sql: self.editor.read(cx).value().to_string(),
-            last_error: self.last_error.clone(),
-            explain_text: (!self.explain_text.trim().is_empty()).then(|| self.explain_text.clone()),
+            last_error: self.ws.last_error.clone(),
+            explain_text: (!self.ws.explain_text.trim().is_empty())
+                .then(|| self.ws.explain_text.clone()),
             ai_spent_usd: self.ai.budget.spent_usd,
             ai_budget_usd: self.env.settings.ai.monthly_budget_usd,
         }
     }
 
     pub(crate) fn host_schema_objects(&self) -> Vec<SchemaObject> {
-        self.schema_index
+        self.ws
+            .schema_index
             .borrow()
             .objects
             .iter()
@@ -103,7 +106,8 @@ impl NexqlDesktopApp {
     }
 
     pub(crate) fn host_object_columns(&self, schema: &str, name: &str) -> Vec<SchemaColumn> {
-        self.schema_index
+        self.ws
+            .schema_index
             .borrow()
             .columns
             .iter()
@@ -119,7 +123,7 @@ impl NexqlDesktopApp {
         &self,
     ) -> Option<(String, String, ConnectionParams, Option<ProfileConfig>)> {
         let live = self.live()?;
-        let profile = self.active_profile.clone()?;
+        let profile = self.ws.profile.clone()?;
         let database = self.database_name();
         let mut params = live.meta.params().clone();
         if live.meta.is_tunneled() {
@@ -129,6 +133,16 @@ impl NexqlDesktopApp {
         params.dbname = Some(database.clone());
         let profile_config = self.config.profiles.get(&profile).cloned();
         Some((profile, database, params, profile_config))
+    }
+
+    /// [`Self::host_tool_scope`] for the extension's panel, remembering where
+    /// it has worked.
+    pub(crate) fn host_panel_scope(
+        &self,
+    ) -> Option<(String, String, ConnectionParams, Option<ProfileConfig>)> {
+        let scope = self.host_tool_scope()?;
+        self.panel_targets.borrow_mut().insert(self.ws.key());
+        Some(scope)
     }
 
     pub(crate) fn host_open_in_new_tab(
@@ -156,8 +170,34 @@ impl NexqlDesktopApp {
     pub(crate) fn host_run_approved(
         &mut self,
         proposal: ProposedSql,
+        proposed_on: Option<(&str, &str)>,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        match proposed_on {
+            Some((profile, database)) => {
+                if self.ws.profile.as_deref() != Some(profile) || self.database_name() != database {
+                    return Err(format!(
+                        "This was proposed for {profile}/{database}. Switch to it to run it."
+                    ));
+                }
+            }
+            // The panel does not say, so it must be unambiguous.
+            None => {
+                let here = self.ws.key();
+                let elsewhere = self
+                    .panel_targets
+                    .borrow()
+                    .iter()
+                    .find(|target| **target != here)
+                    .map(WorkspaceKey::label);
+                if let Some(other) = elsewhere {
+                    return Err(format!(
+                        "This may have been proposed for {other}, which the assistant also worked on. \
+                         Open the SQL in a tab of the connection you mean and run it there."
+                    ));
+                }
+            }
+        }
         let read_only = nexql_desktop_engine::ensure_read_only(&proposal.sql).is_ok();
         let card = ApprovalCard {
             id: Uuid::new_v4(),
@@ -171,22 +211,19 @@ impl NexqlDesktopApp {
                 AccessMode::Write
             },
         };
-        validate_approval_gate(&card, true, self.access_mode).map_err(|e| e.to_string())?;
-        let profile = self
-            .active_profile
-            .clone()
-            .unwrap_or_else(|| "default".into());
+        validate_approval_gate(&card, true, self.ws.access_mode).map_err(|e| e.to_string())?;
+        let profile = self.ws.profile.clone().unwrap_or_else(|| "default".into());
         if let Err(err) = audit(
             &self.env.state_store,
             &profile,
             &self.database_name(),
-            self.access_mode,
+            self.ws.access_mode,
             "ai_agent_approved",
             &card.sql,
         ) {
             self.log(format!("Audit log warning: {err}"));
         }
-        if self.run(card.sql, self.access_mode, Origin::Maintenance, cx) {
+        if self.run(card.sql, self.ws.access_mode, Origin::Maintenance, cx) {
             self.show_result_tab(ResultTab::Messages);
             Ok(())
         } else {
@@ -199,6 +236,9 @@ impl NexqlDesktopApp {
         ddl: String,
         cx: &mut Context<Self>,
     ) -> Result<JoinHandle<Result<WhatIfResult, String>>, String> {
+        if !self.tab_matches(cx) {
+            return Err("The open tab runs on another connection.".into());
+        }
         let session = self
             .live()
             .map(|l| Arc::clone(&l.meta))
@@ -225,6 +265,7 @@ impl NexqlDesktopApp {
             .ai
             .budget
             .record_usage(input_tokens, output_tokens, kind);
+        self.publish(super::windows::Change::AiSpent(cost));
         cx.notify();
         cost
     }
@@ -238,6 +279,7 @@ impl NexqlDesktopApp {
         self.env.settings.ai = config;
         let path = self.env.config_dir.join("settings.json");
         let saved = self.env.settings.save(&path).map_err(|e| e.to_string());
+        self.publish_settings();
         cx.notify();
         saved
     }

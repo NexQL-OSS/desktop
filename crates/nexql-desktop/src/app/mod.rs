@@ -7,13 +7,19 @@ mod ai_chat;
 mod ai_setup;
 mod ai_thread;
 mod ai_view;
+mod appearance;
 mod bot_marks;
 mod chat_links;
+mod chat_sql;
 mod config_view;
+mod conn_bar;
+mod conn_workspace;
 mod connect;
 mod connection_editor;
 mod connection_form;
+mod control;
 mod dashboard_view;
+mod database_folds;
 mod dba_view;
 mod ddl_dialog;
 mod erd_view;
@@ -24,16 +30,22 @@ pub mod harness;
 mod history_view;
 mod layout;
 mod maint_view;
+mod named;
 mod notebook_view;
+mod notify;
 mod object_menu;
 mod object_view;
 mod persist;
+mod pins;
 mod psql_view;
 mod query;
+mod quit_guard;
 mod result_view;
+mod reveal;
 mod schema_diff_view;
 #[cfg(test)]
 mod screenshots;
+mod search_view;
 mod server_tree;
 mod sessions_view;
 mod settings_pages;
@@ -51,10 +63,14 @@ mod vim_view;
 mod viz_view;
 mod welcome_view;
 mod widgets;
+mod windows;
 mod workspace_view;
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, VecDeque};
+pub(crate) use control::{ControlBackend, ControlCall, ControlClient};
+pub(crate) use windows::serve_control;
+
+use std::cell::Cell;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -63,11 +79,10 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{
     h_flex,
     input::{EditorState, InputEvent, InputState},
-    table::{TableEvent, TableState},
     v_flex,
 };
 use gpui_kit::{
-    Animation, AnimationExt as _, AppContext as _, Context, Entity, FocusHandle,
+    Animation, AnimationExt as _, AppContext as _, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, Styled as _,
     Subscription, Window, div, ease_out_quint, prelude::FluentBuilder as _, px,
 };
@@ -77,8 +92,7 @@ use nexql_desktop_engine::{
     ServerEvent,
 };
 use nexql_hub::{ClientAllowlist, McpHubServer};
-use nexql_planner::{ExplainPlan, WhatIfResult};
-use nexql_policy::AccessMode;
+use nexql_planner::WhatIfResult;
 use nexql_state::{HistoryEntry, SavedQuery, StateStore};
 use nexql_theme::{ThemePalette, apply_palette_to_gpui, find_theme, load_custom_themes};
 use tokio::runtime::Runtime;
@@ -86,20 +100,18 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::commands::{Keymap, RunCommand};
-use crate::completion::{SchemaIndex, SqlCompletion, SyntaxProblem, syntax_problem};
+use crate::completion::{SyntaxProblem, syntax_problem};
 use crate::diagnostics::read_vm_rss_mb;
-use crate::grid::{ResultGridDelegate, SpillConfig};
+use crate::grid::SpillConfig;
 use crate::notebook::NotebookDocument;
 use crate::profiles::{ConnectError, Opened};
-use crate::psql::PsqlTerminal;
 use crate::settings::Settings;
-use crate::staging::StagingBuffer;
 
-use connect::{ConnState, HostKeyPrompt, PassphrasePrompt};
+use conn_workspace::{Workspace, WorkspaceId, WorkspaceKey, new_result_table};
 use dba_view::DbaState;
 use explorer::ObjectDetail;
 pub use layout::PanelAlign;
-use query::{QueryFailure, Running};
+use query::QueryFailure;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RailSection {
@@ -125,10 +137,15 @@ struct QueryTab {
     id: Uuid,
     title: String,
     sql: String,
+    /// The connection it runs on. `None` until there is one to take.
+    conn: Option<WorkspaceKey>,
+    /// Higher for the tab chosen more recently.
+    used: u64,
 }
 
 /// Everything the window needs from the outside world. Paths are passed in so
 /// tests can run against temporary directories.
+#[derive(Clone)]
 pub struct AppEnv {
     pub config_path: PathBuf,
     /// Holds `settings.json` and custom themes.
@@ -151,81 +168,107 @@ pub struct AppEnv {
 
 pub(super) type CatalogSnapshot = (Vec<DbObject>, Vec<CatalogColumn>, Vec<ForeignKeyEdge>);
 
-/// Results of background work, delivered to the window in order. `generation`
-/// identifies the connection that produced them so late results are dropped.
+/// Results of background work, delivered to the window in order. `workspace`
+/// identifies the connection attempt that produced them: they go to its
+/// workspace, and are dropped once that connection was replaced.
 enum UiEvent {
+    /// A server was read for search.
+    SearchIndexed,
     Connected {
-        generation: u64,
+        workspace: WorkspaceId,
         opened: Box<Opened>,
     },
     ConnectFailed {
-        generation: u64,
+        workspace: WorkspaceId,
         error: ConnectError,
     },
     Server {
-        generation: u64,
+        workspace: WorkspaceId,
         event: ServerEvent,
     },
     Catalog {
-        generation: u64,
+        workspace: WorkspaceId,
         result: Result<CatalogSnapshot, String>,
     },
     ObjectDetail {
-        generation: u64,
+        workspace: WorkspaceId,
         oid: u32,
         detail: Box<ObjectDetail>,
     },
+    /// Index, constraint, trigger and policy names, ahead of the catalog they
+    /// go with.
+    CatalogParts {
+        workspace: WorkspaceId,
+        parts: Vec<nexql_desktop_engine::CatalogPart>,
+    },
+    /// The names of everything else an answer can link to.
+    CatalogNames {
+        workspace: WorkspaceId,
+        names: Vec<nexql_desktop_engine::CatalogName>,
+    },
+    /// A revealed object turned out to be dropped or renamed.
+    ObjectGone {
+        workspace: WorkspaceId,
+        oid: u32,
+    },
     Query {
-        generation: u64,
+        workspace: WorkspaceId,
         id: Uuid,
         event: QueryEvent,
     },
     QueryDone {
-        generation: u64,
+        workspace: WorkspaceId,
         id: Uuid,
         result: Result<(), QueryFailure>,
     },
     EditTarget {
-        generation: u64,
+        workspace: WorkspaceId,
         result_index: usize,
         sql: String,
         target: Result<EditTarget, String>,
     },
     EditsApplied {
-        generation: u64,
+        workspace: WorkspaceId,
         statements: Vec<String>,
         result: Result<u64, String>,
     },
     Dba {
-        generation: u64,
+        workspace: WorkspaceId,
         reply: dba_view::DbaReply,
     },
-    Update(update_ui::UpdateEvent),
     /// The columns, indexes, constraints and triggers of a table opened in
     /// the explorer.
     TableParts {
-        generation: u64,
+        workspace: WorkspaceId,
         oid: u32,
         result: Box<Result<nexql_desktop_engine::TableInfo, String>>,
     },
     /// Roles or extensions, for the explorer.
     ServerList {
-        generation: u64,
+        workspace: WorkspaceId,
         list: server_tree::ServerList,
     },
     /// A script built in the background, for a new editor tab.
     OpenScript {
-        generation: u64,
+        workspace: WorkspaceId,
         title: String,
         sql: String,
     },
-    ToolLog(String),
-    ToolFinished,
+    ToolLog {
+        workspace: WorkspaceId,
+        line: String,
+    },
+    ToolFinished {
+        workspace: WorkspaceId,
+        done: notify::Finished,
+    },
     Copied(String),
     ConnectionSaved(Result<(String, bool), String>),
     ConnectionTestDone(Result<String, String>),
     /// The assistant wants the window to do something.
     AppCommand(nexql_ai::agent::AppRequest),
+    /// The same from an agent CLI that this window started.
+    Control(control::ControlCall),
     ProfileTestDone {
         name: String,
         result: Result<String, String>,
@@ -237,7 +280,7 @@ enum UiEvent {
         event: ai_chat::ChatEvent,
     },
     WhatIfDone {
-        generation: u64,
+        workspace: WorkspaceId,
         result: Box<Result<WhatIfResult, String>>,
     },
     /// Which providers have a saved key.
@@ -256,6 +299,45 @@ enum UiEvent {
     },
 }
 
+impl UiEvent {
+    /// The workspace the event belongs to; `None` for the window as a whole.
+    fn workspace(&self) -> Option<WorkspaceId> {
+        match self {
+            Self::Connected { workspace, .. }
+            | Self::ConnectFailed { workspace, .. }
+            | Self::Server { workspace, .. }
+            | Self::Catalog { workspace, .. }
+            | Self::ObjectDetail { workspace, .. }
+            | Self::ObjectGone { workspace, .. }
+            | Self::CatalogParts { workspace, .. }
+            | Self::CatalogNames { workspace, .. }
+            | Self::Query { workspace, .. }
+            | Self::QueryDone { workspace, .. }
+            | Self::EditTarget { workspace, .. }
+            | Self::EditsApplied { workspace, .. }
+            | Self::Dba { workspace, .. }
+            | Self::TableParts { workspace, .. }
+            | Self::ServerList { workspace, .. }
+            | Self::OpenScript { workspace, .. }
+            | Self::WhatIfDone { workspace, .. }
+            | Self::ToolLog { workspace, .. }
+            | Self::ToolFinished { workspace, .. } => Some(*workspace),
+            Self::Copied(_)
+            | Self::ConnectionSaved(_)
+            | Self::ConnectionTestDone(_)
+            | Self::AppCommand(_)
+            | Self::Control(_)
+            | Self::ProfileTestDone { .. }
+            | Self::Chat { .. }
+            | Self::AiKeys(_)
+            | Self::AiKeySaved { .. }
+            | Self::AiModels { .. }
+            | Self::SearchIndexed
+            | Self::AiTest { .. } => None,
+        }
+    }
+}
+
 /// What the cached result snapshot was taken from: the run, the active
 /// set, how many sets and how many rows had arrived.
 type SnapshotKey = (u64, usize, usize, usize);
@@ -264,35 +346,41 @@ pub struct NexqlDesktopApp {
     env: AppEnv,
     palette: ThemePalette,
     custom_themes: Vec<ThemePalette>,
+    /// The fonts to choose from, and the theme's own.
+    fonts: appearance::Fonts,
     events: mpsc::UnboundedSender<UiEvent>,
     registry: ActiveQueryRegistry,
 
     config: ConfigFile,
     profile_names: Vec<String>,
     profile_groups: std::collections::BTreeMap<String, String>,
-    active_profile: Option<String>,
-    /// Another database of the active profile's server, when switched to one.
-    database_override: Option<String>,
-    conn: ConnState,
-    /// Opens once the database being connected to is ready.
-    pending_tool: Option<connect::DatabaseTool>,
-    generation: u64,
-    access_mode: AccessMode,
-    access_ceiling: AccessMode,
-    host_key_prompt: Option<HostKeyPrompt>,
+    /// The connection and database the window shows.
+    ws: Workspace,
+    /// Other open ones. Events still reach them.
+    parked: HashMap<WorkspaceKey, Workspace>,
+    last_workspace_id: WorkspaceId,
+    /// Set while a handler runs for a parked workspace.
+    background: bool,
+    /// The connection the notebook runs on.
+    notebook_conn: Option<WorkspaceKey>,
+    /// Counts tab choices, for `QueryTab::used`.
+    tab_seq: u64,
+    /// The page as last drawn, to notice a change.
+    shown_rail: RailSection,
+    /// The connection the assistant believes it is working on.
+    agent_target: std::cell::RefCell<Option<WorkspaceKey>>,
+    /// Every connection the extension's agent panel was given tools for: what
+    /// its proposals may have been made on.
+    panel_targets: std::cell::RefCell<std::collections::BTreeSet<WorkspaceKey>>,
+    /// Profile environments (`production`, ...), for connection colours.
+    profile_envs: std::collections::BTreeMap<String, String>,
     confirmed_fingerprints: Vec<String>,
-    passphrase_prompt: Option<PassphrasePrompt>,
     /// SSH key passphrases typed this run, by profile. Memory only.
     ssh_passphrases: std::collections::HashMap<String, nexql_desktop_engine::SshPassphrase>,
     ssh_passphrase_input: Entity<InputState>,
     /// Latest Test result for each saved connection, by name.
     profile_tests: std::collections::HashMap<String, connection_form::ProfileTest>,
 
-    running: Option<Running>,
-    last_exec_ms: Option<u128>,
-    last_error: Option<String>,
-    /// What READ mode last refused, while it can still be run.
-    blocked_run: Option<toast::BlockedRun>,
     toasts: Vec<toast::Toast>,
     toast_seq: u64,
     /// The shortcuts in force, by command id.
@@ -305,7 +393,6 @@ pub struct NexqlDesktopApp {
     editor: Entity<EditorState>,
     filter_input: Entity<InputState>,
     palette_input: Entity<InputState>,
-    table: Entity<TableState<ResultGridDelegate>>,
     syntax: Option<SyntaxProblem>,
     statement_count: usize,
 
@@ -324,39 +411,40 @@ pub struct NexqlDesktopApp {
     /// Highlighted row in the command palette.
     palette_selected: usize,
     palette_scroll: ScrollHandle,
+    sidebar_scroll: ScrollHandle,
+    pins: pins::Pins,
+    /// Open databases folded away in the explorer, by `profile/database`.
+    folded_dbs: std::collections::HashSet<String>,
+    /// Trees of the other open databases, built for the explorer being drawn.
+    other_trees: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
+    /// Saved catalogs, read when a search starts.
+    search_cache: std::cell::RefCell<Option<Vec<crate::search::Catalog>>>,
+    /// Servers already read for search, and whether they were connected then.
+    search_indexed: std::cell::RefCell<std::collections::HashSet<(String, bool)>>,
+    /// The explorer row to scroll into view once it is drawn.
+    reveal_row: Rc<Cell<Option<u32>>>,
+    /// Set until the explorer has scrolled to a focused named row.
+    reveal_named: Rc<Cell<bool>>,
+    /// A chat link waiting for its connection's schema.
+    pending_reveal: Option<chat_links::ObjectRef>,
+    /// The waiting link was followed from the bot's chat.
+    pending_by_bot: bool,
+    /// The part row the explorer still has to scroll to.
+    reveal_part: Rc<std::cell::RefCell<Option<chat_links::Part>>>,
     /// Sidebar sections the user folded away.
     collapsed_sections: BTreeSet<&'static str>,
     table_filter: String,
 
-    schema_index: Rc<RefCell<SchemaIndex>>,
-    catalog_loading: bool,
-    expanded_schemas: BTreeSet<String>,
-    table_tree: table_tree::TableTree,
-    server_tree: server_tree::ServerTree,
-    selected_object: Option<DbObject>,
-    object_detail: Option<ObjectDetail>,
     saved_queries: Vec<SavedQuery>,
 
-    explain_text: String,
-    explain_plan: Option<ExplainPlan>,
-    baseline_plan: Option<ExplainPlan>,
     explain_raw_mode: bool,
-    erd_schema: Option<String>,
-    erd_selected: Option<String>,
     messages: Vec<String>,
     history_rows: Vec<HistoryEntry>,
     history_ui: history_view::HistoryUi,
     history_focus: FocusHandle,
     object_focus: FocusHandle,
 
-    edit_mode: bool,
-    edit_target: Option<EditTarget>,
-    edit_blocked: String,
-    staging: StagingBuffer,
-    staging_preview: Option<String>,
-    selected_cell: Option<(usize, usize)>,
     cell_edit_input: Entity<InputState>,
-    committing: bool,
 
     notebook: NotebookDocument,
     notebook_editor: Entity<EditorState>,
@@ -364,34 +452,23 @@ pub struct NexqlDesktopApp {
     notebook_md_editor: Entity<EditorState>,
     /// The whole notebook as one SQL text, in the plain view.
     notebook_text_editor: Entity<EditorState>,
-    notebook_queue: VecDeque<Uuid>,
     notebook_ui: notebook_view::NotebookUi,
     notebook_focus: FocusHandle,
-    /// How each result is looked at: the panel's (`None`) and each
-    /// notebook cell's.
-    result_views: std::collections::HashMap<Option<Uuid>, result_view::ResultViewState>,
     /// Filters the rows of the result whose filter box is open.
     result_filter_input: Entity<InputState>,
-    result_filter_target: Option<Option<Uuid>>,
-    /// Bumped whenever the results panel is cleared for a new run.
-    results_gen: u64,
-    result_snapshot: RefCell<Option<(SnapshotKey, Rc<crate::notebook::CellOutput>)>>,
-    /// What the last finished run sent, for `INSERT` exports of its rows.
-    last_sql: String,
     notebook_scroll: ScrollHandle,
     /// Vim modes for both editors, used with the `vim` keymap preset.
     vim: vim_view::VimStates,
 
-    dba: DbaState,
     ai: ai_chat::AiDrawerState,
     /// The extension's agent panel, once opened. Replaces the built-in drawer.
     agent_panel: Option<std::rc::Rc<dyn crate::ext::AgentPanel>>,
     /// The open create/alter dialog, if any.
     ddl_dialog: Option<ddl_dialog::DdlDialog>,
+    /// Set while quitting waits for an answer about unfinished work.
+    quit_prompt: Option<quit_guard::QuitKind>,
 
-    psql: Option<PsqlTerminal>,
     psql_focus: FocusHandle,
-    psql_error: Option<String>,
     /// Identifies the loop redrawing the current terminal.
     psql_epoch: u64,
 
@@ -412,28 +489,54 @@ pub struct NexqlDesktopApp {
     update: update_ui::UpdateState,
     /// Release whose notification was closed with Later.
     update_dismissed: Option<String>,
-    /// An assistant call waiting for the query it started to finish.
-    agent_wait: Option<(
+    /// Agent calls waiting for the query they started to finish.
+    agent_waits: Vec<(
         Uuid,
         tokio::sync::oneshot::Sender<nexql_ai::agent::ToolResult>,
     )>,
+    /// What an agent outside the app wants to do, until the person answers.
+    control_ask: Option<control::ControlAsk>,
 
     workspace_dirty: bool,
     /// Pane sizes in pixels; what the user last dragged them to.
     sidebar_w: f32,
     drawer_w: f32,
     results_h: f32,
+    saved_h: f32,
     /// Layout as last written to disk.
     last_ui: persist::SavedUi,
     /// The window as it is now, and as last written to disk.
     window_now: Option<crate::window_state::SavedWindow>,
     last_window: Option<crate::window_state::SavedWindow>,
     smoke_scheduled: bool,
+    /// This window's number; publishing names it.
+    seq: u64,
+    /// Carries shared changes to the other windows.
+    bus: mpsc::UnboundedSender<windows::Message>,
+    /// The first window: the only one whose tabs, layout and position are
+    /// saved and restored.
+    primary: bool,
+    /// Names this window's entries in the saved queries; see
+    /// `keep_unsaved_text`.
+    recovery_id: Uuid,
+    /// The text those entries hold.
+    kept_text: std::collections::HashMap<Uuid, String>,
     _subs: Vec<Subscription>,
 }
 
 impl NexqlDesktopApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>, env: AppEnv) -> Self {
+        Self::build(window, cx, env, None)
+    }
+
+    /// The first window when `inherit` is `None`, else one opened from another.
+    fn build(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        env: AppEnv,
+        inherit: Option<windows::Inherit>,
+    ) -> Self {
+        let primary = inherit.is_none();
         let mut messages = env.startup_messages.clone();
 
         let config = connect::load_config(&env.config_path, &mut messages);
@@ -451,24 +554,73 @@ impl NexqlDesktopApp {
                     find_theme(crate::settings::DEFAULT_THEME).expect("default theme is built in"),
                 )
             });
+        // Before anything is measured or laid out.
+        let fonts = windows::fonts(cx);
+        let (seq, bus) = windows::register(window.window_handle(), cx.weak_entity(), &fonts, cx);
+        appearance::set_scale(&env.settings);
         apply_palette_to_gpui(&palette, cx);
 
-        let restored = persist::restore(&env.state_store);
-        let tabs = persist::tabs_from(restored.as_ref());
+        let restored = primary
+            .then(|| persist::restore(&env.state_store))
+            .flatten();
+        let mut tabs = if primary {
+            persist::tabs_from(restored.as_ref())
+        } else {
+            vec![QueryTab {
+                id: Uuid::new_v4(),
+                title: "query_1.sql".into(),
+                sql: String::new(),
+                conn: None,
+                used: 0,
+            }]
+        };
         let active_tab = restored
             .as_ref()
             .map_or(0, |w| w.active_tab.min(tabs.len().saturating_sub(1)));
         let notebook = persist::notebook_from(restored.as_ref());
-        let active_profile = restored
+        let inherited_key = inherit.as_ref().and_then(|i| i.key.clone());
+        let active_profile = inherited_key
             .as_ref()
-            .and_then(|w| w.profile.clone())
+            .and_then(|k| k.profile.clone())
+            .or_else(|| restored.as_ref().and_then(|w| w.profile.clone()))
             .or_else(|| config.default_profile.clone())
             .filter(|p| config.profiles.contains_key(p))
             .or_else(|| profile_names.first().cloned());
-        let sidebar_open = restored.as_ref().is_none_or(|w| w.sidebar_open);
-        let ui = restored
+        // Tabs saved before they had a connection ran on the startup one.
+        let startup_key = WorkspaceKey {
+            profile: active_profile.clone(),
+            database: inherited_key
+                .filter(|k| k.profile == active_profile)
+                .and_then(|k| k.database),
+        };
+        if active_profile.is_some() {
+            for tab in tabs.iter_mut().filter(|t| t.conn.is_none()) {
+                tab.conn = Some(startup_key.clone());
+            }
+        }
+        let notebook_conn = restored
             .as_ref()
-            .map(|w| w.ui.clone())
+            .and_then(|w| w.notebook_conn.clone())
+            .or_else(|| active_profile.is_some().then(|| startup_key.clone()));
+        // Start on the open tab's connection, while its profile exists.
+        let first_key = tabs
+            .get(active_tab)
+            .and_then(|t| t.conn.clone())
+            .filter(|k| {
+                k.profile
+                    .as_ref()
+                    .is_some_and(|p| config.profiles.contains_key(p))
+            })
+            .unwrap_or(startup_key);
+        let profile_envs = connect::load_profile_envs(&env.config_path, &profile_names);
+        let sidebar_open = inherit.as_ref().map_or_else(
+            || restored.as_ref().is_none_or(|w| w.sidebar_open),
+            |i| i.sidebar_open,
+        );
+        let ui = inherit
+            .as_ref()
+            .map(|i| i.ui.clone())
+            .or_else(|| restored.as_ref().map(|w| w.ui.clone()))
             .unwrap_or_default()
             .clamped();
         let env_state_store = env.state_store.clone();
@@ -479,48 +631,36 @@ impl NexqlDesktopApp {
             .get(active_tab)
             .map(|t| t.sql.clone())
             .unwrap_or_default();
-        let schema_index = Rc::new(RefCell::new(SchemaIndex::default()));
-        let autocomplete = env.settings.autocomplete;
+        let last_workspace_id = WorkspaceId::default();
+        let dba = DbaState::new(window, cx, &env.data_dir);
+        let spill = SpillConfig {
+            dir: env.data_dir.join("spill"),
+            budget_bytes: env.settings.results_budget_bytes(),
+        };
+        let table = new_result_table(&palette, spill, window, cx);
+        let mut ws = Workspace::new(last_workspace_id, first_key.profile, dba, table);
+        ws.database_override = first_key.database;
+        ws.expanded_schemas = ui.expanded_schemas.iter().cloned().collect();
         let editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .language("sql")
-                .default_value(initial_sql.clone());
-            if autocomplete {
-                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
-                    index: Rc::clone(&schema_index),
-                }));
-            }
-            state
+                .default_value(initial_sql.clone())
         });
         let notebook_sql = notebook
             .active_cell()
             .map(|c| c.cell.value.clone())
             .unwrap_or_default();
         let notebook_editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx)
+            EditorState::new(window, cx)
                 .language("sql")
-                .default_value(notebook_sql);
-            if autocomplete {
-                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
-                    index: Rc::clone(&schema_index),
-                }));
-            }
-            state
+                .default_value(notebook_sql)
         });
         let notebook_md_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(false)
                 .soft_wrap(true)
         });
-        let notebook_text_editor = cx.new(|cx| {
-            let mut state = EditorState::new(window, cx).language("sql");
-            if autocomplete {
-                state.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion {
-                    index: Rc::clone(&schema_index),
-                }));
-            }
-            state
-        });
+        let notebook_text_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
 
         let mut input = |placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
@@ -545,7 +685,6 @@ impl NexqlDesktopApp {
         let device_id = nexql_account::load_or_create_device_id(&env.data_dir)
             .unwrap_or_else(|_| "ephemeral-device".to_string());
         let account_tier = nexql_account::AccountTier::Free;
-        let dba = DbaState::new(window, cx, &env.data_dir);
         let ai = ai_chat::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
         let ai_prompt_input = ai.prompt_input.clone();
         let ai_setup = ai_setup::AiSetup::new(window, cx);
@@ -553,23 +692,6 @@ impl NexqlDesktopApp {
         let (keymap, _) = crate::settings::load_keymap(&env.config_dir.join("keymap.json"), |k| {
             crate::commands::is_stroke(k, cx)
         });
-
-        let spill = SpillConfig {
-            dir: env.data_dir.join("spill"),
-            budget_bytes: env.settings.results_budget_bytes(),
-        };
-        let table = cx.new(|cx| {
-            TableState::new(ResultGridDelegate::empty(&palette, spill), window, cx)
-                .cell_selectable(true)
-        });
-        {
-            let weak = cx.weak_entity();
-            table.update(cx, |table, _| {
-                table.delegate_mut().set_cell_menu(std::rc::Rc::new(
-                    move |row, col, menu, _, cx| object_menu::cell_menu(&weak, row, col, menu, cx),
-                ));
-            });
-        }
 
         let mut subs = vec![
             cx.observe_window_bounds(window, |this, window, _| {
@@ -621,10 +743,10 @@ impl NexqlDesktopApp {
             }),
             cx.subscribe(&result_filter_input, |this, input, event, cx| {
                 if matches!(event, InputEvent::Change)
-                    && let Some(target) = this.result_filter_target
+                    && let Some(target) = this.ws.result_filter_target
                 {
                     let text = input.read(cx).value().to_string();
-                    let view = this.result_views.entry(target).or_default();
+                    let view = this.ws.result_views.entry(target).or_default();
                     view.filter = text;
                     view.shown = result_view::PAGE_ROWS;
                     cx.notify();
@@ -636,6 +758,17 @@ impl NexqlDesktopApp {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &ai_setup.model_search,
+                window,
+                |this, _, event, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.pick_first_model(window, cx);
+                    } else if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
             cx.subscribe(&filter_input, |this, input, event, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.table_filter = input.read(cx).value().trim().to_ascii_lowercase();
@@ -650,15 +783,6 @@ impl NexqlDesktopApp {
                     this.palette_selected = 0;
                     cx.notify();
                 }
-            }),
-            cx.subscribe_in(&table, window, |this, _, event, window, cx| match event {
-                TableEvent::SelectCell(row, col) => {
-                    this.select_cell(*row, *col, false, window, cx);
-                }
-                TableEvent::DoubleClickedCell(row, col) => {
-                    this.select_cell(*row, *col, true, window, cx);
-                }
-                _ => {}
             }),
             cx.subscribe_in(
                 &ssh_passphrase_input,
@@ -691,7 +815,9 @@ impl NexqlDesktopApp {
         ];
 
         // Runs before key bindings, so Vim sees Escape, Enter and every
-        // character before the editor or the workbench does.
+        // character before the editor or the workbench does. Interceptors see
+        // the keys of every window, so each takes only its own.
+        let own_window = window.window_handle();
         let vim_target = cx.weak_entity();
         // Settings shows Save / Apply only once a field changes, so redraw on input.
         for input in settings_form
@@ -708,6 +834,9 @@ impl NexqlDesktopApp {
         }
         let popup_target = cx.weak_entity();
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != own_window {
+                return;
+            }
             let taken = popup_target
                 .update(cx, |app, cx| {
                     app.shortcuts_keystroke(&event.keystroke, window, cx)
@@ -721,6 +850,9 @@ impl NexqlDesktopApp {
             }
         }));
         subs.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != own_window {
+                return;
+            }
             // Notebook cell keys (Esc, Shift+Enter, Alt+Enter) come first, so
             // the editor does not take them as text.
             let consumed = vim_target
@@ -750,19 +882,32 @@ impl NexqlDesktopApp {
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
-            let bounds = crate::window_state::SavedWindow::from_bounds(window.window_bounds());
-            let _ = weak.update(cx, |app, _| {
-                app.window_now = Some(bounds);
-                app.note_ui_changes();
-                app.save_workspace_now();
-            });
-            true
+            weak.update(cx, |app, cx| {
+                let close = app.may_quit(quit_guard::QuitKind::CloseWindow, cx);
+                if close {
+                    app.close_down(window, cx);
+                }
+                close
+            })
+            .unwrap_or(true)
         });
+
+        subs.push(cx.observe_window_activation(window, |app, window, cx| {
+            if window.is_window_active() {
+                windows::focused(app.seq, cx);
+            }
+        }));
 
         let history_rows = env.state_store.list_history(50).unwrap_or_default();
         let saved_queries = env.state_store.list_saved_queries().unwrap_or_default();
         let onboarding = !env.settings.onboarding_done;
         let smoke_mode = env.smoke_mode;
+        if !primary {
+            messages.push(
+                "This window is not restored after a restart. Its unsaved text is kept in Saved queries."
+                    .into(),
+            );
+        }
         messages.push(format!(
             "NexQL Desktop ready. Privacy mode: {:?}.",
             env.state_store.privacy()
@@ -772,28 +917,27 @@ impl NexqlDesktopApp {
             env,
             palette,
             custom_themes,
+            fonts,
             events,
             registry: ActiveQueryRegistry::default(),
             config,
             profile_names,
             profile_groups,
-            active_profile,
-            database_override: None,
-            conn: ConnState::Offline,
-            pending_tool: None,
-            generation: 0,
-            access_mode: AccessMode::Read,
-            access_ceiling: AccessMode::Read,
-            host_key_prompt: None,
+            ws,
+            parked: HashMap::new(),
+            last_workspace_id,
+            background: false,
+            notebook_conn,
+            tab_seq: 0,
+            // A restored notebook page brings its connection on first draw.
+            shown_rail: RailSection::Sql,
+            agent_target: Default::default(),
+            panel_targets: Default::default(),
+            profile_envs,
             confirmed_fingerprints: Vec::new(),
-            passphrase_prompt: None,
             ssh_passphrases: std::collections::HashMap::new(),
             ssh_passphrase_input: ssh_passphrase_input.clone(),
             profile_tests: std::collections::HashMap::new(),
-            running: None,
-            last_exec_ms: None,
-            last_error: None,
-            blocked_run: None,
             toasts: Vec::new(),
             toast_seq: 0,
             keymap,
@@ -804,7 +948,6 @@ impl NexqlDesktopApp {
             editor,
             filter_input,
             palette_input,
-            table,
             syntax: None,
             statement_count: 0,
             active_rail: if onboarding {
@@ -822,57 +965,41 @@ impl NexqlDesktopApp {
             palette_query: String::new(),
             palette_selected: 0,
             palette_scroll: ScrollHandle::new(),
+            sidebar_scroll: ScrollHandle::new(),
+            pins: Default::default(),
+            folded_dbs: Default::default(),
+            other_trees: Default::default(),
+            search_cache: Default::default(),
+            search_indexed: Default::default(),
+            reveal_row: Default::default(),
+            reveal_named: Default::default(),
+            pending_reveal: None,
+            pending_by_bot: false,
+            reveal_part: Default::default(),
             collapsed_sections: ui.collapsed_sections(),
             table_filter: String::new(),
-            schema_index,
-            catalog_loading: false,
-            expanded_schemas: ui.expanded_schemas.iter().cloned().collect(),
-            table_tree: Default::default(),
-            server_tree: Default::default(),
-            selected_object: None,
-            object_detail: None,
             saved_queries,
-            explain_text: "Explain a query to see its plan here.".into(),
-            explain_plan: None,
-            baseline_plan: None,
             explain_raw_mode: false,
-            erd_schema: None,
-            erd_selected: None,
             messages,
             history_rows,
             history_ui: Default::default(),
             history_focus: cx.focus_handle(),
             object_focus: cx.focus_handle(),
-            edit_mode: false,
-            edit_target: None,
-            edit_blocked: "Run a query on one table to edit its rows.".into(),
-            staging: StagingBuffer::default(),
-            staging_preview: None,
-            selected_cell: None,
             cell_edit_input,
-            committing: false,
             notebook,
             notebook_editor,
             notebook_md_editor,
             notebook_text_editor,
-            notebook_queue: VecDeque::new(),
             notebook_ui: notebook_view::NotebookUi::default(),
-            result_views: Default::default(),
             result_filter_input,
-            result_filter_target: None,
-            results_gen: 0,
-            result_snapshot: RefCell::new(None),
-            last_sql: String::new(),
             notebook_focus: cx.focus_handle(),
             notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),
-            dba,
             ai,
             agent_panel: None,
             ddl_dialog: None,
-            psql: None,
+            quit_prompt: None,
             psql_focus: cx.focus_handle(),
-            psql_error: None,
             psql_epoch: 0,
             conn_form: connection_form::ConnectionFormState::new(window, cx),
             license_key_input,
@@ -887,31 +1014,57 @@ impl NexqlDesktopApp {
             chat_inset: Default::default(),
             update: update_ui::UpdateState::Idle,
             update_dismissed: None,
-            agent_wait: None,
+            agent_waits: Vec::new(),
+            control_ask: None,
             workspace_dirty: false,
             sidebar_w: ui.sidebar_w,
             drawer_w: ui.drawer_w,
             results_h: ui.results_h,
+            saved_h: ui.saved_h,
             last_ui: ui,
             window_now: Some(crate::window_state::SavedWindow::from_bounds(
                 window.window_bounds(),
             )),
             last_window: crate::window_state::load(&env_state_store),
             smoke_scheduled: false,
+            seq,
+            bus,
+            primary,
+            recovery_id: Uuid::new_v4(),
+            kept_text: Default::default(),
             _subs: subs,
         };
+        if let Some(inherit) = inherit {
+            app.confirmed_fingerprints = inherit.confirmed_fingerprints;
+            app.ssh_passphrases = inherit.ssh_passphrases;
+            app.ai.budget.spent_usd = inherit.ai_spent_usd;
+            app.update = inherit.update;
+            app.update_dismissed = inherit.update_dismissed;
+            let editor = app.editor.clone();
+            window.defer(cx, move |window, cx| {
+                editor.update(cx, |editor, cx| editor.focus_handle(cx).focus(window, cx));
+            });
+        }
+        // Nothing is left running on a server after the app goes.
+        app._subs.push(cx.on_app_quit(|app, _| {
+            app.cancel_all_running();
+            async {}
+        }));
 
+        app.apply_fonts(cx);
+        app.apply_editor_options(window, cx);
+        app.install_completion(cx);
         app.check_syntax(&initial_sql, cx);
         app.load_slash_commands();
         if !smoke_mode {
-            let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
+            if primary {
+                let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
+            }
             app.start_background_ticks(cx);
-            app.start_update_checks(cx);
+            windows::start_update_checks(cx);
             app.scan_ai_keys(cx);
             app.start_dashboard_ticker(cx);
-            if let Some(profile) = app.active_profile.clone() {
-                app.connect_profile(&profile, cx);
-            }
+            app.connect_current(false, cx);
         }
         app
     }
@@ -924,8 +1077,12 @@ impl NexqlDesktopApp {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
                 let alive = this.update(cx, |app, cx| {
                     app.note_ui_changes();
+                    app.close_idle_connections(Instant::now(), cx);
                     if app.workspace_dirty {
                         app.save_workspace_now();
+                    }
+                    if !app.primary {
+                        app.keep_unsaved_text(false, cx);
                     }
                     let waiting = app.env.allowlist.pending().len();
                     if waiting != waiting_clients {
@@ -945,78 +1102,121 @@ impl NexqlDesktopApp {
     }
 
     fn handle_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Before routing: it is worth saying even if the tab has gone.
+        if let UiEvent::ToolFinished { done, .. } = &event {
+            self.notify_finished(done, window, cx);
+        }
+        let Some(mut id) = event.workspace() else {
+            self.apply_event(event, window, cx);
+            cx.notify();
+            return;
+        };
+        // A tool can outlive the connection it was started on, and still has
+        // to report that it ended: to the workspace that started it, never to
+        // another one.
+        let tool = matches!(
+            event,
+            UiEvent::ToolLog { .. } | UiEvent::ToolFinished { .. }
+        );
+        if tool && !self.has_workspace(id) {
+            let owner = self.workspaces().find(|ws| ws.tool_id == Some(id));
+            match owner {
+                Some(ws) => id = ws.id,
+                None if matches!(event, UiEvent::ToolLog { .. }) => id = self.ws.id,
+                None => return,
+            }
+        }
+        // The assistant waits for this one, whatever became of its connection.
+        if matches!(event, UiEvent::WhatIfDone { .. }) && !self.has_workspace(id) {
+            self.on_what_if_dropped();
+            cx.notify();
+            return;
+        }
+        // Nothing runs for a connection that has since been replaced.
+        if self.in_workspace(id, |this| this.apply_event(event, window, cx)) {
+            cx.notify();
+        }
+    }
+
+    /// Applies an event to the window and to `self.ws`.
+    fn apply_event(&mut self, event: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            UiEvent::Connected { generation, opened } if generation == self.generation => {
+            UiEvent::Connected { opened, .. } => {
                 self.on_connected(*opened);
-                self.open_pending_tool(window, cx);
-            }
-            UiEvent::ConnectFailed { generation, error } if generation == self.generation => {
-                self.on_connect_failed(error);
-            }
-            UiEvent::Server { generation, event } if generation == self.generation => {
-                self.on_server_event(event);
-            }
-            UiEvent::Catalog { generation, result } if generation == self.generation => {
-                self.on_catalog(result);
-            }
-            UiEvent::ObjectDetail {
-                generation,
-                oid,
-                detail,
-            } if generation == self.generation => {
-                if self.selected_object.as_ref().is_some_and(|o| o.oid == oid) {
-                    self.object_detail = Some(*detail);
+                // A parked one opens its tool when it comes on screen.
+                if !self.background {
+                    self.open_pending_tool(window, cx);
                 }
             }
-            UiEvent::Query {
-                generation,
-                id,
-                event,
-            } if generation == self.generation => self.on_query_event(id, event, cx),
-            UiEvent::TableParts {
-                generation,
-                oid,
-                result,
-            } if generation == self.generation => {
-                self.table_tree.parts.insert(oid, *result);
+            UiEvent::ConnectFailed { error, .. } => {
+                self.on_connect_failed(error);
             }
-            UiEvent::ServerList { generation, list } if generation == self.generation => {
-                self.on_server_list(list)
+            UiEvent::Server { event, .. } => {
+                let run = self.ws.running.as_ref().map(|r| (r.origin, r.started));
+                self.on_server_event(event);
+                // A lost connection ends the run without a result.
+                if self.ws.running.is_none()
+                    && let Some((origin, started)) = run
+                {
+                    self.notify_run_ended(origin, started, false, window, cx);
+                }
             }
-            UiEvent::OpenScript {
-                generation,
-                title,
-                sql,
-            } if generation == self.generation => self.open_script_tab(title, sql, window, cx),
-            UiEvent::QueryDone {
-                generation,
-                id,
-                result,
-            } if generation == self.generation => {
+            UiEvent::SearchIndexed => self.forget_search_cache(),
+            UiEvent::Catalog { result, .. } => {
+                let failed = result.is_err();
+                self.on_catalog(result);
+                self.reveal_after_catalog(failed, window, cx);
+            }
+            UiEvent::ObjectGone { oid, .. } => self.on_object_gone(oid),
+            UiEvent::CatalogParts { parts, .. } => self.ws.parts = parts,
+            UiEvent::CatalogNames { names, .. } => self.ws.names = names,
+            UiEvent::ObjectDetail { oid, detail, .. } => {
+                if self
+                    .ws
+                    .selected_object
+                    .as_ref()
+                    .is_some_and(|o| o.oid == oid)
+                {
+                    self.ws.object_detail = Some(*detail);
+                }
+            }
+            UiEvent::Query { id, event, .. } => self.on_query_event(id, event, cx),
+            UiEvent::TableParts { oid, result, .. } => {
+                self.ws.table_tree.parts.insert(oid, *result);
+            }
+            UiEvent::ServerList { list, .. } => {
+                self.on_server_list(list);
+                if !self.background {
+                    self.reveal_system_relation(window, cx);
+                }
+            }
+            UiEvent::OpenScript { title, sql, .. } => self.open_script_tab(title, sql, window, cx),
+            UiEvent::QueryDone { id, result, .. } => {
+                // Idle from when its work ended, not from when it was left.
+                self.ws.last_used = Instant::now();
                 self.on_query_done(id, result, window, cx);
                 self.finish_agent_wait(id, cx);
             }
             UiEvent::EditTarget {
-                generation,
                 result_index,
                 sql,
                 target,
-            } if generation == self.generation => {
-                self.on_edit_target(result_index, &sql, target, cx)
-            }
+                ..
+            } => self.on_edit_target(result_index, &sql, target, cx),
             UiEvent::EditsApplied {
-                generation,
-                statements,
-                result,
-            } if generation == self.generation => self.on_edits_applied(statements, result, cx),
-            UiEvent::Dba { generation, reply } if generation == self.generation => {
+                statements, result, ..
+            } => self.on_edits_applied(statements, result, cx),
+            UiEvent::Dba { reply, .. } => {
                 self.on_dba_reply(reply);
             }
-            UiEvent::Update(event) => self.on_update_event(event, cx),
-            UiEvent::ToolLog(line) => self.dba.log(line),
-            UiEvent::ToolFinished => self.dba.tool_running = false,
+            UiEvent::ToolLog { line, .. } => self.ws.dba.log(line),
+            UiEvent::ToolFinished { .. } => {
+                self.ws.last_used = Instant::now();
+                self.ws.dba.tool_running = false;
+            }
             UiEvent::Copied(message) => self.warn(message, cx),
             UiEvent::AppCommand(request) => self.run_app_command(request, window, cx),
+            UiEvent::Control(call) => self.on_control_call(call, window, cx),
             UiEvent::ConnectionSaved(result) => self.on_connection_saved(result, window, cx),
             UiEvent::ProfileTestDone { name, result } => {
                 self.on_profile_test_done(name, result, cx)
@@ -1026,21 +1226,22 @@ impl NexqlDesktopApp {
                 cx.notify();
             }
             UiEvent::Chat { turn, event } => self.on_chat_event(turn, event, cx),
-            UiEvent::WhatIfDone { generation, result } if generation == self.generation => {
+            UiEvent::WhatIfDone { result, .. } => {
                 self.on_what_if_done(*result, cx);
             }
             UiEvent::AiKeys(keys) => self.on_ai_keys(keys, cx),
             UiEvent::AiKeySaved { kind, result } => self.on_ai_key_saved(kind, result, window, cx),
             UiEvent::AiModels { kind, result } => self.on_ai_models(kind, result, cx),
             UiEvent::AiTest { kind, result } => self.on_ai_test(kind, result, cx),
-            // From a connection that has since been replaced.
-            _ => return,
         }
-        cx.notify();
     }
 
     fn log(&mut self, message: impl Into<String>) {
-        self.messages.push(message.into());
+        let mut message = message.into();
+        if self.background {
+            message = format!("[{}] {message}", self.ws.key().label());
+        }
+        self.messages.push(message);
         if self.messages.len() > 500 {
             self.messages.drain(..100);
         }
@@ -1069,6 +1270,9 @@ impl NexqlDesktopApp {
 
     /// Shows a result-panel tab, opening the panel if it was hidden.
     fn show_result_tab(&mut self, tab: ResultTab) {
+        if self.background {
+            return;
+        }
         self.active_result_tab = tab;
         self.panel_open = true;
     }
@@ -1097,6 +1301,10 @@ impl Render for NexqlDesktopApp {
         }
 
         self.sync_bot_marks();
+        if self.shown_rail != self.active_rail {
+            self.shown_rail = self.active_rail;
+            cx.defer_in(window, |app, window, cx| app.on_rail_changed(window, cx));
+        }
         self.glide_chat(window);
         // Settings is a page of its own: the agent drawer steps aside and
         // comes back, at its saved width, when Settings closes.
@@ -1155,12 +1363,14 @@ impl Render for NexqlDesktopApp {
                 .child(self.measure_chat(cx))
                 .into_any_element()
         });
+        self.draw_other_databases(cx);
         let workspace = self.render_workspace(center.into_any_element(), drawer, cx);
         let corner: Vec<gpui_kit::AnyElement> = self
             .render_update_card(cx)
             .map(|card| card.into_any_element())
             .into_iter()
             .chain(self.render_toasts(cx))
+            .chain(self.render_control_ask(cx))
             .collect();
 
         v_flex()
@@ -1188,6 +1398,9 @@ impl Render for NexqlDesktopApp {
             })
             .when(self.shortcuts.open, |el| {
                 el.child(self.render_shortcuts(cx))
+            })
+            .when(self.quit_prompt.is_some(), |el| {
+                el.child(self.render_quit_prompt(cx))
             })
             .children(self.render_agent_note())
             .when(!corner.is_empty(), |el| {

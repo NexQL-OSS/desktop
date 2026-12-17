@@ -1,12 +1,13 @@
 //! Small pieces the panels share: icon chips, hover hints, facts, and the
 //! coloured, laid-out SQL block.
 
+use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
 use gpui_kit::{
     FontStyle, FontWeight, HighlightStyle, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _,
 };
 
 use super::NexqlDesktopApp;
@@ -29,7 +30,7 @@ impl NexqlDesktopApp {
             .items_center()
             .text_color(color)
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(Icon::new(icon).size(px(14.)))
+            .child(Icon::new(icon).size(zpx(14.)))
     }
 
     /// An icon and a short value, explained on hover.
@@ -48,12 +49,12 @@ impl NexqlDesktopApp {
             .items_center()
             .px_1p5()
             .py_0p5()
-            .rounded(px(10.))
+            .rounded(zpx(10.))
             .bg(self.c(self.palette.bg1))
             .border_1()
             .border_color(self.c(self.palette.border))
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            .child(Icon::new(icon).size(px(13.)).text_color(color))
+            .child(Icon::new(icon).size(zpx(13.)).text_color(color))
             .child(div().text_small().child(value))
     }
 
@@ -77,7 +78,7 @@ impl NexqlDesktopApp {
             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             .child(
                 Icon::new(icon)
-                    .size(px(13.))
+                    .size(zpx(13.))
                     .text_color(color.unwrap_or(muted)),
             )
             .child(
@@ -142,15 +143,15 @@ impl NexqlDesktopApp {
         let body = self.code_lines(text.trim_end(), true);
         div()
             .id(SharedString::from(id))
-            .max_h(px(320.))
+            .max_h(zpx(320.))
             .overflow_y_scroll()
-            .rounded(px(4.))
+            .rounded(zpx(4.))
             .bg(self.c(p.bg0))
             .border_1()
             .border_color(self.c(p.border))
             .font_family(mono)
             .text_small()
-            .line_height(px(18.))
+            .line_height(zpx(18.))
             .child(body)
     }
 
@@ -186,11 +187,11 @@ impl NexqlDesktopApp {
             body = body.child(
                 h_flex()
                     .items_start()
-                    .min_h(px(18.))
+                    .min_h(zpx(18.))
                     .when(numbers, |el| {
                         el.child(
                             div()
-                                .w(px(gutter))
+                                .w(zpx(gutter))
                                 .flex_shrink_0()
                                 .pr_2()
                                 .text_right()

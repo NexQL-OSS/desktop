@@ -3,6 +3,7 @@
 
 mod ai;
 
+use crate::kit::{tpx, zpx};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -10,7 +11,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, input::Input
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    div, prelude::FluentBuilder as _,
 };
 use nexql_state::PrivacyMode;
 use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
@@ -93,9 +94,7 @@ impl SettingsPage {
     pub(super) fn blurb(self) -> &'static str {
         match self {
             Self::General => "Updates, telemetry, diagnostics and where NexQL keeps its files.",
-            Self::Appearance => {
-                "Colour theme for the whole window. Custom VS Code themes load too."
-            }
+            Self::Appearance => "Fonts, zoom and colour theme. Custom VS Code themes load too.",
             Self::Editor => "Keymap preset, autocomplete and keyboard shortcuts.",
             Self::Connections => "Add, import and open PostgreSQL connections.",
             Self::Privacy => "What is kept on disk, for how long, and how much stays in memory.",
@@ -164,6 +163,9 @@ fn valid_env_name(name: &str) -> bool {
 /// Inputs and transient state of the Settings pages.
 pub(super) struct SettingsForm {
     theme_filter: Entity<InputState>,
+    pub(in crate::app) font_filter: Entity<InputState>,
+    /// The font list that is open: the editor's (`true`) or the interface's.
+    pub(in crate::app) font_picker: Option<bool>,
     results_mb: Entity<InputState>,
     pg_tools_dir: Entity<InputState>,
     pub(in crate::app) ai_model: Entity<InputState>,
@@ -193,6 +195,7 @@ impl SettingsForm {
             self.ai_base_url.clone(),
             self.ai_key_env.clone(),
             self.ai_budget.clone(),
+            self.font_filter.clone(),
         ]
     }
 
@@ -206,6 +209,8 @@ impl SettingsForm {
         };
         Self {
             theme_filter: input("Filter themes...", String::new()),
+            font_filter: input("Filter fonts...", String::new()),
+            font_picker: None,
             results_mb: input("256", settings.results_memory_mb.to_string()),
             pg_tools_dir: input(
                 "Folder holding psql, pg_dump and pg_restore",
@@ -286,10 +291,31 @@ impl NexqlDesktopApp {
         input.update(cx, |input, cx| input.set_value(value, window, cx));
     }
 
+    /// Refills the fields whose setting another window changed.
+    pub(super) fn sync_settings_form(
+        &mut self,
+        old: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new = &self.env.settings;
+        let results = (old.results_memory_mb != new.results_memory_mb)
+            .then(|| new.results_memory_mb.to_string());
+        let tools = (old.pg_tools_dir != new.pg_tools_dir)
+            .then(|| new.pg_tools_dir.clone().unwrap_or_default());
+        if let Some(value) = results {
+            Self::set_form_value(&self.settings_form.results_mb, value, window, cx);
+        }
+        if let Some(value) = tools {
+            Self::set_form_value(&self.settings_form.pg_tools_dir, value, window, cx);
+        }
+    }
+
     // ----- Appearance -------------------------------------------------------
 
     pub(super) fn reload_custom_themes(&mut self, cx: &mut Context<Self>) {
         self.custom_themes = load_custom_themes(&self.env.config_dir.join("themes"));
+        self.publish(super::windows::Change::CustomThemes);
         self.settings_note = format!(
             "Loaded {} custom theme(s) from {}.",
             self.custom_themes.len(),
@@ -360,7 +386,7 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(
                         div()
-                            .w(px(240.))
+                            .w(zpx(240.))
                             .child(Input::new(&self.settings_form.theme_filter).small()),
                     )
                     .child(self.muted(format!("Current: {}", self.palette.label)))
@@ -393,8 +419,8 @@ impl NexqlDesktopApp {
                 grid = grid.child(
                     v_flex()
                         .id(("theme-swatch", idx))
-                        .w(px(176.))
-                        .rounded(px(8.))
+                        .w(zpx(176.))
+                        .rounded(zpx(8.))
                         .overflow_hidden()
                         .cursor_pointer()
                         .border_2()
@@ -406,11 +432,11 @@ impl NexqlDesktopApp {
                         .hover(|el| el.border_color(self.c(self.palette.border_strong)))
                         .child(
                             h_flex()
-                                .h(px(58.))
+                                .h(zpx(58.))
                                 .bg(kit.c(swatch.bg0))
                                 .child(
                                     div()
-                                        .w(px(36.))
+                                        .w(zpx(36.))
                                         .h_full()
                                         .bg(kit.c(swatch.bg1))
                                         .border_r_1()
@@ -423,7 +449,7 @@ impl NexqlDesktopApp {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_size(px(13.))
+                                                .text_size(tpx(13.))
                                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                 .text_color(kit.c(swatch.fg0))
                                                 .child("SELECT"),
@@ -433,16 +459,16 @@ impl NexqlDesktopApp {
                                                 .gap_1()
                                                 .child(
                                                     div()
-                                                        .w(px(28.))
-                                                        .h(px(5.))
-                                                        .rounded(px(3.))
+                                                        .w(zpx(28.))
+                                                        .h(zpx(5.))
+                                                        .rounded(zpx(3.))
                                                         .bg(kit.c(swatch.accent)),
                                                 )
                                                 .child(
                                                     div()
-                                                        .w(px(44.))
-                                                        .h(px(5.))
-                                                        .rounded(px(3.))
+                                                        .w(zpx(44.))
+                                                        .h(zpx(5.))
+                                                        .rounded(zpx(3.))
                                                         .bg(kit.c(swatch.fg_muted)),
                                                 ),
                                         ),
@@ -467,7 +493,7 @@ impl NexqlDesktopApp {
                                 .when(selected, |el| {
                                     el.child(
                                         Icon::new(LucideIcon::Check)
-                                            .size(px(13.))
+                                            .size(zpx(13.))
                                             .text_color(self.c(self.palette.accent)),
                                     )
                                 }),
@@ -498,7 +524,12 @@ impl NexqlDesktopApp {
                     },
                 ),
             ));
-        vec![themes.into_any_element(), motion.into_any_element()]
+        // Above the themes, whose grid is long.
+        vec![
+            self.render_fonts_section(cx),
+            themes.into_any_element(),
+            motion.into_any_element(),
+        ]
     }
 
     // ----- Editor & keys ----------------------------------------------------
@@ -548,7 +579,11 @@ impl NexqlDesktopApp {
                 "Search, record and reset them. Saved to keymap.json with your comments kept; changes apply at once.",
             )
             .child(self.open_shortcuts_button("settings-open-shortcuts", cx));
-        vec![behaviour.into_any_element(), keys.into_any_element()]
+        vec![
+            behaviour.into_any_element(),
+            self.render_formatting_section(cx),
+            keys.into_any_element(),
+        ]
     }
 
     // ----- Privacy & data ---------------------------------------------------
@@ -559,6 +594,9 @@ impl NexqlDesktopApp {
             return;
         }
         self.env.settings.privacy = mode;
+        if mode == PrivacyMode::HipaaStrict {
+            self.env.allowlist.stop_all_control();
+        }
         self.sync_telemetry();
         self.env.settings.privacy_chosen = true;
         self.save_settings();
@@ -580,8 +618,10 @@ impl NexqlDesktopApp {
                 self.env.settings.results_memory_mb = mb;
                 self.save_settings();
                 let bytes = self.env.settings.results_budget_bytes();
-                self.table
-                    .update(cx, |table, _| table.delegate_mut().set_spill_budget(bytes));
+                for ws in self.workspaces() {
+                    ws.table
+                        .update(cx, |table, _| table.delegate_mut().set_spill_budget(bytes));
+                }
                 let input = self.settings_form.results_mb.clone();
                 Self::set_form_value(&input, mb.to_string(), window, cx);
                 self.settings_note = format!(
@@ -606,10 +646,10 @@ impl NexqlDesktopApp {
                 .id(id)
                 .debug_selector(|| id.to_string())
                 .flex_1()
-                .min_w(px(260.))
+                .min_w(zpx(260.))
                 .gap_2()
                 .p_3p5()
-                .rounded(px(8.))
+                .rounded(zpx(8.))
                 .cursor_pointer()
                 .border_1()
                 .bg(if selected {
@@ -626,7 +666,7 @@ impl NexqlDesktopApp {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(Icon::new(icon).size(px(16.)).text_color(if selected {
+                        .child(Icon::new(icon).size(zpx(16.)).text_color(if selected {
                             self.c(self.palette.accent)
                         } else {
                             self.c(self.palette.fg_muted)
@@ -640,8 +680,8 @@ impl NexqlDesktopApp {
                         )
                         .child(
                             div()
-                                .size(px(16.))
-                                .rounded(px(8.))
+                                .size(zpx(16.))
+                                .rounded(zpx(8.))
                                 .border_1()
                                 .flex()
                                 .items_center()
@@ -654,8 +694,8 @@ impl NexqlDesktopApp {
                                 .when(selected, |el| {
                                     el.child(
                                         div()
-                                            .size(px(8.))
-                                            .rounded(px(4.))
+                                            .size(zpx(8.))
+                                            .rounded(zpx(4.))
                                             .bg(self.c(self.palette.accent)),
                                     )
                                 }),
@@ -668,8 +708,8 @@ impl NexqlDesktopApp {
                         .items_start()
                         .child(
                             Icon::new(LucideIcon::Check)
-                                .size(px(12.))
-                                .mt(px(2.))
+                                .size(zpx(12.))
+                                .mt(zpx(2.))
                                 .text_color(self.c(self.palette.fg_muted)),
                         )
                         .child(self.muted(point)),
@@ -730,7 +770,7 @@ impl NexqlDesktopApp {
                 v_flex()
                     .gap_2()
                     .p_2()
-                    .rounded(px(6.))
+                    .rounded(zpx(6.))
                     .bg(self.ca(self.palette.err, 0.10))
                     .border_1()
                     .border_color(self.ca(self.palette.err, 0.4))
@@ -740,8 +780,8 @@ impl NexqlDesktopApp {
                             .items_start()
                             .child(
                                 Icon::new(LucideIcon::TriangleAlert)
-                                    .size(px(14.))
-                                    .mt(px(2.))
+                                    .size(zpx(14.))
+                                    .mt(zpx(2.))
                                     .flex_shrink_0()
                                     .text_color(self.c(self.palette.err)),
                             )
@@ -814,7 +854,7 @@ impl NexqlDesktopApp {
                     .child(self.muted("Custom (MB)"))
                     .child(
                         div()
-                            .w(px(100.))
+                            .w(zpx(100.))
                             .child(Input::new(&self.settings_form.results_mb).small()),
                     )
                     .when(
@@ -831,7 +871,38 @@ impl NexqlDesktopApp {
                         },
                     ),
             );
-        vec![privacy.into_any_element(), memory.into_any_element()]
+        let idle = [
+            (0u32, "Never"),
+            (10, "10 min"),
+            (30, "30 min"),
+            (60, "1 hour"),
+            (240, "4 hours"),
+        ];
+        let connections = self
+            .section(
+                "Open connections",
+                "Switching keeps the other connections open behind the one on screen.",
+            )
+            .child(self.setting_row(
+                "Close idle connections",
+                "After this long in the background with nothing running. Choosing a tab opens it again.",
+                self.choice(
+                    "idle-close-btn",
+                    &idle,
+                    settings.idle_close_minutes,
+                    cx,
+                    |this, minutes, _, cx| {
+                        this.env.settings.idle_close_minutes = minutes;
+                        this.save_settings();
+                        cx.notify();
+                    },
+                ),
+            ));
+        vec![
+            privacy.into_any_element(),
+            memory.into_any_element(),
+            connections.into_any_element(),
+        ]
     }
 
     // ----- AI ---------------------------------------------------------------
@@ -850,10 +921,10 @@ impl NexqlDesktopApp {
             return h_flex()
                 .gap_1p5()
                 .items_center()
-                .h(px(30.))
+                .h(zpx(30.))
                 .child(
                     Icon::new(LucideIcon::Check)
-                        .size(px(13.))
+                        .size(zpx(13.))
                         .text_color(self.c(self.palette.ok)),
                 )
                 .child(self.muted("All changes saved"))
@@ -1054,7 +1125,7 @@ impl NexqlDesktopApp {
                         }),
                         7.,
                     ))
-                    .child(div().w(px(90.)).text_ui().child(tool.clone()))
+                    .child(div().w(zpx(90.)).text_ui().child(tool.clone()))
                     .child(
                         div()
                             .flex_1()

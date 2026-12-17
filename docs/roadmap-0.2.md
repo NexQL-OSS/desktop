@@ -7,9 +7,14 @@ original request.
 |---|---|---|---|---|---|
 | M1 | Read-mode recovery, toasts, panel layouts | 6, 7 | S | - | Built, in review |
 | M2 | One command registry, every action bindable | 5 | M | - | Built, in review |
-| M3 | Several connections open at once | 1 | L | - | Next |
+| M3 | Several connections open at once | 1 | L | - | Built, in review |
 | M4 | Bot stays usable over the dialogs it opens | 2 | M | - | Built, in review |
 | M5 | NexQL Bot: new name, new chat UI | 3, 4 | L | M4 | Built, in review |
+| M6 | Appearance and editor settings, SQL formatting | Later | M | M2 | Built, in review |
+| M7 | SQL highlighting in bot replies | Later | S | M5 | Built, in review |
+| M8 | Chat links that reveal the object in the explorer | Later | S | M3, M5 | Built, in review |
+| M9 | New window, including on the same connection | Later | L | M3 | Built, in review |
+| M10 | OS notifications for long queries | Later | S | M3 | Built, in review |
 
 Each milestone ships on its own. The gates are `cargo fmt`, `clippy -D warnings`,
 `cargo test --workspace`, the live tests, and screenshots of what changed.
@@ -36,7 +41,7 @@ separate list, and a changed shortcut needed a restart.
   `keymap.json` and tooltips all read from it. 59 commands, all with a default.
 - Two-key shortcuts start with `Ctrl+G` (go to), `Ctrl+L` (layout) or `Ctrl+E`
   (edit and export).
-- Shortcuts page (`Ctrl+/`): search by name or by pressing the keys, record a
+- Shortcuts page (`F1`): search by name or by pressing the keys, record a
   shortcut, see conflicts, reset one or all.
 - Bindings apply at once, without a restart. An empty value in `keymap.json`
   means no shortcut, and a chosen key wins over a default that clashes with it.
@@ -84,9 +89,58 @@ the state first with no visible change, then allow more than one.
 - Composer: one rounded box with mode, model and context chips inside it, and
   send turning into stop.
 
+## M6 - Appearance and editor settings
+
+- UI font and editor font, chosen from the fonts the system has; size for each.
+- App zoom (`Ctrl+=`, `Ctrl+-`, `Ctrl+0`), applied at once and remembered.
+- Editor: indent width, spaces or tabs, word wrap. Applies to SQL tabs and notebooks.
+- A **Format SQL** command for the selection or the whole tab, and an opt-in
+  "format on save". Formatting never changes what a statement does, keeps
+  comments, and `.pgsql` files still round-trip.
+- All on the Settings page, with a reset to defaults.
+
+## M7 - SQL highlighting in bot replies
+
+- SQL code blocks and the SQL in approval and result cards use the editor's
+  colours, in every theme, including while the reply is still streaming.
+- Copy and Open in editor still give the plain text.
+
+## M8 - Chat links to database objects
+
+M5 links schema objects named in answers. This finishes the job.
+
+- A link opens the object and reveals it in the explorer: database, schema and
+  group expanded, row selected and scrolled into view. Columns reveal their table.
+- A link remembers the connection its answer came from and switches to it, so it
+  never opens a same-named object elsewhere. A closed connection is reopened;
+  a dropped object says so.
+
+## M9 - More than one window
+
+- **New window** opens a second window with its own tabs and connections,
+  including one already open in the first. Each has its own server connections.
+- Settings, theme, keymap and history are shared and stay in step.
+- The first window owns the saved tabs. Closing another window keeps a copy of
+  its unsaved text and asks before losing staged edits or a transaction.
+- The app quits when the last window closes.
+- New window is `Ctrl+Shift+W`. The text kept from a closed window goes to Saved
+  queries, named "(closed window)".
+- The first window stays the owner after it is closed: another window never
+  takes over the saved tabs.
+- One update check, MCP endpoint and monthly bot budget for the whole app.
+  A chat can be open in one window at a time.
+
+## M10 - OS notifications for long queries
+
+- A query, notebook run, backup or restore that runs longer than a setting
+  (default 10 s) and ends while NexQL is not focused raises a system notification.
+- It says which connection, whether it worked and how long it took. Never SQL,
+  data or error text.
+- Off switch in Settings. A system without notifications is not an error.
+- Run all is one run, timed from its first cell. Maintenance commands and a run
+  cut off by a lost connection count too; psql and bot chat replies do not.
+- Sent through GPUI's own system notifications, so no new dependency.
+
 ## Later
-- Add ability to customize the app (font family from OS, Font size, App zoom, Indentation, Word wrap, Auto format, etc)
-- Add SQL syntax highlighting to agent response
-- When referring to a db object from db conncetions, provide a link to the same so user can click on it from chat and open it on the explorer exactly where it is in the connection
-- The same connection open in two windows.
-- Operating-system notifications for long queries.
+
+Nothing waiting.

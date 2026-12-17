@@ -14,12 +14,34 @@ use crate::commands::{self, Keymap};
 
 pub const DEFAULT_THEME: &str = "nexql-sentinel-prod";
 
+pub const UI_FONT_SIZE: f32 = 13.;
+pub const UI_FONT_SIZES: (f32, f32) = (11., 18.);
+pub const EDITOR_FONT_SIZE: f32 = 13.5;
+pub const EDITOR_FONT_SIZES: (f32, f32) = (9., 28.);
+pub const INDENT_WIDTHS: (u32, u32) = (1, 8);
+/// The zoom levels `Ctrl+=` and `Ctrl+-` step through, in percent.
+pub const ZOOM_STEPS: [u32; 10] = [70, 80, 90, 100, 110, 125, 150, 175, 200, 250];
+
+/// The next zoom level above (`up`) or below `zoom`, stopping at the ends.
+pub fn zoom_step(zoom: u32, up: bool) -> u32 {
+    let next = if up {
+        ZOOM_STEPS.iter().find(|z| **z > zoom)
+    } else {
+        ZOOM_STEPS.iter().rev().find(|z| **z < zoom)
+    };
+    next.copied()
+        .unwrap_or(zoom.clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
     /// Result rows kept in memory before they spill to an encrypted file.
     pub results_memory_mb: u32,
+    /// A connection left in the background this long is closed; 0 keeps them
+    /// until you disconnect.
+    pub idle_close_minutes: u32,
     /// `standard` unless the person turned HIPAA strict on in Settings
     /// (`privacy_chosen` records that they did).
     pub privacy: PrivacyMode,
@@ -28,6 +50,8 @@ pub struct Settings {
     /// this flag is not trusted (see `load`).
     pub privacy_chosen: bool,
     pub autocomplete: bool,
+    /// Unfolding a database in the explorer folds the other open ones.
+    pub collapse_other_databases: bool,
     pub onboarding_done: bool,
     pub telemetry_opt_in: bool,
     pub pg_tools_dir: Option<String>,
@@ -38,6 +62,24 @@ pub struct Settings {
     /// Skips entrance transitions and sliding controls.
     pub reduce_motion: bool,
     pub ai: AiProviderConfig,
+    /// Interface font family; empty is the system's.
+    pub ui_font: String,
+    pub ui_font_size: f32,
+    /// Font of the editors and every other code; empty is the system's.
+    pub editor_font: String,
+    pub editor_font_size: f32,
+    /// App zoom in percent.
+    pub zoom: u32,
+    pub indent_width: u32,
+    pub indent_tabs: bool,
+    pub word_wrap: bool,
+    /// Formats SQL when a query or notebook is saved. Off unless asked for.
+    pub format_on_save: bool,
+    /// A system notification when something long ends while NexQL is not
+    /// focused.
+    pub notify_long_queries: bool,
+    /// How long it has to run to count as long.
+    pub notify_after_secs: u32,
 }
 
 fn default_keymap_preset() -> String {
@@ -49,9 +91,11 @@ impl Default for Settings {
         Self {
             theme: DEFAULT_THEME.into(),
             results_memory_mb: 256,
+            idle_close_minutes: 30,
             privacy: PrivacyMode::Standard,
             privacy_chosen: false,
             autocomplete: true,
+            collapse_other_databases: false,
             onboarding_done: false,
             telemetry_opt_in: false,
             pg_tools_dir: None,
@@ -60,6 +104,17 @@ impl Default for Settings {
             auto_update_check: true,
             reduce_motion: false,
             ai: AiProviderConfig::default(),
+            ui_font: String::new(),
+            ui_font_size: UI_FONT_SIZE,
+            editor_font: String::new(),
+            editor_font_size: EDITOR_FONT_SIZE,
+            zoom: 100,
+            indent_width: 2,
+            indent_tabs: false,
+            word_wrap: true,
+            format_on_save: false,
+            notify_long_queries: true,
+            notify_after_secs: 10,
         }
     }
 }
@@ -86,6 +141,7 @@ impl Settings {
                 if !settings.privacy_chosen {
                     settings.privacy = PrivacyMode::Standard;
                 }
+                settings.clamp_appearance();
                 (settings, None)
             }
             Err(e) => (
@@ -136,6 +192,32 @@ impl Settings {
             }
         };
         write_atomic_keeping_mode(path, text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// Brings hand-edited sizes back into the range the window can draw.
+    pub fn clamp_appearance(&mut self) {
+        let size = |v: f32, (low, high): (f32, f32), or: f32| {
+            if v.is_finite() {
+                v.clamp(low, high)
+            } else {
+                or
+            }
+        };
+        self.ui_font_size = size(self.ui_font_size, UI_FONT_SIZES, UI_FONT_SIZE);
+        self.editor_font_size = size(self.editor_font_size, EDITOR_FONT_SIZES, EDITOR_FONT_SIZE);
+        self.zoom = self
+            .zoom
+            .clamp(ZOOM_STEPS[0], ZOOM_STEPS[ZOOM_STEPS.len() - 1]);
+        self.indent_width = self.indent_width.clamp(INDENT_WIDTHS.0, INDENT_WIDTHS.1);
+    }
+
+    /// One level of indentation, as the editors and the formatter write it.
+    pub fn indent_unit(&self) -> String {
+        if self.indent_tabs {
+            "\t".into()
+        } else {
+            " ".repeat(self.indent_width as usize)
+        }
     }
 
     pub fn results_budget_bytes(&self) -> usize {
@@ -231,6 +313,34 @@ pub fn set_keymap_entries(path: &Path, entries: &[(&str, String)]) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appearance_values_are_clamped_and_zoom_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            "{\"zoom\": 9000, \"ui_font_size\": 2, \"indent_width\": 0, \"editor_font\": \"Iosevka\"}",
+        )
+        .unwrap();
+        let (s, warn) = Settings::load(&path);
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!((s.zoom, s.ui_font_size, s.indent_width), (250, 11., 1));
+        assert_eq!(s.editor_font, "Iosevka");
+        assert!(s.word_wrap && !s.format_on_save);
+
+        assert_eq!(zoom_step(100, true), 110);
+        assert_eq!(zoom_step(100, false), 90);
+        assert_eq!(zoom_step(105, false), 100);
+        assert_eq!(zoom_step(250, true), 250);
+        assert_eq!(zoom_step(70, false), 70);
+        assert_eq!(Settings::default().indent_unit(), "  ");
+        let tabs = Settings {
+            indent_tabs: true,
+            ..Default::default()
+        };
+        assert_eq!(tabs.indent_unit(), "\t");
+    }
 
     #[test]
     fn keymap_entries_are_written_in_place() {

@@ -97,7 +97,7 @@ pub static COMMANDS: &[Command] = &[
         "Keyboard shortcuts",
         "Search and change every shortcut",
         Group::General,
-        "ctrl-/",
+        "f1",
         PaletteAction::OpenShortcuts,
         true,
     ),
@@ -149,7 +149,7 @@ pub static COMMANDS: &[Command] = &[
     c(
         "run",
         "Run query",
-        "Execute the active tab",
+        "Run the selection, or the statement at the cursor",
         Group::Query,
         "ctrl-enter",
         PaletteAction::RunQuery,
@@ -189,6 +189,33 @@ pub static COMMANDS: &[Command] = &[
         Group::Query,
         "ctrl-s",
         PaletteAction::SaveQuery,
+        true,
+    ),
+    c(
+        "format_sql",
+        "Format SQL",
+        "Lay out the selection or the whole tab",
+        Group::Query,
+        "ctrl-shift-f",
+        PaletteAction::FormatSql,
+        true,
+    ),
+    c(
+        "toggle_comment",
+        "Toggle comment",
+        "Comment or uncomment the line or selected lines",
+        Group::Query,
+        "ctrl-/",
+        PaletteAction::ToggleComment,
+        true,
+    ),
+    c(
+        "new_window",
+        "New window",
+        "Another window with its own tabs and connections",
+        Group::Tabs,
+        "ctrl-shift-w",
+        PaletteAction::NewWindow,
         true,
     ),
     c(
@@ -369,6 +396,33 @@ pub static COMMANDS: &[Command] = &[
         Group::Results,
         "ctrl-shift-u",
         PaletteAction::DiscardEdits,
+        true,
+    ),
+    c(
+        "zoom_in",
+        "Zoom in",
+        "Make everything larger",
+        Group::Layout,
+        "ctrl-=",
+        PaletteAction::ZoomIn,
+        true,
+    ),
+    c(
+        "zoom_out",
+        "Zoom out",
+        "Make everything smaller",
+        Group::Layout,
+        "ctrl--",
+        PaletteAction::ZoomOut,
+        true,
+    ),
+    c(
+        "zoom_reset",
+        "Reset zoom",
+        "Back to 100%",
+        Group::Layout,
+        "ctrl-0",
+        PaletteAction::ZoomReset,
         true,
     ),
     c(
@@ -796,7 +850,7 @@ mod tests {
     #[test]
     fn every_action_is_a_command() {
         // These name a thing (a theme, a connection, an object), not a command.
-        let carries_data = ["SwitchTheme", "SelectConnection", "OpenObject"];
+        let carries_data = ["SwitchTheme", "SelectConnection", "OpenObject", "OpenHit"];
         let palette = include_str!("palette.rs");
         let body = palette.split("pub enum PaletteAction {").nth(1).unwrap();
         let body = body.split("\n}").next().unwrap();

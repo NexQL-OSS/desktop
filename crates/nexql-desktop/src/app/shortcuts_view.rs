@@ -1,12 +1,13 @@
 //! The keyboard shortcuts window: find a command by name or by its keys,
 //! record a new shortcut, and have it work at once.
 
+use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, Keystroke,
     ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    prelude::FluentBuilder as _, relative,
 };
 
 use super::NexqlDesktopApp;
@@ -281,6 +282,7 @@ impl NexqlDesktopApp {
             Ok(()) => {
                 self.keymap.extend(changes);
                 let problems = apply_keymap(&self.keymap, cx);
+                self.publish(super::windows::Change::Keymap(self.keymap.clone()));
                 self.shortcuts.note = Some(match problems.first() {
                     None => (note, false),
                     Some(why) => (why.clone(), true),
@@ -331,10 +333,10 @@ impl NexqlDesktopApp {
         let keys = if recording {
             div()
                 .px_2()
-                .h(px(24.))
+                .h(zpx(24.))
                 .flex()
                 .items_center()
-                .rounded(px(RADIUS))
+                .rounded(zpx(RADIUS))
                 .border_1()
                 .border_color(self.c(self.palette.accent))
                 .text_small()
@@ -354,7 +356,7 @@ impl NexqlDesktopApp {
             chips.into_any_element()
         };
 
-        let mut actions = h_flex().w(px(88.)).gap_0p5().justify_end();
+        let mut actions = h_flex().w(zpx(88.)).gap_0p5().justify_end();
         if recording {
             actions = actions
                 .child(
@@ -412,7 +414,7 @@ impl NexqlDesktopApp {
             .py_1()
             .gap_3()
             .items_center()
-            .rounded(px(RADIUS))
+            .rounded(zpx(RADIUS))
             .when(selected, |el| el.bg(self.selected_bg()))
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .child(
@@ -483,12 +485,12 @@ impl NexqlDesktopApp {
         let search = if ui.by_keys && ui.recording.is_none() {
             h_flex()
                 .flex_1()
-                .h(px(28.))
+                .h(zpx(28.))
                 .gap_2()
                 .items_center()
                 .child(
                     Icon::new(LucideIcon::Keyboard)
-                        .size(px(16.))
+                        .size(zpx(16.))
                         .text_color(self.c(self.palette.accent)),
                 )
                 .child(if ui.strokes.is_empty() {
@@ -504,7 +506,7 @@ impl NexqlDesktopApp {
                 .items_center()
                 .child(
                     Icon::new(LucideIcon::Search)
-                        .size(px(16.))
+                        .size(zpx(16.))
                         .text_color(self.c(self.palette.fg_muted)),
                 )
                 .child(
@@ -525,12 +527,12 @@ impl NexqlDesktopApp {
                 v_flex()
                     .id("shortcuts-box")
                     .key_context("ShortcutsWindow")
-                    .w(px(760.))
+                    .w(zpx(760.))
                     .max_w(relative(0.94))
-                    .h(px(680.))
+                    .h(zpx(680.))
                     .max_h(relative(0.9))
                     .bg(self.c(self.palette.bg1))
-                    .rounded(px(CARD_RADIUS + 4.))
+                    .rounded(zpx(CARD_RADIUS + 4.))
                     .border_1()
                     .border_color(self.ca(self.palette.fg0, 0.1))
                     .shadow_lg()
@@ -546,7 +548,7 @@ impl NexqlDesktopApp {
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(15.))
+                                    .text_size(tpx(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Keyboard shortcuts"),
                             )
@@ -583,7 +585,7 @@ impl NexqlDesktopApp {
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .min_h(px(40.))
+                            .min_h(zpx(40.))
                             .px_4()
                             .py_1p5()
                             .gap_3()

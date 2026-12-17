@@ -1,13 +1,16 @@
 //! The assistant drawer: thread, composer, pop-ups. State and behaviour are
 //! in `ai_chat.rs`.
 
+use crate::kit::{tpx, zpx};
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, input::Textarea, v_flex};
 use gpui_kit::{
     AnyElement, ExternalPaths, FontWeight, InteractiveElement as _, IntoElement, Keystroke,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _,
 };
 use nexql_ai::AiProviderKind;
 use nexql_ai::agent::{AgentMode, NexqlToolsBackend};
@@ -116,7 +119,7 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_ai_drawer_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let header = h_flex()
-            .h(px(48.))
+            .h(zpx(48.))
             .flex_shrink_0()
             .pl_3p5()
             .pr_1p5()
@@ -284,11 +287,11 @@ impl NexqlDesktopApp {
             .child(
                 h_flex()
                     .id("ai-jump")
-                    .h(px(28.))
+                    .h(zpx(28.))
                     .px_3()
                     .gap_1p5()
                     .items_center()
-                    .rounded(px(14.))
+                    .rounded(zpx(14.))
                     .bg(self.c(self.palette.bg1))
                     .border_1()
                     .border_color(self.c(self.palette.border_strong))
@@ -296,7 +299,7 @@ impl NexqlDesktopApp {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
                     .text_small()
-                    .child(Icon::new(LucideIcon::ArrowDown).size(px(13.)))
+                    .child(Icon::new(LucideIcon::ArrowDown).size(zpx(13.)))
                     .child("Jump to latest")
                     .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx))),
             )
@@ -304,8 +307,8 @@ impl NexqlDesktopApp {
 
     /// Suggestions shown before the first message.
     fn render_ai_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_error = self.last_error.is_some();
-        let has_plan = !self.explain_text.trim().is_empty();
+        let has_error = self.ws.last_error.is_some();
+        let has_plan = !self.ws.explain_text.trim().is_empty();
         let ready = self.ai_ready();
         let suggestion = |id: &'static str,
                           icon: LucideIcon,
@@ -320,16 +323,16 @@ impl NexqlDesktopApp {
                 .py_2p5()
                 .gap_3()
                 .items_start()
-                .rounded(px(12.))
+                .rounded(zpx(12.))
                 .bg(self.ca(self.palette.fg0, 0.035))
                 .when(enabled, |el| {
                     el.cursor_pointer().hover(move |s| s.bg(hover))
                 })
                 .when(!enabled, |el| el.opacity(0.5))
                 .child(
-                    div().pt(px(1.)).child(
+                    div().pt(zpx(1.)).child(
                         Icon::new(icon)
-                            .size(px(15.))
+                            .size(zpx(15.))
                             .text_color(self.c(self.palette.accent)),
                     ),
                 )
@@ -359,7 +362,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .pt_1()
-                            .text_size(px(18.))
+                            .text_size(tpx(18.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("What can I help with?"),
                     )
@@ -372,7 +375,7 @@ impl NexqlDesktopApp {
                     v_flex()
                         .gap_2()
                         .p_3()
-                        .rounded(px(RADIUS))
+                        .rounded(zpx(RADIUS))
                         .border_1()
                         .border_color(self.ca(self.palette.warn, 0.5))
                         .bg(self.ca(self.palette.warn, 0.06))
@@ -427,7 +430,7 @@ impl NexqlDesktopApp {
                 .when(has_plan, |el| {
                     el.on_click(cx.listener(|this, _, window, cx| {
                         let sql = this.editor.read(cx).value().to_string();
-                        let plan = this.explain_text.clone();
+                        let plan = this.ws.explain_text.clone();
                         this.open_assistant(AgentIntent::AnalyzePlan { sql, plan }, window, cx);
                     }))
                 }),
@@ -447,7 +450,7 @@ impl NexqlDesktopApp {
                 .when(has_error, |el| {
                     el.on_click(cx.listener(|this, _, window, cx| {
                         let sql = this.editor.read(cx).value().to_string();
-                        let error = this.last_error.clone().unwrap_or_default();
+                        let error = this.ws.last_error.clone().unwrap_or_default();
                         this.open_assistant(AgentIntent::ExplainError { sql, error }, window, cx);
                     }))
                 }),
@@ -521,13 +524,13 @@ impl NexqlDesktopApp {
             .py_1()
             .gap_2()
             .items_center()
-            .rounded(px(RADIUS))
+            .rounded(zpx(RADIUS))
             .cursor_pointer()
             .when(selected, |el| el.bg(self.selected_bg()))
             .when(!selected, |el| el.hover(move |s| s.bg(hover)))
             .child(
                 Icon::new(entry.icon)
-                    .size(px(13.))
+                    .size(zpx(13.))
                     .text_color(self.c(self.palette.accent)),
             )
             .child(
@@ -567,9 +570,9 @@ impl NexqlDesktopApp {
             .mx_2()
             .mb_1()
             .p_1()
-            .max_h(px(300.))
+            .max_h(zpx(300.))
             .overflow_hidden()
-            .rounded(px(8.))
+            .rounded(zpx(8.))
             .border_1()
             .border_color(self.c(self.palette.border_strong))
             .bg(self.c(self.palette.bg0))
@@ -589,13 +592,13 @@ impl NexqlDesktopApp {
                     .py_1p5()
                     .gap_2p5()
                     .items_center()
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .cursor_pointer()
                     .when(on, |el| el.bg(self.selected_bg()))
                     .when(!on, |el| el.hover(move |s| s.bg(hover)))
                     .child(
                         Icon::new(icon)
-                            .size(px(15.))
+                            .size(zpx(15.))
                             .text_color(self.c(self.palette.accent)),
                     )
                     .child(
@@ -615,80 +618,137 @@ impl NexqlDesktopApp {
         panel
     }
 
+    /// What the model picker lists. With nothing typed, the current
+    /// provider's models; otherwise every match across the providers that are
+    /// ready to use.
+    fn model_matches(&self, cx: &gpui_kit::App) -> Vec<(AiProviderKind, Option<String>)> {
+        let ai = &self.env.settings.ai;
+        let setup = &self.ai_setup;
+        let query = setup.model_search.read(cx).value().trim().to_lowercase();
+        let providers = AiProviderKind::ALL
+            .into_iter()
+            .filter(|k| *k == ai.kind || (!query.is_empty() && key_status(setup, ai, *k).1));
+        let mut out = Vec::new();
+        for kind in providers {
+            let models: Vec<String> = match setup.models.get(&kind) {
+                Some(models) => models.clone(),
+                None => kind
+                    .suggested_models()
+                    .iter()
+                    .map(|m| m.to_string())
+                    .collect(),
+            };
+            let label = kind.short_label().to_lowercase();
+            let matches = |model: &str| {
+                let text = format!("{label} {}", model.to_lowercase());
+                query.split_whitespace().all(|word| text.contains(word))
+            };
+            // A provider with no list is picked as a whole.
+            if models.is_empty() {
+                if matches("") {
+                    out.push((kind, None));
+                }
+                continue;
+            }
+            out.extend(
+                models
+                    .into_iter()
+                    .filter(|m| matches(m))
+                    .map(|m| (kind, Some(m))),
+            );
+        }
+        // A model the list does not know can still be named.
+        let typed = setup.model_search.read(cx).value().trim().to_string();
+        if !typed.is_empty()
+            && !typed.contains(' ')
+            && ai.kind != AiProviderKind::Offline
+            && !out
+                .iter()
+                .any(|(_, m)| m.as_deref() == Some(typed.as_str()))
+        {
+            out.push((ai.kind, Some(typed)));
+        }
+        out
+    }
+
+    fn use_model(
+        &mut self,
+        kind: AiProviderKind,
+        model: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_ai_provider(kind, window, cx);
+        if let Some(model) = model {
+            self.choose_ai_model(model, window, cx);
+        }
+        self.ai.menu = None;
+        cx.notify();
+    }
+
+    /// Enter in the picker's search box.
+    pub(super) fn pick_first_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai.menu != Some(Menu::Model) {
+            return;
+        }
+        if let Some((kind, model)) = self.model_matches(cx).into_iter().next() {
+            self.use_model(kind, model, window, cx);
+        }
+    }
+
     fn render_model_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ai = &self.env.settings.ai;
         let kind = ai.kind;
         let setup = &self.ai_setup;
-        let fetched = setup.models.get(&kind);
-        let models: Vec<String> = match fetched {
-            Some(m) => m.clone(),
-            None => kind
-                .suggested_models()
-                .iter()
-                .map(|m| m.to_string())
-                .collect(),
-        };
         let (status, ready) = key_status(setup, ai, kind);
-        let mut providers = h_flex().flex_wrap().gap_1().px_1();
+        // Only providers that can answer now; the rest are set up in settings.
+        let mut providers = h_flex().flex_wrap().gap_1().px_1().pb_1();
         for (idx, k) in AiProviderKind::ALL.into_iter().enumerate() {
             let on = k == kind;
-            let (_, k_ready) = key_status(setup, ai, k);
+            if !on && !key_status(setup, ai, k).1 {
+                continue;
+            }
             let hover = self.hover_bg();
             providers = providers.child(
-                h_flex()
+                div()
                     .id(("ai-mp", idx))
-                    .gap_1()
-                    .items_center()
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(10.))
-                    .border_1()
+                    .rounded(zpx(10.))
                     .text_small()
                     .cursor_pointer()
                     .when(on, |el| {
-                        el.border_color(self.ca(self.palette.accent, 0.6))
-                            .bg(self.ca(self.palette.accent, 0.14))
+                        el.bg(self.ca(self.palette.accent, 0.14))
                             .text_color(self.c(self.palette.accent))
                     })
                     .when(!on, |el| {
-                        el.border_color(self.c(self.palette.border))
-                            .text_color(self.c(self.palette.fg1))
+                        el.text_color(self.c(self.palette.fg_muted))
                             .hover(move |s| s.bg(hover))
                     })
-                    .child(self.dot(
-                        self.c(if k_ready {
-                            self.palette.ok
-                        } else {
-                            self.palette.fg_muted
-                        }),
-                        5.,
-                    ))
                     .child(k.short_label())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.pick_ai_provider(k, window, cx);
                     })),
             );
         }
+        let searching = !setup.model_search.read(cx).value().trim().is_empty();
         let mut list = v_flex()
             .id("ai-model-list")
             .gap_0p5()
             .overflow_y_scroll()
-            .max_h(px(150.));
-        if kind == AiProviderKind::Offline {
-            list = list.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .child(self.muted("The offline advisor needs no model.")),
-            );
+            .max_h(zpx(220.));
+        let found = self.model_matches(cx);
+        if found.is_empty() {
+            list = list.child(div().px_2().py_1().child(self.muted("No model matches.")));
         }
-        for (idx, model) in models.into_iter().enumerate() {
-            if kind == AiProviderKind::Offline {
-                break;
-            }
-            let active =
-                model == ai.model || (ai.model.is_empty() && model == kind.default_model());
-            let pick = model.clone();
+        for (idx, (k, model)) in found.into_iter().enumerate() {
+            let active = k == kind
+                && model.as_deref().is_none_or(|m| {
+                    m == ai.model || (ai.model.is_empty() && m == k.default_model())
+                });
+            let title = model
+                .clone()
+                .unwrap_or_else(|| format!("Use {}", k.short_label()));
             let hover = self.hover_bg();
             list = list.child(
                 h_flex()
@@ -697,7 +757,7 @@ impl NexqlDesktopApp {
                     .py_1()
                     .gap_2()
                     .items_center()
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .cursor_pointer()
                     .when(active, |el| el.bg(self.selected_bg()))
                     .when(!active, |el| el.hover(move |s| s.bg(hover)))
@@ -705,26 +765,34 @@ impl NexqlDesktopApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
                             .text_small()
                             .text_color(self.c(self.palette.fg0))
-                            .child(model),
+                            .child(title),
                     )
+                    .when(searching, |el| el.child(self.muted(k.short_label())))
                     .when(active, |el| {
                         el.child(
                             Icon::new(LucideIcon::Check)
-                                .size(px(13.))
+                                .size(zpx(13.))
                                 .text_color(self.c(self.palette.accent)),
                         )
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_ai_model(pick.clone(), window, cx);
-                        this.ai.menu = None;
+                        this.use_model(k, model.clone(), window, cx);
                     })),
             );
         }
         self.panel_shell("MODEL", None, cx)
+            .max_h(zpx(380.))
+            .child(
+                div()
+                    .px_1()
+                    .pb_1()
+                    .child(Input::new(&setup.model_search).small().cleanable(true)),
+            )
             .child(providers)
-            .child(div().h(px(1.)).my_1().bg(self.c(self.palette.border)))
+            .child(div().h(zpx(1.)).my_1().bg(self.c(self.palette.border)))
             .child(list)
             .child(
                 h_flex()
@@ -775,7 +843,7 @@ impl NexqlDesktopApp {
             .id("ai-history-list")
             .gap_0p5()
             .overflow_y_scroll()
-            .max_h(px(240.));
+            .max_h(zpx(240.));
         if self.ai.history.is_empty() {
             body = body.child(div().px_2().py_2().child(self.muted("No saved chats yet.")));
         }
@@ -791,7 +859,7 @@ impl NexqlDesktopApp {
                     .py_1()
                     .gap_2()
                     .items_center()
-                    .rounded(px(RADIUS))
+                    .rounded(zpx(RADIUS))
                     .cursor_pointer()
                     .when(current, |el| el.bg(self.selected_bg()))
                     .when(!current, |el| el.hover(move |s| s.bg(hover)))
@@ -844,7 +912,7 @@ impl NexqlDesktopApp {
             .id("ai-tools-list")
             .gap_0p5()
             .overflow_y_scroll()
-            .max_h(px(170.));
+            .max_h(zpx(170.));
         if tools.is_empty() {
             list = list.child(div().px_2().py_1().child(
                 self.muted("The tool list loads with your first question in a connected window."),
@@ -914,7 +982,7 @@ impl NexqlDesktopApp {
                 self.env.settings.ai.tool_profile
             ))))
             .child(list)
-            .child(div().h(px(1.)).my_1().bg(self.c(self.palette.border)))
+            .child(div().h(zpx(1.)).my_1().bg(self.c(self.palette.border)))
             .child(div().px_2().child(self.label("MCP SERVERS")))
             .child(mcp)
     }
@@ -928,12 +996,12 @@ impl NexqlDesktopApp {
         let can_send = !busy && (!text_empty || !self.ai.files.is_empty());
         let send = div()
             .id("ai-send-btn")
-            .size(px(28.))
+            .size(zpx(28.))
             .flex()
             .flex_shrink_0()
             .items_center()
             .justify_center()
-            .rounded(px(14.))
+            .rounded(zpx(14.))
             .bg(if busy || can_send {
                 self.c(accent)
             } else {
@@ -947,7 +1015,7 @@ impl NexqlDesktopApp {
                 } else {
                     LucideIcon::ArrowUp
                 })
-                .size(px(14.)),
+                .size(zpx(14.)),
             )
             .on_click(cx.listener(|this, _, window, cx| {
                 if this.ai.busy {
@@ -976,8 +1044,8 @@ impl NexqlDesktopApp {
             .gap_1()
             .items_center()
             .px_1p5()
-            .h(px(24.))
-            .rounded(px(12.))
+            .h(zpx(24.))
+            .rounded(zpx(12.))
             .cursor_pointer()
             .text_small()
             .text_color(self.c(self.palette.fg1))
@@ -985,7 +1053,7 @@ impl NexqlDesktopApp {
             .when(!model_open, |el| el.hover(move |s| s.bg(hover)))
             .child(
                 Icon::new(LucideIcon::Cpu)
-                    .size(px(12.))
+                    .size(zpx(12.))
                     .text_color(self.c(self.palette.fg_muted)),
             )
             .child(
@@ -998,13 +1066,18 @@ impl NexqlDesktopApp {
             )
             .child(
                 Icon::new(LucideIcon::ChevronDown)
-                    .size(px(11.))
+                    .size(zpx(11.))
                     .text_color(self.c(self.palette.fg_muted)),
             )
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(|this, _, window, cx| {
                 this.ai.menu = if this.ai.menu == Some(Menu::Model) {
                     None
                 } else {
+                    let search = this.ai_setup.model_search.clone();
+                    search.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
                     Some(Menu::Model)
                 };
                 cx.notify();
@@ -1021,15 +1094,15 @@ impl NexqlDesktopApp {
             .gap_1()
             .items_center()
             .px_2()
-            .h(px(24.))
-            .rounded(px(12.))
+            .h(zpx(24.))
+            .rounded(zpx(12.))
             .cursor_pointer()
             .text_small()
             .text_color(self.c(self.palette.accent))
             .bg(self.ca(self.palette.accent, if mode_open { 0.22 } else { 0.12 }))
-            .child(Icon::new(mode.2).size(px(12.)))
+            .child(Icon::new(mode.2).size(zpx(12.)))
             .child(mode.1)
-            .child(Icon::new(LucideIcon::ChevronDown).size(px(11.)))
+            .child(Icon::new(LucideIcon::ChevronDown).size(zpx(11.)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.ai.menu = if this.ai.menu == Some(Menu::Mode) {
                     None
@@ -1089,7 +1162,7 @@ impl NexqlDesktopApp {
             .child(
                 v_flex()
                     .id("ai-composer")
-                    .rounded(px(18.))
+                    .rounded(zpx(18.))
                     .border_1()
                     .border_color(self.c(self.palette.border_strong))
                     .bg(self.c(self.palette.bg1))
@@ -1154,7 +1227,7 @@ impl NexqlDesktopApp {
     /// `@` references and files.
     fn render_composer_context(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let connected = self.live().is_some();
-        let (target, icon) = match (&self.active_profile, connected) {
+        let (target, icon) = match (&self.ws.profile, connected) {
             (Some(p), true) => (
                 format!("{p} · {}", self.database_name()),
                 LucideIcon::Database,
@@ -1162,7 +1235,7 @@ impl NexqlDesktopApp {
             (Some(p), false) => (format!("{p} · not connected"), LucideIcon::Unplug),
             (None, _) => ("No connection".into(), LucideIcon::Unplug),
         };
-        let mode_color = match self.access_mode {
+        let mode_color = match self.ws.access_mode {
             nexql_policy::AccessMode::Read => self.palette.ok,
             nexql_policy::AccessMode::Write => self.palette.warn,
             nexql_policy::AccessMode::Admin => self.palette.err,
@@ -1175,7 +1248,7 @@ impl NexqlDesktopApp {
                             .text_label()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(self.c(mode_color))
-                            .child(crate::profiles::mode_label(self.access_mode)),
+                            .child(crate::profiles::mode_label(self.ws.access_mode)),
                     )
                 }),
         );

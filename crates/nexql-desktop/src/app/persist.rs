@@ -8,8 +8,10 @@ use nexql_state::{SavedQuery, StateStore, WorkspaceLayout};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use super::conn_workspace::WorkspaceKey;
 use super::layout::PanelAlign;
 use super::settings_view::SettingsPage;
+use super::windows::Change;
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::notebook::NotebookDocument;
 
@@ -21,13 +23,15 @@ pub(super) struct SavedTab {
     id: Uuid,
     title: String,
     sql: String,
+    /// The connection the tab runs on. Kept here, never in the SQL itself.
+    #[serde(default)]
+    conn: Option<WorkspaceKey>,
 }
 
 /// Sidebar sections that can be folded; the explorer's keys are static.
-const SECTION_KEYS: [&str; 6] = [
+const SECTION_KEYS: [&str; 5] = [
     "sec-saved",
     "active-connection",
-    "active-db",
     "db-saved",
     "db-system",
     "ext-objects",
@@ -56,6 +60,8 @@ pub(super) struct SavedUi {
     pub sidebar_w: f32,
     pub drawer_w: f32,
     pub results_h: f32,
+    /// Height of the saved queries dock under the explorer.
+    pub saved_h: f32,
     pub collapsed: Vec<String>,
     pub expanded_schemas: Vec<String>,
 }
@@ -73,6 +79,7 @@ impl Default for SavedUi {
             sidebar_w: 280.,
             drawer_w: 440.,
             results_h: 320.,
+            saved_h: 200.,
             collapsed: Vec::new(),
             expanded_schemas: vec!["public".into()],
         }
@@ -119,6 +126,7 @@ impl SavedUi {
         self.sidebar_w = fix(self.sidebar_w, 200., 520., 280.);
         self.drawer_w = fix(self.drawer_w, 320., 760., 440.);
         self.results_h = fix(self.results_h, 120., 2000., 320.);
+        self.saved_h = fix(self.saved_h, 80., 900., 200.);
         self
     }
 }
@@ -131,6 +139,8 @@ pub(super) struct SavedWorkspace {
     notebook_title: String,
     notebook_path: Option<PathBuf>,
     pub profile: Option<String>,
+    #[serde(default)]
+    pub notebook_conn: Option<WorkspaceKey>,
     pub sidebar_open: bool,
     #[serde(default)]
     pub ui: SavedUi,
@@ -150,6 +160,8 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
                     id: t.id,
                     title: t.title.clone(),
                     sql: t.sql.clone(),
+                    conn: t.conn.clone(),
+                    used: 0,
                 })
                 .collect()
         })
@@ -160,6 +172,8 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
             id: Uuid::new_v4(),
             title: "query_1.sql".into(),
             sql: WELCOME_SQL.into(),
+            conn: None,
+            used: 0,
         }]
     } else {
         tabs
@@ -193,12 +207,13 @@ impl NexqlDesktopApp {
             sidebar_w: self.sidebar_w,
             drawer_w: self.drawer_w,
             results_h: self.results_h,
+            saved_h: self.saved_h,
             collapsed: self
                 .collapsed_sections
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            expanded_schemas: self.expanded_schemas.iter().cloned().collect(),
+            expanded_schemas: self.ws.expanded_schemas.iter().cloned().collect(),
         }
     }
 
@@ -208,7 +223,8 @@ impl NexqlDesktopApp {
         if self.ui_snapshot() != self.last_ui {
             self.workspace_dirty = true;
         }
-        if let Some(now) = self.window_now
+        if self.primary
+            && let Some(now) = self.window_now
             && self.last_window != Some(now)
         {
             match crate::window_state::save(&self.env.state_store, &now) {
@@ -218,7 +234,12 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// Only the first window's tabs are saved; see `keep_unsaved_text`.
     pub(super) fn save_workspace_now(&mut self) {
+        if !self.primary {
+            self.workspace_dirty = false;
+            return;
+        }
         let snapshot = SavedWorkspace {
             tabs: self
                 .tabs
@@ -227,13 +248,15 @@ impl NexqlDesktopApp {
                     id: t.id,
                     title: t.title.clone(),
                     sql: t.sql.clone(),
+                    conn: t.conn.clone(),
                 })
                 .collect(),
             active_tab: self.active_tab,
             notebook: self.notebook.to_pgsql_string_sanitized().ok(),
             notebook_title: self.notebook.title.clone(),
             notebook_path: self.notebook.path.clone(),
-            profile: self.active_profile.clone(),
+            profile: self.ws.profile.clone(),
+            notebook_conn: self.notebook_conn.clone(),
             sidebar_open: self.sidebar_open,
             ui: self.ui_snapshot(),
         };
@@ -269,7 +292,7 @@ impl NexqlDesktopApp {
         let query = SavedQuery {
             id: tab.id.to_string(),
             title: tab.title.clone(),
-            profile_id: self.active_profile.clone(),
+            profile_id: self.ws.profile.clone(),
             database_name: self.live().map(|_| self.database_name()),
             sql_text: tab.sql.clone(),
             tags_json: "[]".into(),
@@ -279,12 +302,17 @@ impl NexqlDesktopApp {
             Ok(()) => self.log(format!("Saved \"{}\".", query.title)),
             Err(err) => self.log(format!("Could not save the query: {err}")),
         }
+        self.reload_saved_queries();
+        self.publish(Change::SavedQueries);
+        cx.notify();
+    }
+
+    pub(super) fn reload_saved_queries(&mut self) {
         self.saved_queries = self
             .env
             .state_store
             .list_saved_queries()
             .unwrap_or_default();
-        cx.notify();
     }
 
     pub(super) fn open_saved_query(
@@ -313,11 +341,8 @@ impl NexqlDesktopApp {
         if let Err(err) = self.env.state_store.delete_saved_query(id) {
             self.log(format!("Could not delete the query: {err}"));
         }
-        self.saved_queries = self
-            .env
-            .state_store
-            .list_saved_queries()
-            .unwrap_or_default();
+        self.reload_saved_queries();
+        self.publish(Change::SavedQueries);
         cx.notify();
     }
 }

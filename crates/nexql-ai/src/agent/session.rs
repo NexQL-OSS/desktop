@@ -125,7 +125,7 @@ impl Completer for HttpCompleter {
                     .url
                     .replace(":generateContent", ":streamGenerateContent?alt=sse");
             }
-            Wire::None => {}
+            Wire::None | Wire::Cli => {}
         }
 
         let mut parser = SseParser::default();
@@ -433,7 +433,7 @@ impl AgentSession {
                                     }),
                                     other => {
                                         if other == Decision::AllowSession {
-                                            self.policy.allow_for_session(&d.name);
+                                            self.policy.allow_for_session(d);
                                         }
                                         if let Some(prev) = failed.get(&key) {
                                             // Same call, same arguments: it would fail the same

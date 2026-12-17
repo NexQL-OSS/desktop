@@ -831,6 +831,16 @@ impl NexqlDesktopApp {
             cx.notify();
             return;
         }
+        // Saving reconnects, which would drop what its connections hold.
+        if let Some(name) = self.conn_form.editing_profile.clone()
+            && self.refuse_close(|ws| ws.profile.as_ref() == Some(&name), cx)
+        {
+            self.conn_form.status_message = Some((
+                true,
+                "This connection has unfinished work; see the Messages tab.".into(),
+            ));
+            return;
+        }
         self.conn_form.saving = true;
         self.conn_form.status_message = Some((false, "Saving connection…".into()));
 
@@ -865,7 +875,26 @@ impl NexqlDesktopApp {
                 };
                 self.finish_onboarding();
                 self.sidebar_open = true;
-                self.connect_profile(&name, cx);
+                self.publish(super::windows::Change::Profiles(Some(name.clone())));
+                // Its server or credentials may have changed.
+                self.mark_profile_changed(&name);
+                let held = self
+                    .workspaces()
+                    .any(|ws| ws.profile.as_ref() == Some(&name) && ws.unsaved().is_some());
+                if held {
+                    // Work begun while it was being saved is not thrown away.
+                    self.close_parked(|ws| ws.stale && ws.idle());
+                    self.reconnect_stale(cx);
+                    self.warn(
+                        format!(
+                            "\"{name}\" was saved. A connection with unfinished work keeps the old settings until it is done."
+                        ),
+                        cx,
+                    );
+                } else {
+                    self.close_profile(&name, cx);
+                    self.connect_profile(&name, window, cx);
+                }
             }
             Err(why) => {
                 self.conn_form.status_message = Some((true, why));
@@ -921,10 +950,15 @@ impl NexqlDesktopApp {
         });
     }
 
-    pub(super) fn delete_connection_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        if self.active_profile.as_deref() == Some(name) {
-            self.disconnect(cx);
-            self.active_profile = None;
+    /// False when its connections hold work that would be lost.
+    pub(super) fn delete_connection_profile(&mut self, name: &str, cx: &mut Context<Self>) -> bool {
+        if self.refuse_close(|ws| ws.profile.as_deref() == Some(name), cx) {
+            return false;
+        }
+        self.close_profile(name, cx);
+        if self.ws.profile.as_deref() == Some(name) {
+            self.ws.profile = None;
+            self.ws.database_override = None;
             self.workspace_dirty = true;
         }
         if self.conn_form.editing_profile.as_deref() == Some(name) {
@@ -938,6 +972,7 @@ impl NexqlDesktopApp {
                     let _ = entry.delete_credential();
                 }
                 self.reload_profiles();
+                self.publish(super::windows::Change::Profiles(Some(name.to_string())));
                 self.profile_tests.remove(name);
                 if let Err(why) = crate::access_memory::forget(&self.env.state_store, name) {
                     self.log(format!("Could not forget the access mode: {why}"));
@@ -952,10 +987,15 @@ impl NexqlDesktopApp {
             }
         }
         cx.notify();
+        true
     }
 
     pub(super) fn set_default_connection_profile(&mut self, name: &str, cx: &mut Context<Self>) {
-        match set_default_profile_lossless(&self.env.config_path, Some(name)) {
+        let saved = set_default_profile_lossless(&self.env.config_path, Some(name));
+        if saved.is_ok() {
+            self.publish(super::windows::Change::Profiles(None));
+        }
+        match saved {
             Ok(()) => {
                 self.reload_profiles();
                 self.settings_note = format!("\"{name}\" is now the default connection.");

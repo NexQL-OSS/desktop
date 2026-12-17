@@ -34,15 +34,46 @@ pub fn scrub_sql_literals(sql: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    if let Ok(normalized) = pg_query::normalize(trimmed)
-        && !normalized.is_empty()
-    {
-        return normalized;
+    let normalized = pg_query::normalize(trimmed).ok().filter(|n| !n.is_empty());
+    // Normalizing leaves comments, and constants in some statements.
+    mask_tokens(normalized.as_deref().unwrap_or(trimmed))
+        .unwrap_or_else(|| scrub_string_and_numeric_literals_fallback(trimmed))
+}
+
+/// Drops comments and replaces any constant still written out. `None` when the
+/// text cannot be split into tokens, as with an unfinished string.
+fn mask_tokens(sql: &str) -> Option<String> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).ok()?;
+    let mut out = String::with_capacity(sql.len());
+    let mut copied = 0;
+    for token in &scan.tokens {
+        let with = match Token::try_from(token.token).ok()? {
+            Token::SqlComment | Token::CComment => " ",
+            Token::Sconst
+            | Token::Usconst
+            | Token::Bconst
+            | Token::Xconst
+            | Token::Iconst
+            | Token::Fconst => "?",
+            _ => continue,
+        };
+        let start = usize::try_from(token.start).ok()?;
+        let end = usize::try_from(token.end).ok()?;
+        out.push_str(sql.get(copied..start)?);
+        out.push_str(with);
+        copied = end;
     }
-    scrub_string_and_numeric_literals_fallback(trimmed)
+    out.push_str(sql.get(copied..)?);
+    Some(out.trim().to_string())
 }
 
 fn scrub_string_and_numeric_literals_fallback(raw: &str) -> String {
+    // Dollar quotes and comments are beyond this: withhold the statement.
+    if raw.contains('$') || raw.contains("--") || raw.contains("/*") {
+        return "[statement withheld: it could not be read]".into();
+    }
     let mut out = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
     let mut i = 0;
@@ -525,6 +556,25 @@ impl PrivacyBoundary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn literals_and_comments_go_however_they_are_written() {
+        for sql in [
+            "select 1 from t -- patient Jane Roe",
+            "select /* patient Jane Roe */ 1 from t",
+            "select * from t where n = 'Jane Roe'",
+            "do $$ begin raise notice 'Jane Roe'; end $$",
+            "create table t (n text default 'Jane Roe')",
+            "alter role x password 'Jane Roe'",
+            "set application_name = 'Jane Roe'",
+            "selec * from t where n = $tag$Jane Roe$tag$",
+            "select * from t where n = 'Jane Roe",
+            "select * from t where n = $$Jane Roe",
+        ] {
+            let masked = super::scrub_sql_literals(sql);
+            assert!(!masked.contains("Jane"), "{sql} -> {masked}");
+        }
+    }
+
     use super::*;
 
     #[test]

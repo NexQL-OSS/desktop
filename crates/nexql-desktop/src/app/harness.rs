@@ -117,7 +117,7 @@ impl Harness {
         let app = self.app.clone();
         self.update(|_, cx| {
             app.update(cx, |app, cx| {
-                app.last_error = error.map(str::to_string);
+                app.ws.last_error = error.map(str::to_string);
                 cx.notify();
             })
         });

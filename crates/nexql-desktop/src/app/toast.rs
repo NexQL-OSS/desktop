@@ -4,13 +4,14 @@
 //! to keys (`toast_primary`, `toast_secondary`), and whatever it offers about a
 //! blocked statement stays in the Messages panel after it closes.
 
+use crate::kit::zpx;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_policy::AccessMode;
 
@@ -63,7 +64,7 @@ pub(super) struct Toast {
 
 /// `sql` on one line, shortened, so the person sees what would run. Line
 /// breaks do not end it: the `WHERE` is usually on a later line.
-fn sql_preview(sql: &str) -> String {
+pub(super) fn sql_preview(sql: &str) -> String {
     let flat = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut out: String = flat.chars().take(SQL_PREVIEW_CHARS).collect();
     if flat.chars().count() > SQL_PREVIEW_CHARS {
@@ -75,7 +76,7 @@ fn sql_preview(sql: &str) -> String {
 impl NexqlDesktopApp {
     /// The ways to get `needs` on this connection.
     fn mode_actions(&self, needs: AccessMode, has_statement: bool) -> Vec<ToastAction> {
-        if limit_mode(needs, self.access_ceiling) != needs {
+        if limit_mode(needs, self.ws.access_ceiling) != needs {
             vec![ToastAction::EditConnection]
         } else if has_statement {
             vec![
@@ -102,11 +103,15 @@ impl NexqlDesktopApp {
             Some(run) => format!("{why}\n{}", sql_preview(&run.sql)),
             None => why,
         };
-        self.blocked_run = blocked;
+        self.ws.blocked_run = blocked;
+        // Offered when its connection comes on screen.
+        if self.background {
+            return;
+        }
         // Only the latest offer means anything.
         self.toasts.clear();
         self.push_toast(
-            format!("Blocked by {} mode", mode_label(self.access_mode)),
+            format!("Blocked by {} mode", mode_label(self.ws.access_mode)),
             detail,
             actions,
             cx,
@@ -152,8 +157,10 @@ impl NexqlDesktopApp {
 
     /// Forgets a blocked statement and everything offered about it.
     pub(super) fn clear_mode_offer(&mut self) {
-        self.blocked_run = None;
-        self.toasts.clear();
+        self.ws.blocked_run = None;
+        if !self.background {
+            self.toasts.clear();
+        }
     }
 
     /// The key for button `index` of the newest toast. False when there is no
@@ -180,14 +187,14 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let blocked = self.blocked_run.take();
+        let blocked = self.ws.blocked_run.take();
         self.toasts.clear();
         match action {
             ToastAction::RunOnce(mode) => {
                 self.log(format!(
                     "Running one statement in {}; the mode stays {}.",
                     mode_label(mode),
-                    mode_label(self.access_mode)
+                    mode_label(self.ws.access_mode)
                 ));
                 self.run_blocked(blocked, mode, cx);
             }
@@ -197,7 +204,7 @@ impl NexqlDesktopApp {
             }
             ToastAction::Switch(mode) => self.set_access_mode(mode, cx),
             ToastAction::EditConnection => {
-                if let Some(name) = self.active_profile.clone() {
+                if let Some(name) = self.ws.profile.clone() {
                     self.open_connection_editor_for(&name, window, cx);
                 }
             }
@@ -214,7 +221,7 @@ impl NexqlDesktopApp {
         let Some(BlockedRun { sql, origin }) = blocked else {
             return;
         };
-        let mode = limit_mode(mode, self.access_ceiling);
+        let mode = limit_mode(mode, self.ws.access_ceiling);
         let started = match origin {
             Origin::Notebook(id) => self.run_notebook_sql(id, sql, mode, cx),
             origin => self.run(sql, mode, origin, cx),
@@ -229,7 +236,7 @@ impl NexqlDesktopApp {
         &self,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::AnyElement> {
-        let blocked = self.blocked_run.as_ref()?;
+        let blocked = self.ws.blocked_run.as_ref()?;
         let actions = self.mode_actions(AccessMode::Write, true);
         let note = if actions == [ToastAction::EditConnection] {
             "This connection is set to read-only.".to_string()
@@ -250,7 +257,7 @@ impl NexqlDesktopApp {
             .bg(self.ca(warn, 0.08))
             .child(
                 Icon::new(LucideIcon::ShieldAlert)
-                    .size(px(13.))
+                    .size(zpx(13.))
                     .text_color(self.c(warn)),
             )
             .child(
@@ -321,7 +328,7 @@ impl NexqlDesktopApp {
                     .w_full()
                     .gap_2()
                     .p_3()
-                    .rounded(px(10.))
+                    .rounded(zpx(10.))
                     .shadow_lg()
                     .bg(self.c(self.palette.bg2))
                     .border_1()
@@ -332,7 +339,7 @@ impl NexqlDesktopApp {
                             .items_center()
                             .child(
                                 Icon::new(LucideIcon::ShieldAlert)
-                                    .size(px(14.))
+                                    .size(zpx(14.))
                                     .text_color(self.c(warn)),
                             )
                             .child(

@@ -17,6 +17,15 @@ cargo test --workspace
 
 **Build deps (Linux):** `pg_query` requires `clang` / `libclang`; GPUI (`wgpu` + `wayland`/`x11`) requires `vulkan`, `wayland-client`, `xkbcommon`, `xcb`, `dbus-1` dev libraries.
 
+## Fewer tool calls
+
+These override the "Required workflow" steps in the parent `CLAUDE.md`:
+
+- Skip `index_health` unless a Gortex call fails.
+- Use `get_editing_context` only for files over 500 lines.
+- Batch independent reads and searches in one message.
+- While working, run only the related tests (`cargo test -p <crate> <filter>`). Run the whole gate once, at the end, with `make agent-check`. It empties the test database, so don't run it while another session is testing.
+
 ## Safety
 - Never run commands that could crash the live Wayland/Hyprland compositor unprompted.
 - Never auto-commit or push; propose diffs and let the user commit.

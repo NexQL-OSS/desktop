@@ -3,12 +3,13 @@
 //! fields, pick a platform for sensible defaults, test, then save. The
 //! password goes to the keyring and never into `config.toml`.
 
+use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
     Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, px, relative,
+    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _, relative,
 };
 
 use super::NexqlDesktopApp;
@@ -41,11 +42,11 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         h_flex()
             .id(id)
-            .h(px(28.))
+            .h(zpx(28.))
             .px_3()
             .items_center()
             .flex_shrink_0()
-            .rounded(px(14.))
+            .rounded(zpx(14.))
             .cursor_pointer()
             .text_small()
             .whitespace_nowrap()
@@ -75,11 +76,11 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let head = h_flex()
             .id(id)
-            .h(px(40.))
+            .h(zpx(40.))
             .px_3()
             .gap_2()
             .items_center()
-            .rounded(px(12.))
+            .rounded(zpx(12.))
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .child(
@@ -88,12 +89,12 @@ impl NexqlDesktopApp {
                 } else {
                     LucideIcon::ChevronRight
                 })
-                .size(px(14.))
+                .size(zpx(14.))
                 .text_color(self.c(self.palette.fg_muted)),
             )
             .child(
                 Icon::new(icon)
-                    .size(px(15.))
+                    .size(zpx(15.))
                     .text_color(self.c(self.palette.accent)),
             )
             .child(
@@ -163,7 +164,7 @@ impl NexqlDesktopApp {
                     .child(if editing.is_some() {
                         v_flex().gap_1().flex_1().child(self.label("Name")).child(
                             div()
-                                .h(px(28.))
+                                .h(zpx(28.))
                                 .flex()
                                 .items_center()
                                 .text_ui()
@@ -179,7 +180,7 @@ impl NexqlDesktopApp {
                     .gap_3()
                     .child(self.conn_field("Host", &form.host_input))
                     .child(
-                        div().w(px(110.)).flex_shrink_0().child(
+                        div().w(zpx(110.)).flex_shrink_0().child(
                             v_flex()
                                 .gap_1()
                                 .child(self.label("Port"))
@@ -349,7 +350,7 @@ impl NexqlDesktopApp {
                                 .gap_3()
                                 .child(self.conn_field("SSH host", &form.ssh_host_input))
                                 .child(
-                                    div().w(px(110.)).flex_shrink_0().child(
+                                    div().w(zpx(110.)).flex_shrink_0().child(
                                         v_flex()
                                             .gap_1()
                                             .child(self.label("SSH port"))
@@ -410,13 +411,13 @@ impl NexqlDesktopApp {
         let section = |content: gpui_kit::Div| {
             content
                 .p_4()
-                .rounded(px(CARD_RADIUS))
+                .rounded(zpx(CARD_RADIUS))
                 .bg(self.c(self.palette.bg0))
                 .border_1()
                 .border_color(self.ca(self.palette.fg0, 0.07))
         };
         let folds = v_flex()
-            .rounded(px(CARD_RADIUS))
+            .rounded(zpx(CARD_RADIUS))
             .bg(self.c(self.palette.bg0))
             .border_1()
             .border_color(self.ca(self.palette.fg0, 0.07))
@@ -437,7 +438,7 @@ impl NexqlDesktopApp {
                 .px_3()
                 .py_2()
                 .items_center()
-                .rounded(px(12.))
+                .rounded(zpx(12.))
                 .bg(self.ca(color, 0.12))
                 .text_color(self.c(color))
                 .text_small()
@@ -447,7 +448,7 @@ impl NexqlDesktopApp {
                     } else {
                         LucideIcon::CircleCheck
                     })
-                    .size(px(14.)),
+                    .size(zpx(14.)),
                 )
                 .child(div().flex_1().min_w_0().child(text.clone()))
         });
@@ -470,11 +471,11 @@ impl NexqlDesktopApp {
                 v_flex()
                     .id("conn-box")
                     .key_context("ConnectionEditor")
-                    .w(px(660.))
+                    .w(zpx(660.))
                     .max_w(relative(0.94))
                     .max_h(relative(0.92))
                     .bg(self.c(self.palette.bg1))
-                    .rounded(px(CARD_RADIUS + 4.))
+                    .rounded(zpx(CARD_RADIUS + 4.))
                     .border_1()
                     .border_color(self.ca(self.palette.fg0, 0.1))
                     .shadow_lg()
@@ -487,29 +488,29 @@ impl NexqlDesktopApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         h_flex()
-                            .h(px(52.))
+                            .h(zpx(52.))
                             .flex_shrink_0()
                             .px_4()
                             .gap_3()
                             .items_center()
                             .child(
                                 div()
-                                    .size(px(28.))
-                                    .rounded(px(9.))
+                                    .size(zpx(28.))
+                                    .rounded(zpx(9.))
                                     .bg(self.ca(self.palette.accent, 0.16))
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .child(
                                         Icon::new(LucideIcon::Database)
-                                            .size(px(15.))
+                                            .size(zpx(15.))
                                             .text_color(self.c(self.palette.accent)),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex_1()
-                                    .text_size(px(15.))
+                                    .text_size(tpx(15.))
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(title),
                             )

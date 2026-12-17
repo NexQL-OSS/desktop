@@ -5,6 +5,7 @@ pub mod app_control;
 pub mod backend;
 pub mod catalog;
 pub mod commands;
+pub mod external;
 pub mod mcp;
 pub mod mentions;
 pub mod nexql_tools;
@@ -21,6 +22,10 @@ pub use backend::{ToolBackend, ToolRouter};
 pub use commands::{
     CommandAction, CommandKind, SlashCommand, all_commands, builtin_commands, expand_template,
     filter_commands, read_project_rules,
+};
+pub use external::{
+    CliOutcome, CliRequest, McpLaunch, build_invocation, find_program, render_prompt, resolve_mcp,
+    run_cli,
 };
 pub use mcp::{
     McpClient, McpHub, McpServerConfig, ServerStatus, exposed_name, load_mcp_servers,
