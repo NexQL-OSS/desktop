@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [0.2.1] - 2026-12-17
 
 - **New SQL file** in a database's right-click menu opens an empty file on that database.
 - SQL files and notebooks show the database they run on, also for a connection's own database: `Falcon DB/postgres` instead of `Falcon DB`. Editing a connection's database no longer moves files written for the old one.
