@@ -12,16 +12,42 @@ pub enum CopyFormat {
     Csv,
     Text,
     Binary,
+    Xlsx,
+    Json,
+    /// Written here from streamed rows, not by `COPY`.
+    SqlInsert,
+    Markdown,
+    Html,
 }
 
 impl CopyFormat {
-    pub const ALL: [CopyFormat; 3] = [CopyFormat::Csv, CopyFormat::Text, CopyFormat::Binary];
+    pub const EXPORT_ALL: [CopyFormat; 7] = [
+        CopyFormat::Csv,
+        CopyFormat::Text,
+        CopyFormat::Binary,
+        CopyFormat::Xlsx,
+        CopyFormat::SqlInsert,
+        CopyFormat::Markdown,
+        CopyFormat::Html,
+    ];
+    pub const IMPORT_ALL: [CopyFormat; 5] = [
+        CopyFormat::Csv,
+        CopyFormat::Text,
+        CopyFormat::Binary,
+        CopyFormat::Xlsx,
+        CopyFormat::Json,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Csv => "CSV",
             Self::Text => "Text",
             Self::Binary => "Binary",
+            Self::Xlsx => "Excel (.xlsx)",
+            Self::Json => "JSON",
+            Self::SqlInsert => "SQL INSERT",
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
         }
     }
 
@@ -30,7 +56,33 @@ impl CopyFormat {
             Self::Csv => "csv",
             Self::Text => "txt",
             Self::Binary => "bin",
+            Self::Xlsx => "xlsx",
+            Self::Json => "json",
+            Self::SqlInsert => "sql",
+            Self::Markdown => "md",
+            Self::Html => "html",
         }
+    }
+
+    pub fn is_structured(self) -> bool {
+        matches!(self, Self::Xlsx | Self::Json)
+    }
+
+    /// The text format rows are written in on this machine, for the formats
+    /// `COPY` has no form of.
+    pub fn row_format(self) -> Option<crate::row_export::RowFormat> {
+        use crate::row_export::RowFormat;
+        match self {
+            Self::SqlInsert => Some(RowFormat::SqlInsert),
+            Self::Markdown => Some(RowFormat::Markdown),
+            Self::Html => Some(RowFormat::Html),
+            _ => None,
+        }
+    }
+
+    /// Exported by reading rows with `SELECT`, not by `COPY ... TO`.
+    pub fn is_client_rendered(self) -> bool {
+        self == Self::Xlsx || self.row_format().is_some()
     }
 
     fn sql(self) -> &'static str {
@@ -38,6 +90,7 @@ impl CopyFormat {
             Self::Csv => "csv",
             Self::Text => "text",
             Self::Binary => "binary",
+            Self::Xlsx | Self::Json | Self::SqlInsert | Self::Markdown | Self::Html => "text",
         }
     }
 }
@@ -167,8 +220,8 @@ fn parsed(sql: String) -> Result<String, String> {
     Ok(sql)
 }
 
-/// `COPY (SELECT ...) TO STDOUT`, for the qualified, quoted `table`.
-pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
+/// `SELECT cols FROM table [WHERE filter]` for non-COPY exports (such as Excel).
+pub fn select_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
     let columns = options.column_list()?;
     let select = if columns.is_empty() {
         "*".to_string()
@@ -179,6 +232,18 @@ pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> 
     if let Some(filter) = optional(&options.filter) {
         query.push_str(&format!(" WHERE {}", expression("Filter", filter)?));
     }
+    parsed(query)
+}
+
+/// `COPY (SELECT ...) TO STDOUT`, for the qualified, quoted `table`.
+pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
+    if options.format.is_client_rendered() {
+        return select_sql(table, options);
+    }
+    if options.format == CopyFormat::Json {
+        return Err("JSON export is available from the result toolbar.".into());
+    }
+    let query = select_sql(table, options)?;
     parsed(format!(
         "COPY ({query}) TO STDOUT WITH ({})",
         options.with()?
@@ -357,6 +422,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn row_formats_export_by_select() {
+        for format in [
+            CopyFormat::SqlInsert,
+            CopyFormat::Markdown,
+            CopyFormat::Html,
+        ] {
+            assert!(CopyFormat::EXPORT_ALL.contains(&format));
+            assert!(!CopyFormat::IMPORT_ALL.contains(&format));
+            assert!(format.is_client_rendered() && !format.is_structured());
+            let options = CopyOptions {
+                format,
+                header: false,
+                columns: vec!["id".into()],
+                filter: "id > 1".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                export_sql("public.t", &options).unwrap(),
+                "SELECT id FROM public.t WHERE id > 1"
+            );
+        }
+        assert_eq!(CopyFormat::Html.extension(), "html");
+        assert_eq!(CopyFormat::Csv.row_format(), None);
     }
 
     #[test]

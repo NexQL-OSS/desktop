@@ -29,6 +29,8 @@ It opens every connection in READ mode, keeps your history encrypted, and shares
 
 Every release ships [`SHA256SUMS.txt`](https://github.com/NexQL-OSS/desktop/releases/latest/download/SHA256SUMS.txt). Linux needs a Vulkan driver and a Wayland or X11 session.
 
+Manifests for Homebrew, winget, Flatpak and the AUR are in [`packaging/`](packaging/README.md); they are not published yet.
+
 > [!NOTE]
 > Beta builds are not code-signed yet. On macOS, allow the app under System Settings › Privacy & Security › Open Anyway. On Windows, choose More info › Run anyway. NexQL Desktop is developed and tested on Linux; macOS and Windows have had less testing.
 
@@ -96,7 +98,8 @@ NexQL Bot reads your schema, runs read-only queries, explains plans and errors, 
 | | Standard (default) | HIPAA strict |
 |---|---|---|
 | Emails, phone and SSN-like numbers | Redacted | Redacted |
-| Rows the bot reads | Can be sent to the model | Values are masked first |
+| Rows the bot reads | Can be sent to the model | Values in columns that look like identifiers (names, contact details, record numbers) are masked |
+| SQL in the editor, saved queries and plans | Sent, with the redactions above | Values are masked too |
 | Cloud models | Allowed | Blocked until you allow them |
 | Query history | Encrypted | Encrypted, with literals and comments removed |
 
@@ -126,7 +129,7 @@ This works on Linux. macOS is untested, and Windows is not supported yet.
 
 ## Bring your connections. Leave the passwords.
 
-Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS Code settings** or a **`.env` file** in Settings › Connections. Passwords are never imported; you are asked on first connect. Coming from pgAdmin? Read the [migration guide](docs/migrating-from-pgadmin.md).
+Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS Code settings** or a **`.env` file** in Settings › Connections. Passwords are never imported; you are asked on first connect. Coming from pgAdmin? Read the [pgAdmin guide](docs/migrating-from-pgadmin.md). Coming from DBeaver? Read the [DBeaver guide](docs/migrating-from-dbeaver.md).
 
 ## The rest of the workbench, one palette away
 

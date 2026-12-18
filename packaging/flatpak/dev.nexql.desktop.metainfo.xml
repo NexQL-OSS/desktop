@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Validate: flatpak run --command=appstreamcli org.flatpak.Builder validate packaging/flatpak/dev.nexql.desktop.metainfo.xml -->
+<component type="desktop-application">
+  <id>dev.nexql.desktop</id>
+  <name>NexQL Desktop</name>
+  <summary>Native PostgreSQL workbench, read-only by default</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0 OR GPL-3.0-only</project_license>
+  <developer id="dev.nexql">
+    <name>NexQL-OSS</name><!-- TODO confirm the developer name -->
+  </developer>
+  <url type="homepage">https://nexql.astrx.dev/desktop</url>
+  <url type="bugtracker">https://github.com/NexQL-OSS/desktop/issues</url>
+  <url type="vcs-browser">https://github.com/NexQL-OSS/desktop</url>
+  <description>
+    <p>NexQL Desktop is a native PostgreSQL workbench written in Rust and drawn on the GPU.</p>
+    <p>Every connection opens in READ mode. It has a SQL editor with notebooks, a schema explorer, EXPLAIN plans, ER diagrams, data compare and transfer, backup and restore, and NexQL Bot, an assistant that works with your own model.</p>
+    <p>It shares one config with NexQL for VS Code and NexQL MCP.</p>
+  </description>
+  <launchable type="desktop-id">dev.nexql.desktop.desktop</launchable>
+  <provides>
+    <binary>nexql-desktop</binary>
+  </provides>
+  <categories>
+    <category>Development</category>
+    <category>Database</category>
+  </categories>
+  <keywords>
+    <keyword>postgres</keyword>
+    <keyword>postgresql</keyword>
+    <keyword>sql</keyword>
+  </keywords>
+  <screenshots>
+    <screenshot type="default">
+      <!-- TODO use a raw URL at a release tag: docs/images/workbench.webp may not be accepted, Flathub wants PNG or JPEG -->
+      <image>https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.1/docs/images/workbench.png</image>
+      <caption>Explorer, SQL editor, results and NexQL Bot in one window</caption>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <releases>
+    <release version="0.2.1" date="2026-12-17">
+      <url>https://github.com/NexQL-OSS/desktop/blob/main/CHANGELOG.md</url>
+    </release>
+  </releases>
+</component>

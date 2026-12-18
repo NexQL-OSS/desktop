@@ -66,17 +66,20 @@ impl NexqlDesktopApp {
             self.update_dismissed = None;
         }
         match self.update {
-            UpdateState::Idle => {}
+            UpdateState::Idle => {
+                self.update = UpdateState::Checking;
+                self.share_update();
+            }
             // A release is already known: a manual check just shows its card.
             UpdateState::Available { .. } | UpdateState::Failed { .. } if manual => {
                 cx.notify();
                 return;
             }
+            // A scheduled one looks for a newer release, leaving the card up.
+            UpdateState::Available { .. } | UpdateState::Failed { .. } => {}
             _ => return,
         }
-        self.update = UpdateState::Checking;
         let channel = self.env.settings.update_channel;
-        self.share_update();
         let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn(async move {
             let result = updater::check(channel).await;
@@ -87,32 +90,30 @@ impl NexqlDesktopApp {
 
     pub(super) fn on_update_event(&mut self, event: UpdateEvent, cx: &mut Context<Self>) {
         match event {
-            UpdateEvent::Checked { manual, result } => match result {
-                Ok(Some(info)) => {
-                    let support = std::env::current_exe()
-                        .map(|exe| updater::install_support(&exe))
-                        .unwrap_or_else(|e| InstallSupport::No(e.to_string()));
-                    self.log(format!("NexQL {} is available.", info.version));
-                    self.update = UpdateState::Available { info, support };
-                }
-                Ok(None) => {
+            UpdateEvent::Checked { manual, result } => {
+                super::windows::note_update_check(result.is_err(), cx);
+                if !matches!(result, Ok(Some(_))) && matches!(self.update, UpdateState::Checking) {
                     self.update = UpdateState::Idle;
-                    if manual {
-                        self.warn(
-                            format!("NexQL {} is up to date.", updater::CURRENT_VERSION),
-                            cx,
-                        );
+                }
+                match result {
+                    Ok(Some(info)) => self.offer_update(info),
+                    Ok(None) => {
+                        if manual {
+                            self.warn(
+                                format!("NexQL {} is up to date.", updater::CURRENT_VERSION),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        if manual {
+                            self.warn(format!("Could not check for updates: {error}"), cx);
+                        } else {
+                            self.log(format!("Update check failed: {error}"));
+                        }
                     }
                 }
-                Err(error) => {
-                    self.update = UpdateState::Idle;
-                    if manual {
-                        self.warn(format!("Could not check for updates: {error}"), cx);
-                    } else {
-                        self.log(format!("Update check failed: {error}"));
-                    }
-                }
-            },
+            }
             UpdateEvent::Progress { received, total } => {
                 if let UpdateState::Downloading {
                     received: r,
@@ -159,6 +160,23 @@ impl NexqlDesktopApp {
         }
         self.share_update();
         cx.notify();
+    }
+
+    /// Shows the card for a release not already on it. An install under way
+    /// is left alone.
+    fn offer_update(&mut self, info: UpdateInfo) {
+        match &self.update {
+            UpdateState::Idle | UpdateState::Checking => {}
+            UpdateState::Available { info: shown, .. }
+            | UpdateState::Failed { info: shown, .. }
+                if shown.version != info.version => {}
+            _ => return,
+        }
+        let support = std::env::current_exe()
+            .map(|exe| updater::install_support(&exe))
+            .unwrap_or_else(|e| InstallSupport::No(e.to_string()));
+        self.log(format!("NexQL {} is available.", info.version));
+        self.update = UpdateState::Available { info, support };
     }
 
     /// The other windows show the same card.

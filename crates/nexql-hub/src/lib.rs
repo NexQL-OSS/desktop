@@ -11,6 +11,9 @@ pub mod jsonc;
 pub mod paths;
 #[cfg(unix)]
 mod peer;
+#[cfg(windows)]
+mod pipe;
+pub mod resources;
 pub mod scoped;
 
 pub use attach::attach_stream;
@@ -22,13 +25,18 @@ pub use importers::{
 };
 pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
 pub use interop::{
-    DesktopProfile, PgsqlCell, PgsqlNotebook, SharedProfileUpdate, SshProfile,
-    load_and_update_profile_lossless, read_desktop_profile, write_atomic_keeping_mode,
-    write_private_atomic,
+    DesktopProfile, PgsqlCell, PgsqlNotebook, ProxyProfile, SharedProfileUpdate, SshProfile,
+    load_and_update_profile_lossless, normalize_folder, parse_tags, read_desktop_profile,
+    write_atomic_keeping_mode, write_private_atomic,
 };
+#[cfg(unix)]
+pub use ipc::ChildServer;
 pub use ipc::{
-    BackendFactory, ChildServer, ClientAllowlist, HubClient, McpHubServer, PendingClient,
-    current_uid,
+    BackendFactory, ClientAllowlist, HubClient, HubEvent, HubExtras, McpHubServer, PairedToken,
+    PendingClient, child_address, current_uid,
 };
 pub use jsonc::{patch_jsonc, strip_jsonc};
+#[cfg(windows)]
+pub use pipe::ChildServer;
+pub use resources::{HubPromptBackend, HubResourceBackend};
 pub use scoped::{McpSessionContext, ScopedToolBackend};

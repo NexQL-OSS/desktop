@@ -3,11 +3,12 @@
 //! something shared publishes a [`Change`], which reaches the others.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity, Global, TaskExt as _,
-    WeakEntity, Window, WindowBounds, WindowOptions, point, px,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, point, px,
 };
 use nexql_state::SavedQuery;
 use nexql_theme::{ThemePalette, load_custom_themes};
@@ -22,12 +23,21 @@ use super::settings_view::SettingsPage;
 use super::update_ui::{UpdateEvent, UpdateState};
 use super::{NexqlDesktopApp, RailSection};
 use crate::commands::Keymap;
+use crate::open_files::Inbox;
 use crate::settings::Settings;
 use crate::updater;
 
 /// First check after start, so it never competes with opening the window.
 const FIRST_CHECK_AFTER: Duration = Duration::from_secs(12);
-const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const CHECK_FILES_EVERY: Duration = Duration::from_millis(400);
+/// How often a running app asks again.
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+/// How soon to ask again after a check that failed, often because the network
+/// was not up yet.
+const RETRY_AFTER: Duration = Duration::from_secs(5 * 60);
+/// How often the clock is looked at. Timers stand still while the machine
+/// sleeps, so the wait is measured on the wall clock instead.
+const CHECK_TICK: Duration = Duration::from_secs(60);
 
 /// Something shared that one window changed.
 #[derive(Clone)]
@@ -69,6 +79,8 @@ struct Windows {
     /// The fonts as they were before any setting was applied to the theme.
     fonts: Fonts,
     checking_updates: bool,
+    /// The last update check did not get an answer.
+    update_check_failed: bool,
 }
 
 impl Global for Windows {}
@@ -109,6 +121,7 @@ pub(super) fn register(
             bus,
             fonts: fonts.clone(),
             checking_updates: false,
+            update_check_failed: false,
         });
         cx.spawn(async move |cx| {
             while let Some(message) = messages.recv().await {
@@ -161,6 +174,54 @@ pub(crate) fn serve_control(mut calls: mpsc::UnboundedReceiver<ControlCall>, cx:
     .detach();
 }
 
+/// How every window opens: with the app's name, and on Linux the id that gives
+/// it the icon of the installed app.
+pub(crate) fn window_options(bounds: WindowBounds) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("NexQL Desktop".into()),
+            ..Default::default()
+        }),
+        app_id: Some("nexql-desktop".into()),
+        ..Default::default()
+    }
+}
+
+/// Opens `files`, then those later starts of the app hand over, in the window
+/// last focused.
+pub(crate) fn serve_files(mut inbox: Inbox, files: Vec<PathBuf>, cx: &mut App) {
+    cx.spawn(async move |cx| {
+        let mut waiting = files;
+        loop {
+            waiting.extend(inbox.take());
+            if !waiting.is_empty() {
+                cx.update(|cx| {
+                    let focused = cx.try_global::<Windows>().map(|w| w.focused);
+                    let windows = live(cx);
+                    let target = windows
+                        .iter()
+                        .find(|(seq, ..)| Some(*seq) == focused)
+                        .or_else(|| windows.first());
+                    // The first window may still be opening: try again then.
+                    if let Some((_, handle, app)) = target {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            window.activate_window();
+                            app.update(cx, |app, cx| {
+                                for path in waiting.drain(..) {
+                                    app.open_file(&path, window, cx);
+                                }
+                            });
+                        });
+                    }
+                });
+            }
+            cx.background_executor().timer(CHECK_FILES_EVERY).await;
+        }
+    })
+    .detach();
+}
+
 fn live(cx: &App) -> Vec<(u64, AnyWindowHandle, Entity<NexqlDesktopApp>)> {
     cx.try_global::<Windows>()
         .map(|windows| {
@@ -208,8 +269,8 @@ fn deliver(message: Message, cx: &mut App) {
     }
 }
 
-/// Looks for a release shortly after start and then every few hours, once for
-/// the whole app however many windows are open.
+/// Looks for a release shortly after start and then every hour, once for the
+/// whole app however many windows are open.
 pub(super) fn start_update_checks(cx: &mut App) {
     let Some(windows) = cx.try_global::<Windows>() else {
         return;
@@ -221,23 +282,44 @@ pub(super) fn start_update_checks(cx: &mut App) {
     updater::cleanup_after_update();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(FIRST_CHECK_AFTER).await;
+        let mut last = None;
         loop {
             cx.update(|cx| {
+                let failed = cx
+                    .try_global::<Windows>()
+                    .is_some_and(|w| w.update_check_failed);
+                if !check_due(last, SystemTime::now(), failed) {
+                    return;
+                }
                 let Some((_, handle, app)) = live(cx).into_iter().next() else {
                     return;
                 };
                 let _ = handle.update(cx, |_, _, cx| {
                     app.update(cx, |app, cx| {
                         if app.env.settings.auto_update_check {
+                            last = Some(SystemTime::now());
                             app.check_for_updates(false, cx);
                         }
                     })
                 });
             });
-            cx.background_executor().timer(CHECK_EVERY).await;
+            cx.background_executor().timer(CHECK_TICK).await;
         }
     })
     .detach();
+}
+
+/// Records whether the last update check got an answer.
+pub(super) fn note_update_check(failed: bool, cx: &mut App) {
+    if cx.has_global::<Windows>() {
+        cx.global_mut::<Windows>().update_check_failed = failed;
+    }
+}
+
+fn check_due(last: Option<SystemTime>, now: SystemTime, failed: bool) -> bool {
+    let wait = if failed { RETRY_AFTER } else { CHECK_EVERY };
+    // A clock set back also counts as due.
+    last.is_none_or(|last| now.duration_since(last).map_or(true, |since| since >= wait))
 }
 
 impl NexqlDesktopApp {
@@ -373,10 +455,7 @@ impl NexqlDesktopApp {
         let bounds = Bounds::new(here.origin + point(px(32.), px(32.)), here.size);
         cx.defer(move |cx| {
             gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    ..Default::default()
-                },
+                window_options(WindowBounds::Windowed(bounds)),
                 cx,
                 move |window, cx| {
                     window.activate_window();
@@ -485,5 +564,21 @@ impl NexqlDesktopApp {
         for table in tables {
             table.update(cx, |table, cx| table.refresh(cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod update_schedule_tests {
+    use super::*;
+
+    #[test]
+    fn checks_hourly_and_retries_a_failure_sooner() {
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(check_due(None, start, false));
+        let later = start + RETRY_AFTER;
+        assert!(!check_due(Some(start), later, false));
+        assert!(check_due(Some(start), later, true));
+        assert!(check_due(Some(start), start + CHECK_EVERY, false));
+        assert!(check_due(Some(later), start, false));
     }
 }

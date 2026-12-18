@@ -14,7 +14,7 @@ use nexql_state::PrivacyMode;
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, ResultTab};
-use crate::psql::{PsqlOptions, PsqlTerminal, encode_key};
+use crate::psql::{PsqlOptions, PsqlTerminal, encode_key, psql_program};
 
 const ROWS: u16 = 24;
 
@@ -40,12 +40,65 @@ impl NexqlDesktopApp {
             cx.notify();
             return;
         };
+        let params = live.session.params().clone();
+        let name = self.ws.profile.clone().unwrap_or_default();
+        let profile = self.config.profiles.get(&name).cloned();
+        if profile
+            .as_ref()
+            .is_none_or(|p| p.password_command.is_none())
+        {
+            self.launch_psql(&params, window, cx);
+            return;
+        }
+        // The login token this session connected with may have expired.
+        let id = self.ws.id;
+        let fresh = self.env.runtime.spawn(async move {
+            crate::profiles::refresh_login(&name, profile.as_ref(), params).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let fresh = fresh.await.unwrap_or_else(|e| Err(e.to_string()));
+            let _ = this.update_in(cx, |app, window, cx| {
+                // Another connection may be on screen by now.
+                if app.ws.id != id {
+                    return;
+                }
+                match fresh {
+                    Ok(params) => app.launch_psql(&params, window, cx),
+                    Err(why) => {
+                        app.ws.psql_error = Some(why);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn launch_psql(
+        &mut self,
+        params: &nexql_conn::ConnectionParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = self.live() else {
+            return;
+        };
         let options = PsqlOptions {
             tunneled: live.session.is_tunneled(),
             read_only: self.ws.access_mode == AccessMode::Read,
             no_history: self.env.state_store.privacy() == PrivacyMode::HipaaStrict,
         };
-        match PsqlTerminal::spawn(live.session.params(), options, ROWS, columns_for(window)) {
+        let user_dir = crate::pg_tools::user_tools_dir(self.env.settings.pg_tools_dir.as_deref());
+        let program = match psql_program(user_dir.as_deref(), &self.env.data_dir) {
+            Ok(program) => program,
+            Err(why) => {
+                self.note_missing_pg_tool("psql", None);
+                self.ws.psql_error = Some(why);
+                cx.notify();
+                return;
+            }
+        };
+        match PsqlTerminal::spawn(&program, params, options, ROWS, columns_for(window)) {
             Ok(terminal) => {
                 self.ws.psql = Some(terminal);
                 self.ws.psql_error = None;
@@ -195,6 +248,11 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.err))
                     .child(why.clone()),
             );
+        }
+        if self.ws.psql_error.is_some()
+            && let Some(notice) = self.render_missing_pg_tool("psql-tools-download", &["psql"], cx)
+        {
+            screen = screen.child(notice);
         }
         match &self.ws.psql {
             Some(terminal) => {

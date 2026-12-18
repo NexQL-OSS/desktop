@@ -2,6 +2,9 @@
 //! PostgreSQL client tools, with the form state they edit.
 
 mod ai;
+mod pg_tools_ui;
+
+pub(in crate::app) use pg_tools_ui::{MissingTool, ToolsFetch};
 
 use crate::kit::{tpx, zpx};
 use std::path::{Path, PathBuf};
@@ -178,6 +181,10 @@ pub(super) struct SettingsForm {
     privacy_at_start: PrivacyMode,
     tool_report: Vec<(String, String, bool)>,
     tools_checking: bool,
+    /// A client-tools download (see `pg_tools_ui`).
+    pub(in crate::app) tools_fetch: ToolsFetch,
+    /// A tool a view could not use, to offer the download there.
+    pub(in crate::app) tools_missing: Option<MissingTool>,
     /// The switch flipped last, so only it animates.
     pub(super) just_toggled: Option<&'static str>,
     /// What was copied last, shown as a check for a moment.
@@ -224,6 +231,8 @@ impl SettingsForm {
             privacy_at_start: settings.privacy,
             tool_report: Vec::new(),
             tools_checking: false,
+            tools_fetch: ToolsFetch::default(),
+            tools_missing: None,
             just_toggled: None,
             copied: None,
         }
@@ -1024,7 +1033,7 @@ impl NexqlDesktopApp {
         let data_dir = self.env.data_dir.clone();
         self.settings_form.tools_checking = true;
         let task = cx.background_executor().spawn(async move {
-            ["psql", "pg_dump", "pg_restore"]
+            ["psql", "pg_dump", "pg_restore", "pg_dumpall"]
                 .into_iter()
                 .map(|tool| {
                     match crate::pg_tools::resolve_tool(tool, user_dir.as_deref(), &data_dir, None)
@@ -1061,7 +1070,7 @@ impl NexqlDesktopApp {
         let mut section = self
             .section(
                 "PostgreSQL client tools",
-                "Used by backup, restore and the psql terminal. Looked up here first, then NexQL's tools folder, then PATH.",
+                "Used by backup, restore and the psql terminal. Looked up here first, then the tools NexQL downloaded, then PATH.",
             )
             .child(
                 h_flex()
@@ -1134,6 +1143,14 @@ impl NexqlDesktopApp {
                             .child(self.muted(status.clone())),
                     ),
             );
+        }
+        let any_missing = form.tool_report.iter().any(|(_, _, found)| !found);
+        if any_missing || !matches!(form.tools_fetch, ToolsFetch::Idle) {
+            section = section.child(self.render_pg_tools_download(
+                "tools-download",
+                self.connected_server_major(),
+                cx,
+            ));
         }
         section
     }

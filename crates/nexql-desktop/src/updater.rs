@@ -270,7 +270,7 @@ fn http_client() -> Result<HttpClient, String> {
 
 /// GETs `url`, following redirects (release downloads redirect to a CDN).
 /// Only `https` is accepted, at every hop. Nothing identifying is sent.
-async fn get(url: &str) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+pub(crate) async fn get(url: &str) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let client = http_client()?;
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
@@ -581,7 +581,13 @@ pub fn cleanup_after_update() {
 /// Starts the freshly installed program. On Unix it waits a moment so the
 /// running window has released the MCP socket first.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    // Files given at the start are in the restored tabs by now.
+    let files = crate::open_files::files_in(&std::env::args().skip(1).collect::<Vec<_>>());
+    let args: Vec<String> = if files.is_empty() {
+        std::env::args().skip(1).collect()
+    } else {
+        Vec::new()
+    };
     #[cfg(unix)]
     let spawned = std::process::Command::new("sh")
         .arg("-c")

@@ -36,7 +36,7 @@ impl NexqlDesktopApp {
         hsla(HUES[hash % HUES.len()] / 360., 0.65, 0.6, 1.)
     }
 
-    /// Which connection the open tab, or the notebook, runs on; picking
+    /// Which database the open tab, or the notebook, runs on; picking
     /// another moves it there.
     pub(super) fn render_connection_picker(
         &self,
@@ -50,10 +50,10 @@ impl NexqlDesktopApp {
             self.tabs.get(self.active_tab).and_then(|t| t.conn.clone())
         }
         .unwrap_or_else(|| self.ws.key());
-        let choices: Vec<(WorkspaceKey, Hsla)> = self
+        let choices: Vec<(WorkspaceKey, String)> = self
             .open_connections()
             .into_iter()
-            .map(|ws| (ws.key(), self.connection_color(&ws.key())))
+            .map(|ws| (ws.key(), self.target_name(&ws.key())))
             .collect();
         let color = self.connection_color(&bound);
         let weak = cx.weak_entity();
@@ -65,16 +65,16 @@ impl NexqlDesktopApp {
                     .gap_1p5()
                     .items_center()
                     .child(div().size(zpx(8.)).rounded(zpx(4.)).bg(color))
-                    .child(div().text_small().child(bound.label()))
+                    .child(div().text_small().child(self.target_name(&bound)))
                     .child(Icon::new(LucideIcon::ChevronDown).size(zpx(12.))),
             )
-            .tooltip("The connection this runs on")
+            .tooltip("The database this runs on")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for (key, _) in &choices {
+                for (key, name) in &choices {
                     let weak = weak.clone();
                     let target = key.clone();
                     menu = menu.item(
-                        PopupMenuItem::new(key.label())
+                        PopupMenuItem::new(name.clone())
                             .checked(*key == bound)
                             .on_click(move |_, window, cx| {
                                 let _ = weak.update(cx, |app, cx| {

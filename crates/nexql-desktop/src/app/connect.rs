@@ -13,7 +13,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use super::conn_workspace::WorkspaceKey;
 use super::server_tree::ServerList;
-use super::{CatalogSnapshot, NexqlDesktopApp, UiEvent};
+use super::{CatalogSnapshot, NexqlDesktopApp, RailSection, UiEvent};
 use crate::completion::SchemaIndex;
 use crate::profiles::{
     self, ConnectError, ConnectRequest, Opened, limit_mode, mode_label, next_mode,
@@ -28,6 +28,7 @@ pub(super) struct Live {
 /// What the explorer can open on a database.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum DatabaseTool {
+    SqlFile,
     Notebook,
     Psql,
 }
@@ -36,6 +37,8 @@ pub(super) enum ConnState {
     Offline,
     Connecting,
     Live(Live),
+    /// The server or network closed a previously live connection.
+    Disconnected(String),
     Failed(String),
 }
 
@@ -72,19 +75,29 @@ pub(super) fn sorted_profile_names(config: &ConfigFile) -> Vec<String> {
     names
 }
 
+/// Each profile's folder (`prod/eu`): the shared `folder` key, else the
+/// `desktop.group` that Desktop 0.2.1 and older wrote.
 pub(super) fn load_profile_groups(
     config_path: &Path,
     names: &[String],
 ) -> BTreeMap<String, String> {
+    let shared = ConfigFile::load_path(config_path).unwrap_or_default();
     let mut groups = BTreeMap::new();
     for name in names {
-        if let Ok(desktop) = read_desktop_profile(config_path, name)
-            && let Some(group) = desktop.group
-        {
-            let trimmed = group.trim();
-            if !trimmed.is_empty() {
-                groups.insert(name.clone(), trimmed.to_string());
-            }
+        let folder = shared
+            .profiles
+            .get(name)
+            .and_then(|p| p.folder.as_deref())
+            .and_then(nexql_hub::normalize_folder)
+            .or_else(|| {
+                read_desktop_profile(config_path, name)
+                    .ok()?
+                    .group
+                    .as_deref()
+                    .and_then(nexql_hub::normalize_folder)
+            });
+        if let Some(folder) = folder {
+            groups.insert(name.clone(), folder);
         }
     }
     groups
@@ -101,6 +114,21 @@ pub(super) fn load_profile_envs(path: &Path, names: &[String]) -> BTreeMap<Strin
         .collect()
 }
 
+/// The database a profile connects to unless told another.
+pub(super) fn own_database(profile: &nexql_conn::ProfileConfig) -> String {
+    profile
+        .dbname
+        .clone()
+        .or_else(|| {
+            profile
+                .url
+                .as_deref()
+                .and_then(|url| nexql_conn::params_from_url(url).ok())
+                .and_then(|p| p.dbname)
+        })
+        .unwrap_or_else(|| "postgres".into())
+}
+
 impl NexqlDesktopApp {
     pub(super) fn live(&self) -> Option<&Live> {
         match &self.ws.conn {
@@ -110,26 +138,26 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn connection_label(&self) -> String {
-        let name = match (&self.ws.profile, &self.ws.database_override) {
-            (Some(name), Some(db)) => format!("{name}/{db}"),
-            (Some(name), None) => name.clone(),
-            (None, _) => "no profile".into(),
+        let name = match &self.ws.profile {
+            Some(_) => self.target_name(&self.ws.key()),
+            None => "no profile".into(),
         };
         match &self.ws.conn {
             ConnState::Offline if self.profile_names.is_empty() => "No connections yet".into(),
             ConnState::Offline => format!("{name} · not connected"),
             ConnState::Connecting => format!("{name} · connecting..."),
             ConnState::Live(live) => {
-                let tunnel = if live.session.is_tunneled() {
-                    " · SSH"
-                } else {
-                    ""
-                };
+                let tunnel = live
+                    .session
+                    .tunnel_label()
+                    .map(|via| format!(" · {via}"))
+                    .unwrap_or_default();
                 format!(
                     "{name} · {:?}{tunnel}",
                     live.session.capabilities().effective_mode
                 )
             }
+            ConnState::Disconnected(_) => format!("{name} · disconnected"),
             ConnState::Failed(_) => format!("{name} · connection failed"),
         }
     }
@@ -154,6 +182,8 @@ impl NexqlDesktopApp {
         self.close_parked(|ws| ws.profile == profile);
         self.pending_reveal = None;
         self.drop_connection(false, cx);
+        self.forget_fold(&self.ws.key());
+        self.ws.schema_wanted = false;
         true
     }
 
@@ -187,6 +217,9 @@ impl NexqlDesktopApp {
         self.ws.pending_tool = None;
         self.ws.access_mode = AccessMode::Read;
         self.ws.access_ceiling = AccessMode::Read;
+        self.ws.max_rows = None;
+        self.ws.reconnect_mode = None;
+        self.ws.pending_run = None;
         self.ws.host_key_prompt = None;
         self.ws.passphrase_prompt = None;
         self.ws.last_exec_ms = None;
@@ -207,9 +240,15 @@ impl NexqlDesktopApp {
         }
         self.ws.erd_selected = None;
         self.ws.erd_schema = None;
+        self.ws.erd_positions.clear();
+        self.ws.erd_drag = None;
+        self.ws.erd_link_from = None;
+        self.ws.erd_link_mode = false;
         self.ws.catalog_loading = false;
+        self.ws.schema_read = false;
         self.ws.selected_object = None;
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         self.ws.focus = None;
         self.ws.parts.clear();
         self.ws.names.clear();
@@ -302,10 +341,26 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         match tool {
+            DatabaseTool::SqlFile => self.new_sql_file(window, cx),
             DatabaseTool::Notebook => self.new_notebook(window, cx),
             DatabaseTool::Psql => self.open_psql(window, cx),
         }
         cx.notify();
+    }
+
+    /// Shows an empty SQL file on the database on screen. Switching to a
+    /// database may have just opened one, which is then used.
+    fn new_sql_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let key = self.ws.key();
+        let empty = self
+            .tabs
+            .iter()
+            .position(|t| t.conn.as_ref() == Some(&key) && t.sql.trim().is_empty());
+        match empty {
+            Some(index) => self.select_tab(index, window, cx),
+            None => self.open_tab(None, String::new(), window, cx),
+        }
+        self.active_rail = RailSection::Sql;
     }
 
     /// The database the explorer shows as connected: the live one, or the one
@@ -325,20 +380,11 @@ impl NexqlDesktopApp {
 
     /// The database a profile names, before any switch.
     pub(super) fn profile_database(&self, name: &str) -> String {
-        let Some(profile) = self.config.profiles.get(name) else {
-            return String::new();
-        };
-        profile
-            .dbname
-            .clone()
-            .or_else(|| {
-                profile
-                    .url
-                    .as_deref()
-                    .and_then(|url| nexql_conn::params_from_url(url).ok())
-                    .and_then(|p| p.dbname)
-            })
-            .unwrap_or_else(|| "postgres".into())
+        self.config
+            .profiles
+            .get(name)
+            .map(own_database)
+            .unwrap_or_default()
     }
 
     /// Connects the workspace on screen. `same_server` keeps the explorer's
@@ -351,9 +397,7 @@ impl NexqlDesktopApp {
         self.drop_connection(same_server, cx);
         if !same_server {
             // A new connection opens unfolded.
-            self.collapsed_sections.remove("active-connection");
-            let key = self.ws.key();
-            self.unfold_database(&key);
+            self.folded_conns.remove(&name);
         }
         self.workspace_dirty = true;
         let Some(profile) = self.config.profiles.get(&name).cloned() else {
@@ -361,6 +405,7 @@ impl NexqlDesktopApp {
             return;
         };
         self.ws.access_ceiling = profiles::access_ceiling(profile.access_mode.as_deref());
+        self.ws.max_rows = profile.max_rows.filter(|&n| n > 0).map(|n| n as usize);
         self.ws.conn = ConnState::Connecting;
         self.ws.settings = Some(self.settings_fingerprint(&name));
 
@@ -399,7 +444,59 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn on_connected(&mut self, opened: Opened) {
+    /// Reconnects the active workspace with the same profile, database, access
+    /// mode, commit mode and limits.
+    pub(super) fn reconnect(&mut self, cx: &mut Context<Self>) {
+        if self.ws.profile.is_none() {
+            self.warn("No connection selected to reconnect.", cx);
+            return;
+        }
+        let reconnect_mode = self.ws.reconnect_mode.unwrap_or(self.ws.access_mode);
+        let pending_run = self.ws.pending_run.take();
+        let commit_mode = self.ws.commit_mode;
+        self.connect_current(true, cx);
+        self.ws.commit_mode = commit_mode;
+        if matches!(self.ws.conn, ConnState::Connecting) {
+            self.ws.reconnect_mode = Some(reconnect_mode);
+            self.ws.pending_run = pending_run;
+        }
+        cx.notify();
+    }
+
+    /// Marks the active workspace as disconnected after the server or network
+    /// closed the session. Preserves the access mode so a reconnect restores it.
+    pub(super) fn mark_disconnected(
+        &mut self,
+        reason: String,
+        lost_tx: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let already_disconnected = matches!(self.ws.conn, ConnState::Disconnected(_));
+        let mode = self.ws.reconnect_mode.unwrap_or(self.ws.access_mode);
+        let msg = if lost_tx {
+            format!("Connection lost ({reason}). Your open transaction was lost.")
+        } else {
+            format!("Connection lost: {reason}")
+        };
+        if let Some(running) = self.ws.running.take() {
+            self.answer_agent_waits(
+                running.id,
+                &nexql_ai::agent::ToolResult::err("the connection to the server was lost."),
+            );
+        }
+        self.ws.conn = ConnState::Disconnected(msg.clone());
+        self.ws.reconnect_mode = Some(mode);
+        self.stop_psql();
+        if !already_disconnected || lost_tx {
+            self.log(msg.clone());
+            if !self.background {
+                self.warn(msg, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn on_connected(&mut self, opened: Opened, cx: &mut Context<Self>) {
         crate::telemetry::track(
             "connection_opened",
             &[("connectionKind", "postgres".into())],
@@ -426,16 +523,54 @@ impl NexqlDesktopApp {
         });
         self.ws.conn = ConnState::Live(live);
         let name = self.ws.profile.clone().unwrap_or_default();
-        self.ws.access_mode =
-            crate::access_memory::recall(&self.env.state_store, &name, self.ws.access_ceiling);
+        self.ws.access_mode = match self.ws.reconnect_mode.take() {
+            Some(mode) => limit_mode(mode, self.ws.access_ceiling),
+            None => crate::access_memory::recall_or(
+                &self.env.state_store,
+                &name,
+                self.ws.access_ceiling,
+                crate::first_run::default_mode(self.profile_envs.get(&name).map(String::as_str)),
+            ),
+        };
         self.log(format!(
             "Connected to \"{name}\" in {} mode.",
             mode_label(self.ws.access_mode)
         ));
-        self.load_catalog();
+        self.explain_read_mode_once(cx);
+        // Until someone looks inside the database, its server's list of
+        // databases is all that is read.
+        if self.ws.schema_wanted || self.unfolded_dbs.contains(&self.ws.key().label()) {
+            self.load_catalog();
+        } else {
+            self.reload_server_groups();
+        }
+        if let Some(pending) = self.ws.pending_run.take() {
+            let mode = limit_mode(pending.mode, self.ws.access_ceiling);
+            self.run_with_sent(pending.sql, mode, pending.origin, pending.sent, cx);
+        }
+    }
+
+    /// Reads the schema of the database on screen once, now or as soon as it
+    /// is connected.
+    pub(super) fn want_schema(&mut self) {
+        self.ws.schema_wanted = true;
+        if !self.ws.schema_read {
+            self.load_catalog();
+        }
+    }
+
+    /// What is on screen shows objects of the schema.
+    pub(super) fn page_needs_schema(&self) -> bool {
+        self.palette_open
+            || self.ddl_dialog.is_some()
+            || self.active_rail == RailSection::Erd
+            || (self.active_rail == RailSection::Dashboard
+                && self.ws.dba.tab == super::dba_view::DbaTab::SchemaDiff)
     }
 
     pub(super) fn on_connect_failed(&mut self, error: ConnectError) {
+        self.ws.pending_run = None;
+        self.ws.reconnect_mode = None;
         crate::telemetry::track(
             "connection_error",
             &[("errorCategory", "connect_failed".into())],
@@ -515,7 +650,7 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn on_server_event(&mut self, event: ServerEvent) {
+    pub(super) fn on_server_event(&mut self, event: ServerEvent, cx: &mut Context<Self>) {
         match event {
             ServerEvent::Notice { severity, message } => {
                 self.log(format!("{severity}: {message}"));
@@ -526,11 +661,8 @@ impl NexqlDesktopApp {
                 process_id,
             } => self.log(format!("NOTIFY {channel} (pid {process_id}): {payload}")),
             ServerEvent::Disconnected(reason) => {
-                self.log(format!("Disconnected: {reason}"));
-                self.ws.conn = ConnState::Failed(format!("Disconnected: {reason}"));
-                self.ws.running = None;
-                self.ws.access_mode = AccessMode::Read;
-                self.stop_psql();
+                let lost_tx = self.live().is_some_and(|l| l.session.in_transaction());
+                self.mark_disconnected(reason, lost_tx, cx);
             }
         }
     }
@@ -580,6 +712,7 @@ impl NexqlDesktopApp {
         let workspace = self.ws.id;
         let events = self.events.clone();
         self.ws.catalog_loading = true;
+        self.ws.schema_read = true;
         // On a new connection the databases come first: they are quick to
         // read and give the tree its shape while the schema loads.
         let databases_first =

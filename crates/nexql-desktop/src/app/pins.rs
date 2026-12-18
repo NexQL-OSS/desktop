@@ -67,7 +67,12 @@ impl NexqlDesktopApp {
     ) -> gpui_kit::Div {
         let seen = self.pins.seen.clone();
         let label = label.into();
-        let close: Close = Rc::new(close);
+        // The pinned row lies over the tree, so nothing has switched to the
+        // database this was drawn for when it is clicked.
+        let workspace = self.ws.id;
+        let close: Close = Rc::new(move |app: &mut Self, cx: &mut Context<Self>| {
+            app.in_workspace(workspace, |app| close(app, cx));
+        });
         v_flex().relative().child(branch).child(
             canvas(
                 move |mut bounds, _, _| {

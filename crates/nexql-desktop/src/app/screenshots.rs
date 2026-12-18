@@ -43,7 +43,9 @@ fn env_for(dir: &Path, config: &str) -> AppEnv {
                 .build()
                 .unwrap(),
         ),
-        state_store: Arc::new(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap()),
+        state_store: Arc::new(crate::first_run::tips_seen(
+            StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap(),
+        )),
         hub: None,
         hub_note: "MCP is off in screenshots.".into(),
         allowlist: ClientAllowlist::new(),
@@ -218,6 +220,7 @@ fn screenshots() {
     s.settle();
 
     if pg.is_some() {
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("the catalog", |app, _| {
             app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
         });
@@ -249,6 +252,10 @@ fn screenshots() {
         });
         s.wait("its results", |app, cx| {
             app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+        });
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
+        s.wait("its schema", |app, _| {
+            !app.ws.schema_index.borrow().objects.is_empty()
         });
         s.shoot("01-two-connections");
         // Back to the first, as it was left, and close the second.
@@ -1059,6 +1066,7 @@ fn screenshots() {
             let mut form = ParsedConnectionForm {
                 name: name.into(),
                 password: None,
+                proxy_password: None,
                 profile: Default::default(),
                 desktop: Default::default(),
             };
@@ -1227,6 +1235,7 @@ fn explorer_screenshots() {
         out,
     };
     let loaded = |s: &mut Shooter| {
+        s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("the catalog", |app, _| {
             app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
         });

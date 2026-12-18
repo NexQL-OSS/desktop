@@ -44,7 +44,9 @@ impl Harness {
                     .build()
                     .expect("runtime"),
             ),
-            state_store: Arc::new(StateStore::open_in_memory(privacy).expect("state store")),
+            state_store: Arc::new(crate::first_run::tips_seen(
+                StateStore::open_in_memory(privacy).expect("state store"),
+            )),
             hub: None,
             hub_note: "MCP is off in this harness.".into(),
             allowlist: ClientAllowlist::new(),

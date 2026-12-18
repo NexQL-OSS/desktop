@@ -1,0 +1,200 @@
+name: QA matrix
+
+# The automated half of the release QA matrix (docs/qa-matrix.md) on macOS and
+# Windows, where ci.yml only runs `cargo check`. Linux is covered by ci.yml's
+# `check` and `screenshots` jobs. Runs by hand, and on every release tag; it
+# does not gate the release (release.yml does not wait for it), but the
+# sign-off table in docs/qa-matrix.md asks for a green run per platform.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-matrix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qa:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            platform: macos-arm64
+          # GitHub retired macos-13; macos-15-intel is the remaining Intel
+          # image. release.yml cross-builds x86_64 on Apple silicon, so this is
+          # the only place the Intel binary actually runs before a person does.
+          - os: macos-15-intel
+            platform: macos-x86_64
+          # Server 2025 shares the Windows 11 24H2 code base.
+          - os: windows-2025
+            platform: windows-x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Same names and URL as ci.yml: a trust-auth `postgres` superuser on 5432.
+      NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    steps:
+      # Same sibling layout as ci.yml (ADR-002). Keep `ref` equal to the mcp
+      # tag in Cargo.toml.
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: v0.7.5
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: qa-${{ matrix.platform }}
+
+      # GitHub's service containers only run on Linux, so PostgreSQL runs from
+      # a throwaway data directory owned by this job. Its bin directory goes on
+      # PATH, which also gives the app psql, pg_dump, pg_restore and pg_dumpall.
+      - name: Start PostgreSQL (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p qa-out
+          brew install postgresql@17
+          PGBIN="$(brew --prefix postgresql@17)/bin"
+          echo "$PGBIN" >> "$GITHUB_PATH"
+          "$PGBIN/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --auth=trust -E UTF8 >/dev/null
+          "$PGBIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l qa-out/postgres.log \
+            -o "-p 5432 -k /tmp" -w start
+          "$PGBIN/psql" "$NEXQL_TEST_PG_URL" -c 'SELECT version()'
+
+      # The image ships PostgreSQL with its service stopped (PGBIN). If a
+      # future image drops it, install it from Chocolatey and stop the service
+      # the installer starts, so the job's own server can take port 5432.
+      - name: Start PostgreSQL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path qa-out | Out-Null
+          $bin = $env:PGBIN
+          if (-not $bin -or -not (Test-Path "$bin\initdb.exe")) {
+            choco install postgresql17 -y --no-progress --params '/Password:postgres'
+            Get-Service postgresql* | Stop-Service -Force
+            $bin = 'C:\Program Files\PostgreSQL\17\bin'
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $data = Join-Path $env:RUNNER_TEMP 'pgdata'
+          & "$bin\initdb.exe" -D $data -U postgres --auth=trust -E UTF8 | Out-Null
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$bin\pg_ctl.exe" -D $data -l qa-out/postgres.log -o '-p 5432' -w start
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$bin\psql.exe" $env:NEXQL_TEST_PG_URL -c 'SELECT version()'
+
+      # Builds the debug binary as a side effect. `--doctor` lists the config
+      # and data paths, the resolved psql / pg_dump / pg_restore / pg_dumpall
+      # and the GPU; the bundle is the secret-free JSON support asks for.
+      - name: Doctor and diagnostics bundle
+        working-directory: desktop
+        run: |
+          cargo build -p nexql-desktop
+          cargo run -q -p nexql-desktop -- --doctor | tee "../qa-out/doctor.txt"
+          cargo run -q -p nexql-desktop -- --diagnostics-bundle "../qa-out/diagnostics.json"
+          # Fails the step when the client tools on PATH were not found.
+          ! grep -q '^tool_.*=not_found' "../qa-out/doctor.txt"
+
+      - name: Test (unit, headless UI, live PostgreSQL)
+        working-directory: desktop
+        run: cargo test --workspace 2>&1 | tee "../qa-out/cargo-test.txt"
+
+      # scripts/test-ssh.sh starts a user-owned sshd and ssh-agent. macOS ships
+      # both; the Windows image has no sshd to start, so the tunnel is a manual
+      # row there (docs/qa-matrix.md, CONN-SSH).
+      - name: Test SSH tunnel (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        continue-on-error: true
+        working-directory: desktop
+        run: scripts/test-ssh.sh 2>&1 | tee "../qa-out/test-ssh.txt"
+
+      # Opens the real window, draws one frame and exits. Needs the runner's
+      # desktop session and a GPU driver (Metal, or D3D11 / WARP on Windows):
+      # reported, not gating.
+      - name: First-frame smoke test
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 5
+        working-directory: desktop
+        run: cargo run -q -p nexql-desktop -- --smoke-exit-after-first-frame 2>&1 | tee "../qa-out/smoke.txt"
+
+      # The same demo shop as ci.yml's screenshots job, so the connected
+      # screens have something to show.
+      - name: Seed the demo shop
+        if: ${{ !cancelled() }}
+        run: |
+          psql "$NEXQL_TEST_PG_URL" -v ON_ERROR_STOP=1 <<'SQL'
+          DROP SCHEMA IF EXISTS billing CASCADE;
+          DROP TABLE IF EXISTS orders, customers CASCADE;
+          CREATE SCHEMA billing;
+          CREATE TABLE customers (
+            id      serial PRIMARY KEY,
+            name    text NOT NULL,
+            country text NOT NULL
+          );
+          CREATE TABLE orders (
+            id          serial PRIMARY KEY,
+            customer_id integer NOT NULL REFERENCES customers (id),
+            total       numeric(10, 2) NOT NULL,
+            status      text NOT NULL,
+            created_at  timestamptz NOT NULL DEFAULT now()
+          );
+          CREATE INDEX orders_status_idx ON orders (status);
+          CREATE TABLE billing.invoices (
+            id       serial PRIMARY KEY,
+            order_id integer NOT NULL REFERENCES orders (id),
+            amount   numeric(10, 2) NOT NULL
+          );
+          INSERT INTO customers (name, country)
+            SELECT 'Customer ' || n, (ARRAY['US', 'DE', 'FR', 'JP', 'BR', 'IN'])[1 + n % 6]
+            FROM generate_series(1, 2000) AS n;
+          INSERT INTO orders (customer_id, total, status)
+            SELECT 1 + n % 2000, round((random() * 500)::numeric, 2),
+                   (ARRAY['paid', 'paid', 'paid', 'pending', 'refunded'])[1 + n % 5]
+            FROM generate_series(1, 20000) AS n;
+          INSERT INTO billing.invoices (order_id, amount)
+            SELECT id, total FROM orders WHERE status = 'paid';
+          ANALYZE;
+          SQL
+
+      # The offscreen screenshot test (crates/nexql-desktop/src/app/screenshots.rs)
+      # renders through gpui's headless renderer: Metal on macOS, wgpu on
+      # Linux. GPUI has no headless renderer on Windows yet, so Windows
+      # screenshots are taken by hand (docs/qa-matrix.md, "Screenshots").
+      - name: Capture screenshots (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        continue-on-error: true
+        working-directory: desktop
+        run: |
+          # Absolute: cargo test runs from the crate directory.
+          NEXQL_SCREENSHOT_DIR="$GITHUB_WORKSPACE/qa-out/screenshots" \
+            cargo test -p nexql-desktop screenshots -- --ignored --nocapture
+
+      - name: Upload QA evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-${{ matrix.platform }}
+          path: qa-out/
+          if-no-files-found: warn
+          retention-days: 30

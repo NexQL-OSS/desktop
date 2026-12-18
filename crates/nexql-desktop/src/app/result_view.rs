@@ -21,9 +21,10 @@ use super::ui::TextScale as _;
 use crate::notebook::CellOutput;
 use crate::result_analysis::{
     Agg, ChartKind, ChartSpec, ColumnKind, CopyFormat, Row, chart_data, column_numbers,
-    column_stats, default_chart, fmt_number, format_rows, histogram, pivot, source_table,
+    column_stats, default_chart, fmt_number, format_rows_with, histogram, pivot, source_table,
     visible_rows,
 };
+use crate::row_export::{BATCH_SIZES, DEFAULT_TABLE, RowExportOptions};
 
 /// Rows a table shows at first, and how many more each click adds.
 pub(super) const PAGE_ROWS: usize = 10;
@@ -115,6 +116,8 @@ pub(super) struct ResultViewState {
     pub chart: Option<ChartSpec>,
     pub pivot: Option<PivotSpec>,
     pub strip: Option<Strip>,
+    /// How SQL INSERT, Markdown and HTML copies and saves are written.
+    pub export: RowExportOptions,
 }
 
 impl Default for ResultViewState {
@@ -127,6 +130,7 @@ impl Default for ResultViewState {
             chart: None,
             pivot: None,
             strip: None,
+            export: RowExportOptions::default(),
         }
     }
 }
@@ -507,6 +511,102 @@ impl NexqlDesktopApp {
                     })),
             );
         }
+        if strip == Strip::Save {
+            row = row.child(
+                self.button("rv-format-xlsx", "Excel (.xlsx)", Btn::Normal)
+                    .h(zpx(22.))
+                    .tooltip(|window, cx| Tooltip::new("Save as Excel workbook").build(window, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.export_view_rows_xlsx(target, cx);
+                    })),
+            );
+        }
+        let options = self.result_view_state(target).export;
+        v_flex()
+            .child(row)
+            .child(self.export_options_row(target, &options, cx))
+            .into_any_element()
+    }
+
+    /// The SQL INSERT, Markdown and HTML options under the format buttons.
+    fn export_options_row(
+        &self,
+        target: ViewTarget,
+        options: &RowExportOptions,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chip = |this: &Self, id: (&'static str, usize), label: String, on: bool| {
+            this.button(id, label, if on { Btn::Active } else { Btn::Normal })
+                .h(zpx(20.))
+        };
+        let mut row = h_flex()
+            .px_3()
+            .pb_1()
+            .gap_1()
+            .items_center()
+            .flex_wrap()
+            .bg(self.ca(self.palette.fg0, 0.03))
+            .child(self.muted("INSERT:"));
+        for (i, per_row) in [false, true].into_iter().enumerate() {
+            let label = if per_row { "One per row" } else { "Multi-row" };
+            row = row.child(
+                chip(
+                    self,
+                    ("rv-insert-mode", i),
+                    label.into(),
+                    options.insert_per_row == per_row,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_view(target, cx, |v| v.export.insert_per_row = per_row);
+                })),
+            );
+        }
+        if !options.insert_per_row {
+            row = row.child(self.muted("batch"));
+            for (i, size) in BATCH_SIZES.into_iter().enumerate() {
+                let label = if size == 0 {
+                    "all".to_string()
+                } else {
+                    size.to_string()
+                };
+                row = row.child(
+                    chip(
+                        self,
+                        ("rv-insert-batch", i),
+                        label,
+                        options.batch_size == size,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.update_view(target, cx, |v| v.export.batch_size = size);
+                    })),
+                );
+            }
+        }
+        row = row.child(self.muted("NULL in Markdown/HTML:"));
+        for (i, (label, text)) in [("NULL", "NULL"), ("blank", "")].into_iter().enumerate() {
+            row = row.child(
+                chip(
+                    self,
+                    ("rv-null-text", i),
+                    label.into(),
+                    options.null_text == text,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_view(target, cx, |v| v.export.null_text = text.into());
+                })),
+            );
+        }
+        row = row.child(
+            chip(
+                self,
+                ("rv-html-doc", 0),
+                "HTML as full document".into(),
+                options.html_document,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.update_view(target, cx, |v| v.export.html_document ^= true);
+            })),
+        );
         row.into_any_element()
     }
 
@@ -542,8 +642,16 @@ impl NexqlDesktopApp {
         let state = self.result_view_state(target);
         let order = visible_rows(&out.rows, &out.kinds, &state.filter, state.sort);
         let rows: Vec<&Row> = order.iter().map(|&i| &out.rows[i]).collect();
-        let table = source_table(&out.sql).unwrap_or_else(|| "target_table".into());
-        let text = format_rows(format, &out.columns, &out.kinds, &rows, &table);
+        let table = source_table(&out.sql).unwrap_or_else(|| DEFAULT_TABLE.into());
+        let text = format_rows_with(
+            format,
+            &out.columns,
+            &out.types,
+            &out.kinds,
+            &rows,
+            &table,
+            &state.export,
+        );
         let partial = if out.partial() {
             format!(
                 " (the first {} of {})",
@@ -568,6 +676,61 @@ impl NexqlDesktopApp {
                     Err(err) => self.warn(format!("Save failed: {err}"), cx),
                 }
             }
+        }
+        self.update_view(target, cx, |v| v.strip = None);
+    }
+
+    /// Saves the rows `target` shows (filtered and sorted) as an `.xlsx` file.
+    pub(super) fn export_view_rows_xlsx(&mut self, target: ViewTarget, cx: &mut Context<Self>) {
+        let Some(out) = self.view_output(target, cx) else {
+            return;
+        };
+        let state = self.result_view_state(target);
+        let order = visible_rows(&out.rows, &out.kinds, &state.filter, state.sort);
+        let schema: Vec<nexql_desktop_engine::ColumnSchema> = out
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let ty = out.types.get(i).cloned().unwrap_or_else(|| "text".into());
+                nexql_desktop_engine::ColumnSchema::new(name.clone(), ty)
+            })
+            .collect();
+        let rows: Vec<Vec<Option<String>>> = order.iter().map(|&i| out.rows[i].clone()).collect();
+        let dir = self.env.data_dir.join("exports");
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
+        let path = dir.join(format!("nexql_rows_{stamp}.xlsx"));
+        let mut items = vec![
+            crate::xlsx_export::SheetItem::Columns(schema),
+            crate::xlsx_export::SheetItem::Rows(rows),
+            crate::xlsx_export::SheetItem::End,
+        ]
+        .into_iter();
+        let res = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| crate::xlsx_export::write_file(&path, "Results", || items.next()));
+        match res {
+            Ok(n) => {
+                let mut msg = format!(
+                    "Saved {} to {}",
+                    plural(n as usize, "row", "rows"),
+                    path.display()
+                );
+                let profile = self.ws.profile.clone().unwrap_or_default();
+                let database = self.database_name();
+                if let Err(why) = super::query::audit(
+                    &self.env.state_store,
+                    &profile,
+                    &database,
+                    self.ws.access_mode,
+                    "export_xlsx",
+                    &out.sql,
+                ) {
+                    msg.push_str(&format!(" (audit log failed: {why})"));
+                }
+                self.warn(msg, cx);
+            }
+            Err(err) => self.warn(format!("Save failed: {err}"), cx),
         }
         self.update_view(target, cx, |v| v.strip = None);
     }

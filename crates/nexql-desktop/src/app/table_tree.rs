@@ -11,7 +11,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::{
     AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
@@ -64,6 +64,31 @@ pub(super) fn expandable(kind: ObjectKind) -> bool {
 }
 
 impl NexqlDesktopApp {
+    /// A click on the row of `object`. One that opens into parts only does
+    /// that; any other shows its details. A double-click also runs a preview.
+    pub(super) fn click_object(
+        &mut self,
+        object: &DbObject,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let opens = expandable(object.kind);
+        if clicks < 2 {
+            if opens {
+                self.toggle_table(object, cx);
+            } else {
+                self.select_object(object.clone(), window, cx);
+            }
+        } else if clicks == 2 && opens {
+            // The first click of the two may have closed it.
+            if !self.ws.table_tree.open.contains(&object.oid) {
+                self.toggle_table(object, cx);
+            }
+            self.preview_rows(object, window, cx);
+        }
+    }
+
     /// Opens or closes `object` in the tree, reading its parts the first
     /// time.
     pub(super) fn toggle_table(&mut self, object: &DbObject, cx: &mut Context<Self>) {

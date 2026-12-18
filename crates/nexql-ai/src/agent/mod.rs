@@ -32,10 +32,11 @@ pub use mcp::{
     load_mcp_servers_merged, parse_mcp_servers,
 };
 pub use mentions::{
-    Trigger, TriggerKind, active_trigger, apply_completion, parse_slash, prepare_item, referenced,
+    Trigger, TriggerKind, active_trigger, apply_completion, parse_slash, prepare_context_item,
+    prepare_item, referenced,
 };
-pub use nexql_tools::{NexqlToolsBackend, spec_to_tool_def, tool_returns_rows};
-pub use permissions::{AgentMode, Decision, PermissionPolicy, Rule, Verdict};
+pub use nexql_tools::{NexqlToolsBackend, spec_to_tool_def, tool_is_read_only, tool_returns_rows};
+pub use permissions::{AgentMode, Decision, PermissionPolicy, ReadOnlyLock, Rule, Verdict};
 pub use prompt::{ContextItem, TurnConnection, TurnContext, render_turn_context, system_prompt};
 pub use sensitive::{find_sensitive, is_sensitive_key, mask_url_passwords, scrub_output};
 pub use session::{

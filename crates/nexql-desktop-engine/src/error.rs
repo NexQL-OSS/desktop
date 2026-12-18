@@ -55,6 +55,8 @@ pub enum EngineError {
     Database(Box<DbErrorInfo>),
     #[error("postgres error: {0}")]
     Postgres(String),
+    #[error("connection lost: {0}")]
+    ConnectionLost(String),
     #[error("blocked in READ mode: {0}")]
     ReadOnlyBlocked(String),
     #[error(
@@ -67,6 +69,8 @@ pub enum EngineError {
     Unsupported(String),
     #[error("sql parse/split error: {0}")]
     SqlSplit(String),
+    #[error("proxy error: {0}")]
+    Proxy(String),
     #[error("ssh tunnel error: {0}")]
     Ssh(String),
     #[error("ssh host key verification failed: {0}")]
@@ -92,11 +96,39 @@ pub enum EngineError {
     Cancelled,
 }
 
+/// True when a PostgreSQL SQLSTATE reports that the server connection ended
+/// (class `08` connection exceptions and server termination `57P01`/`57P02`/`57P03`).
+pub fn is_disconnect_sqlstate(code: &str) -> bool {
+    code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
+}
+
+fn has_io_source(err: &(dyn StdError + 'static)) -> bool {
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if cause.is::<std::io::Error>() {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
+}
+
 impl EngineError {
+    /// True when the error means the underlying PostgreSQL connection was
+    /// closed or dropped by the server or network.
+    pub fn is_connection_lost(&self) -> bool {
+        match self {
+            Self::ConnectionLost(_) | Self::Io(_) => true,
+            Self::Database(info) => is_disconnect_sqlstate(&info.code),
+            _ => false,
+        }
+    }
+
     /// A short, data-free code suitable for local history.
     pub fn history_code(&self) -> String {
         match self {
             Self::Database(info) => info.code.clone(),
+            Self::ConnectionLost(_) => "connection_lost".into(),
             Self::ReadOnlyBlocked(_) => "read_only_blocked".into(),
             Self::TransactionOpen => "transaction_open".into(),
             Self::Policy(_) => "policy".into(),
@@ -123,6 +155,7 @@ impl From<tokio_postgres::Error> for EngineError {
                 position,
             }));
         }
+        let lost = err.is_closed() || has_io_source(&err);
         // `tokio_postgres::Error`'s Display omits the cause, so walk the chain.
         let mut text = err.to_string();
         let mut source = err.source();
@@ -131,6 +164,59 @@ impl From<tokio_postgres::Error> for EngineError {
             text.push_str(&cause.to_string());
             source = cause.source();
         }
-        Self::Postgres(text)
+        if lost {
+            Self::ConnectionLost(text)
+        } else {
+            Self::Postgres(text)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn db_err(code: &str) -> EngineError {
+        EngineError::Database(Box::new(DbErrorInfo {
+            severity: "FATAL".into(),
+            code: code.into(),
+            message: "terminated".into(),
+            detail: None,
+            hint: None,
+            position: None,
+        }))
+    }
+
+    #[test]
+    fn disconnect_sqlstates_are_detected() {
+        for code in [
+            "08000", "08003", "08006", "08P01", "57P01", "57P02", "57P03",
+        ] {
+            assert!(is_disconnect_sqlstate(code), "{code}");
+            assert!(db_err(code).is_connection_lost(), "{code}");
+        }
+        // Query cancel / timeout (57014) and normal SQL errors are not drops.
+        for code in ["57014", "42601", "25P02", "25006", "23505"] {
+            assert!(!is_disconnect_sqlstate(code), "{code}");
+            assert!(!db_err(code).is_connection_lost(), "{code}");
+        }
+    }
+
+    #[test]
+    fn connection_lost_covers_closed_and_io_errors() {
+        assert!(EngineError::ConnectionLost("closed".into()).is_connection_lost());
+        assert!(
+            EngineError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "broken pipe"
+            ))
+            .is_connection_lost()
+        );
+        assert!(!EngineError::Cancelled.is_connection_lost());
+        assert!(!EngineError::Postgres("unexpected".into()).is_connection_lost());
+        assert_eq!(
+            EngineError::ConnectionLost("eof".into()).history_code(),
+            "connection_lost"
+        );
     }
 }

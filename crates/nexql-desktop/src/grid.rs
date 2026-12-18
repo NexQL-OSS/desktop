@@ -7,14 +7,19 @@ use std::io::{BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
-use gpui_kit::component::table::{Column, TableDelegate, TableState};
+use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::{
-    App, Context, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Stateful, Styled as _, Window, div,
+    App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Window, div,
 };
 use nexql_desktop_engine::{ColumnSchema, EngineError, ResultPage, SpillStore};
 use nexql_theme::{ThemePalette, rgba_to_hsla};
+
+use crate::staging::NewRow;
 
 /// Longest cell text drawn in the grid. Exports always contain the full value.
 const MAX_CELL_CHARS: usize = 300;
@@ -34,6 +39,8 @@ pub struct ResultSet {
     /// First row number of each page.
     page_starts: Vec<usize>,
     total_rows: usize,
+    /// When set, reading stopped at this profile `max_rows` limit.
+    pub truncated_at: Option<usize>,
     store: RefCell<SpillStore>,
 }
 
@@ -50,6 +57,7 @@ impl ResultSet {
             schema,
             page_starts: Vec::new(),
             total_rows: 0,
+            truncated_at: None,
             store: RefCell::new(SpillStore::new(&spill.dir, spill.budget_bytes, true)?),
         })
     }
@@ -83,7 +91,7 @@ impl ResultSet {
         page.text_at(row - self.page_starts[page_ix], col)
     }
 
-    fn for_each_row(
+    pub(crate) fn for_each_row(
         &self,
         mut f: impl FnMut(&[Option<String>]) -> std::io::Result<()>,
     ) -> std::io::Result<usize> {
@@ -110,6 +118,20 @@ impl ResultSet {
 pub type CellMenu =
     std::rc::Rc<dyn Fn(usize, usize, PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
+/// Identifies a displayed row by where it comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowRef {
+    /// A row read from the active result set, by source row index.
+    Result(usize),
+    /// A staged new row, by its index in `new_rows`.
+    New(usize),
+}
+
+struct FilterInput {
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 pub struct ResultGridDelegate {
     cell_menu: Option<CellMenu>,
     results: Vec<ResultSet>,
@@ -117,6 +139,16 @@ pub struct ResultGridDelegate {
     spill: SpillConfig,
     staged_overrides: HashMap<(usize, usize), Option<String>>,
     deleted_rows: HashSet<usize>,
+    /// Staged new rows, drawn below the rows that were read.
+    new_rows: Vec<NewRow>,
+    /// Per-column text filters, keyed by result column index.
+    column_filters: HashMap<usize, String>,
+    /// Source row indices currently shown, or `None` while no filter is active.
+    visible_rows: Option<Vec<usize>>,
+    /// Inline filter inputs, created lazily while the grid header renders.
+    filter_inputs: HashMap<usize, FilterInput>,
+    /// Client-side sort: result column and whether it is descending.
+    sort: Option<(usize, bool)>,
     ok_color: Hsla,
     warn_color: Hsla,
     accent_color: Hsla,
@@ -138,6 +170,11 @@ impl ResultGridDelegate {
             spill,
             staged_overrides: HashMap::new(),
             deleted_rows: HashSet::new(),
+            new_rows: Vec::new(),
+            column_filters: HashMap::new(),
+            visible_rows: None,
+            filter_inputs: HashMap::new(),
+            sort: None,
             ok_color: rgba_to_hsla(palette.ok),
             warn_color: rgba_to_hsla(palette.warn),
             accent_color: rgba_to_hsla(palette.accent),
@@ -160,6 +197,8 @@ impl ResultGridDelegate {
     pub fn clear(&mut self) {
         self.results.clear();
         self.active = 0;
+        self.sort = None;
+        self.reset_column_filters();
         self.clear_staging();
     }
 
@@ -179,13 +218,57 @@ impl ResultGridDelegate {
         statement_index: usize,
         page: ResultPage,
     ) -> Result<(), EngineError> {
-        match self
+        let Some(index) = self
+            .results
+            .iter()
+            .position(|r| r.statement_index == statement_index)
+        else {
+            return Ok(());
+        };
+        let is_active = index == self.active;
+        if is_active && self.sort.is_some() {
+            // A new page can land anywhere in the sorted order.
+            self.results[index].push_page(page)?;
+            self.rebuild_visible();
+            return Ok(());
+        }
+        let filters = if is_active {
+            self.active_filters()
+        } else {
+            Vec::new()
+        };
+        let start = self.results[index].total_rows();
+        let matched: Vec<usize> = if filters.is_empty() {
+            Vec::new()
+        } else {
+            (0..page.row_count)
+                .filter(|&row| page_row_matches(&page, row, &filters))
+                .map(|row| start + row)
+                .collect()
+        };
+        self.results[index].push_page(page)?;
+        if !filters.is_empty() {
+            if self.visible_rows.is_none() && start > 0 {
+                self.rebuild_visible();
+            } else {
+                if self.visible_rows.is_none() {
+                    self.visible_rows = Some(Vec::new());
+                }
+                if let Some(visible) = self.visible_rows.as_mut() {
+                    visible.extend(matched);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn mark_truncated(&mut self, statement_index: usize, limit: usize) {
+        if let Some(set) = self
             .results
             .iter_mut()
             .find(|r| r.statement_index == statement_index)
         {
-            Some(set) => set.push_page(page),
-            None => Ok(()),
+            set.truncated_at = Some(limit);
         }
     }
 
@@ -200,6 +283,8 @@ impl ResultGridDelegate {
     pub fn set_active(&mut self, index: usize) {
         if index < self.results.len() {
             self.active = index;
+            self.sort = None;
+            self.reset_column_filters();
             self.clear_staging();
         }
     }
@@ -214,6 +299,175 @@ impl ResultGridDelegate {
 
     pub fn total_rows(&self) -> usize {
         self.active().map_or(0, ResultSet::total_rows)
+    }
+
+    /// Number of source rows currently displayed, before new rows.
+    pub fn visible_old_count(&self) -> usize {
+        self.visible_rows
+            .as_ref()
+            .map_or(self.total_rows(), Vec::len)
+    }
+
+    /// Number of rows the grid draws, including staged new rows.
+    pub fn visible_rows_count(&self) -> usize {
+        self.visible_old_count() + self.new_rows.len()
+    }
+
+    /// The source row behind a displayed row.
+    pub fn source_row(&self, display_row: usize) -> Option<usize> {
+        match &self.visible_rows {
+            Some(rows) => rows.get(display_row).copied(),
+            None => (display_row < self.total_rows()).then_some(display_row),
+        }
+    }
+
+    /// Where a displayed row lives among the staged new rows.
+    pub fn new_row_index(&self, display_row: usize) -> Option<usize> {
+        let index = display_row.checked_sub(self.visible_old_count())?;
+        (index < self.new_rows.len()).then_some(index)
+    }
+
+    /// What a displayed row stands for.
+    pub fn row_ref(&self, display_row: usize) -> Option<RowRef> {
+        if let Some(index) = self.new_row_index(display_row) {
+            return Some(RowRef::New(index));
+        }
+        self.source_row(display_row).map(RowRef::Result)
+    }
+
+    /// The displayed row for a source or new row, when it is visible.
+    pub fn display_row_for(&self, row_ref: RowRef) -> Option<usize> {
+        match row_ref {
+            RowRef::Result(source) => match &self.visible_rows {
+                Some(rows) => rows.iter().position(|&row| row == source),
+                None => (source < self.total_rows()).then_some(source),
+            },
+            RowRef::New(index) => {
+                (index < self.new_rows.len()).then_some(self.visible_old_count() + index)
+            }
+        }
+    }
+
+    /// Sets or clears the text filter on a result column and recomputes the
+    /// visible rows. Blank text removes the filter.
+    pub fn set_column_filter(&mut self, col: usize, text: String) {
+        if text.trim().is_empty() {
+            self.column_filters.remove(&col);
+        } else {
+            self.column_filters.insert(col, text);
+        }
+        self.rebuild_visible();
+    }
+
+    /// Drops the filter of one column, and empties its header box.
+    pub fn clear_column_filter(&mut self, col: usize) {
+        self.column_filters.remove(&col);
+        self.filter_inputs.remove(&col);
+        self.rebuild_visible();
+    }
+
+    pub fn clear_column_filters(&mut self) {
+        self.reset_column_filters();
+    }
+
+    pub fn column_filter(&self, col: usize) -> Option<&str> {
+        self.column_filters.get(&col).map(String::as_str)
+    }
+
+    pub fn has_column_filters(&self) -> bool {
+        !self.column_filters.is_empty()
+    }
+
+    fn reset_column_filters(&mut self) {
+        self.column_filters.clear();
+        self.filter_inputs.clear();
+        self.rebuild_visible();
+    }
+
+    /// The active client-side sort: result column and whether it descends.
+    pub fn sort(&self) -> Option<(usize, bool)> {
+        self.sort
+    }
+
+    /// Sorts the shown rows by a column, or restores the server order with
+    /// `None`. Staged new rows stay at the bottom.
+    pub fn set_sort(&mut self, sort: Option<(usize, bool)>) {
+        self.sort = sort.filter(|(col, _)| *col < self.schema().len());
+        self.rebuild_visible();
+    }
+
+    /// Whether rows are hidden or reordered compared with the server's order.
+    #[cfg(test)]
+    pub fn is_reordered_or_filtered(&self) -> bool {
+        self.visible_rows.is_some()
+    }
+
+    /// `(name, filter text)` of every filtered column, in column order.
+    pub fn filter_summary(&self) -> Vec<(usize, String, String)> {
+        let schema = self.schema();
+        let mut out: Vec<(usize, String, String)> = self
+            .column_filters
+            .iter()
+            .map(|(&col, text)| {
+                let name = schema
+                    .get(col)
+                    .map_or_else(|| format!("column {}", col + 1), |c| c.name.clone());
+                (col, name, text.clone())
+            })
+            .collect();
+        out.sort_by_key(|(col, _, _)| *col);
+        out
+    }
+
+    fn active_filters(&self) -> Vec<(usize, String, bool)> {
+        let schema = self.schema();
+        self.column_filters
+            .iter()
+            .filter_map(|(&col, text)| {
+                let needle = text.trim();
+                if needle.is_empty() {
+                    return None;
+                }
+                let is_bool = schema.get(col).is_some_and(|c| c.pg_type == "bool");
+                Some((col, needle.to_lowercase(), is_bool))
+            })
+            .collect()
+    }
+
+    fn rebuild_visible(&mut self) {
+        let filters = self.active_filters();
+        let sort = self.sort;
+        if filters.is_empty() && sort.is_none() {
+            self.visible_rows = None;
+            return;
+        }
+        let Some(set) = self.results.get(self.active) else {
+            self.visible_rows = Some(Vec::new());
+            return;
+        };
+        let numeric = sort.is_some_and(|(col, _)| {
+            set.schema
+                .get(col)
+                .is_some_and(|c| is_numeric_type(&c.pg_type))
+        });
+        let mut visible: Vec<(usize, Option<String>)> = Vec::new();
+        let mut row_ix = 0usize;
+        let _ = set.for_each_row(|values| {
+            if values_match(values, &filters) {
+                let key = sort.and_then(|(col, _)| values.get(col).cloned().flatten());
+                visible.push((row_ix, key));
+            }
+            row_ix += 1;
+            Ok(())
+        });
+        if let Some((_, descending)) = sort {
+            visible.sort_by(|(a_row, a), (b_row, b)| {
+                let order = compare_keys(a.as_deref(), b.as_deref(), numeric);
+                let order = if descending { order.reverse() } else { order };
+                order.then(a_row.cmp(b_row))
+            });
+        }
+        self.visible_rows = Some(visible.into_iter().map(|(row, _)| row).collect());
     }
 
     pub fn value(&self, row: usize, col: usize) -> Option<Option<String>> {
@@ -234,6 +488,31 @@ impl ResultGridDelegate {
     pub fn clear_staging(&mut self) {
         self.staged_overrides.clear();
         self.deleted_rows.clear();
+        self.new_rows.clear();
+    }
+
+    pub fn set_new_rows(&mut self, rows: Vec<NewRow>) {
+        self.new_rows = rows;
+    }
+
+    /// The staged new row drawn at `row`. Rows that were read always come
+    /// first, so staging never shifts their numbers.
+    fn new_row(&self, row: usize) -> Option<&NewRow> {
+        self.new_rows.get(self.new_row_index(row)?)
+    }
+
+    /// Text of a cell of a new row.
+    fn new_cell_text(row: &NewRow, col: usize) -> String {
+        let text = match row.get(&col) {
+            Some(Some(value)) => one_line(value),
+            Some(None) => "NULL".into(),
+            None => "default".into(),
+        };
+        if col == 0 {
+            format!("[NEW] {text}")
+        } else {
+            text
+        }
     }
 
     pub fn set_staged_override(&mut self, row: usize, col: usize, val: Option<Option<String>>) {
@@ -256,6 +535,62 @@ impl ResultGridDelegate {
     }
 }
 
+/// The text `cell_display` would show, borrowed when possible.
+fn display_text<'a>(value: Option<&'a str>, is_bool: bool) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    match (value, is_bool) {
+        (None, _) => Cow::Borrowed("NULL"),
+        (Some("t"), true) => Cow::Borrowed("true"),
+        (Some(_), true) => Cow::Borrowed("false"),
+        (Some(v), false) => Cow::Borrowed(v),
+    }
+}
+
+fn is_numeric_type(pg_type: &str) -> bool {
+    matches!(
+        pg_type,
+        "int2" | "int4" | "int8" | "float4" | "float8" | "numeric" | "oid"
+    )
+}
+
+/// Ascending order of two cells; `NULL` sorts last, as in PostgreSQL.
+fn compare_keys(a: Option<&str>, b: Option<&str>, numeric: bool) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            if numeric && let (Ok(x), Ok(y)) = (a.parse::<f64>(), b.parse::<f64>()) {
+                return x.total_cmp(&y);
+            }
+            a.cmp(b)
+        }
+    }
+}
+
+fn values_match(values: &[Option<String>], filters: &[(usize, String, bool)]) -> bool {
+    filters.iter().all(|(col, needle, is_bool)| {
+        let Some(value) = values.get(*col) else {
+            return false;
+        };
+        display_text(value.as_deref(), *is_bool)
+            .to_lowercase()
+            .contains(needle.as_str())
+    })
+}
+
+fn page_row_matches(page: &ResultPage, row: usize, filters: &[(usize, String, bool)]) -> bool {
+    filters.iter().all(|(col, needle, is_bool)| {
+        let Some(value) = page.text_at(row, *col) else {
+            return false;
+        };
+        display_text(value.as_deref(), *is_bool)
+            .to_lowercase()
+            .contains(needle.as_str())
+    })
+}
+
 /// Collapses a cell to one bounded line.
 fn one_line(text: &str) -> String {
     let mut out: String = text
@@ -275,7 +610,7 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.total_rows()
+        self.visible_rows_count()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
@@ -284,7 +619,12 @@ impl TableDelegate for ResultGridDelegate {
             return Column::new(key, "").width(zpx(140.));
         };
         let label = format!("{}  {}", col.name, col.pg_type);
-        let mut c = Column::new(key, label).width(zpx(170.));
+        let sort = match self.sort {
+            Some((c, false)) if c == col_ix => ColumnSort::Ascending,
+            Some((c, true)) if c == col_ix => ColumnSort::Descending,
+            _ => ColumnSort::Default,
+        };
+        let mut c = Column::new(key, label).width(zpx(170.)).sort(sort);
         if matches!(
             col.pg_type.as_str(),
             "int2" | "int4" | "int8" | "float4" | "float8" | "numeric"
@@ -294,16 +634,77 @@ impl TableDelegate for ResultGridDelegate {
         c
     }
 
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        // The table cannot be read while it sorts, so the selected row is
+        // looked up with the old order and found again afterwards.
+        let old_visible = self.visible_rows.clone();
+        let old_count = self.visible_old_count();
+        self.set_sort(match sort {
+            ColumnSort::Ascending => Some((col_ix, false)),
+            ColumnSort::Descending => Some((col_ix, true)),
+            ColumnSort::Default => None,
+        });
+        let table = cx.entity();
+        cx.defer(move |cx| {
+            table.update(cx, |table, cx| {
+                let Some((row, col)) = table.selected_cell() else {
+                    return;
+                };
+                let row_ref = match row.checked_sub(old_count) {
+                    Some(new) => Some(RowRef::New(new)),
+                    None => match &old_visible {
+                        Some(rows) => rows.get(row).copied().map(RowRef::Result),
+                        None => Some(RowRef::Result(row)),
+                    },
+                };
+                match row_ref {
+                    Some(row_ref) => reselect(table, row_ref, col, cx),
+                    None => table.clear_selection(cx),
+                }
+            });
+        });
+    }
+
     fn render_th(
         &mut self,
         col_ix: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let label = self.column(col_ix, cx).name;
+        let active = self.column_filter(col_ix).is_some();
+        let input = self.ensure_filter_input(col_ix, window, cx);
+        let highlight = active.then_some(self.accent_color);
+        let mut label_el = div().text_size(tpx(13.)).truncate().child(label);
+        if let Some(color) = highlight {
+            label_el = label_el.text_color(color);
+        }
+        let mut input_el = div()
+            .w_full()
+            .min_w_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .id(("col-filter", col_ix))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(Input::new(&input).xsmall().cleanable(true));
+        if let Some(color) = highlight {
+            input_el = input_el.border_l_2().border_color(color).pl_1();
+        }
         div()
             .size_full()
-            .text_size(tpx(13.))
-            .child(self.column(col_ix, cx).name)
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_0p5()
+            .min_w_0()
+            .child(label_el)
+            .child(input_el)
     }
 
     fn render_tr(
@@ -316,7 +717,13 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        self.cell_display(row_ix, col_ix)
+        if let Some(row) = self.new_row(row_ix) {
+            return Some(Self::new_cell_text(row, col_ix).into());
+        }
+        let RowRef::Result(source) = self.row_ref(row_ix)? else {
+            return None;
+        };
+        self.cell_display(source, col_ix)
             .map(|(s, _)| one_line(&s).into())
     }
 
@@ -348,9 +755,54 @@ impl TableDelegate for ResultGridDelegate {
 }
 
 impl ResultGridDelegate {
+    fn ensure_filter_input(
+        &mut self,
+        col_ix: usize,
+        window: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> Entity<InputState> {
+        if let Some(entry) = self.filter_inputs.get(&col_ix) {
+            return entry.input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let sub = cx.subscribe(&input, move |table, input, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = input.read(cx).value().to_string();
+                refilter(
+                    table,
+                    |delegate| delegate.set_column_filter(col_ix, text),
+                    cx,
+                );
+            }
+        });
+        self.filter_inputs.insert(
+            col_ix,
+            FilterInput {
+                input: input.clone(),
+                _sub: sub,
+            },
+        );
+        input
+    }
+
     fn cell(&self, row_ix: usize, col_ix: usize) -> gpui_kit::AnyElement {
-        let is_deleted = self.deleted_rows.contains(&row_ix);
-        if let Some(override_val) = self.staged_overrides.get(&(row_ix, col_ix)) {
+        if let Some(row) = self.new_row(row_ix) {
+            let el = div()
+                .px_1()
+                .border_l_2()
+                .border_color(self.ok_color)
+                .child(Self::new_cell_text(row, col_ix));
+            return match row.get(&col_ix) {
+                Some(Some(_)) => el.text_color(self.ok_color),
+                _ => el.text_color(self.muted_color).italic(),
+            }
+            .into_any_element();
+        }
+        let Some(RowRef::Result(source)) = self.row_ref(row_ix) else {
+            return div().into_any_element();
+        };
+        let is_deleted = self.deleted_rows.contains(&source);
+        if let Some(override_val) = self.staged_overrides.get(&(source, col_ix)) {
             let label = match override_val {
                 Some(s) => format!("* {}", one_line(s)),
                 None => "* NULL".to_string(),
@@ -365,7 +817,7 @@ impl ResultGridDelegate {
             }
             return el.child(label).into_any_element();
         }
-        let Some((text, is_null)) = self.cell_display(row_ix, col_ix) else {
+        let Some((text, is_null)) = self.cell_display(source, col_ix) else {
             return div().into_any_element();
         };
         let text = one_line(&text);
@@ -394,6 +846,38 @@ impl ResultGridDelegate {
             Some(color) => div().text_color(color).child(text).into_any_element(),
             None => div().child(text).into_any_element(),
         }
+    }
+}
+
+/// Applies a delegate change and keeps the selected cell on the same source or
+/// new row, clearing it when the row is hidden.
+pub(crate) fn refilter(
+    table: &mut TableState<ResultGridDelegate>,
+    change: impl FnOnce(&mut ResultGridDelegate),
+    cx: &mut Context<TableState<ResultGridDelegate>>,
+) {
+    let selected = table
+        .selected_cell()
+        .and_then(|(row, col)| table.delegate().row_ref(row).map(|row_ref| (row_ref, col)));
+    change(table.delegate_mut());
+    table.refresh(cx);
+    if let Some((row_ref, col)) = selected {
+        reselect(table, row_ref, col, cx);
+    }
+    cx.notify();
+}
+
+/// Selects `row_ref` again at its new place, or clears the selection when the
+/// row is no longer shown.
+fn reselect(
+    table: &mut TableState<ResultGridDelegate>,
+    row_ref: RowRef,
+    col: usize,
+    cx: &mut Context<TableState<ResultGridDelegate>>,
+) {
+    match table.delegate().display_row_for(row_ref) {
+        Some(row) => table.set_selected_cell(row, col, cx),
+        None => table.clear_selection(cx),
     }
 }
 
@@ -472,6 +956,63 @@ pub fn export_json(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<u
     writer.write_all(b"\n]\n")?;
     writer.flush()?;
     Ok(rows)
+}
+
+/// Writes a result set as an `.xlsx` workbook, streaming one page at a time
+/// with bounded memory. Uses private file permissions (`0o600` on Unix) and
+/// respects Excel's row and cell length limits.
+pub fn export_xlsx(path: impl AsRef<Path>, set: &ResultSet) -> Result<u64, String> {
+    use crate::xlsx_export::SheetItem;
+
+    let store = set.store.borrow();
+    let page_count = set.page_starts.len();
+    let col_count = set.schema.len();
+    let mut stage = 0usize; // 0 = columns, 1..=page_count = pages, page_count+1 = end
+    let mut page_err: Option<String> = None;
+
+    let res = crate::xlsx_export::write_file(path.as_ref(), "Results", || {
+        if page_err.is_some() {
+            return None;
+        }
+        if stage == 0 {
+            stage = 1;
+            return Some(SheetItem::Columns(set.schema.clone()));
+        }
+        let page_ix = stage - 1;
+        if page_ix < page_count {
+            stage += 1;
+            match store.load_page(page_ix) {
+                Ok(Some(page)) => {
+                    let mut rows = Vec::with_capacity(page.row_count);
+                    for r in 0..page.row_count {
+                        let vals: Vec<Option<String>> = (0..col_count)
+                            .map(|c| page.text_at(r, c).flatten())
+                            .collect();
+                        rows.push(vals);
+                    }
+                    return Some(SheetItem::Rows(rows));
+                }
+                Ok(None) => {
+                    page_err = Some("a result page is missing".into());
+                    return None;
+                }
+                Err(e) => {
+                    page_err = Some(e.to_string());
+                    return None;
+                }
+            }
+        }
+        if stage == page_count + 1 {
+            stage += 1;
+            return Some(SheetItem::End);
+        }
+        None
+    });
+
+    if let Some(err) = page_err {
+        return Err(err);
+    }
+    res
 }
 
 fn json_value(pg_type: &str, value: Option<&str>) -> serde_json::Value {
@@ -562,6 +1103,36 @@ mod tests {
     }
 
     #[test]
+    fn new_rows_come_after_spilled_rows_and_shift_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(0, dir.path());
+        let schema = [
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("label", "text"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.to_vec())
+            .unwrap();
+        grid.push_page(0, page(&schema, &[&[Some("1"), Some("a")]]))
+            .unwrap();
+        grid.push_page(0, page(&schema, &[&[Some("2"), Some("b")]]))
+            .unwrap();
+        grid.set_new_rows(vec![[(1, None)].into(), NewRow::new()]);
+
+        assert_eq!(grid.value(1, 1), Some(Some("b".into())));
+        assert!(grid.new_row(1).is_none());
+        // A new row is not a row of the result.
+        assert_eq!(grid.total_rows(), 2);
+        assert_eq!(grid.value(2, 1), None);
+        let first = grid.new_row(2).unwrap();
+        assert_eq!(ResultGridDelegate::new_cell_text(first, 0), "[NEW] default");
+        assert_eq!(ResultGridDelegate::new_cell_text(first, 1), "NULL");
+        assert!(grid.new_row(3).is_some());
+        assert!(grid.new_row(4).is_none());
+        grid.clear_staging();
+        assert!(grid.new_row(2).is_none());
+    }
+
+    #[test]
     fn exports_keep_full_values_nulls_and_duplicate_columns() {
         let dir = tempfile::tempdir().unwrap();
         let mut grid = grid(0, &dir.path().join("spill"));
@@ -603,5 +1174,331 @@ mod tests {
         assert_eq!(parsed[0]["note"], "hello, \"world\"");
         assert_eq!(parsed[0]["note_2"], serde_json::Value::Null);
         assert_eq!(parsed[1]["note_2"], "x");
+
+        let xlsx = dir.path().join("out.xlsx");
+        assert_eq!(export_xlsx(&xlsx, set).unwrap(), 2);
+        let mut book: calamine::Xlsx<_> = calamine::open_workbook(&xlsx).unwrap();
+        use calamine::{Data, Reader as _};
+        let range = book.worksheet_range("Results").unwrap();
+        // >15-digit numeric stays text so no precision is lost.
+        assert_eq!(
+            range.get((1, 0)),
+            Some(&Data::String("12345678901234567890.5".into()))
+        );
+        assert!(matches!(range.get((1, 2)), None | Some(Data::Empty)));
+    }
+
+    fn filter_grid(dir: &Path) -> (ResultGridDelegate, Vec<ColumnSchema>) {
+        let mut grid = grid(0, dir);
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("label", "text"),
+            ColumnSchema::new("ok", "bool"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(
+                &schema,
+                &[
+                    &[Some("1"), Some("red apple"), Some("t")],
+                    &[Some("2"), Some("red pear"), Some("f")],
+                    &[Some("3"), Some("green apple"), Some("t")],
+                    &[Some("4"), None, Some("f")],
+                ],
+            ),
+        )
+        .unwrap();
+        (grid, schema)
+    }
+
+    #[test]
+    fn column_filters_map_display_rows_and_clear_back_to_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = filter_grid(dir.path());
+
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_old_count(), 4);
+        assert_eq!(grid.visible_rows_count(), 4);
+        assert_eq!(grid.source_row(2), Some(2));
+        assert_eq!(grid.row_ref(2), Some(RowRef::Result(2)));
+        assert_eq!(grid.display_row_for(RowRef::Result(2)), Some(2));
+
+        grid.set_column_filter(1, "APPLE".into());
+        assert!(grid.has_column_filters());
+        assert_eq!(grid.column_filter(1), Some("APPLE"));
+        assert_eq!(grid.visible_old_count(), 2);
+        assert_eq!(grid.visible_rows_count(), 2);
+        assert_eq!(grid.source_row(0), Some(0));
+        assert_eq!(grid.source_row(1), Some(2));
+        assert_eq!(grid.source_row(2), None);
+        assert_eq!(grid.row_ref(0), Some(RowRef::Result(0)));
+        assert_eq!(grid.row_ref(1), Some(RowRef::Result(2)));
+        assert_eq!(grid.display_row_for(RowRef::Result(2)), Some(1));
+        assert_eq!(grid.display_row_for(RowRef::Result(1)), None);
+        // Source-indexed values do not move when rows are hidden.
+        assert_eq!(grid.cell_display(2, 1), Some(("green apple".into(), false)));
+        assert_eq!(grid.cell_display(3, 1), Some(("NULL".into(), true)));
+
+        // NULL displays as "NULL" and matches case-insensitively.
+        grid.set_column_filter(1, "null".into());
+        assert_eq!(grid.visible_old_count(), 1);
+        assert_eq!(grid.source_row(0), Some(3));
+
+        // Booleans filter by their displayed "true"/"false" text.
+        grid.set_column_filter(1, String::new());
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_old_count(), 4);
+        grid.set_column_filter(2, "TRUE".into());
+        assert_eq!(grid.visible_old_count(), 2);
+        assert_eq!(grid.source_row(0), Some(0));
+        assert_eq!(grid.source_row(1), Some(2));
+        grid.set_column_filter(2, "false".into());
+        assert_eq!(grid.visible_old_count(), 2);
+        assert_eq!(grid.source_row(0), Some(1));
+        assert_eq!(grid.source_row(1), Some(3));
+
+        // Blank text is not a filter.
+        grid.set_column_filter(2, "   ".into());
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 4);
+        assert_eq!(grid.source_row(3), Some(3));
+
+        grid.set_column_filter(1, "green".into());
+        grid.clear_column_filter(1);
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 4);
+
+        grid.set_column_filter(1, "red".into());
+        grid.clear_column_filters();
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 4);
+        assert_eq!(grid.source_row(0), Some(0));
+    }
+
+    #[test]
+    fn column_filters_combine_with_and() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = filter_grid(dir.path());
+
+        grid.set_column_filter(1, "red".into());
+        grid.set_column_filter(2, "true".into());
+        assert_eq!(grid.visible_old_count(), 1);
+        assert_eq!(grid.source_row(0), Some(0));
+
+        grid.set_column_filter(2, "false".into());
+        assert_eq!(grid.visible_old_count(), 1);
+        assert_eq!(grid.source_row(0), Some(1));
+
+        grid.set_column_filter(1, "green".into());
+        assert_eq!(grid.visible_old_count(), 0);
+        assert_eq!(grid.visible_rows_count(), 0);
+        assert_eq!(grid.source_row(0), None);
+
+        grid.clear_column_filter(1);
+        assert_eq!(grid.visible_old_count(), 2);
+        assert_eq!(grid.source_row(0), Some(1));
+        assert_eq!(grid.source_row(1), Some(3));
+    }
+
+    #[test]
+    fn new_rows_stay_after_filtered_rows_and_keep_their_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = filter_grid(dir.path());
+        grid.set_new_rows(vec![[(1, Some("first".into()))].into(), NewRow::new()]);
+
+        grid.set_column_filter(1, "green".into());
+        assert_eq!(grid.visible_old_count(), 1);
+        assert_eq!(grid.visible_rows_count(), 3);
+        assert_eq!(grid.source_row(0), Some(2));
+        assert_eq!(grid.row_ref(0), Some(RowRef::Result(2)));
+        assert_eq!(grid.row_ref(1), Some(RowRef::New(0)));
+        assert_eq!(grid.row_ref(2), Some(RowRef::New(1)));
+        assert_eq!(grid.new_row_index(0), None);
+        assert_eq!(grid.new_row_index(1), Some(0));
+        assert_eq!(grid.new_row_index(2), Some(1));
+        assert_eq!(grid.source_row(1), None);
+        assert_eq!(grid.display_row_for(RowRef::New(0)), Some(1));
+        assert_eq!(grid.display_row_for(RowRef::New(1)), Some(2));
+        assert_eq!(grid.display_row_for(RowRef::Result(0)), None);
+        assert_eq!(
+            grid.new_row(1).unwrap().get(&1),
+            Some(&Some("first".into()))
+        );
+        assert!(grid.new_row(2).is_some());
+
+        // When no old row matches, new rows start at the top of the grid.
+        grid.set_column_filter(1, "nothing matches".into());
+        assert_eq!(grid.visible_old_count(), 0);
+        assert_eq!(grid.visible_rows_count(), 2);
+        assert_eq!(grid.row_ref(0), Some(RowRef::New(0)));
+        assert_eq!(grid.row_ref(1), Some(RowRef::New(1)));
+        assert_eq!(grid.new_row_index(0), Some(0));
+        assert_eq!(grid.display_row_for(RowRef::New(1)), Some(1));
+
+        grid.clear_column_filter(1);
+        assert_eq!(grid.visible_old_count(), 4);
+        assert_eq!(grid.visible_rows_count(), 6);
+        assert_eq!(grid.row_ref(4), Some(RowRef::New(0)));
+        assert_eq!(grid.new_row_index(5), Some(1));
+    }
+
+    #[test]
+    fn streaming_pages_extend_filtered_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut streamed = grid(0, dir.path());
+        let schema = [
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("label", "text"),
+        ];
+        streamed
+            .begin_result(0, "SELECT ...".into(), schema.to_vec())
+            .unwrap();
+        streamed
+            .push_page(
+                0,
+                page(
+                    &schema,
+                    &[&[Some("1"), Some("keep")], &[Some("2"), Some("drop")]],
+                ),
+            )
+            .unwrap();
+        streamed.set_column_filter(1, "KEEP".into());
+        assert_eq!(streamed.visible_old_count(), 1);
+        assert_eq!(streamed.source_row(0), Some(0));
+
+        streamed
+            .push_page(
+                0,
+                page(
+                    &schema,
+                    &[&[Some("3"), Some("drop")], &[Some("4"), Some("keep two")]],
+                ),
+            )
+            .unwrap();
+        assert_eq!(streamed.visible_old_count(), 2);
+        assert_eq!(streamed.source_row(0), Some(0));
+        assert_eq!(streamed.source_row(1), Some(3));
+
+        // A filter set before any page arrives filters later pages too.
+        let mut early = grid(0, dir.path());
+        early
+            .begin_result(0, "SELECT ...".into(), schema.to_vec())
+            .unwrap();
+        early.set_column_filter(1, "keep".into());
+        early
+            .push_page(
+                0,
+                page(
+                    &schema,
+                    &[&[Some("1"), Some("drop")], &[Some("2"), Some("keep")]],
+                ),
+            )
+            .unwrap();
+        assert_eq!(early.visible_old_count(), 1);
+        assert_eq!(early.source_row(0), Some(1));
+    }
+
+    #[test]
+    fn clearing_results_and_switching_active_drop_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, schema) = filter_grid(dir.path());
+        grid.set_column_filter(1, "red".into());
+        assert!(grid.has_column_filters());
+
+        grid.begin_result(1, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        grid.push_page(1, page(&schema, &[&[Some("9"), Some("other"), None]]))
+            .unwrap();
+        grid.set_active(1);
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 1);
+        assert_eq!(grid.source_row(0), Some(0));
+
+        grid.set_column_filter(1, "other".into());
+        grid.set_active(0);
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 4);
+        assert_eq!(grid.source_row(3), Some(3));
+
+        grid.set_column_filter(1, "red".into());
+        grid.clear();
+        assert!(!grid.has_column_filters());
+        assert_eq!(grid.visible_rows_count(), 0);
+    }
+    #[test]
+    fn sorting_orders_rows_with_nulls_last_and_combines_with_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(0, dir.path());
+        let schema = vec![
+            ColumnSchema::new("n", "int4"),
+            ColumnSchema::new("label", "text"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(
+                &schema,
+                &[
+                    &[Some("10"), Some("b")],
+                    &[None, Some("a")],
+                    &[Some("9"), Some("c")],
+                    &[Some("-1"), Some("b")],
+                ],
+            ),
+        )
+        .unwrap();
+        // Numbers compare as numbers, not text; NULL comes last.
+        grid.set_sort(Some((0, false)));
+        assert_eq!(grid.sort(), Some((0, false)));
+        let order: Vec<_> = (0..4).map(|r| grid.source_row(r).unwrap()).collect();
+        assert_eq!(order, vec![3, 2, 0, 1]);
+        // Descending puts NULL first, like PostgreSQL.
+        grid.set_sort(Some((0, true)));
+        let order: Vec<_> = (0..4).map(|r| grid.source_row(r).unwrap()).collect();
+        assert_eq!(order, vec![1, 0, 2, 3]);
+        assert_eq!(grid.display_row_for(RowRef::Result(2)), Some(2));
+
+        // Filtering keeps the sort.
+        grid.set_column_filter(1, "b".into());
+        assert_eq!(grid.visible_old_count(), 2);
+        assert_eq!(grid.source_row(0), Some(0));
+        assert_eq!(grid.source_row(1), Some(3));
+        assert_eq!(
+            grid.filter_summary(),
+            vec![(1, "label".to_string(), "b".to_string())]
+        );
+
+        // Streamed pages land in their sorted place.
+        grid.push_page(0, page(&schema, &[&[Some("100"), Some("bb")]]))
+            .unwrap();
+        let order: Vec<_> = (0..3).map(|r| grid.source_row(r).unwrap()).collect();
+        assert_eq!(order, vec![4, 0, 3]);
+
+        // New rows stay at the bottom.
+        grid.set_new_rows(vec![NewRow::new()]);
+        assert_eq!(grid.row_ref(3), Some(RowRef::New(0)));
+
+        // Back to the server's order.
+        grid.clear_column_filters();
+        grid.set_sort(None);
+        assert!(!grid.is_reordered_or_filtered());
+        assert_eq!(grid.source_row(1), Some(1));
+        // An unknown column is no sort at all.
+        grid.set_sort(Some((9, false)));
+        assert_eq!(grid.sort(), None);
+    }
+
+    #[test]
+    fn a_new_result_drops_the_sort() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = filter_grid(dir.path());
+        grid.set_sort(Some((1, false)));
+        assert!(grid.is_reordered_or_filtered());
+        grid.clear();
+        assert_eq!(grid.sort(), None);
+        assert!(!grid.is_reordered_or_filtered());
     }
 }

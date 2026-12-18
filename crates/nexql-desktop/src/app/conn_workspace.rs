@@ -12,7 +12,7 @@ use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::{AppContext as _, Context, Entity, Subscription, Window};
 
-use nexql_desktop_engine::{DbObject, EditTarget};
+use nexql_desktop_engine::{CommitMode, DbObject, EditTarget};
 use nexql_hub::read_desktop_profile;
 use nexql_planner::ExplainPlan;
 use nexql_policy::AccessMode;
@@ -54,6 +54,8 @@ pub(super) struct WorkspaceKey {
 }
 
 impl WorkspaceKey {
+    /// An id for maps and colours. What people read is
+    /// `NexqlDesktopApp::target_name`, which always names the database.
     pub(super) fn label(&self) -> String {
         match (&self.profile, &self.database) {
             (Some(profile), Some(database)) => format!("{profile}/{database}"),
@@ -84,6 +86,15 @@ pub(super) struct Workspace {
     pub pending_tool: Option<DatabaseTool>,
     pub access_mode: AccessMode,
     pub access_ceiling: AccessMode,
+    /// Per-connection commit mode (`Auto` default, or `Manual`).
+    pub commit_mode: CommitMode,
+    /// Profile's row cap (`None` = unlimited).
+    pub max_rows: Option<usize>,
+    /// Access mode preserved across an automatic or manual reconnect.
+    pub reconnect_mode: Option<AccessMode>,
+    /// A brand-new statement waiting for a reconnect to finish (never a
+    /// statement that was already sent to the server).
+    pub pending_run: Option<super::query::PendingRun>,
     pub host_key_prompt: Option<HostKeyPrompt>,
     pub passphrase_prompt: Option<PassphrasePrompt>,
 
@@ -101,11 +112,20 @@ pub(super) struct Workspace {
     /// Shared with the editors' completion.
     pub schema_index: Rc<RefCell<SchemaIndex>>,
     pub catalog_loading: bool,
+    /// The schema was asked for, so it is read as soon as it can be.
+    pub schema_wanted: bool,
+    /// Reading the schema was started on this connection.
+    pub schema_read: bool,
     pub expanded_schemas: BTreeSet<String>,
+    /// Folded sections of this database's part of the tree, kept apart from
+    /// the other open databases.
+    pub collapsed_sections: BTreeSet<&'static str>,
     pub table_tree: TableTree,
     pub server_tree: ServerTree,
     pub selected_object: Option<DbObject>,
     pub object_detail: Option<ObjectDetail>,
+    /// The path taken through the object's dependencies.
+    pub dep_trail: super::dep_trail::DepTrail,
     /// What a link picked: the part of the selected object to show, and
     /// whether the bot's chat picked it.
     pub focus: Option<super::reveal::Focus>,
@@ -119,10 +139,20 @@ pub(super) struct Workspace {
     pub baseline_plan: Option<ExplainPlan>,
     pub erd_schema: Option<String>,
     pub erd_selected: Option<String>,
+    /// User-moved ERD table card positions (`schema.table` -> `(x, y)`), kept across refreshes.
+    pub erd_positions: std::collections::BTreeMap<String, (f32, f32)>,
+    /// Active ERD card drag: `(table_key, start_mouse_x, start_mouse_y, start_x, start_y)`.
+    pub erd_drag: Option<(String, f32, f32, f32, f32)>,
+    /// Active ERD "Add relationship" source column: `(schema, table, column)`.
+    pub erd_link_from: Option<(String, String, String)>,
+    /// Whether the ERD "Add relationship" picker mode is active.
+    pub erd_link_mode: bool,
 
     pub edit_mode: bool,
     pub edit_target: Option<EditTarget>,
     pub edit_blocked: String,
+    /// The foreign keys that can be followed from the visible result.
+    pub key_links: super::key_nav::ResultLinks,
     pub staging: StagingBuffer,
     pub staging_preview: Option<String>,
     pub selected_cell: Option<(usize, usize)>,
@@ -132,6 +162,12 @@ pub(super) struct Workspace {
     /// notebook cell's.
     pub result_views: HashMap<Option<Uuid>, result_view::ResultViewState>,
     pub result_filter_target: Option<Option<Uuid>>,
+    /// Active WHERE clause for re-querying the results grid.
+    pub result_where: Option<String>,
+    /// What the WHERE box filters and why it last refused a condition.
+    pub where_state: crate::result_where::WhereState,
+    /// The cell value side panel of the results grid.
+    pub value_panel: super::value_panel::ValuePanel,
     /// Bumped whenever the results panel is cleared for a new run.
     pub results_gen: u64,
     pub result_snapshot: RefCell<Option<(SnapshotKey, Rc<CellOutput>)>>,
@@ -175,6 +211,10 @@ impl Workspace {
             pending_tool: None,
             access_mode: AccessMode::Read,
             access_ceiling: AccessMode::Read,
+            commit_mode: CommitMode::Auto,
+            max_rows: None,
+            reconnect_mode: None,
+            pending_run: None,
             host_key_prompt: None,
             passphrase_prompt: None,
             running: None,
@@ -186,11 +226,15 @@ impl Workspace {
             notebook_run: None,
             schema_index: Default::default(),
             catalog_loading: false,
+            schema_wanted: false,
+            schema_read: false,
             expanded_schemas: BTreeSet::new(),
+            collapsed_sections: BTreeSet::new(),
             table_tree: Default::default(),
             server_tree: Default::default(),
             selected_object: None,
             object_detail: None,
+            dep_trail: Default::default(),
             focus: None,
             parts: Vec::new(),
             names: Vec::new(),
@@ -200,15 +244,24 @@ impl Workspace {
             baseline_plan: None,
             erd_schema: None,
             erd_selected: None,
+            erd_positions: std::collections::BTreeMap::new(),
+            erd_drag: None,
+            erd_link_from: None,
+            erd_link_mode: false,
             edit_mode: false,
             edit_target: None,
             edit_blocked: "Run a query on one table to edit its rows.".into(),
+            key_links: Default::default(),
             staging: StagingBuffer::default(),
             staging_preview: None,
             selected_cell: None,
             committing: false,
             result_views: Default::default(),
             result_filter_target: None,
+            // Active WHERE clause for re-querying the results grid.
+            result_where: None,
+            where_state: Default::default(),
+            value_panel: Default::default(),
             results_gen: 0,
             result_snapshot: RefCell::new(None),
             last_sql: String::new(),
@@ -238,6 +291,7 @@ impl Workspace {
     /// Something a person would miss if it went away with a switch.
     fn worth_keeping(&self, cx: &Context<NexqlDesktopApp>) -> bool {
         self.connecting_or_live()
+            || matches!(self.conn, ConnState::Disconnected(_))
             || self.running.is_some()
             || self.psql.is_some()
             || !self.staging.is_empty()
@@ -282,19 +336,68 @@ pub(super) fn new_result_table(
     entity.update(cx, |table, _| {
         table
             .delegate_mut()
-            .set_cell_menu(Rc::new(move |row, col, menu, _, cx| {
-                object_menu::cell_menu(&weak, row, col, menu, cx)
+            .set_cell_menu(Rc::new(move |row, col, menu, window, cx| {
+                object_menu::cell_menu(&weak, row, col, menu, window, cx)
             }));
     });
     let sub = cx.subscribe_in(&entity, window, |this, _, event, window, cx| match event {
         TableEvent::SelectCell(row, col) => this.select_cell(*row, *col, false, window, cx),
         TableEvent::DoubleClickedCell(row, col) => this.select_cell(*row, *col, true, window, cx),
+        TableEvent::ClearSelection => {
+            this.ws.selected_cell = None;
+            set_value(&this.cell_edit_input, String::new(), window, cx);
+            cx.notify();
+        }
         _ => {}
     });
     ResultTable { entity, _sub: sub }
 }
 
 impl NexqlDesktopApp {
+    /// Where a file runs, as shown to people: always a database, never only
+    /// the connection it is reached through.
+    pub(super) fn target_name(&self, key: &WorkspaceKey) -> String {
+        match (&key.profile, &key.database) {
+            (Some(profile), None) if self.config.profiles.contains_key(profile) => {
+                format!("{profile}/{}", self.profile_database(profile))
+            }
+            _ => key.label(),
+        }
+    }
+
+    /// Files stay on their database when a connection's own database is
+    /// edited. `before` has each connection's database until now.
+    pub(super) fn keep_files_on_their_database(&mut self, before: &[(String, String)]) {
+        for (profile, old) in before {
+            if !self.config.profiles.contains_key(profile) {
+                continue;
+            }
+            let new = self.profile_database(profile);
+            if new == *old {
+                continue;
+            }
+            let repin = |conn: &mut Option<WorkspaceKey>| {
+                let Some(key) = conn else { return };
+                if key.profile.as_ref() != Some(profile) {
+                    return;
+                }
+                if key.database.is_none() {
+                    key.database = Some(old.clone());
+                } else if key.database.as_ref() == Some(&new) {
+                    key.database = None;
+                }
+            };
+            self.tabs
+                .iter_mut()
+                .filter(|t| !t.sql.trim().is_empty())
+                .for_each(|t| repin(&mut t.conn));
+            if !self.notebook_is_blank() {
+                repin(&mut self.notebook_conn);
+            }
+            self.workspace_dirty = true;
+        }
+    }
+
     /// An id no connection attempt has had.
     pub(super) fn new_workspace_id(&mut self) -> WorkspaceId {
         self.last_workspace_id = self.last_workspace_id.next();
@@ -361,7 +464,6 @@ impl NexqlDesktopApp {
         let table = new_result_table(&self.palette, spill, window, cx);
         let mut ws = Workspace::new(id, key.profile.clone(), dba, table);
         ws.database_override = key.database.clone();
-        ws.expanded_schemas = self.last_ui.expanded_schemas.iter().cloned().collect();
         ws
     }
 
@@ -392,6 +494,7 @@ impl NexqlDesktopApp {
         // A link that was waiting here is not followed somewhere else.
         self.pending_reveal = None;
         std::mem::swap(&mut self.ws, &mut other);
+        self.ws.dep_trail.clear();
         if other.worth_keeping(cx) {
             other.last_used = Instant::now();
             self.parked.insert(other.key(), other);
@@ -421,15 +524,12 @@ impl NexqlDesktopApp {
         self.toasts.clear();
         self.workspace_dirty = true;
         self.install_completion(cx);
-        let shown = self.ws.key();
-        self.unfold_database(&shown);
 
         let cell = self.ws.selected_cell.map(|(row, col)| {
-            match self.ws.staging.staged_value(row, col) {
-                Some(staged) => staged.clone(),
-                None => self.ws.table.read(cx).delegate().value(row, col).flatten(),
-            }
-            .unwrap_or_default()
+            self.ws
+                .cell_value(row, col, cx)
+                .flatten()
+                .unwrap_or_default()
         });
         let filter = self
             .ws
@@ -441,6 +541,16 @@ impl NexqlDesktopApp {
         set_value(
             &self.result_filter_input,
             filter.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_value(
+            &self.where_clause_input,
+            self.ws
+                .result_where
+                .as_deref()
+                .unwrap_or_default()
+                .to_string(),
             window,
             cx,
         );
@@ -577,7 +687,7 @@ impl NexqlDesktopApp {
                 let why = format!(
                     "\"{}\" runs on {}. Choose the tab to switch to it.",
                     tab.title,
-                    conn.label()
+                    self.target_name(conn)
                 );
                 self.warn(why, cx);
                 false
@@ -617,7 +727,7 @@ impl NexqlDesktopApp {
     pub(super) fn settings_fingerprint(&self, profile: &str) -> u64 {
         let desktop = read_desktop_profile(&self.env.config_path, profile)
             .ok()
-            .map(|d| (d.pooler_mode, d.ssh));
+            .map(|d| (d.pooler_mode, d.ssh, d.proxy));
         let mut hash = DefaultHasher::new();
         format!("{:?}|{desktop:?}", self.config.profiles.get(profile)).hash(&mut hash);
         hash.finish()
@@ -695,6 +805,7 @@ impl NexqlDesktopApp {
 
     /// Cancels what `ws` runs, before it goes away.
     pub(super) fn release(&mut self, ws: &mut Workspace) {
+        self.forget_fold(&ws.key());
         if let Some(running) = ws.running.take() {
             self.answer_agent_waits(
                 running.id,
@@ -726,7 +837,7 @@ impl NexqlDesktopApp {
         let held = self
             .workspaces()
             .filter(|ws| close(ws))
-            .find_map(|ws| Some((ws.key().label(), ws.unsaved()?)));
+            .find_map(|ws| Some((self.target_name(&ws.key()), ws.unsaved()?)));
         let Some((label, what)) = held else {
             return false;
         };
@@ -749,7 +860,7 @@ impl NexqlDesktopApp {
             .filter_map(|key| {
                 let mut ws = self.parked.remove(key)?;
                 self.release(&mut ws);
-                Some(key.label())
+                Some(self.target_name(key))
             })
             .collect()
     }
@@ -771,6 +882,8 @@ impl NexqlDesktopApp {
             return;
         }
         self.drop_connection(false, cx);
+        self.forget_fold(&key);
+        self.ws.schema_wanted = false;
         let next = self
             .parked
             .values()

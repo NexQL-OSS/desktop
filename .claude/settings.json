@@ -1,0 +1,21 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__plugin_brain_brain__brain_context",
+      "mcp__terminal__read_terminal",
+      "mcp__gortex__explore",
+      "mcp__claude-artifacts__read_file",
+      "mcp__hearthbot__read_thread",
+      "Bash(cargo fmt --all -- --check)",
+      "Bash(cargo fmt --all --check)",
+      "Bash(npm view *)",
+      "Bash(pacman -Q *)",
+      "Bash(pacman -Qs *)",
+      "Bash(pacman -Ql *)",
+      "Bash(pacman -Qdtq)",
+      "Bash(systemctl is-active *)",
+      "Bash(systemctl status *)",
+      "Bash(journalctl --disk-usage)"
+    ]
+  }
+}

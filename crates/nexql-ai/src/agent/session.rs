@@ -371,10 +371,11 @@ impl AgentSession {
             if cancel.is_cancelled() {
                 return Ok(StopReason::Cancelled);
             }
+            let mode = self.policy.effective_mode(self.mode);
             let tools: Vec<ToolDef> = router
                 .tools()
                 .into_iter()
-                .filter(|t| self.mode == AgentMode::Agent || t.read_only)
+                .filter(|t| mode == AgentMode::Agent || t.read_only)
                 .collect();
 
             let turn = tokio::select! {
@@ -425,7 +426,15 @@ impl AgentSession {
                                 } else {
                                     Decision::Allow
                                 };
+                                // The mode may have changed while the card waited.
+                                let revoked = match self.policy.decide(d, self.mode) {
+                                    Verdict::Deny(why) => Some(why),
+                                    _ => None,
+                                };
                                 match decision {
+                                    _ if let Some(why) = revoked => {
+                                        local(format!("blocked: {why}"))
+                                    }
                                     Decision::Deny => local(if cancel.is_cancelled() {
                                         "cancelled by user".into()
                                     } else {
@@ -726,6 +735,41 @@ mod tests {
         )
         .await;
         assert_eq!(b.calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Approves, but the person leaves Agent mode while the card is up.
+    struct LeavesAgentMode(crate::agent::ReadOnlyLock);
+    #[async_trait]
+    impl Approver for LeavesAgentMode {
+        async fn approve(&self, _: &ToolCall, _: &ToolDef) -> Decision {
+            self.0.engage();
+            Decision::AllowSession
+        }
+    }
+
+    #[tokio::test]
+    async fn leaving_agent_mode_stops_the_writes_of_a_running_answer() {
+        let mut s = session(PrivacyMode::default(), 5);
+        let backend = Arc::new(Backend {
+            calls: AtomicUsize::new(0),
+        });
+        let approver = LeavesAgentMode(s.policy.lock.clone());
+        let (tx, _rx) = unbounded_channel();
+        s.run_turn(
+            "go",
+            &Script(Mutex::new(vec![
+                turn("", vec![call("1", "write"), call("2", "write")]),
+                turn("", vec![call("3", "write")]),
+                turn("x", vec![]),
+            ])),
+            &ToolRouter::new(vec![backend.clone()]),
+            &approver,
+            &tx,
+            &CancelToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

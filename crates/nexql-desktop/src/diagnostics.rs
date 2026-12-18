@@ -117,7 +117,7 @@ pub fn print_doctor() {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from);
-    for tool in ["psql", "pg_dump", "pg_restore"] {
+    for tool in ["psql", "pg_dump", "pg_restore", "pg_dumpall"] {
         match resolve_tool(tool, user_tools_dir.as_deref(), &data_dir, None) {
             Some(resolved) => {
                 let ver = resolved
@@ -131,9 +131,20 @@ pub fn print_doctor() {
                     resolved.source.label()
                 );
             }
-            None => println!("tool_{tool}=not_found (install or set pg_tools_dir)"),
+            None => println!(
+                "tool_{tool}=not_found (download from Settings > PostgreSQL client tools, install, or set pg_tools_dir)"
+            ),
         }
     }
+    println!(
+        "pg_tools_managed_dir={} (majors: {:?})",
+        crate::pg_tools::managed_tools_root(&data_dir).display(),
+        cached_pg_tool_majors(&data_dir)
+    );
+    println!(
+        "pg_tools_download_target={}",
+        crate::pg_tools_fetch::current_target().unwrap_or("unsupported")
+    );
     println!("telemetry_opt_in={}", settings.telemetry_opt_in);
     println!("update_channel={}", settings.update_channel.as_str());
     let pm_guard = std::env::current_exe()
@@ -161,7 +172,7 @@ pub fn write_diagnostics_bundle(
         .map(PathBuf::from);
 
     let mut tools = serde_json::Map::new();
-    for tool in ["psql", "pg_dump", "pg_restore"] {
+    for tool in ["psql", "pg_dump", "pg_restore", "pg_dumpall"] {
         let entry = match resolve_tool(tool, user_dir.as_deref(), data_dir, None) {
             Some(r) => json!({
                 "found": true,

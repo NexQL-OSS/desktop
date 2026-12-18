@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use nexql_conn::ConnectionParams;
 use nexql_desktop_engine::{
-    ActiveQueryRegistry, ColumnSchema, EngineError, PinnedSession, PoolerMode, QueryEvent,
-    ResultPage, build_edit_target, catalog, editable_table_oid,
+    ActiveQueryRegistry, ColumnSchema, CommitMode, EngineError, LinkDirection, PinnedSession,
+    PoolerMode, QueryEvent, ResultPage, ScriptOptions, ServerEvent, build_edit_target, catalog,
+    column_rules, editable_table_oid, key_links,
 };
 use nexql_policy::AccessMode;
 use tokio::sync::mpsc;
@@ -253,7 +254,7 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let columns = &outcome.sets[0].1;
     let oid = editable_table_oid(&sql, columns).expect("editable");
     let info = catalog::table_info(&s, oid).await.expect("table info");
-    let target = build_edit_target(&info, columns).expect("edit target");
+    let target = build_edit_target(&info, columns, &[]).expect("edit target");
     let keys: Vec<&str> = target.key_columns.iter().map(|(_, n)| n.as_str()).collect();
     assert_eq!(keys, vec!["order_id", "line_no"]);
 
@@ -274,6 +275,66 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let outcome = ok(&s, &read, AccessMode::Read).await;
     assert_eq!(outcome.cell(0, 0, 0).as_deref(), Some("11"));
     assert_eq!(outcome.cell(0, 1, 0).as_deref(), Some("20"));
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn new_rows_take_defaults_and_foreign_keys_can_be_followed() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.lines(id int GENERATED ALWAYS AS IDENTITY, order_id int, \
+             line_no int DEFAULT 1, twice int GENERATED ALWAYS AS (line_no * 2) STORED, \
+             PRIMARY KEY (order_id, line_no)); \
+             CREATE TABLE {schema}.ship(id int, o int, l int, \
+             FOREIGN KEY (l, o) REFERENCES {schema}.lines(line_no, order_id)) \
+             PARTITION BY LIST (id); \
+             CREATE TABLE {schema}.ship_1 PARTITION OF {schema}.ship FOR VALUES IN (1)"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let sql = format!("SELECT * FROM {schema}.lines");
+    let columns = ok(&s, &sql, AccessMode::Read).await.sets[0].1.clone();
+    let oid = editable_table_oid(&sql, &columns).expect("editable");
+    let info = catalog::table_info(&s, oid).await.expect("table info");
+    let rules = column_rules(&s, oid).await.expect("column rules");
+    let target = build_edit_target(&info, &columns, &rules).expect("edit target");
+    assert_eq!(target.locked, [0, 3].into());
+    assert_eq!(target.key_defaults, [2].into());
+
+    let insert = format!(
+        "INSERT INTO {} (\"order_id\") VALUES ('7')",
+        target.table_ref
+    );
+    assert_eq!(s.apply_edits(&[insert]).await.unwrap(), 1);
+    let stored = ok(&s, &sql, AccessMode::Read).await;
+    assert_eq!(stored.cell(0, 0, 3).as_deref(), Some("2"));
+
+    // The partition's copy of the key is not listed again.
+    let links = key_links(&s, &columns).await.expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].direction, LinkDirection::Referencing);
+    assert_eq!(links[0].other_table, "ship");
+    assert_eq!(links[0].result_columns(&columns, 1), Some(vec![2, 1]));
+
+    let ship = format!("SELECT * FROM {schema}.ship");
+    let columns = ok(&s, &ship, AccessMode::Read).await.sets[0].1.clone();
+    let links = key_links(&s, &columns).await.expect("links");
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].direction, LinkDirection::Referenced);
+    let select = links[0]
+        .select_sql(&[Some("1".into()), Some("7".into())])
+        .unwrap();
+    let found = ok(&s, &select, AccessMode::Read).await;
+    assert_eq!(found.cell(0, 0, 1).as_deref(), Some("7"));
     ok(
         &s,
         &format!("DROP SCHEMA {schema} CASCADE"),
@@ -684,6 +745,198 @@ async fn schema_objects_definitions_rebuild_them() {
 }
 
 #[tokio::test]
+async fn dependency_view_reads_types_columns_and_transitive_links() {
+    use catalog::{DependencyOptions, DependencyTarget, DependencyType};
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.orders(id serial PRIMARY KEY, total numeric CHECK (total >= 0)); \
+             CREATE VIEW {schema}.big AS SELECT id, total FROM {schema}.orders WHERE total > 100; \
+             CREATE VIEW {schema}.top AS SELECT id FROM {schema}.big ORDER BY id LIMIT 3; \
+             CREATE FUNCTION {schema}.score(o {schema}.orders) RETURNS numeric \
+               LANGUAGE sql AS 'SELECT 1::numeric'; \
+             CREATE FUNCTION {schema}.touch() RETURNS trigger LANGUAGE plpgsql \
+               AS 'BEGIN RETURN NEW; END'; \
+             CREATE TRIGGER audit BEFORE INSERT ON {schema}.orders \
+               FOR EACH ROW EXECUTE FUNCTION {schema}.touch(); \
+             CREATE DOMAIN {schema}.pos AS int CHECK (VALUE > 0); \
+             CREATE TABLE {schema}.lines(qty {schema}.pos, qtys {schema}.pos[])"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let find = |name: &str| {
+        objects
+            .iter()
+            .find(|o| o.schema == schema && o.name == name)
+            .unwrap()
+            .clone()
+    };
+    let q = |name: &str| format!("{schema}.{name}");
+    let direct = DependencyOptions::default();
+    let read = |target: DependencyTarget, options| {
+        let s = &s;
+        async move { catalog::dependencies(s, &target, options).await.unwrap() }
+    };
+    let pick = |deps: &[catalog::Dependency], on: bool, identity: &str| {
+        deps.iter()
+            .find(|d| d.depends_on == on && d.identity == identity)
+            .cloned()
+            .unwrap_or_else(|| panic!("{identity} ({on}) missing from {deps:?}"))
+    };
+
+    // The middle view: reads the table's columns, is read by the top view.
+    let big = read(DependencyTarget::from(&find("big")), direct).await;
+    let table = pick(&big, true, &q("orders"));
+    assert_eq!(table.kind, "table");
+    assert_eq!(table.deptype, DependencyType::Normal);
+    assert_eq!(table.columns, vec!["id", "total"]);
+    assert_eq!(table.relation, Some(find("orders").oid));
+    assert_eq!(table.depth, 1);
+    let top = pick(&big, false, &q("top"));
+    assert_eq!(
+        (top.kind.as_str(), top.relation),
+        ("view", Some(find("top").oid))
+    );
+    assert_eq!(top.columns, vec!["id"]);
+    // Shown as views, never as their rewrite rules, and never itself.
+    assert!(
+        big.iter()
+            .all(|d| d.kind != "rule" && d.identity != q("big"))
+    );
+
+    // The table: used by the view, the function taking its row type, its
+    // trigger and constraints; depends on its sequence through a default.
+    let orders = read(DependencyTarget::from(&find("orders")), direct).await;
+    assert_eq!(pick(&orders, false, &q("big")).columns, vec!["id", "total"]);
+    let score = pick(&orders, false, &format!("{schema}.score({schema}.orders)"));
+    assert_eq!(score.kind, "function");
+    assert_eq!(score.routine, Some(find("score").oid));
+    let trigger = pick(&orders, false, &format!("audit on {schema}.orders"));
+    assert_eq!(trigger.kind, "trigger");
+    assert_eq!(trigger.deptype, DependencyType::Auto);
+    let seq = pick(&orders, true, &q("orders_id_seq"));
+    assert_eq!(seq.columns, vec!["id"]);
+    assert_eq!(
+        pick(&orders, false, &q("orders_id_seq")).deptype,
+        DependencyType::Auto
+    );
+    assert!(
+        orders.iter().all(|d| !d.identity.starts_with("pg_toast")),
+        "{orders:?}"
+    );
+    // The top view does not use the table directly.
+    assert!(orders.iter().all(|d| d.identity != q("top")));
+
+    // Transitive: the top view reaches the table through the middle one,
+    // and the table sees the top view two steps away.
+    let deep = DependencyOptions::transitive();
+    let top_deps = read(DependencyTarget::from(&find("top")), deep).await;
+    let far = pick(&top_deps, true, &q("orders"));
+    assert_eq!(
+        (far.depth, far.via.as_deref()),
+        (2, Some(q("big").as_str()))
+    );
+    let labels = |d: &catalog::Dependency| -> Vec<String> {
+        d.path.iter().map(|step| step.label()).collect()
+    };
+    // The full path, including the column each view step goes through.
+    assert_eq!(
+        labels(&far),
+        vec![
+            q("top"),
+            format!("{schema}.big.id"),
+            format!("{schema}.orders.id, total"),
+        ]
+    );
+    let orders_deep = read(DependencyTarget::from(&find("orders")), deep).await;
+    let far = pick(&orders_deep, false, &q("top"));
+    assert_eq!(
+        (far.depth, far.via.as_deref()),
+        (2, Some(q("big").as_str()))
+    );
+    assert_eq!(
+        labels(&far),
+        vec![
+            format!("{schema}.orders.id, total"),
+            format!("{schema}.big.id"),
+            q("top"),
+        ]
+    );
+    assert_eq!(pick(&orders_deep, false, &q("big")).depth, 1);
+
+    // The trigger function: used by the trigger, depends on its language.
+    let touch = read(DependencyTarget::from(&find("touch")), direct).await;
+    assert_eq!(
+        pick(&touch, false, &format!("audit on {schema}.orders")).kind,
+        "trigger"
+    );
+    assert!(touch.iter().any(|d| d.depends_on && d.kind == "language"));
+
+    // By name: the trigger, a constraint, the domain and an extension.
+    let oid = find("orders").oid;
+    let trig = read(
+        DependencyTarget::Trigger {
+            table: oid,
+            name: "audit".into(),
+        },
+        direct,
+    )
+    .await;
+    assert_eq!(
+        pick(&trig, true, &format!("{schema}.touch()")).kind,
+        "function"
+    );
+    assert_eq!(
+        pick(&trig, true, &q("orders")).deptype,
+        DependencyType::Auto
+    );
+    let check = read(
+        DependencyTarget::Constraint {
+            table: oid,
+            name: "orders_total_check".into(),
+        },
+        direct,
+    )
+    .await;
+    assert_eq!(pick(&check, true, &q("orders")).columns, vec!["total"]);
+    let domain = read(
+        DependencyTarget::Type {
+            schema: schema.clone(),
+            name: "pos".into(),
+        },
+        direct,
+    )
+    .await;
+    // Its array type is folded into it, so the table shows both columns.
+    assert_eq!(
+        pick(&domain, false, &q("lines")).columns,
+        vec!["qty", "qtys"]
+    );
+    assert!(
+        domain
+            .iter()
+            .any(|d| !d.depends_on && d.kind == "domain constraint")
+    );
+    let plpgsql = read(DependencyTarget::Extension("plpgsql".into()), direct).await;
+    let member = pick(&plpgsql, false, "plpgsql");
+    assert_eq!(
+        (member.kind.as_str(), member.deptype),
+        ("language", DependencyType::Extension)
+    );
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn dependencies_go_both_ways_and_through_views() {
     let Some(s) = connect().await else { return };
     let schema = fresh_schema(&s).await;
@@ -822,4 +1075,143 @@ async fn search_extras_reads_indexes_and_routine_fields() {
         .find(|r| r.0 == schema)
         .expect("the function is listed");
     assert!(found.2.contains("order_id") && found.2.contains("OUT grand_sum"));
+}
+
+#[tokio::test]
+async fn statement_timeout_cancels_slow_queries_in_session_and_pooler_modes() {
+    for mode in [PoolerMode::Session, PoolerMode::Transaction] {
+        let Some(s) = connect_with(mode, ActiveQueryRegistry::default()).await else {
+            return;
+        };
+        s.apply_statement_timeout(150)
+            .await
+            .expect("apply statement_timeout");
+        let outcome = run(&s, "SELECT pg_sleep(5)", AccessMode::Write).await;
+        let err = outcome.result.expect_err("slow query should time out");
+        assert_eq!(err.history_code(), "57014", "mode={mode:?}, err={err}");
+        // Session stays usable after a timeout.
+        let quick = ok(&s, "SELECT 1", AccessMode::Read).await;
+        assert_eq!(quick.cell(0, 0, 0).as_deref(), Some("1"));
+    }
+}
+
+#[tokio::test]
+async fn max_rows_stops_select_and_does_not_cut_update_returning_short() {
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.nums (id int PRIMARY KEY, v int NOT NULL); \
+             INSERT INTO {schema}.nums SELECT g, 0 FROM generate_series(1, 20) g"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+
+    let run_capped = |sql: &str, mode: AccessMode| {
+        let s = &s;
+        let sql = sql.to_string();
+        async move {
+            let (tx, mut rx) = mpsc::channel(64);
+            let collect = async {
+                let mut rows = 0usize;
+                let mut truncated = None;
+                while let Some(ev) = rx.recv().await {
+                    match ev {
+                        QueryEvent::Page { page, .. } => rows += page.row_count,
+                        QueryEvent::Truncated { limit, .. } => truncated = Some(limit),
+                        _ => {}
+                    }
+                }
+                (rows, truncated)
+            };
+            let opts = ScriptOptions {
+                max_rows: Some(5),
+                commit_mode: CommitMode::Auto,
+                bypass_timeout: false,
+            };
+            let (res, (rows, truncated)) = tokio::join!(
+                s.execute_script_with_options(Uuid::new_v4(), &sql, mode, opts, tx),
+                collect
+            );
+            res.expect("capped query succeeds");
+            (rows, truncated)
+        }
+    };
+
+    let (rows, truncated) = run_capped("SELECT generate_series(1, 50)", AccessMode::Read).await;
+    assert_eq!(rows, 5);
+    assert_eq!(truncated, Some(5));
+
+    // Cutting displayed rows must never cut an UPDATE ... RETURNING short.
+    let (rows, truncated) = run_capped(
+        &format!("UPDATE {schema}.nums SET v = 1 RETURNING id"),
+        AccessMode::Write,
+    )
+    .await;
+    assert_eq!(rows, 5);
+    assert_eq!(truncated, Some(5));
+    let updated = ok(
+        &s,
+        &format!("SELECT count(*) FROM {schema}.nums WHERE v = 1"),
+        AccessMode::Read,
+    )
+    .await;
+    assert_eq!(updated.cell(0, 0, 0).as_deref(), Some("20"));
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn terminated_backend_is_detected_as_connection_lost() {
+    let Some(s) = connect().await else { return };
+    let Some(killer) = connect().await else {
+        return;
+    };
+    let mut events = s.subscribe_events();
+
+    let pid = ok(&s, "SELECT pg_backend_pid()", AccessMode::Read)
+        .await
+        .cell(0, 0, 0)
+        .expect("backend pid");
+    ok(&s, "BEGIN", AccessMode::Write).await;
+    assert!(s.in_transaction());
+
+    ok(
+        &killer,
+        &format!("SELECT pg_terminate_backend({pid})"),
+        AccessMode::Write,
+    )
+    .await;
+
+    // Driver task emits Disconnected and the next run reports connection lost.
+    let disconnected = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await {
+                Ok(ServerEvent::Disconnected(_)) => break true,
+                Ok(_) => continue,
+                Err(_) => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(disconnected, "expected ServerEvent::Disconnected");
+
+    let err = run(&s, "SELECT 1", AccessMode::Write)
+        .await
+        .result
+        .expect_err("terminated session must fail");
+    assert!(
+        err.is_connection_lost(),
+        "expected connection lost, got {err}"
+    );
+    assert!(s.is_closed());
+    assert!(!s.in_transaction());
 }

@@ -21,7 +21,7 @@
 
 ## Agent CLIs used as the assistant's model
 
-Each answer gets its own socket in the run's private folder (`0700`), serving the database tools (read-only, over the window's live connection) and the window's commands. The CLI reaches it with `nexql-desktop attach --socket <path>`. Only processes of this user descending from the app are served, so there is no token to leak. `attach` in turn only talks to a socket served by this user. Ask and Plan get only the commands that run without asking. Where this is not possible (Windows) the CLI uses `nexql-mcp` as before, without window commands.
+Each answer gets its own socket in the run's private folder (`0700`), serving the database tools (read-only, over the window's live connection) and the window's commands. The CLI reaches it with `nexql-desktop attach --socket <path>`. Only processes of this user descending from the app are served, so there is no token to leak. `attach` in turn only talks to a socket served by this user. Ask and Plan get only the commands that run without asking. On Windows it is a named pipe with a random name instead of a socket. Where none can be served the CLI uses `nexql-mcp` as before, without window commands.
 
 ## Platforms
 
@@ -31,11 +31,12 @@ Who is on the other end of a socket is read in `nexql-hub/src/peer.rs`. It fails
 |---|---|---|
 | Linux | `SO_PEERCRED`, `/proc` | Tested |
 | macOS | `getpeereid`, `LOCAL_PEERPID`, `libproc`, `KERN_PROCARGS2` | **Unverified**: type-checked for Apple targets, never run on a Mac |
-| Windows | none | Not supported |
+| Windows, an answer's own pipe | `GetNamedPipeClientProcessId`, Toolhelp, process creation times | Tested under Wine; **unverified** on Windows itself |
+| Windows, outside agents | none | Not supported |
 
 `LOCAL_PEERPID` names the process that last used the other end, not the one that connected as `SO_PEERCRED` does. It differs only if an outside process hands its socket to one of the app's own processes, which has to cooperate. macOS reparents orphans to `launchd` and offers no way to choose a parent, so the chain means what it does on Linux.
 
-Windows is left out because it cannot be checked as strongly. A process records its parent's number once; the number can be reused after the parent ends (creation times can catch that), and any process of the same user may name the app as parent when it starts a child (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). A named pipe limited to the user would keep other users out, not this check.
+On Windows a process records its parent's number once, and the number can be reused after the parent ends. A parent younger than its child is therefore refused. One gap stays: a program of the same user may name the app as the parent of a process it starts (`PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`). To do that it must be able to open the app's process, and a program that can do so can usually write to the app's memory too, so this gives it little it did not have. Other users, other machines and unrelated processes are refused, and changes still need "Allow once". Outside agents are approved by executable path and keep that approval across restarts, so the same gap would matter more there: they stay unsupported.
 
 ## Residual risk
 

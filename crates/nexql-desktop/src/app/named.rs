@@ -77,6 +77,7 @@ impl NexqlDesktopApp {
         self.ws.focus = None;
         self.ws.selected_object = None;
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         // A filter could hide the row.
         self.table_filter.clear();
         self.filter_input
@@ -84,13 +85,12 @@ impl NexqlDesktopApp {
         self.sidebar_open = true;
         self.active_rail = RailSection::Sql;
         self.ws.server_tree.databases_open = true;
-        self.collapsed_sections.remove("active-connection");
         let shown = self.ws.key();
         self.unfold_database(&shown);
         let waiting = named.kind == NamedKind::SystemRelation;
         match named.kind {
             NamedKind::Schema => {
-                self.collapsed_sections.remove("db-schemas");
+                self.ws.collapsed_sections.remove("db-schemas");
                 if super::object_menu::is_system_schema(&named.name) {
                     self.open_system_objects(cx);
                     self.ws
@@ -139,7 +139,7 @@ impl NexqlDesktopApp {
     }
 
     fn open_system_objects(&mut self, cx: &mut Context<Self>) {
-        self.collapsed_sections.remove("db-schemas");
+        self.ws.collapsed_sections.remove("db-schemas");
         if !self.ws.server_tree.system_open {
             self.toggle_system_schemas(cx);
         }

@@ -5,19 +5,24 @@ use std::time::Instant;
 
 use gpui_kit::{Context, Window};
 use nexql_desktop_engine::{
-    EngineError, PoolerMode, QueryEvent, build_edit_target, catalog, editable_source_table,
-    editable_table_oid, ensure_read_only, infer_column_origins, split_statements, statement_at,
+    CommitMode, EngineError, PoolerMode, QueryEvent, ScriptOptions, build_edit_target, catalog,
+    column_rules, editable_source_table, editable_table_oid, ensure_read_only,
+    infer_column_origins, split_statements, statement_at,
 };
 use nexql_policy::AccessMode;
 use nexql_state::{NewAuditEntry, NewHistoryEntry, StateStore};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use super::connect::ConnState;
+use super::key_nav::{LinkRequest, read_links};
+use super::params_prompt::ParamRunKind;
 use super::toast::BlockedRun;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
-use crate::grid::{export_csv, export_json};
+use crate::grid::{RowRef, export_csv, export_json, export_xlsx};
 use crate::notebook::CellRunStatus;
 use crate::profiles::mode_label;
+use crate::sent_sql::SentSql;
 use crate::staging::preview_sql;
 
 /// Who asked for the running statement, which decides where its output goes.
@@ -36,15 +41,34 @@ pub(super) struct Running {
     pub started: Instant,
     pub origin: Origin,
     sql: String,
+    sent: Option<SentSql>,
+    statement: usize,
     plan: String,
     rows: usize,
+}
+
+/// A new run queued behind an automatic reconnect after a dropped connection.
+/// Never used to re-run a statement that may already have reached the server.
+pub(super) struct PendingRun {
+    pub sql: String,
+    pub mode: AccessMode,
+    pub origin: Origin,
+    pub sent: Option<SentSql>,
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct QueryFailure {
     pub message: String,
+    /// Short error line without DETAIL/HINT/position, for editor diagnostics.
+    pub summary: String,
+    /// 1-based character position in the failing statement, if reported.
+    pub position: Option<u32>,
     /// READ mode is what stopped it; the same SQL can run in WRITE.
     pub read_only: bool,
+    /// The server or network closed the connection.
+    pub connection_lost: bool,
+    /// A transaction was open when the connection dropped.
+    pub transaction_lost: bool,
 }
 
 /// Whether READ mode refused the statement: before it was sent, or on the
@@ -172,6 +196,55 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|| "postgres".into())
     }
 
+    /// The selected SQL, or the statement the caret is on, along with its tab
+    /// id and byte range in the tab text.
+    fn active_sql_span(
+        &self,
+        whole_tab: bool,
+        cx: &Context<Self>,
+    ) -> Option<(Uuid, String, std::ops::Range<usize>)> {
+        let tab = self.tabs.get(self.active_tab)?.id;
+        let editor = self.editor.read(cx);
+        let text = editor.value().to_string();
+        if whole_tab {
+            if text.trim().is_empty() {
+                return None;
+            }
+            let len = text.len();
+            return Some((tab, text, 0..len));
+        }
+        let selected = editor.selected_range();
+        if let Some(part) = text.get(selected.clone())
+            && !part.trim().is_empty()
+        {
+            return Some((tab, text, selected));
+        }
+        match statement_at(&text, selected.end) {
+            Ok(Some(statement)) => Some((tab, text, statement.start_byte..statement.end_byte)),
+            _ => None,
+        }
+    }
+
+    /// Pre-checks connection/busy/staging before opening a parameter prompt.
+    fn can_start_run(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
+        if self.live().is_none() && !matches!(self.ws.conn, ConnState::Disconnected(_)) {
+            self.warn("Not connected. Choose a connection in the sidebar.", cx);
+            return false;
+        }
+        if self.ws.running.is_some() || self.ws.committing {
+            self.warn("A query is already running. Cancel it or wait for it.", cx);
+            return false;
+        }
+        if !self.ws.staging.is_empty() && origin != Origin::Explain {
+            self.warn(
+                "You have staged edits. Commit or discard them before running something else.",
+                cx,
+            );
+            return false;
+        }
+        true
+    }
+
     /// The selected SQL, or the statement the caret is on.
     pub(super) fn sql_to_run(&self, cx: &Context<Self>) -> String {
         let editor = self.editor.read(cx);
@@ -190,31 +263,92 @@ impl NexqlDesktopApp {
 
     /// Runs the selection, or the statement the caret is on.
     pub(super) fn run_active_sql(&mut self, cx: &mut Context<Self>) {
-        let sql = self.sql_to_run(cx);
-        self.run_from_tab(sql, cx);
+        self.run_tab_span(false, cx);
     }
 
     /// Runs every statement of the active tab, wherever the caret is.
     pub(super) fn run_whole_tab(&mut self, cx: &mut Context<Self>) {
-        let sql = self.editor.read(cx).value().to_string();
-        self.run_from_tab(sql, cx);
+        self.run_tab_span(true, cx);
     }
 
-    fn run_from_tab(&mut self, sql: String, cx: &mut Context<Self>) {
+    fn run_tab_span(&mut self, whole_tab: bool, cx: &mut Context<Self>) {
         if !self.tab_matches(cx) {
             return;
         }
+        let Some((tab, text, range)) = self.active_sql_span(whole_tab, cx) else {
+            self.execute_tab_sql(String::new(), None, cx);
+            return;
+        };
+        let written = text.get(range.clone()).unwrap_or_default().to_string();
+        if self.env.settings.ask_parameters {
+            let found = crate::sql_params::scan(&written);
+            if !found.is_empty() {
+                if !self.can_start_run(Origin::Editor, cx) {
+                    return;
+                }
+                self.open_params_prompt(ParamRunKind::Run, tab, text, range, found, cx);
+                return;
+            }
+        }
+        let sent = SentSql::copied(tab, text, range);
+        self.execute_tab_sql(written, Some(sent), cx);
+    }
+
+    pub(super) fn execute_tab_sql(
+        &mut self,
+        sql: String,
+        sent: Option<SentSql>,
+        cx: &mut Context<Self>,
+    ) {
         self.ws.notebook_queue.clear();
-        if self.run(sql, self.ws.access_mode, Origin::Editor, cx) {
+        if self.run_with_sent(sql, self.ws.access_mode, Origin::Editor, sent, cx) {
             self.show_result_tab(ResultTab::Results);
         }
+    }
+
+    /// Runs the shown result's query again with `clause` as an extra WHERE
+    /// condition. See [`super::grid_filter_bar`].
+    pub(super) fn apply_result_where(&mut self, clause: String, cx: &mut Context<Self>) {
+        self.apply_where_condition(clause, cx);
     }
 
     pub(super) fn explain_active_sql(&mut self, analyze: bool, cx: &mut Context<Self>) {
         if !self.tab_matches(cx) {
             return;
         }
-        let sql = self.sql_to_run(cx);
+        let Some((tab, text, range)) = self.active_sql_span(false, cx) else {
+            self.execute_explain_sql(String::new(), None, analyze, cx);
+            return;
+        };
+        let written = text.get(range.clone()).unwrap_or_default().to_string();
+        if self.env.settings.ask_parameters {
+            let found = crate::sql_params::scan(&written);
+            if !found.is_empty() {
+                if !self.can_start_run(Origin::Explain, cx) {
+                    return;
+                }
+                self.open_params_prompt(
+                    ParamRunKind::Explain { analyze },
+                    tab,
+                    text,
+                    range,
+                    found,
+                    cx,
+                );
+                return;
+            }
+        }
+        let sent = SentSql::copied(tab, text, range);
+        self.execute_explain_sql(written, Some(sent), analyze, cx);
+    }
+
+    pub(super) fn execute_explain_sql(
+        &mut self,
+        sql: String,
+        sent: Option<SentSql>,
+        analyze: bool,
+        cx: &mut Context<Self>,
+    ) {
         // Analyze really executes, so it always runs inside a read-only
         // transaction.
         let mode = if analyze {
@@ -224,7 +358,8 @@ impl NexqlDesktopApp {
         };
         match explain_statement(&sql, analyze) {
             Ok(explain) => {
-                if self.run(explain, mode, Origin::Explain, cx) {
+                let sent = sent.map(|s| s.explained(&sql, &explain));
+                if self.run_with_sent(explain, mode, Origin::Explain, sent, cx) {
                     self.ws.explain_text = "Explaining...".into();
                     self.show_result_tab(ResultTab::Explain);
                 }
@@ -237,6 +372,7 @@ impl NexqlDesktopApp {
         self.ws.staging.clear();
         self.ws.staging_preview = None;
         self.ws.edit_target = None;
+        self.ws.key_links = Default::default();
         self.ws.edit_blocked = "Run a query on one table to edit its rows.".into();
         self.ws.selected_cell = None;
         self.ws.committing = false;
@@ -258,15 +394,50 @@ impl NexqlDesktopApp {
         origin: Origin,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.run_with_sent(sql, mode, origin, None, cx)
+    }
+
+    /// Starts `sql` on the user's session, optionally tracking `sent` so
+    /// errors jump back into the editor and history/audit never store parameter
+    /// values.
+    pub(super) fn run_with_sent(
+        &mut self,
+        sql: String,
+        mode: AccessMode,
+        origin: Origin,
+        sent: Option<SentSql>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if sql.trim().is_empty() {
+            return false;
+        }
+        if matches!(self.ws.conn, ConnState::Disconnected(_))
+            || self.live().is_some_and(|l| l.session.is_closed())
+        {
+            if self.live().is_some_and(|l| l.session.in_transaction()) {
+                self.warn(
+                    "The previous connection was closed and its open transaction was lost. Reconnecting…",
+                    cx,
+                );
+            } else {
+                self.log("Connection was closed. Reconnecting before running…");
+            }
+            self.ws.reconnect_mode = Some(self.ws.reconnect_mode.unwrap_or(self.ws.access_mode));
+            self.ws.pending_run = Some(PendingRun {
+                sql,
+                mode,
+                origin,
+                sent,
+            });
+            self.reconnect(cx);
+            return true;
+        }
         let Some(session) = self.live().map(|l| Arc::clone(&l.session)) else {
             self.warn("Not connected. Choose a connection in the sidebar.", cx);
             return false;
         };
         if self.ws.running.is_some() || self.ws.committing {
             self.warn("A query is already running. Cancel it or wait for it.", cx);
-            return false;
-        }
-        if sql.trim().is_empty() {
             return false;
         }
         // Not on the old connection when nothing holds it any more.
@@ -284,7 +455,7 @@ impl NexqlDesktopApp {
             .trim_end_matches(';')
             .trim_end()
             .eq_ignore_ascii_case("rollback");
-        let mode = if self.ws.stale && rollback && session.in_transaction() {
+        let mode = if rollback && session.in_transaction() {
             AccessMode::Write
         } else {
             mode
@@ -303,6 +474,14 @@ impl NexqlDesktopApp {
             self.ws.notebook_run = None;
         }
 
+        if matches!(origin, Origin::Editor | Origin::Explain) {
+            self.clear_query_error(cx);
+        }
+        let recorded_sql = sent
+            .as_ref()
+            .map(|s| s.recorded(&sql))
+            .unwrap_or_else(|| sql.clone());
+
         let id = Uuid::new_v4();
         let started = Instant::now();
         self.ws.running = Some(Running {
@@ -310,6 +489,8 @@ impl NexqlDesktopApp {
             started,
             origin,
             sql: sql.clone(),
+            sent,
+            statement: 0,
             plan: String::new(),
             rows: 0,
         });
@@ -322,6 +503,20 @@ impl NexqlDesktopApp {
         let profile = self.ws.profile.clone().unwrap_or_default();
         let database = self.database_name();
         let statement_count = pg_query::split_with_scanner(&sql).map_or(1, |s| s.len().max(1));
+        let script_options = ScriptOptions {
+            max_rows: if matches!(origin, Origin::Explain | Origin::Maintenance) {
+                None
+            } else {
+                self.ws.max_rows
+            },
+            commit_mode: if matches!(origin, Origin::Explain | Origin::Maintenance) {
+                CommitMode::Auto
+            } else {
+                self.ws.commit_mode
+            },
+            bypass_timeout: origin == Origin::Maintenance,
+        };
+        let had_transaction = session.in_transaction();
 
         self.env.runtime.spawn(async move {
             let (tx, mut rx) = mpsc::channel(32);
@@ -337,7 +532,9 @@ impl NexqlDesktopApp {
                     }
                 })
             };
-            let result = session.execute_script(id, &sql, mode, tx).await;
+            let result = session
+                .execute_script_with_options(id, &sql, mode, script_options, tx)
+                .await;
             let _ = forward.await;
 
             let duration = started.elapsed();
@@ -345,7 +542,7 @@ impl NexqlDesktopApp {
                 let _ = store.record_history(&NewHistoryEntry {
                     profile_id: profile.clone(),
                     database_name: database.clone(),
-                    sql: sql.clone(),
+                    sql: recorded_sql.clone(),
                     statement_count: statement_count as i64,
                     duration_ms: duration.as_millis() as i64,
                     row_count: None,
@@ -357,7 +554,7 @@ impl NexqlDesktopApp {
             }
             if mode != AccessMode::Read && ensure_read_only(&sql).is_err() {
                 let action = if result.is_ok() { "sql" } else { "sql_failed" };
-                if let Err(why) = audit(&store, &profile, &database, mode, action, &sql) {
+                if let Err(why) = audit(&store, &profile, &database, mode, action, &recorded_sql) {
                     let _ = events.send(UiEvent::ToolLog {
                         workspace,
                         line: format!("Audit log failed: {why}"),
@@ -374,9 +571,23 @@ impl NexqlDesktopApp {
             let _ = events.send(UiEvent::QueryDone {
                 workspace,
                 id,
-                result: result.map_err(|e| QueryFailure {
-                    read_only: blocked_by_read_mode(&e, mode),
-                    message: e.to_string(),
+                result: result.map_err(|e| {
+                    let (position, summary) = match &e {
+                        EngineError::Database(info) => (
+                            info.position,
+                            format!("{} {}: {}", info.severity, info.code, info.message),
+                        ),
+                        _ => (None, e.to_string()),
+                    };
+                    let connection_lost = e.is_connection_lost();
+                    QueryFailure {
+                        read_only: blocked_by_read_mode(&e, mode),
+                        connection_lost,
+                        transaction_lost: connection_lost && had_transaction,
+                        message: e.to_string(),
+                        summary,
+                        position,
+                    }
                 }),
             });
         });
@@ -390,7 +601,10 @@ impl NexqlDesktopApp {
         };
         let explaining = running.origin == Origin::Explain;
         match event {
-            QueryEvent::StatementStarted { .. } | QueryEvent::Finished => {}
+            QueryEvent::StatementStarted { index, .. } => {
+                running.statement = index;
+            }
+            QueryEvent::Finished => {}
             QueryEvent::Columns { index, schema } => {
                 if explaining {
                     return;
@@ -426,6 +640,19 @@ impl NexqlDesktopApp {
                 if let Err(err) = result {
                     self.log(format!("Could not store results: {err}"));
                 }
+            }
+            QueryEvent::Truncated { index, limit } => {
+                if explaining {
+                    return;
+                }
+                self.ws.table.update(cx, |table, cx| {
+                    table.delegate_mut().mark_truncated(index, limit);
+                    cx.notify();
+                });
+                self.log(format!(
+                    "Statement {} stopped at the profile's {limit}-row limit.",
+                    index + 1
+                ));
             }
             QueryEvent::CommandComplete {
                 index,
@@ -500,7 +727,12 @@ impl NexqlDesktopApp {
                     self.ws.explain_text = pretty_plan(&running.plan);
                     self.refresh_parsed_explain();
                 }
-                Origin::Editor => self.resolve_edit_target(cx),
+                Origin::Editor => {
+                    self.resolve_edit_target(cx);
+                    if self.ws.schema_read && crate::ddl_more::changes_schema(&running.sql) {
+                        self.load_catalog();
+                    }
+                }
                 Origin::Notebook(id) => {
                     // The notebook may have moved to another connection.
                     let mine = self.notebook_conn.as_ref() == Some(&self.ws.key());
@@ -522,7 +754,11 @@ impl NexqlDesktopApp {
                 Origin::Maintenance => {
                     self.ws.dba.log("Maintenance finished.".into());
                     // Sizes and statistics may have changed.
-                    self.load_catalog();
+                    if self.ws.schema_read {
+                        self.load_catalog();
+                    } else {
+                        self.reload_server_groups();
+                    }
                 }
             },
             Err(failure) => {
@@ -543,7 +779,24 @@ impl NexqlDesktopApp {
                     Origin::Maintenance => self.ws.dba.log(failure.message.clone()),
                     Origin::Editor => {}
                 }
-                self.log(format!("Query error: {}", failure.message));
+                let mark = running
+                    .sent
+                    .as_ref()
+                    .zip(failure.position)
+                    .and_then(|(sent, pos)| {
+                        self.record_query_error(
+                            sent,
+                            &running.sql,
+                            running.statement,
+                            pos,
+                            failure.summary.clone(),
+                            cx,
+                        )
+                    });
+                self.log_with_mark(format!("Query error: {}", failure.message), mark);
+                if failure.connection_lost {
+                    self.mark_disconnected(failure.message.clone(), failure.transaction_lost, cx);
+                }
                 if running.origin != Origin::Explain {
                     self.show_result_tab(ResultTab::Messages);
                 }
@@ -556,6 +809,7 @@ impl NexqlDesktopApp {
                         Some(BlockedRun {
                             sql: running.sql,
                             origin: running.origin,
+                            sent: running.sent,
                         }),
                         cx,
                     );
@@ -646,6 +900,87 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// Toggles Auto commit / Manual commit for the active connection.
+    pub(super) fn toggle_commit_mode(&mut self, cx: &mut Context<Self>) {
+        let next = match self.ws.commit_mode {
+            CommitMode::Auto => CommitMode::Manual,
+            CommitMode::Manual => CommitMode::Auto,
+        };
+        self.ws.commit_mode = next;
+        match next {
+            CommitMode::Manual => {
+                if self
+                    .live()
+                    .is_some_and(|l| !l.session.capabilities().supports_session_set)
+                {
+                    self.warn(
+                        "Manual commit enabled. On a transaction pooler, an open transaction holds a pooled server connection until you Commit or Rollback.",
+                        cx,
+                    );
+                } else {
+                    self.log("Commit mode is now Manual commit.");
+                }
+            }
+            CommitMode::Auto => {
+                if self.live().is_some_and(|l| l.session.in_transaction()) {
+                    self.log(
+                        "Switched to Auto commit. The open transaction stays open until you Commit or Rollback.",
+                    );
+                } else {
+                    self.log("Commit mode is now Auto commit.");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Commits the open transaction on the active connection.
+    pub(super) fn commit_transaction(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else {
+            self.warn("Not connected.", cx);
+            return;
+        };
+        if !live.session.in_transaction() {
+            self.warn("No transaction is open on this connection.", cx);
+            return;
+        }
+        if live.session.tx_aborted() {
+            self.warn(
+                "The open transaction failed and can only be rolled back.",
+                cx,
+            );
+            return;
+        }
+        if self.ws.access_mode == AccessMode::Read {
+            self.offer_mode(
+                AccessMode::Write,
+                "Switch to WRITE or ADMIN to commit the open transaction, or click Rollback.",
+                None,
+                cx,
+            );
+            return;
+        }
+        self.run("COMMIT".into(), self.ws.access_mode, Origin::Editor, cx);
+    }
+
+    /// Rolls back the open transaction on the active connection.
+    pub(super) fn rollback_transaction(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = self.live() else {
+            self.warn("Not connected.", cx);
+            return;
+        };
+        if !live.session.in_transaction() {
+            self.warn("No transaction is open on this connection.", cx);
+            return;
+        }
+        let mode = if self.ws.access_mode == AccessMode::Read {
+            AccessMode::Write
+        } else {
+            self.ws.access_mode
+        };
+        self.run("ROLLBACK".into(), mode, Origin::Editor, cx);
+    }
+
     pub(super) fn show_result(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.ws.staging.is_empty() {
             self.warn(
@@ -665,9 +1000,10 @@ impl NexqlDesktopApp {
     }
 
     /// Works out whether the visible result maps onto one table with a primary
-    /// key.
+    /// key, and which foreign keys can be followed from it.
     fn resolve_edit_target(&mut self, cx: &Context<Self>) {
         self.ws.edit_target = None;
+        self.ws.key_links = Default::default();
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
@@ -677,6 +1013,11 @@ impl NexqlDesktopApp {
         let Some((sql, schema)) = delegate.active().map(|r| (r.sql.clone(), r.schema.clone()))
         else {
             return;
+        };
+        let request = LinkRequest {
+            workspace,
+            result_index,
+            run: self.ws.results_gen,
         };
         // A transaction pooler does not report where columns come from, so
         // the table is read from FROM and the columns from the select list.
@@ -688,7 +1029,7 @@ impl NexqlDesktopApp {
                 Ok(source) => {
                     self.ws.edit_blocked = "Checking the table's primary key...".into();
                     self.env.runtime.spawn(async move {
-                        let target = async {
+                        let resolved = async {
                             let oid = catalog::resolve_relation_oid(
                                 &meta,
                                 source.schema.as_deref(),
@@ -701,35 +1042,54 @@ impl NexqlDesktopApp {
                                 .await
                                 .map_err(|e| e.to_string())?;
                             let mapped = infer_column_origins(&sql, &schema, &info)?;
-                            build_edit_target(&info, &mapped)
+                            let rules =
+                                column_rules(&meta, oid).await.map_err(|e| e.to_string())?;
+                            Ok::<_, String>((build_edit_target(&info, &mapped, &rules), mapped))
                         }
                         .await;
+                        let (target, mapped) = match resolved {
+                            Ok((target, mapped)) => (target, Some(mapped)),
+                            Err(why) => (Err(why), None),
+                        };
                         let _ = events.send(UiEvent::EditTarget {
                             workspace,
                             result_index,
                             sql,
                             target,
                         });
+                        if let Some(mapped) = mapped {
+                            read_links(meta, events, request, mapped).await;
+                        }
                     });
                 }
             }
             return;
         }
         match editable_table_oid(&sql, &schema) {
-            Err(why) => self.ws.edit_blocked = format!("Read-only result: {why}."),
+            Err(why) => {
+                self.ws.edit_blocked = format!("Read-only result: {why}.");
+                // A join is read-only, but its keys can still be followed.
+                self.env
+                    .runtime
+                    .spawn(read_links(meta, events, request, schema));
+            }
             Ok(oid) => {
                 self.ws.edit_blocked = "Checking the table's primary key...".into();
                 self.env.runtime.spawn(async move {
-                    let target = match catalog::table_info(&meta, oid).await {
-                        Ok(info) => build_edit_target(&info, &schema),
-                        Err(err) => Err(err.to_string()),
-                    };
+                    let target = async {
+                        let info = catalog::table_info(&meta, oid).await?;
+                        let rules = column_rules(&meta, oid).await?;
+                        Ok::<_, EngineError>(build_edit_target(&info, &schema, &rules))
+                    }
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string()));
                     let _ = events.send(UiEvent::EditTarget {
                         workspace,
                         result_index,
                         sql,
                         target,
                     });
+                    read_links(meta, events, request, schema).await;
                 });
             }
         }
@@ -766,18 +1126,18 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.ws.selected_cell = Some((row, col));
+        let value = self.ws.cell_value(row, col, cx).flatten();
         if start_editing {
             self.ws.edit_mode = true;
+            let allowed = self
+                .value_edit_blocked_for_cell(row, col, value.as_deref(), cx)
+                .is_none();
+            self.open_value_panel_for_edit(allowed);
+        } else {
+            self.reset_value_panel();
         }
-        let value = match self.ws.staging.staged_value(row, col) {
-            Some(staged) => staged.clone(),
-            None => self.ws.table.read(cx).delegate().value(row, col).flatten(),
-        };
         self.cell_edit_input.update(cx, |input, cx| {
             input.set_value(value.unwrap_or_default(), window, cx);
-            if start_editing {
-                input.focus(window, cx);
-            }
         });
         cx.notify();
     }
@@ -787,23 +1147,43 @@ impl NexqlDesktopApp {
             self.warn("Select a cell first.", cx);
             return;
         };
+        if !self.can_stage(cx) {
+            return;
+        }
         let Some(target) = &self.ws.edit_target else {
-            let why = self.ws.edit_blocked.clone();
-            self.warn(why, cx);
             return;
         };
         if !target.columns.contains_key(&col) {
             self.warn("That column is computed and cannot be edited.", cx);
             return;
         }
+        if target.locked.contains(&col) {
+            self.warn("The server fills in that column, so it cannot be set.", cx);
+            return;
+        }
+        let rows_blocked = target.rows_blocked.clone();
         let new = (!set_null).then(|| self.cell_edit_input.read(cx).value().to_string());
-        let Some(original) = self.ws.table.read(cx).delegate().value(row, col) else {
+        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        if let Some(RowRef::New(index)) = row_ref {
+            self.stage_new_cell(index, col, Some(new), cx);
+            return;
+        }
+        let Some(RowRef::Result(source)) = row_ref else {
             return;
         };
-        self.ws.staging.stage_cell(row, col, &original, new);
-        let staged = self.ws.staging.staged_value(row, col).cloned();
+        if let Some(why) = rows_blocked {
+            self.warn(format!("Only new rows can be added: {why}."), cx);
+            return;
+        }
+        let Some(original) = self.ws.table.read(cx).delegate().value(source, col) else {
+            return;
+        };
+        self.ws.staging.stage_cell(source, col, &original, new);
+        let staged = self.ws.staging.staged_value(source, col).cloned();
         self.ws.table.update(cx, |table, cx| {
-            table.delegate_mut().set_staged_override(row, col, staged);
+            table
+                .delegate_mut()
+                .set_staged_override(source, col, staged);
             cx.notify();
         });
         self.refresh_staging_preview(cx);
@@ -815,14 +1195,29 @@ impl NexqlDesktopApp {
             self.warn("Select a cell on the row first.", cx);
             return;
         };
-        if self.ws.edit_target.is_none() {
-            let why = self.ws.edit_blocked.clone();
-            self.warn(why, cx);
+        if !self.can_stage(cx) {
             return;
         }
-        let deleted = self.ws.staging.toggle_delete_row(row);
+        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        if let Some(RowRef::New(index)) = row_ref {
+            self.remove_new_row(index, cx);
+            return;
+        }
+        let Some(RowRef::Result(source)) = row_ref else {
+            return;
+        };
+        let rows_blocked = self
+            .ws
+            .edit_target
+            .as_ref()
+            .and_then(|t| t.rows_blocked.clone());
+        if let Some(why) = rows_blocked {
+            self.warn(format!("Only new rows can be added: {why}."), cx);
+            return;
+        }
+        let deleted = self.ws.staging.toggle_delete_row(source);
         self.ws.table.update(cx, |table, cx| {
-            table.delegate_mut().set_row_deleted(row, deleted);
+            table.delegate_mut().set_row_deleted(source, deleted);
             cx.notify();
         });
         self.refresh_staging_preview(cx);
@@ -830,6 +1225,17 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn discard_staging(&mut self, cx: &mut Context<Self>) {
+        let on_new_row = self
+            .ws
+            .selected_cell
+            .is_some_and(|(row, _)| self.ws.new_row_index(row, cx).is_some());
+        if on_new_row {
+            self.ws.selected_cell = None;
+            self.ws
+                .table
+                .update(cx, |table, cx| table.clear_selection(cx));
+        }
+        self.reset_value_panel();
         self.ws.staging.clear();
         self.ws.staging_preview = None;
         self.ws.table.update(cx, |table, cx| {
@@ -851,7 +1257,7 @@ impl NexqlDesktopApp {
             .statements(target, |row, col| delegate.value(row, col))
     }
 
-    fn refresh_staging_preview(&mut self, cx: &Context<Self>) {
+    pub(super) fn refresh_staging_preview(&mut self, cx: &Context<Self>) {
         self.ws.staging_preview =
             (!self.ws.staging.is_empty()).then(|| match self.staged_statements(cx) {
                 Ok(statements) => preview_sql(&statements),
@@ -923,6 +1329,11 @@ impl NexqlDesktopApp {
                     }
                 }
                 self.log(format!("Committed changes to {rows} row(s)."));
+                // The rerun below shows what the server stored, defaults and
+                // triggers included, but only for rows the query returns.
+                if !self.ws.staging.new_rows().is_empty() {
+                    self.log("New rows show in the grid when they match the query.");
+                }
                 let reload = self
                     .ws
                     .table
@@ -930,8 +1341,7 @@ impl NexqlDesktopApp {
                     .delegate()
                     .active()
                     .map(|r| r.sql.clone());
-                self.ws.staging.clear();
-                self.ws.staging_preview = None;
+                self.discard_staging(cx);
                 if let Some(sql) = reload {
                     self.run(sql, AccessMode::Read, Origin::Editor, cx);
                 }
@@ -943,6 +1353,18 @@ impl NexqlDesktopApp {
                 );
             }
         }
+    }
+
+    pub(super) fn copy_results_as(
+        &mut self,
+        format: crate::result_analysis::CopyFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_snapshot(cx).is_none() {
+            self.warn("There are no results to copy.", cx);
+            return;
+        }
+        self.export_view_rows(None, format, super::result_view::Strip::Copy, cx);
     }
 
     pub(super) fn export_results(&mut self, json: bool, cx: &mut Context<Self>) {
@@ -964,7 +1386,97 @@ impl NexqlDesktopApp {
             }
         });
         match outcome {
-            Ok(rows) => self.warn(format!("Exported {rows} rows to {}", path.display()), cx),
+            Ok(rows) => {
+                self.refresh_exports_state();
+                self.warn(format!("Exported {rows} rows to {}", path.display()), cx);
+            }
+            Err(err) => self.warn(format!("Export failed: {err}"), cx),
+        }
+    }
+
+    /// Saves every row of the results panel as SQL INSERT, Markdown or HTML,
+    /// with the options picked in the panel's copy and save strip.
+    pub(super) fn export_results_as(
+        &mut self,
+        format: crate::row_export::RowFormat,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::row_export::{DEFAULT_TABLE, RowWriter, create_private};
+        let dir = self.env.data_dir.join("exports");
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
+        let path = dir.join(format!("nexql_export_{stamp}.{}", format.extension()));
+        let options = self.result_view_state(None).export;
+        let mut sql_for_audit = String::new();
+        let outcome = std::fs::create_dir_all(&dir).and_then(|()| {
+            let delegate = self.ws.table.read(cx).delegate();
+            let set = delegate
+                .active()
+                .ok_or_else(|| std::io::Error::other("there are no results to export"))?;
+            sql_for_audit = set.sql.clone();
+            let table = crate::result_analysis::source_table(&set.sql)
+                .unwrap_or_else(|| DEFAULT_TABLE.into());
+            let names: Vec<String> = set.schema.iter().map(|c| c.name.clone()).collect();
+            let types: Vec<String> = set.schema.iter().map(|c| c.pg_type.clone()).collect();
+            let mut writer = RowWriter::new(create_private(&path)?, format, options, &table);
+            writer.columns(&names, &types)?;
+            set.for_each_row(|values| writer.row(values))?;
+            writer.finish().map(|(_, rows)| rows)
+        });
+        match outcome {
+            Ok(rows) => {
+                self.refresh_exports_state();
+                let mut msg = format!("Exported {rows} rows to {}", path.display());
+                let profile = self.ws.profile.clone().unwrap_or_default();
+                let database = self.database_name();
+                if let Err(why) = audit(
+                    &self.env.state_store,
+                    &profile,
+                    &database,
+                    self.ws.access_mode,
+                    format.audit_action(),
+                    &sql_for_audit,
+                ) {
+                    msg.push_str(&format!(" (audit log failed: {why})"));
+                }
+                self.warn(msg, cx);
+            }
+            Err(err) => self.warn(format!("Export failed: {err}"), cx),
+        }
+    }
+
+    pub(super) fn export_results_xlsx(&mut self, cx: &mut Context<Self>) {
+        let dir = self.env.data_dir.join("exports");
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
+        let path = dir.join(format!("nexql_export_{stamp}.xlsx"));
+        let mut sql_for_audit = String::new();
+        let outcome = std::fs::create_dir_all(&dir)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                let delegate = self.ws.table.read(cx).delegate();
+                let set = delegate
+                    .active()
+                    .ok_or_else(|| "there are no results to export".to_string())?;
+                sql_for_audit = set.sql.clone();
+                export_xlsx(&path, set)
+            });
+        match outcome {
+            Ok(rows) => {
+                self.refresh_exports_state();
+                let mut msg = format!("Exported {rows} rows to {}", path.display());
+                let profile = self.ws.profile.clone().unwrap_or_default();
+                let database = self.database_name();
+                if let Err(why) = audit(
+                    &self.env.state_store,
+                    &profile,
+                    &database,
+                    self.ws.access_mode,
+                    "export_xlsx",
+                    &sql_for_audit,
+                ) {
+                    msg.push_str(&format!(" (audit log failed: {why})"));
+                }
+                self.warn(msg, cx);
+            }
             Err(err) => self.warn(format!("Export failed: {err}"), cx),
         }
     }

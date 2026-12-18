@@ -14,6 +14,9 @@ use nexql_desktop_engine::ObjectKind;
 
 use super::chat_links::Part;
 use super::ddl_dialog::DialogKind;
+use super::dep_trail::{Crumb, TrailEntry};
+use super::explorer::object_crumb;
+use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
 use crate::scripts::ChildKind;
@@ -106,6 +109,27 @@ impl ObjectAction {
             _ => return None,
         })
     }
+}
+
+/// A transitive row's full chain, `root › name (cols) › target`, or `None`
+/// when the row has no path.
+pub(super) fn dependency_path_text(
+    d: &nexql_desktop_engine::catalog::Dependency,
+) -> Option<String> {
+    let text = d
+        .path
+        .iter()
+        .map(|step| {
+            let (_, short) = super::dep_trail::split_identity(&step.identity);
+            if step.columns.is_empty() {
+                short
+            } else {
+                format!("{short} ({})", step.columns.join(", "))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" › ");
+    (!text.is_empty()).then_some(text)
 }
 
 impl NexqlDesktopApp {
@@ -308,13 +332,18 @@ impl NexqlDesktopApp {
             }
         }
         if let Some(detail) = &self.ws.object_detail
-            && !detail.dependencies.is_empty()
+            && (detail.transitive || !detail.dependencies.is_empty())
         {
             panel = panel.child(
                 self.card(
                     "Dependencies",
-                    self.dependencies_view(&detail.dependencies, cx)
-                        .into_any_element(),
+                    self.dependencies_view(
+                        &detail.dependencies,
+                        detail.transitive,
+                        detail.dependencies_loading,
+                        cx,
+                    )
+                    .into_any_element(),
                 ),
             );
         }
@@ -354,15 +383,55 @@ impl NexqlDesktopApp {
     }
 
     /// Two lists side by side: what the object depends on, and what
-    /// depends on it. Tables and views open on click.
+    /// depends on it, with the kind of link and the columns it goes
+    /// through. Tables, views and routines open on click. The switch above
+    /// them follows links of links too.
     fn dependencies_view(
         &self,
         deps: &[nexql_desktop_engine::catalog::Dependency],
+        transitive: bool,
+        loading: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use nexql_desktop_engine::catalog::DependencyType;
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
         let hover = self.hover_bg();
+        let trail = (!self.ws.dep_trail.is_empty()).then(|| self.dep_trail_view(cx));
+        let toolbar = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                self.button(
+                    "dep-direct",
+                    "Direct",
+                    if transitive { Btn::Normal } else { Btn::Active },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if transitive {
+                        this.toggle_transitive_dependencies(cx);
+                    }
+                })),
+            )
+            .child(
+                self.button(
+                    "dep-transitive",
+                    "Transitive",
+                    if transitive { Btn::Active } else { Btn::Normal },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !transitive {
+                        this.toggle_transitive_dependencies(cx);
+                    }
+                })),
+            )
+            .when(loading, |el| el.child(self.muted("Reading…")))
+            .when(transitive && !loading, |el| {
+                el.child(self.muted(format!(
+                    "· up to {} steps",
+                    nexql_desktop_engine::catalog::DependencyOptions::transitive().depth()
+                )))
+            });
         let column = |title: &'static str, tip: &'static str, on: bool, cx: &mut Context<Self>| {
             let mut list = v_flex().flex_1().min_w_0().gap_0p5().child(
                 h_flex()
@@ -390,64 +459,271 @@ impl NexqlDesktopApp {
                 list = list.child(self.muted("Nothing"));
             }
             for (ix, d) in mine.into_iter().enumerate() {
-                let relation = d.relation;
-                let mut row = h_flex()
+                let target = d.openable();
+                let mut name = d.identity.clone();
+                if !d.columns.is_empty() {
+                    name.push_str(&format!(" ({})", d.columns.join(", ")));
+                }
+                let path_text = transitive.then(|| dependency_path_text(d)).flatten();
+                let mut row = v_flex()
                     .id(SharedString::from(format!("dep-{on}-{ix}")))
+                    .debug_selector(move || format!("dep-{on}-{ix}"))
                     .px_1()
                     .py_0p5()
-                    .gap_2()
-                    .items_center()
+                    .gap_0p5()
                     .rounded(zpx(4.))
-                    .text_ui()
+                    .when(d.depth > 1, |el| {
+                        el.pl(zpx(4. + 12. * (d.depth - 1).min(4) as f32))
+                    })
                     .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .text_ui()
+                            .child(
+                                div()
+                                    .w(zpx(110.))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .text_color(muted)
+                                    .child(d.kind.clone()),
+                            )
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .when_some(d.via.clone(), |el, via| {
+                                el.child(
+                                    div()
+                                        .max_w(zpx(160.))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("via {via}")),
+                                )
+                            })
+                            .when(d.deptype != DependencyType::Normal, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(d.deptype.label()),
+                                )
+                            })
+                            .when(d.automatic, |el| {
+                                el.child(self.hint_icon(
+                                    SharedString::from(format!("dep-auto-{on}-{ix}")),
+                                    LucideIcon::Link,
+                                    "Automatic: dropped along with it",
+                                    muted,
+                                ))
+                            }),
+                    );
+                if let Some(path) = path_text {
+                    row = row.child(
                         div()
-                            .w(zpx(110.))
-                            .flex_shrink_0()
-                            .truncate()
+                            .debug_selector(move || format!("dep-path-{on}-{ix}"))
+                            .text_xs()
                             .text_color(muted)
-                            .child(d.kind.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(d.identity.clone()),
-                    )
-                    .when(d.automatic, |el| {
-                        el.child(self.hint_icon(
-                            SharedString::from(format!("dep-auto-{on}-{ix}")),
-                            LucideIcon::Link,
-                            "Automatic: dropped along with it",
-                            muted,
-                        ))
-                    });
-                if let Some(oid) = relation {
+                            .child(path),
+                    );
+                }
+                if target.is_some() {
+                    let dep = (*d).clone();
                     row = row
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.perform_action(
-                                crate::palette::PaletteAction::OpenObject(oid),
-                                window,
-                                cx,
-                            );
+                            this.open_dependency_row(&dep, transitive, window, cx);
                         }));
                 }
                 list = list.child(row);
             }
             list
         };
-        h_flex()
-            .gap_4()
-            .items_start()
-            .child(column(
-                "Depends on",
-                "dropping these needs CASCADE",
-                true,
-                cx,
-            ))
-            .child(column("Used by", "these break if it is dropped", false, cx))
+        v_flex()
+            .gap_2()
+            .when_some(trail, |el, trail| el.child(trail))
+            .child(toolbar)
+            .child(
+                h_flex()
+                    .gap_4()
+                    .items_start()
+                    .child(column(
+                        "Depends on",
+                        "dropping these needs CASCADE",
+                        true,
+                        cx,
+                    ))
+                    .child(column("Used by", "these break if it is dropped", false, cx)),
+            )
+    }
+
+    /// The path taken through dependencies, first crumb to the current one.
+    fn dep_trail_view(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let hover = self.hover_bg();
+        let mut row = h_flex().gap_1().items_center().flex_wrap();
+        for (pos, entry) in self.ws.dep_trail.entries().into_iter().enumerate() {
+            if pos > 0 {
+                row = row.child(div().text_ui().text_color(muted).child("›"));
+            }
+            match entry {
+                TrailEntry::Crumb { index, crumb } => {
+                    let last = index + 1 == self.ws.dep_trail.len();
+                    let tip: SharedString = crumb.qualified().into();
+                    let mut el = div()
+                        .id(SharedString::from(format!("dep-crumb-{index}")))
+                        .debug_selector(move || format!("dep-crumb-{index}"))
+                        .px_1()
+                        .rounded(zpx(4.))
+                        .text_ui()
+                        .child(crumb.name.clone())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+                    if last {
+                        el = el.font_weight(gpui_kit::FontWeight::SEMIBOLD);
+                    } else {
+                        el = el
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.click_dep_crumb(index, window, cx);
+                            }));
+                    }
+                    row = row.child(el);
+                }
+                TrailEntry::Hidden(hidden) => {
+                    let tip: SharedString = hidden
+                        .iter()
+                        .map(|crumb| crumb.qualified())
+                        .collect::<Vec<_>>()
+                        .join(" › ")
+                        .into();
+                    row = row.child(
+                        div()
+                            .id("dep-crumb-gap")
+                            .debug_selector(|| "dep-crumb-gap".into())
+                            .px_1()
+                            .text_ui()
+                            .text_color(muted)
+                            .child("…")
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx)),
+                    );
+                }
+            }
+        }
+        row
+    }
+
+    fn crumb_object(&self, crumb: &Crumb) -> Option<nexql_desktop_engine::DbObject> {
+        let index = self.ws.schema_index.borrow();
+        if let Some(oid) = crumb.oid
+            && let Some(object) = index.objects.iter().find(|o| o.oid == oid)
+        {
+            return Some(object.clone());
+        }
+        index
+            .objects
+            .iter()
+            .find(|o| {
+                o.schema == crumb.schema
+                    && (o.name == crumb.name
+                        || crumb
+                            .name
+                            .strip_prefix(&o.name)
+                            .is_some_and(|rest| rest.starts_with('(')))
+            })
+            .cloned()
+    }
+
+    fn crumb_from_path_step(
+        &self,
+        step: &nexql_desktop_engine::catalog::DependencyPathStep,
+    ) -> Crumb {
+        let (schema, name) = super::dep_trail::split_identity(&step.identity);
+        let found = self
+            .ws
+            .schema_index
+            .borrow()
+            .objects
+            .iter()
+            .find(|o| {
+                o.schema == schema
+                    && (o.name == name
+                        || name
+                            .strip_prefix(&o.name)
+                            .is_some_and(|rest| rest.starts_with('(')))
+            })
+            .cloned();
+        match found {
+            Some(object) => object_crumb(&object),
+            None => Crumb::new(schema, name, String::new(), None),
+        }
+    }
+
+    /// Opens a dependency row, adding it (or its full path) to the trail.
+    pub(super) fn open_dependency_row(
+        &mut self,
+        dependency: &nexql_desktop_engine::catalog::Dependency,
+        transitive: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(oid) = dependency.openable() else {
+            return;
+        };
+        let Some(object) = self
+            .ws
+            .schema_index
+            .borrow()
+            .objects
+            .iter()
+            .find(|o| o.oid == oid)
+            .cloned()
+        else {
+            return;
+        };
+        if self.ws.dep_trail.is_empty()
+            && let Some(current) = self.ws.selected_object.clone()
+        {
+            self.ws.dep_trail.reset(object_crumb(&current));
+        }
+        if transitive && !dependency.path.is_empty() {
+            let crumbs: Vec<Crumb> = dependency
+                .path
+                .iter()
+                .map(|step| self.crumb_from_path_step(step))
+                .collect();
+            self.ws.dep_trail.extend_path(&crumbs);
+            // The trail ends at the object now open, even when it was
+            // already on the trail (a cycle): `visit` goes back to it.
+            self.ws.dep_trail.visit(object_crumb(&object));
+        } else {
+            self.ws.dep_trail.visit(object_crumb(&object));
+        }
+        self.select_object_keeping_trail(object, window, cx);
+    }
+
+    /// Goes back to the crumb at `index`, dropping all crumbs after it.
+    pub(super) fn click_dep_crumb(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if index + 1 >= self.ws.dep_trail.len() {
+            return;
+        }
+        let Some(crumb) = self.ws.dep_trail.crumbs().get(index).cloned() else {
+            return;
+        };
+        let Some(object) = self.crumb_object(&crumb) else {
+            return;
+        };
+        self.ws.dep_trail.jump_to(index);
+        self.select_object_keeping_trail(object, window, cx);
     }
 
     /// The column, index, constraint or trigger a link or a click picked,

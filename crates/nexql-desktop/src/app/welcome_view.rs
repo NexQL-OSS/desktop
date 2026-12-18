@@ -125,6 +125,7 @@ impl NexqlDesktopApp {
                 match &self.ws.conn {
                     super::connect::ConnState::Live(_) => "connected".to_string(),
                     super::connect::ConnState::Connecting => "connecting".to_string(),
+                    super::connect::ConnState::Disconnected(_) => "disconnected".to_string(),
                     _ => String::new(),
                 }
             } else {
@@ -208,6 +209,7 @@ impl NexqlDesktopApp {
                     .child(hero)
                     .child(actions)
                     .child(lists)
+                    .child(self.render_onboarding(cx))
                     .child(hints),
             )
     }

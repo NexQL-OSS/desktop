@@ -26,15 +26,14 @@ where
     Ok(())
 }
 
-/// Windows has no hub to attach to yet (see `McpHubServer`).
-#[cfg(not(unix))]
-pub async fn attach_stream<S>(_socket_path: impl AsRef<Path>, _stdio: S) -> Result<(), HubError>
+/// The same for the pipe of one chat answer. Windows has no hub to attach to
+/// yet (see `McpHubServer`).
+#[cfg(windows)]
+pub async fn attach_stream<S>(socket_path: impl AsRef<Path>, stdio: S) -> Result<(), HubError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    Err(HubError::Config(
-        "the MCP hub is not available on Windows yet".into(),
-    ))
+    crate::pipe::attach(socket_path.as_ref(), stdio).await
 }
 
 #[cfg(all(test, unix))]
@@ -217,7 +216,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let revoked = lines2.next_line().await.unwrap().unwrap();
+        // Revoking emits `notifications/tools/list_changed` and rejects further calls.
+        let mut revoked = lines2.next_line().await.unwrap().unwrap();
+        if revoked.contains("notifications/tools/list_changed") {
+            revoked = lines2.next_line().await.unwrap().unwrap();
+        }
         assert!(revoked.contains("revoked"), "{revoked}");
 
         drop(lines1);

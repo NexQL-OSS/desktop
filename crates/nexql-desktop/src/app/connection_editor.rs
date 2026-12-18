@@ -14,8 +14,11 @@ use gpui_kit::{
 
 use super::NexqlDesktopApp;
 use super::bot_marks::BotSurface;
-use super::connection_form::{ACCESS_MODES, ENVIRONMENTS, POOLER_MODES, PlatformPreset, SSL_MODES};
+use super::connection_form::{
+    ACCESS_MODES, ENVIRONMENTS, POOLER_MODES, PROXY_KINDS, PlatformPreset, SSL_MODES,
+};
 use super::ui::{Btn, CARD_RADIUS, TextScale as _};
+use crate::cloud_login::{self, SignIn};
 use gpui_kit::Entity;
 use gpui_kit::component::input::InputState;
 
@@ -30,6 +33,74 @@ impl NexqlDesktopApp {
             .min_w_0()
             .child(self.label(label))
             .child(Input::new(input).small())
+    }
+
+    /// Folders already in use that start like what is typed, as pills that
+    /// fill the Folder field. Parent folders count too, so `prod` is offered
+    /// when only `prod/eu` exists.
+    fn folder_suggestions(&self, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let typed = self
+            .conn_form
+            .group_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut known: std::collections::BTreeSet<String> = Default::default();
+        for folder in self.profile_groups.values() {
+            let mut path = String::new();
+            for segment in folder.split('/') {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(segment);
+                known.insert(path.clone());
+            }
+        }
+        let matches: Vec<String> = known
+            .into_iter()
+            .filter(|f| {
+                let lower = f.to_lowercase();
+                lower != typed && lower.starts_with(&typed)
+            })
+            .take(8)
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        let hover = self.hover_bg();
+        let mut row = h_flex().gap_1().flex_wrap().items_center();
+        for (idx, folder) in matches.into_iter().enumerate() {
+            let pick = folder.clone();
+            row = row.child(
+                h_flex()
+                    .id(("conn-folder-pick", idx))
+                    .h(zpx(22.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .rounded(zpx(11.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(self.ca(self.palette.fg0, 0.06))
+                    .text_color(self.c(self.palette.fg1))
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        Icon::new(LucideIcon::Folder)
+                            .size(zpx(11.))
+                            .text_color(self.c(self.palette.fg_muted)),
+                    )
+                    .child(folder)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let text = pick.clone();
+                        this.conn_form
+                            .group_input
+                            .update(cx, |state, cx| state.set_value(text, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(row)
     }
 
     /// A rounded pill for one choice among several.
@@ -155,6 +226,59 @@ impl NexqlDesktopApp {
                     ),
             );
 
+        // Sign-in method (password or cloud IAM token).
+        let mut sign_in_choices = h_flex().flex_wrap().gap_1p5();
+        let mut choices: Vec<SignIn> = SignIn::CHOICES.to_vec();
+        if form.sign_in == SignIn::Custom || form.custom_password_command.is_some() {
+            choices.push(SignIn::Custom);
+        }
+        for (idx, choice) in choices.into_iter().enumerate() {
+            sign_in_choices = sign_in_choices.child(
+                self.conn_choice(("conn-signin", idx), choice.label(), form.sign_in == choice)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.conn_form.sign_in = choice;
+                        if choice.is_cloud() && !cloud_login::is_tls(&this.conn_form.sslmode) {
+                            this.conn_form.sslmode = "require".into();
+                            this.conn_form.ssl_section_open = true;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        let sign_in_block = v_flex()
+            .gap_2()
+            .child(self.label("Sign-in"))
+            .child(sign_in_choices)
+            .when(form.sign_in == SignIn::Password, |el| {
+                el.child(
+                    v_flex()
+                        .gap_1()
+                        .child(self.label("Password"))
+                        .child(Input::new(&form.password_input).small())
+                        .child(self.muted(if editing.is_some() {
+                            "Leave blank to keep the saved password. Stored in your keyring."
+                        } else {
+                            "Stored in your keyring, never in the config file."
+                        })),
+                )
+            })
+            .when(form.sign_in == SignIn::AwsIam, |el| {
+                el.child(
+                    h_flex()
+                        .gap_3()
+                        .child(self.conn_field("AWS region (optional)", &form.aws_region_input))
+                        .child(self.conn_field("AWS profile (optional)", &form.aws_profile_input)),
+                )
+                .child(self.muted(form.sign_in.hint()))
+            })
+            .when(
+                matches!(
+                    form.sign_in,
+                    SignIn::AzureEntra | SignIn::GoogleIam | SignIn::Custom
+                ),
+                |el| el.child(self.muted(form.sign_in.hint())),
+            );
+
         // The server itself.
         let server = v_flex()
             .gap_3()
@@ -173,8 +297,10 @@ impl NexqlDesktopApp {
                     } else {
                         self.conn_field("Name", &form.name_input)
                     })
-                    .child(self.conn_field("Group (optional)", &form.group_input)),
+                    .child(self.conn_field("Folder (optional)", &form.group_input)),
             )
+            .children(self.folder_suggestions(cx))
+            .child(self.conn_field("Tags (optional, comma-separated)", &form.tags_input))
             .child(
                 h_flex()
                     .gap_3()
@@ -194,17 +320,7 @@ impl NexqlDesktopApp {
                     .child(self.conn_field("Database", &form.database_input))
                     .child(self.conn_field("User", &form.username_input)),
             )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(self.label("Password"))
-                    .child(Input::new(&form.password_input).small())
-                    .child(self.muted(if editing.is_some() {
-                        "Leave blank to keep the saved password. Stored in your keyring."
-                    } else {
-                        "Stored in your keyring, never in the config file."
-                    })),
-            );
+            .child(sign_in_block);
 
         // Safety: environment and access mode.
         let mut env = self.kit().segmented();
@@ -373,6 +489,103 @@ impl NexqlDesktopApp {
             )
         });
 
+        // Proxy.
+        let proxy_summary = if form.proxy_enabled {
+            PROXY_KINDS
+                .iter()
+                .find(|(value, _)| *value == form.proxy_kind)
+                .map(|(_, label)| (*label).to_string())
+                .unwrap_or_else(|| "On".to_string())
+        } else {
+            "Off".to_string()
+        };
+        let (proxy_head, proxy_body) = self.conn_fold(
+            "conn-fold-proxy",
+            LucideIcon::Globe,
+            "Proxy",
+            proxy_summary,
+            form.proxy_section_open,
+        );
+        let proxy_head = proxy_head.on_click(cx.listener(|this, _, _, cx| {
+            this.conn_form.proxy_section_open = !this.conn_form.proxy_section_open;
+            cx.notify();
+        }));
+        let mut proxy_kinds = self.kit().segmented();
+        for (idx, (value, label)) in PROXY_KINDS.iter().enumerate() {
+            let value = (*value).to_string();
+            proxy_kinds = proxy_kinds.child(
+                self.kit()
+                    .segment(("conn-proxy-kind", idx), *label, form.proxy_kind == value)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.conn_form.proxy_kind = value.clone();
+                        cx.notify();
+                    })),
+            );
+        }
+        let proxy_hint = if form.ssh_enabled {
+            "The proxy carries the SSH connection. Proxy password is stored in your keyring."
+        } else if editing.is_some() && form.proxy_credential_provider.is_some() {
+            "Leave proxy password blank to keep the saved one. Stored in your keyring."
+        } else {
+            "Leave port blank for 1080 (SOCKS5) or 8080 (HTTP). Proxy password is stored in your keyring."
+        };
+        let proxy = v_flex()
+            .child(proxy_head)
+            .when(form.proxy_section_open, |el| {
+                el.child(
+                    proxy_body
+                        .child(
+                            h_flex()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    self.kit()
+                                        .switch("conn-proxy-switch", form.proxy_enabled, false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.conn_form.proxy_enabled =
+                                                !this.conn_form.proxy_enabled;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(div().text_ui().child("Connect through a proxy")),
+                        )
+                        .when(form.proxy_enabled, |el| {
+                            el.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(self.label("Type"))
+                                    .child(proxy_kinds),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(self.conn_field("Proxy host", &form.proxy_host_input))
+                                    .child(
+                                        div().w(zpx(130.)).flex_shrink_0().child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(self.label("Proxy port"))
+                                                .child(Input::new(&form.proxy_port_input).small()),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .child(self.conn_field(
+                                        "Proxy user (optional)",
+                                        &form.proxy_user_input,
+                                    ))
+                                    .child(self.conn_field(
+                                        "Proxy password (optional)",
+                                        &form.proxy_password_input,
+                                    )),
+                            )
+                            .child(self.muted(proxy_hint))
+                        }),
+                )
+            });
+
         // Limits.
         let limits_summary = match (
             form.max_rows_input.read(cx).value().is_empty(),
@@ -425,6 +638,7 @@ impl NexqlDesktopApp {
             .gap_0p5()
             .child(ssl)
             .child(ssh)
+            .child(proxy)
             .child(limits);
 
         let status = form.status_message.as_ref().map(|(is_error, text)| {

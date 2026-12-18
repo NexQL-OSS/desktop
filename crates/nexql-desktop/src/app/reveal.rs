@@ -42,17 +42,26 @@ impl NexqlDesktopApp {
         // An open one still works when its profile was since removed.
         let open = self.workspaces().any(|ws| ws.key() == *conn);
         if !open && !self.config.profiles.contains_key(profile) {
-            let why = format!("The connection {} no longer exists.", conn.label());
+            let why = format!(
+                "The connection {} no longer exists.",
+                self.target_name(conn)
+            );
             self.warn(why, cx);
             return;
         }
         self.open_connection(conn.clone(), window, cx);
         // A connect that failed at once has said why.
-        if self.ws.key() != *conn || matches!(self.ws.conn, ConnState::Failed(_)) {
+        if self.ws.key() != *conn
+            || matches!(
+                self.ws.conn,
+                ConnState::Failed(_) | ConnState::Disconnected(_)
+            )
+        {
             return;
         }
         self.pending_reveal = Some(target);
         self.pending_by_bot = by_bot;
+        self.want_schema();
         let loaded = matches!(self.ws.conn, ConnState::Live(_))
             || !self.ws.schema_index.borrow().objects.is_empty();
         // Otherwise it is shown when the schema arrives.
@@ -76,7 +85,7 @@ impl NexqlDesktopApp {
         } else if let Some(target) = self.pending_reveal.take() {
             let why = format!(
                 "Could not read the schema of {}, so {} was not opened.",
-                self.ws.key().label(),
+                self.target_name(&self.ws.key()),
                 target.label()
             );
             self.warn(why, cx);
@@ -109,7 +118,7 @@ impl NexqlDesktopApp {
             let why = format!(
                 "{} no longer exists in {}.",
                 target.label(),
-                self.ws.key().label()
+                self.target_name(&self.ws.key())
             );
             self.warn(why, cx);
         }
@@ -142,6 +151,7 @@ impl NexqlDesktopApp {
             return;
         };
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         self.pending_reveal = Some(ObjectRef::of(&object));
         self.load_catalog();
     }
@@ -158,12 +168,12 @@ impl NexqlDesktopApp {
     ) {
         let schema = if object.from_extension {
             // Closed by default, so being listed opens it.
-            self.collapsed_sections.insert("ext-objects");
+            self.ws.collapsed_sections.insert("ext-objects");
             format!("ext:{}", object.schema)
         } else {
             object.schema.clone()
         };
-        self.collapsed_sections.remove("db-schemas");
+        self.ws.collapsed_sections.remove("db-schemas");
         let schema = if super::object_menu::is_system_schema(&object.schema) {
             self.ws.server_tree.system_open = true;
             format!("sys:{schema}")
@@ -181,7 +191,6 @@ impl NexqlDesktopApp {
         }
         self.ws.expanded_schemas.insert(schema);
         self.ws.server_tree.databases_open = true;
-        self.collapsed_sections.remove("active-connection");
         let shown = self.ws.key();
         self.unfold_database(&shown);
         // A filter could hide the row.

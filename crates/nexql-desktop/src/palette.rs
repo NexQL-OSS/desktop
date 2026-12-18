@@ -34,15 +34,27 @@ pub enum PaletteAction {
     AlignPanel(PanelAlign),
     ToggleAiDrawer,
     ToggleEditMode,
+    ToggleValuePanel,
     OpenNotebooks,
     OpenActivityMonitor,
     OpenMaintenance,
     OpenBackupRestore,
     OpenServerConfig,
     OpenSchemaDiff,
+    OpenServerLog,
+    OpenScheduledJobs,
+    OpenDataSearch,
+    OpenDataCompare,
+    /// The selected object's Object tab, with its dependency lists.
+    ShowDependencies,
+    OpenTransfer,
     OpenPsqlPane,
     ExportCsv,
     ExportJson,
+    ExportXlsx,
+    ExportSqlInsert,
+    ExportMarkdown,
+    ExportHtml,
     SwitchTheme(String),
     SelectConnection(String),
     OpenObject(u32),
@@ -59,12 +71,20 @@ pub enum PaletteAction {
     StepTab(isize),
     NewNotebook,
     NewConnection,
+    Reconnect,
     CycleAccessMode,
+    ToggleCommitMode,
+    CommitTransaction,
+    RollbackTransaction,
     ShowPanel(PanelPage),
     CommitEdits,
     DiscardEdits,
     FormatSql,
     ToggleComment,
+    Find,
+    Replace,
+    FindNext,
+    FindPrevious,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -78,6 +98,7 @@ pub enum PanelPage {
     Object,
     History,
     Messages,
+    Exports,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +220,7 @@ mod tests {
             found[0].action,
             PaletteAction::SwitchTheme("nexql-sentinel-prod".into())
         );
-        assert_eq!(filter_palette_items(&items, ">export", 10).len(), 2);
+        assert_eq!(filter_palette_items(&items, ">export", 10).len(), 7);
         assert!(
             filter_palette_items(&items, ">psql", 10)
                 .iter()

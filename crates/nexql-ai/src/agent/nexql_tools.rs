@@ -22,18 +22,22 @@ pub fn tool_returns_rows(name: ToolName) -> bool {
     )
 }
 
+/// Whether a database tool may run in Ask and Plan mode.
+///
+/// Building the schema index reads the catalog and writes only the local index
+/// cache, never the database, so it needs no approval. Without it
+/// search_schema finds nothing.
+pub fn tool_is_read_only(name: ToolName) -> bool {
+    name.hints().read_only || matches!(name, ToolName::RebuildIndex | ToolName::RefreshIndex)
+}
+
 pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
-    let hints = spec.name.hints();
     ToolDef {
         name: spec.name.as_str().to_string(),
         description: spec.description.to_string(),
         input_schema: spec.input_schema.clone(),
         server: "nexql".to_string(),
-        // Building the schema index reads the catalog and writes only the local
-        // index cache, never the database, so it needs no approval and works in
-        // Ask and Plan too. Without it search_schema finds nothing.
-        read_only: hints.read_only
-            || matches!(spec.name, ToolName::RebuildIndex | ToolName::RefreshIndex),
+        read_only: tool_is_read_only(spec.name),
         returns_rows: tool_returns_rows(spec.name),
     }
 }

@@ -14,6 +14,7 @@ use super::settings_view::SettingsPage;
 use super::windows::Change;
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::notebook::NotebookDocument;
+use crate::open_files::SqlFile;
 
 const WORKSPACE_ID: &str = "default";
 const WELCOME_SQL: &str = "SELECT current_database() AS db,\n       current_user AS role,\n       version() AS pg_version;\n";
@@ -26,13 +27,15 @@ pub(super) struct SavedTab {
     /// The connection the tab runs on. Kept here, never in the SQL itself.
     #[serde(default)]
     conn: Option<WorkspaceKey>,
+    #[serde(default)]
+    file: Option<SqlFile>,
 }
 
 /// Sidebar sections that can be folded; the explorer's keys are static.
 const SECTION_KEYS: [&str; 5] = [
     "sec-saved",
-    "active-connection",
     "db-saved",
+    "db-schemas",
     "db-system",
     "ext-objects",
 ];
@@ -161,6 +164,7 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
                     title: t.title.clone(),
                     sql: t.sql.clone(),
                     conn: t.conn.clone(),
+                    file: t.file.clone(),
                     used: 0,
                 })
                 .collect()
@@ -173,6 +177,7 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
             title: "query_1.sql".into(),
             sql: WELCOME_SQL.into(),
             conn: None,
+            file: None,
             used: 0,
         }]
     } else {
@@ -211,6 +216,7 @@ impl NexqlDesktopApp {
             collapsed: self
                 .collapsed_sections
                 .iter()
+                .chain(self.ws.collapsed_sections.iter())
                 .map(|s| s.to_string())
                 .collect(),
             expanded_schemas: self.ws.expanded_schemas.iter().cloned().collect(),
@@ -249,6 +255,7 @@ impl NexqlDesktopApp {
                     title: t.title.clone(),
                     sql: t.sql.clone(),
                     conn: t.conn.clone(),
+                    file: t.file.clone(),
                 })
                 .collect(),
             active_tab: self.active_tab,
@@ -285,6 +292,10 @@ impl NexqlDesktopApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
+        if tab.file.is_some() {
+            self.save_tab_file(cx);
+            return;
+        }
         if tab.sql.trim().is_empty() {
             self.warn("There is nothing to save.", cx);
             return;

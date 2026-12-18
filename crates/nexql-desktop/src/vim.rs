@@ -2285,7 +2285,7 @@ fn find_in_line(text: &str, from: usize, forward: bool, ch: char) -> Option<usiz
     }
 }
 
-fn is_keyword(c: char) -> bool {
+pub(crate) fn is_keyword(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

@@ -28,11 +28,15 @@ pub struct SharedProfileUpdate {
     pub statement_timeout_ms: Option<u32>,
     pub desktop_pooler_mode: Option<String>,
     pub desktop_ssh: Option<SshProfile>,
+    pub desktop_proxy: Option<ProxyProfile>,
     pub desktop_group: Option<String>,
     pub desktop_environment: Option<String>,
     /// Where the password was stored (never the password itself).
     pub credential_provider: Option<String>,
     pub password_file: Option<String>,
+    /// A command that prints the password, such as a cloud login token.
+    pub password_command: Option<String>,
+    pub clear_password_command: bool,
     pub clear_url: bool,
     pub clear_access_mode: bool,
     pub clear_sslmode: bool,
@@ -40,8 +44,48 @@ pub struct SharedProfileUpdate {
     pub clear_limits: bool,
     pub clear_desktop_pooler_mode: bool,
     pub clear_desktop_ssh: bool,
+    pub clear_desktop_proxy: bool,
     pub clear_desktop_group: bool,
     pub clear_desktop_environment: bool,
+    /// `[profiles.<name>] folder`, shared with nexql-mcp and the extension: a
+    /// slash-separated path such as `prod/eu`. Also mirrored to
+    /// `desktop.group`, which NexQL Desktop 0.2.1 and older read instead.
+    pub folder: Option<String>,
+    /// Removes `folder` and the `desktop.group` mirror.
+    pub clear_folder: bool,
+    /// `[profiles.<name>] tags`. `Some(empty)` removes the key.
+    pub tags: Option<Vec<String>>,
+}
+
+/// A folder path as stored: segments trimmed, empty ones dropped, joined by
+/// `/`. `None` when nothing is left.
+pub fn normalize_folder(raw: &str) -> Option<String> {
+    let path = raw
+        .split('/')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!path.is_empty()).then_some(path)
+}
+
+/// Tags from comma-separated text: trimmed, a leading `#` dropped, inner
+/// spaces turned into `-` (so `tag:` filters can name them), duplicates
+/// dropped regardless of case. Order is kept.
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    let mut tags: Vec<String> = Vec::new();
+    for part in raw.split(',') {
+        let tag = part
+            .trim()
+            .trim_start_matches('#')
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("-");
+        if !tag.is_empty() && !tags.iter().any(|t| t.eq_ignore_ascii_case(&tag)) {
+            tags.push(tag);
+        }
+    }
+    tags
 }
 
 /// `[profiles.<name>.desktop.ssh]`: how to reach the database through SSH.
@@ -56,11 +100,27 @@ pub struct SshProfile {
     pub jump: Option<String>,
 }
 
+/// `[profiles.<name>.desktop.proxy]`: the proxy that leads to the database, or
+/// to the SSH server when there is one too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyProfile {
+    /// `socks5` or `http`.
+    pub kind: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    /// Where the proxy password was stored (never the password itself). `None`
+    /// when the proxy has no password.
+    pub credential_provider: Option<String>,
+    pub password_file: Option<String>,
+}
+
 /// The `[profiles.<name>.desktop]` table, which only this app reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DesktopProfile {
     pub pooler_mode: Option<String>,
     pub ssh: Option<SshProfile>,
+    pub proxy: Option<ProxyProfile>,
     pub group: Option<String>,
     pub environment: Option<String>,
 }
@@ -89,19 +149,19 @@ pub fn read_desktop_profile(
             .map(str::to_string)
             .filter(|s| !s.is_empty())
     };
+    let port_of = |item: &Item, table: &str| match item.get("port").and_then(Item::as_integer) {
+        Some(p) => u16::try_from(p)
+            .map(Some)
+            .map_err(|_| HubError::Config(format!("desktop.{table}.port {p} is out of range"))),
+        None => Ok(None),
+    };
     let ssh = match desktop.get("ssh") {
         Some(ssh) => {
             let host = string(ssh, "host")
                 .ok_or_else(|| HubError::Config("desktop.ssh needs a `host`".into()))?;
-            let port = match ssh.get("port").and_then(Item::as_integer) {
-                Some(p) => Some(u16::try_from(p).map_err(|_| {
-                    HubError::Config(format!("desktop.ssh.port {p} is out of range"))
-                })?),
-                None => None,
-            };
             Some(SshProfile {
                 host,
-                port,
+                port: port_of(ssh, "ssh")?,
                 user: string(ssh, "user"),
                 identity_file: string(ssh, "identity_file"),
                 jump: string(ssh, "jump"),
@@ -109,9 +169,32 @@ pub fn read_desktop_profile(
         }
         None => None,
     };
+    // A proxy that cannot be read is an error: connecting without it would go
+    // around what the profile asks for.
+    let proxy = match desktop.get("proxy") {
+        Some(proxy) => {
+            let kind = string(proxy, "kind").unwrap_or_else(|| "socks5".into());
+            if kind != "socks5" && kind != "http" {
+                return Err(HubError::Config(format!(
+                    "desktop.proxy.kind must be \"socks5\" or \"http\", not \"{kind}\""
+                )));
+            }
+            Some(ProxyProfile {
+                kind,
+                host: string(proxy, "host")
+                    .ok_or_else(|| HubError::Config("desktop.proxy needs a `host`".into()))?,
+                port: port_of(proxy, "proxy")?,
+                user: string(proxy, "user"),
+                credential_provider: string(proxy, "credential_provider"),
+                password_file: string(proxy, "password_file"),
+            })
+        }
+        None => None,
+    };
     Ok(DesktopProfile {
         pooler_mode: string(desktop, "pooler_mode"),
         ssh,
+        proxy,
         group: string(desktop, "group"),
         environment: string(desktop, "environment"),
     })
@@ -221,6 +304,16 @@ pub fn load_and_update_profile_lossless(
                 prof[key] = value(text.as_str());
             }
         }
+        if update.clear_password_command {
+            prof.remove("password_command");
+        }
+        if let Some(ref command) = update.password_command {
+            // An inline password would be used before the command.
+            prof.remove("password");
+            if prof.get("password_command").and_then(Item::as_str) != Some(command.as_str()) {
+                prof["password_command"] = value(command.as_str());
+            }
+        }
         if update.clear_desktop_pooler_mode
             && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
         {
@@ -241,6 +334,11 @@ pub fn load_and_update_profile_lossless(
         {
             desktop.remove("ssh");
         }
+        if update.clear_desktop_proxy
+            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
+        {
+            desktop.remove("proxy");
+        }
         if let Some(ref pooler) = update.desktop_pooler_mode {
             child_table(prof, "desktop")?["pooler_mode"] = value(pooler.as_str());
         }
@@ -249,6 +347,27 @@ pub fn load_and_update_profile_lossless(
         }
         if let Some(ref environment) = update.desktop_environment {
             child_table(prof, "desktop")?["environment"] = value(environment.as_str());
+        }
+        if update.clear_folder {
+            prof.remove("folder");
+            if let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut) {
+                desktop.remove("group");
+            }
+        }
+        if let Some(folder) = update.folder.as_deref().and_then(normalize_folder) {
+            prof["folder"] = value(folder.as_str());
+            child_table(prof, "desktop")?["group"] = value(folder.as_str());
+        }
+        if let Some(ref tags) = update.tags {
+            if tags.is_empty() {
+                prof.remove("tags");
+            } else {
+                let mut array = toml_edit::Array::new();
+                for tag in tags {
+                    array.push(tag.as_str());
+                }
+                prof["tags"] = value(array);
+            }
         }
         if let Some(ref ssh) = update.desktop_ssh {
             let table = child_table(child_table(prof, "desktop")?, "ssh")?;
@@ -262,6 +381,28 @@ pub fn load_and_update_profile_lossless(
                 ("user", &ssh.user),
                 ("identity_file", &ssh.identity_file),
                 ("jump", &ssh.jump),
+            ] {
+                if let Some(text) = field {
+                    table[key] = value(text.as_str());
+                } else {
+                    table.remove(key);
+                }
+            }
+        }
+
+        if let Some(ref proxy) = update.desktop_proxy {
+            let table = child_table(child_table(prof, "desktop")?, "proxy")?;
+            table["kind"] = value(proxy.kind.as_str());
+            table["host"] = value(proxy.host.as_str());
+            if let Some(port) = proxy.port {
+                table["port"] = value(i64::from(port));
+            } else {
+                table.remove("port");
+            }
+            for (key, field) in [
+                ("user", &proxy.user),
+                ("credential_provider", &proxy.credential_provider),
+                ("password_file", &proxy.password_file),
             ] {
                 if let Some(text) = field {
                     table[key] = value(text.as_str());
@@ -609,6 +750,74 @@ mod tests {
     }
 
     #[test]
+    fn proxy_and_password_command_round_trip_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, include_str!("../../../interop-fixtures/config.toml")).unwrap();
+        // A file from before proxies existed.
+        assert_eq!(read_desktop_profile(&path, "prod").unwrap().proxy, None);
+
+        let proxy = ProxyProfile {
+            kind: "http".into(),
+            host: "proxy.corp".into(),
+            port: Some(3128),
+            user: Some("alice".into()),
+            credential_provider: Some("keyring".into()),
+            password_file: None,
+        };
+        let command = "op read 'op://vault/db/password'";
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                desktop_proxy: Some(proxy.clone()),
+                password_command: Some(command.into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let desktop = read_desktop_profile(&path, "prod").unwrap();
+        assert_eq!(desktop.proxy, Some(proxy));
+        let (config, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(
+            config.profiles["prod"].password_command.as_deref(),
+            Some(command)
+        );
+
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                clear_desktop_proxy: true,
+                clear_password_command: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(read_desktop_profile(&path, "prod").unwrap().proxy, None);
+        let (config, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(config.profiles["prod"].password_command, None);
+        assert!(fs::read_to_string(&path).unwrap().contains("Healthcare"));
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_read_is_an_error_not_a_direct_connection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for table in [
+            "kind = \"socks4\"\nhost = \"p\"",
+            "kind = \"http\"",
+            "host = \"p\"\nport = 70000",
+        ] {
+            fs::write(&path, format!("[profiles.x.desktop.proxy]\n{table}\n")).unwrap();
+            assert!(read_desktop_profile(&path, "x").is_err(), "{table}");
+        }
+        fs::write(&path, "[profiles.x.desktop.proxy]\nhost = \"p\"\n").unwrap();
+        let proxy = read_desktop_profile(&path, "x").unwrap().proxy.unwrap();
+        assert_eq!((proxy.kind.as_str(), proxy.port), ("socks5", None));
+    }
+
+    #[test]
     fn notebooks_from_the_extension_keep_unknown_fields() {
         let raw = r##"{
             "cells": [
@@ -703,5 +912,96 @@ mod tests {
         assert!(!delete_profile_lossless(&path, "prod").unwrap());
         let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
         assert!(!cfg.profiles.contains_key("prod"));
+    }
+
+    #[test]
+    fn update_without_folder_or_tags_leaves_old_file_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let old = include_str!("../../../interop-fixtures/config.toml");
+        fs::write(&path, old).unwrap();
+        load_and_update_profile_lossless(&path, "prod", &SharedProfileUpdate::default()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), old);
+    }
+
+    #[test]
+    fn folder_and_tags_are_written_shared_and_mirrored_to_desktop_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, include_str!("../../../interop-fixtures/config.toml")).unwrap();
+
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                folder: Some(" prod / eu /".into()),
+                tags: Some(vec!["prod".into(), "billing".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(cfg.profiles["prod"].folder.as_deref(), Some("prod/eu"));
+        assert_eq!(cfg.profiles["prod"].tags, vec!["prod", "billing"]);
+        // Desktop 0.2.1 groups by `desktop.group`.
+        let desktop = read_desktop_profile(&path, "prod").unwrap();
+        assert_eq!(desktop.group.as_deref(), Some("prod/eu"));
+        // Other namespaces and unknown desktop keys stay.
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[profiles.prod.vscode]") && text.contains("sentinel_banner"));
+
+        load_and_update_profile_lossless(
+            &path,
+            "prod",
+            &SharedProfileUpdate {
+                clear_folder: true,
+                tags: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(cfg.profiles["prod"].folder, None);
+        assert!(cfg.profiles["prod"].tags.is_empty());
+        assert_eq!(read_desktop_profile(&path, "prod").unwrap().group, None);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("folder") && !text.contains("tags"));
+    }
+
+    /// Keys written by a newer release (or another app) survive a desktop save.
+    #[test]
+    fn unknown_and_new_keys_survive_an_unrelated_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let raw = "[profiles.p]\nhost = \"h\"\nfolder = \"a/b\"\ntags = [\"x\"]\nfuture_key = 1\n";
+        fs::write(&path, raw).unwrap();
+        load_and_update_profile_lossless(
+            &path,
+            "p",
+            &SharedProfileUpdate {
+                port: Some(6432),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        for key in [
+            "folder = \"a/b\"",
+            "tags = [\"x\"]",
+            "future_key = 1",
+            "port = 6432",
+        ] {
+            assert!(text.contains(key), "{key} missing from:\n{text}");
+        }
+    }
+
+    #[test]
+    fn folder_and_tag_text_is_normalized() {
+        assert_eq!(normalize_folder("  "), None);
+        assert_eq!(normalize_folder("/prod//eu/ ").as_deref(), Some("prod/eu"));
+        assert_eq!(
+            parse_tags(" prod, #Billing ,, PROD, eu west"),
+            vec!["prod", "Billing", "eu-west"]
+        );
     }
 }

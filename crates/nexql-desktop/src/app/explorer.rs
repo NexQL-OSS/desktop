@@ -2,7 +2,7 @@
 //! properties of the selected object.
 
 use crate::kit::zpx;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -19,6 +19,7 @@ use gpui_kit::{
 use nexql_desktop_engine::NamedKind;
 use nexql_desktop_engine::{DbObject, ObjectKind, TableInfo, catalog};
 
+use super::conn_workspace::Workspace;
 use super::connect::ConnState;
 use super::connection_form::ProfileTest;
 use super::ddl_dialog::DialogKind;
@@ -85,6 +86,41 @@ const NEW_OBJECT_DIALOGS: &[(LucideIcon, &str, DialogKind)] = &[
         DialogKind::CreateProcedure,
     ),
     (LucideIcon::Braces, "New type", DialogKind::CreateType),
+    (
+        LucideIcon::ShieldCheck,
+        "New domain",
+        DialogKind::CreateDomain,
+    ),
+    (
+        LucideIcon::FileCode,
+        "New rule on the selected table",
+        DialogKind::CreateRule,
+    ),
+    (
+        LucideIcon::TableProperties,
+        "New foreign table",
+        DialogKind::CreateForeignTable,
+    ),
+    (
+        LucideIcon::Puzzle,
+        "New extension",
+        DialogKind::CreateExtension,
+    ),
+    (
+        LucideIcon::Server,
+        "New foreign server",
+        DialogKind::CreateServer,
+    ),
+    (
+        LucideIcon::KeyRound,
+        "New user mapping",
+        DialogKind::CreateUserMapping,
+    ),
+    (
+        LucideIcon::Zap,
+        "New event trigger",
+        DialogKind::CreateEventTrigger,
+    ),
     (LucideIcon::Folder, "New schema", DialogKind::CreateSchema),
 ];
 
@@ -95,6 +131,10 @@ pub(super) struct ObjectDetail {
     pub error: Option<String>,
     /// What it depends on and what depends on it.
     pub dependencies: Vec<catalog::Dependency>,
+    /// The lists follow links of links, not only direct ones.
+    pub transitive: bool,
+    /// The lists are being read again.
+    pub dependencies_loading: bool,
 }
 
 /// `12345` → `12k`, for row estimates in the tree.
@@ -114,6 +154,61 @@ pub(super) fn row_text(name: impl Into<SharedString>) -> gpui_kit::Div {
     div().flex_auto().min_w_0().truncate().child(name.into())
 }
 
+/// The `tag:` words of the explorer filter (lowercased, without the prefix)
+/// and the rest of it, which filters objects.
+pub(super) fn split_tag_filter(filter: &str) -> (Vec<String>, String) {
+    let mut tags = Vec::new();
+    let mut rest = Vec::new();
+    for word in filter.split_whitespace() {
+        match word.get(..4) {
+            Some(prefix) if prefix.eq_ignore_ascii_case("tag:") => {
+                let tag = word[4..].trim_start_matches('#').to_lowercase();
+                if !tag.is_empty() {
+                    tags.push(tag);
+                }
+            }
+            _ => rest.push(word),
+        }
+    }
+    (tags, rest.join(" "))
+}
+
+/// Whether a connection with `tags` passes every `tag:` word of the filter.
+/// A word matches a tag it equals, or starts when it ends in `*`.
+pub(super) fn tags_match(tags: &[String], wanted: &[String]) -> bool {
+    wanted.iter().all(|want| {
+        tags.iter().any(|tag| {
+            let tag = tag.to_lowercase();
+            match want.strip_suffix('*') {
+                Some(prefix) => tag.starts_with(prefix),
+                None => tag == *want,
+            }
+        })
+    })
+}
+
+/// Connections filed by folder path: sub-folders, then the connections
+/// directly in it.
+#[derive(Default)]
+struct FolderNode<'a> {
+    folders: BTreeMap<&'a str, FolderNode<'a>>,
+    members: Vec<&'a str>,
+}
+
+impl<'a> FolderNode<'a> {
+    fn insert(&mut self, path: &'a str, name: &'a str) {
+        let mut node = self;
+        for segment in path.split('/') {
+            node = node.folders.entry(segment).or_default();
+        }
+        node.members.push(name);
+    }
+
+    fn count(&self) -> usize {
+        self.members.len() + self.folders.values().map(FolderNode::count).sum::<usize>()
+    }
+}
+
 /// [`row_text`] with the whole name on hover. For rows that have no tooltip
 /// of their own; the row needs an id.
 pub(super) fn row_name(name: impl Into<SharedString>) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -130,10 +225,41 @@ pub(super) fn gives_way(text: impl Into<SharedString>) -> gpui_kit::Div {
     el
 }
 
+/// A trail crumb for an explorer object.
+pub(super) fn object_crumb(object: &DbObject) -> super::dep_trail::Crumb {
+    super::dep_trail::Crumb::new(
+        object.schema.clone(),
+        object.name.clone(),
+        object.kind.label(),
+        Some(object.oid),
+    )
+}
+
 impl NexqlDesktopApp {
     pub(super) fn select_object(
         &mut self,
         object: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_object_inner(object, true, window, cx);
+    }
+
+    /// Opens `object` without starting a new dependency trail: the trail
+    /// already says how it was reached.
+    pub(super) fn select_object_keeping_trail(
+        &mut self,
+        object: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_object_inner(object, false, window, cx);
+    }
+
+    fn select_object_inner(
+        &mut self,
+        object: DbObject,
+        reset_trail: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -146,18 +272,31 @@ impl NexqlDesktopApp {
         self.reveal_part.borrow_mut().take();
         self.ws.focus = None;
         self.ws.named_focus = None;
+        if reset_trail {
+            self.ws.dep_trail.reset(object_crumb(&object));
+        }
         self.ws.selected_object = Some(object.clone());
         self.ws.object_detail = None;
         self.show_result_tab(ResultTab::Object);
         if self.active_rail == RailSection::Settings {
             self.active_rail = RailSection::Sql;
         }
+        self.load_object_detail(object, false);
+        cx.notify();
+    }
+
+    /// Reads the object's columns, definition and dependencies; `transitive`
+    /// follows dependencies of dependencies too.
+    pub(super) fn load_object_detail(&self, object: DbObject, transitive: bool) {
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
         let (events, workspace) = (self.events.clone(), self.ws.id);
         self.env.runtime.spawn(async move {
-            let mut detail = ObjectDetail::default();
+            let mut detail = ObjectDetail {
+                transitive,
+                ..ObjectDetail::default()
+            };
             if object.kind.is_relation() && object.kind != ObjectKind::Sequence {
                 match catalog::table_info(&meta, object.oid).await {
                     Ok(info) => detail.info = Some(info),
@@ -168,7 +307,13 @@ impl NexqlDesktopApp {
                 Ok(definition) => detail.definition = definition,
                 Err(err) => detail.error = Some(err.to_string()),
             }
-            match catalog::object_dependencies(&meta, &object).await {
+            let options = if transitive {
+                catalog::DependencyOptions::transitive()
+            } else {
+                catalog::DependencyOptions::default()
+            };
+            let target = catalog::DependencyTarget::from(&object);
+            match catalog::dependencies(&meta, &target, options).await {
                 Ok(dependencies) => detail.dependencies = dependencies,
                 Err(err) => detail.error = Some(err.to_string()),
             }
@@ -178,7 +323,41 @@ impl NexqlDesktopApp {
                 detail: Box::new(detail),
             });
         });
+    }
+
+    /// Switches the selected object's dependency lists between direct links
+    /// and links of links.
+    pub(super) fn toggle_transitive_dependencies(&mut self, cx: &mut Context<Self>) {
+        let Some(object) = self.ws.selected_object.clone() else {
+            return;
+        };
+        let transitive = !self.ws.object_detail.as_ref().is_some_and(|d| d.transitive);
+        if let Some(detail) = self.ws.object_detail.as_mut() {
+            detail.transitive = transitive;
+            detail.dependencies_loading = true;
+        }
+        self.load_object_detail(object, transitive);
         cx.notify();
+    }
+
+    /// Opens a read-only query listing what a type, extension, trigger or
+    /// constraint depends on and what depends on it, and runs it.
+    pub(super) fn open_dependencies_query(
+        &mut self,
+        target: catalog::DependencyTarget,
+        label: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = format!(
+            "-- Dependencies of {label}: depends_on = true is what it needs,\n\
+             -- false is what needs it.\n{};\n",
+            catalog::dependencies_sql(&target, catalog::DependencyOptions::default())
+        );
+        let title = format!("{}_dependencies.sql", label.replace([' ', '.'], "_"));
+        self.open_tab(Some(title), sql, window, cx);
+        self.active_rail = RailSection::Sql;
+        self.run_whole_tab(cx);
     }
 
     pub(super) fn preview_rows(
@@ -297,13 +476,28 @@ impl NexqlDesktopApp {
         matches!(key, "db-saved" | "db-system" | "ext-objects")
     }
 
+    /// The sidebar's own dock has one fold for the whole window; the groups
+    /// inside a database's tree fold on their own database only.
+    fn section_set(&self, key: &'static str) -> &BTreeSet<&'static str> {
+        if key == "sec-saved" {
+            &self.collapsed_sections
+        } else {
+            &self.ws.collapsed_sections
+        }
+    }
+
     pub(super) fn section_open(&self, key: &'static str) -> bool {
-        self.collapsed_sections.contains(key) == Self::closed_by_default(key)
+        self.section_set(key).contains(key) == Self::closed_by_default(key)
     }
 
     pub(super) fn toggle_section(&mut self, key: &'static str, cx: &mut Context<Self>) {
-        if !self.collapsed_sections.remove(key) {
-            self.collapsed_sections.insert(key);
+        let set = if key == "sec-saved" {
+            &mut self.collapsed_sections
+        } else {
+            &mut self.ws.collapsed_sections
+        };
+        if !set.remove(key) {
+            set.insert(key);
         }
         cx.notify();
     }
@@ -504,8 +698,7 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let selected_bg = self.selected_bg();
         let active = self.ws.profile.as_deref() == Some(name);
-        let expandable = active && !matches!(self.ws.conn, ConnState::Offline);
-        let open = self.section_open("active-connection");
+        let open = !self.folded_conns.contains(name);
         let connected = matches!(self.ws.conn, ConnState::Live(_) | ConnState::Connecting);
         let status = active.then(|| self.connection_dot());
         // Open behind the one on screen.
@@ -517,6 +710,9 @@ impl NexqlDesktopApp {
                     .map(|ws| self.connection_color(&ws.key()))
             })
             .flatten();
+        let expandable =
+            parked.is_some() || (active && !matches!(self.ws.conn, ConnState::Offline));
+        let fold = name.to_string();
         let target = name.to_string();
         let edit = name.to_string();
         let test = name.to_string();
@@ -538,6 +734,7 @@ impl NexqlDesktopApp {
         });
         h_flex()
             .id(("conn-prof", idx))
+            .debug_selector(|| format!("conn-{name}"))
             .group(group.clone())
             .h(zpx(28.))
             .mx_1()
@@ -553,21 +750,30 @@ impl NexqlDesktopApp {
                 let tip = format!("Connect to {name}");
                 el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
             })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                // The connected one folds and unfolds; any other connects.
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // The first click of a double-click opened it.
+                if event.click_count() > 1 {
+                    return;
+                }
+                // The one on screen folds and unfolds; any other opens.
                 if active && connected {
-                    this.toggle_section("active-connection", cx);
+                    this.toggle_connection(&target, cx);
                 } else {
-                    this.connect_profile(&target, window, cx);
+                    this.open_profile(&target, window, cx);
                 }
             }))
             .child(
                 div()
+                    .id(("conn-unfold", idx))
                     .w(zpx(14.))
                     .flex_shrink_0()
-                    .when(expandable || parked.is_some(), |el| {
-                        el.child(
-                            Icon::new(if expandable && open {
+                    .when(expandable, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_connection(&fold, cx);
+                        }))
+                        .child(
+                            Icon::new(if open {
                                 LucideIcon::ChevronDown
                             } else {
                                 LucideIcon::ChevronRight
@@ -601,6 +807,7 @@ impl NexqlDesktopApp {
                     el.child(row_text(name.to_string()).text_ui())
                 }
             })
+            .children(self.tag_chips(name))
             .when_some(status, |el, color| el.child(self.dot(color, 7.)))
             .when_some(tested, |el, (icon, color, message)| {
                 el.child(
@@ -652,61 +859,188 @@ impl NexqlDesktopApp {
             ))
     }
 
+    /// Up to two of a connection's tags as small chips, then `+N`.
+    fn tag_chips(&self, name: &str) -> Vec<gpui_kit::Div> {
+        let Some(tags) = self.config.profiles.get(name).map(|p| &p.tags) else {
+            return Vec::new();
+        };
+        let mut chips: Vec<gpui_kit::Div> = tags
+            .iter()
+            .take(2)
+            .map(|tag| {
+                div()
+                    .flex_shrink_0()
+                    .px(zpx(5.))
+                    .rounded(zpx(6.))
+                    .text_xs()
+                    .bg(self.ca(self.palette.accent, 0.12))
+                    .text_color(self.c(self.palette.accent))
+                    .child(tag.clone())
+            })
+            .collect();
+        if tags.len() > 2 {
+            chips.push(
+                div()
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(self.c(self.palette.fg_muted))
+                    .child(format!("+{}", tags.len() - 2)),
+            );
+        }
+        chips
+    }
+
+    /// A folder row: folds what is in it. `path` is its full path; the
+    /// connections outside any folder use the empty path.
     fn render_connection_group_header(
         &self,
         idx: usize,
         title: &str,
+        path: &str,
+        depth: usize,
         count: usize,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let folded = self.folded_folders.contains(path);
+        let hover = self.hover_bg();
+        let key = path.to_string();
         h_flex()
             .id(("conn-group", idx))
+            .debug_selector(|| format!("conn-folder-{path}"))
             .h(zpx(22.))
-            .pl(zpx(20.))
+            .mx_1()
+            .rounded(zpx(6.))
+            .pl(zpx(4. + 12. * depth.saturating_sub(1) as f32))
             .pr_2()
-            .gap_1p5()
+            .gap_1()
             .items_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover))
             .text_color(self.c(self.palette.fg_muted))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.folded_folders.remove(&key) {
+                    this.folded_folders.insert(key.clone());
+                }
+                cx.notify();
+            }))
             .child(
-                Icon::new(LucideIcon::Folder)
-                    .size(zpx(12.))
-                    .text_color(self.c(self.palette.fg_muted)),
+                Icon::new(if folded {
+                    LucideIcon::ChevronRight
+                } else {
+                    LucideIcon::ChevronDown
+                })
+                .size(zpx(12.))
+                .text_color(self.c(self.palette.fg_muted)),
             )
-            .child(row_name(format!("{title} ({count})")).text_xs())
+            .child(
+                Icon::new(if folded {
+                    LucideIcon::Folder
+                } else {
+                    LucideIcon::FolderOpen
+                })
+                .size(zpx(12.))
+                .text_color(self.c(self.palette.fg_muted)),
+            )
+            .child(row_text(format!("{title} ({count})")).text_xs())
     }
 
-    /// A connection and, when it is the active one and unfolded, everything
-    /// under it.
+    /// A folder's row, then (unless folded) its sub-folders and connections.
+    #[allow(clippy::too_many_arguments)]
+    fn push_folder(
+        &self,
+        mut list: gpui_kit::Div,
+        title: &str,
+        path: String,
+        node: &FolderNode<'_>,
+        depth: usize,
+        row_idx: &mut usize,
+        group_idx: &mut usize,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        list = list.child(self.render_connection_group_header(
+            *group_idx,
+            title,
+            &path,
+            depth,
+            node.count(),
+            cx,
+        ));
+        *group_idx += 1;
+        if self.folded_folders.contains(&path) {
+            return list;
+        }
+        for (segment, child) in &node.folders {
+            let child_path = if path.is_empty() {
+                (*segment).to_string()
+            } else {
+                format!("{path}/{segment}")
+            };
+            list = self.push_folder(
+                list,
+                segment,
+                child_path,
+                child,
+                depth + 1,
+                row_idx,
+                group_idx,
+                cx,
+            );
+        }
+        for member in &node.members {
+            list = self.push_connection(list, *row_idx, member, cx);
+            *row_idx += 1;
+        }
+        list
+    }
+
+    /// A connection and, when it is open and unfolded, everything under it.
     fn push_connection(
         &self,
         list: gpui_kit::Div,
         idx: usize,
         name: &str,
-        indent_px: f32,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Div {
+        let indent_px = self.connection_indent(Some(name));
         let list = list.child(self.render_connection_row(idx, name, indent_px, cx));
-        if self.ws.profile.as_deref() == Some(name) && self.section_open("active-connection") {
-            let children = self.render_connection_children(indent_px, cx);
-            list.child(self.pin_branch(
-                0,
-                name.to_string(),
-                LucideIcon::Server,
-                children,
-                |this, cx| this.toggle_section("active-connection", cx),
-            ))
+        let active = self.ws.profile.as_deref() == Some(name);
+        let children = if self.folded_conns.contains(name) {
+            None
+        } else if active {
+            Some(self.render_connection_children(cx).into_any_element())
         } else {
-            list
-        }
+            self.other_connections.borrow_mut().remove(name)
+        };
+        let Some(children) = children else {
+            return list;
+        };
+        let behind = self.parked_database(name).map(Workspace::key);
+        // Ids are kept apart per connection, and stay the same when it moves
+        // on screen, so the click that moved it still lands.
+        let body = div()
+            .id(SharedString::from(format!("conn-tree-{name}")))
+            .when_some(behind.filter(|_| !active), |el, key| {
+                // Its rows and menus work on the connection on screen.
+                el.capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                    this.show_workspace(key.clone(), window, cx);
+                }))
+            })
+            .child(children);
+        let fold = name.to_string();
+        list.child(self.pin_branch(
+            0,
+            name.to_string(),
+            LucideIcon::Server,
+            body,
+            move |this, cx| this.toggle_connection(&fold, cx),
+        ))
     }
 
-    /// What hangs off the active connection: its databases (the connected
-    /// one open into schemas and objects), then the server's own groups.
-    fn render_connection_children(
-        &self,
-        indent_px: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let filter = &self.table_filter;
+    /// What hangs off the connection in `self.ws`: its databases (the open
+    /// ones unfold into schemas and objects), then the server's own groups.
+    pub(super) fn render_connection_children(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let indent_px = self.connection_indent(self.ws.profile.as_deref());
+        let filter = &self.object_filter();
         // Row margin (4) + its indent + half the chevron slot.
         let mut level = self
             .nest()
@@ -719,6 +1053,23 @@ impl NexqlDesktopApp {
                 .child(self.render_server_level_groups(filter, cx));
         }
         level
+    }
+
+    /// Connections step right when they are listed in folders, one step
+    /// per folder level.
+    fn connection_indent(&self, name: Option<&str>) -> f32 {
+        if self.profile_groups.is_empty() {
+            return 4.;
+        }
+        let depth = name
+            .and_then(|n| self.profile_groups.get(n))
+            .map_or(1, |folder| folder.split('/').count());
+        16. + 12. * (depth - 1) as f32
+    }
+
+    /// The explorer filter without its `tag:` words: what objects match.
+    pub(super) fn object_filter(&self) -> String {
+        split_tag_filter(&self.table_filter).1
     }
 
     fn render_connections(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -742,46 +1093,69 @@ impl NexqlDesktopApp {
                         })),
                     ),
             );
-        } else if self.profile_groups.is_empty() {
-            for (idx, name) in self.profile_names.iter().enumerate() {
-                list = self.push_connection(list, idx, name, 4., cx);
-            }
         } else {
-            let mut grouped: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-            let mut ungrouped: Vec<&str> = Vec::new();
-            for name in &self.profile_names {
+            let (wanted, _) = split_tag_filter(&self.table_filter);
+            let shown: Vec<&str> = self
+                .profile_names
+                .iter()
+                .map(String::as_str)
+                .filter(|name| {
+                    wanted.is_empty()
+                        || self
+                            .config
+                            .profiles
+                            .get(*name)
+                            .is_some_and(|p| tags_match(&p.tags, &wanted))
+                })
+                .collect();
+            if shown.is_empty() {
+                let tags = wanted.join(", ");
+                return list.child(
+                    div()
+                        .px_4()
+                        .py_2()
+                        .child(self.muted(format!("No connection is tagged {tags}."))),
+                );
+            }
+            if self.profile_groups.is_empty() {
+                for (idx, name) in shown.into_iter().enumerate() {
+                    list = self.push_connection(list, idx, name, cx);
+                }
+                return list;
+            }
+            let mut root = FolderNode::default();
+            let mut ungrouped = FolderNode::default();
+            for name in shown {
                 match self.profile_groups.get(name) {
-                    Some(group) => grouped
-                        .entry(group.as_str())
-                        .or_default()
-                        .push(name.as_str()),
-                    None => ungrouped.push(name.as_str()),
+                    Some(folder) => root.insert(folder, name),
+                    None => ungrouped.members.push(name),
                 }
             }
             let mut row_idx = 0usize;
             let mut group_idx = 0usize;
-            for (group, members) in grouped {
-                list = list.child(self.render_connection_group_header(
-                    group_idx,
-                    group,
-                    members.len(),
-                ));
-                group_idx += 1;
-                for member in members {
-                    list = self.push_connection(list, row_idx, member, 16., cx);
-                    row_idx += 1;
-                }
+            for (segment, node) in &root.folders {
+                list = self.push_folder(
+                    list,
+                    segment,
+                    (*segment).to_string(),
+                    node,
+                    1,
+                    &mut row_idx,
+                    &mut group_idx,
+                    cx,
+                );
             }
-            if !ungrouped.is_empty() {
-                list = list.child(self.render_connection_group_header(
-                    group_idx,
+            if !ungrouped.members.is_empty() {
+                list = self.push_folder(
+                    list,
                     "Ungrouped",
-                    ungrouped.len(),
-                ));
-                for member in ungrouped {
-                    list = self.push_connection(list, row_idx, member, 16., cx);
-                    row_idx += 1;
-                }
+                    String::new(),
+                    &ungrouped,
+                    1,
+                    &mut row_idx,
+                    &mut group_idx,
+                    cx,
+                );
             }
         }
         list
@@ -794,6 +1168,45 @@ impl NexqlDesktopApp {
         let err = self.c(self.palette.err);
         let warn = self.c(self.palette.warn);
         let mut list = v_flex();
+        if let ConnState::Disconnected(why) = &self.ws.conn {
+            list = list.child(
+                v_flex()
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .gap_1p5()
+                    .rounded(zpx(RADIUS))
+                    .bg(self.ca(self.palette.warn, 0.08))
+                    .border_1()
+                    .border_color(self.ca(self.palette.warn, 0.4))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(zpx(14.))
+                                    .text_color(warn),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_small()
+                                    .text_color(warn)
+                                    .child(why.clone()),
+                            ),
+                    )
+                    .child(
+                        self.icon_label_button(
+                            "explorer-reconnect-btn",
+                            LucideIcon::RefreshCw,
+                            "Reconnect",
+                            Btn::Primary,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx))),
+                    ),
+            );
+        }
         if let ConnState::Failed(why) = &self.ws.conn {
             list = list.child(
                 h_flex()
@@ -1081,12 +1494,19 @@ impl NexqlDesktopApp {
             .unwrap_or_default();
         for (idx, (icon, tip, kind)) in NEW_OBJECT_DIALOGS.iter().enumerate() {
             let (kind, schema) = (*kind, default_schema.clone());
-            let object = if kind == DialogKind::CreateIndex {
+            let object = if matches!(kind, DialogKind::CreateIndex | DialogKind::CreateRule) {
                 selected_table.clone()
             } else {
                 String::new()
             };
-            let schema = if kind == DialogKind::CreateSchema {
+            let schema = if matches!(
+                kind,
+                DialogKind::CreateSchema
+                    | DialogKind::CreateExtension
+                    | DialogKind::CreateServer
+                    | DialogKind::CreateUserMapping
+                    | DialogKind::CreateEventTrigger
+            ) {
                 String::new()
             } else {
                 schema
@@ -1231,8 +1651,10 @@ impl NexqlDesktopApp {
                 let name = key_of(schema);
                 let alter_name = schema.to_string();
                 let schema_group: SharedString = format!("schema-{schema_ix}").into();
+                let selector = format!("schema-{database}-{schema}");
                 let header = h_flex()
                     .id(("schema-row", schema_ix))
+                    .debug_selector(move || selector.clone())
                     .group(schema_group.clone())
                     .h(zpx(24.))
                     .pl(zpx(4.))
@@ -1418,12 +1840,7 @@ impl NexqlDesktopApp {
                                 .when(!selected, |el| el.hover(move |s| s.bg(hover)))
                                 .on_click(cx.listener(
                                     move |this, event: &ClickEvent, window, cx| {
-                                        // Double-click previews rows, as in most SQL workbenches.
-                                        if event.click_count() >= 2 && previewable {
-                                            this.preview_rows(&target, window, cx);
-                                        } else {
-                                            this.select_object(target.clone(), window, cx);
-                                        }
+                                        this.click_object(&target, event.click_count(), window, cx);
                                     },
                                 ))
                                 .child(chevron)
@@ -1589,5 +2006,28 @@ impl NexqlDesktopApp {
             ObjectKind::Function => (LucideIcon::SquareFunction, self.c(p.warn)),
             ObjectKind::Procedure => (LucideIcon::Workflow, self.c(p.warn)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tag_filter_tests {
+    use super::{split_tag_filter, tags_match};
+
+    #[test]
+    fn tag_words_leave_the_object_filter() {
+        let (tags, rest) = split_tag_filter("orders tag:prod TAG:#eu");
+        assert_eq!(tags, vec!["prod", "eu"]);
+        assert_eq!(rest, "orders");
+        assert_eq!(split_tag_filter("tag:").0, Vec::<String>::new());
+    }
+
+    #[test]
+    fn every_tag_word_must_match() {
+        let tags = vec!["Prod".to_string(), "billing".to_string()];
+        assert!(tags_match(&tags, &["prod".into()]));
+        assert!(tags_match(&tags, &["prod".into(), "bill*".into()]));
+        assert!(!tags_match(&tags, &["prod".into(), "eu".into()]));
+        assert!(!tags_match(&tags, &["pro".into()]));
+        assert!(tags_match(&tags, &[]));
     }
 }
