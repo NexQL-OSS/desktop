@@ -579,13 +579,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     // The connecting tree draws, and the databases are there before the
     // schema is.
     draw(&mut cx);
+    // The schema is read lazily, so right after connecting the databases
+    // may still be on their way: wait for them as well.
     wait_until(&mut cx, &app, "connection", |app, _| {
-        assert!(
-            app.live().is_none()
-                || app.ws.catalog_loading
-                || app.ws.server_tree.databases.is_some()
-        );
-        app.live().is_some() && !app.ws.catalog_loading
+        app.live().is_some() && !app.ws.catalog_loading && app.ws.server_tree.databases.is_some()
     });
 
     // READ is the default and cannot change anything.
