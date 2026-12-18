@@ -25,7 +25,7 @@ use crate::provider::{AiMessage, AiProviderConfig, AiProviderKind, AiResponse};
 pub const MCP_NAME: &str = "nexql";
 
 /// The NexQL MCP release fetched through `npx` when no binary is installed.
-const MCP_PACKAGE: &str = "nexql-mcp@0.7.4";
+const MCP_PACKAGE: &str = "nexql-mcp@0.7.5";
 
 /// A tool call may sit behind a slow query or a first-time index build.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);

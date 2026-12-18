@@ -8,7 +8,7 @@
 pkgname=nexql-desktop
 pkgver=0.2.1
 pkgrel=1
-_mcp_tag=v0.7.4 # keep equal to the nexql-* tag in Cargo.toml
+_mcp_tag=v0.7.5 # keep equal to the nexql-* tag in Cargo.toml
 _themes_rev=main # TODO pin a vsc-themes tag or commit; "main" is not reproducible
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')
