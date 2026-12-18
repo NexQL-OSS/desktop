@@ -431,7 +431,7 @@ pub fn save_imported_profile(
             user: connection.username.clone(),
             sslmode: connection.sslmode.clone(),
             access_mode: connection.read_only.then(|| "read".to_string()),
-            desktop_group: connection.group.clone(),
+            folder: connection.group.clone(),
             desktop_ssh: connection.ssh_host.clone().map(|host| SshProfile {
                 host,
                 port: connection.ssh_port,

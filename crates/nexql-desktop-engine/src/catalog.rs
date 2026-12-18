@@ -1289,6 +1289,48 @@ pub async fn list_server_objects(
         .collect())
 }
 
+/// How strongly one object is bound to another, from `pg_depend.deptype`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DependencyType {
+    /// `n`: dropping the referenced object needs CASCADE.
+    Normal,
+    /// `a`: dropped along with the referenced object.
+    Auto,
+    /// `i`: part of the referenced object's implementation.
+    Internal,
+    /// `e`: a member of an extension.
+    Extension,
+    /// `x`: needs the extension, and is dropped with it.
+    AutoExtension,
+    /// `P` / `S`: a partition's part of a partitioned object.
+    Partition,
+}
+
+impl DependencyType {
+    /// The `deptype` letter as the server stores it.
+    pub fn from_code(code: &str) -> Self {
+        match code {
+            "a" => Self::Auto,
+            "i" => Self::Internal,
+            "e" => Self::Extension,
+            "x" => Self::AutoExtension,
+            "P" | "S" => Self::Partition,
+            _ => Self::Normal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Auto => "auto",
+            Self::Internal => "internal",
+            Self::Extension => "extension",
+            Self::AutoExtension => "auto extension",
+            Self::Partition => "partition",
+        }
+    }
+}
+
 /// One object on either side of a dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
@@ -1299,73 +1341,455 @@ pub struct Dependency {
     pub kind: String,
     /// Its qualified name, e.g. `public.orders` or `public.f(integer)`.
     pub identity: String,
+    /// The kind of link, from `pg_depend.deptype`.
+    pub deptype: DependencyType,
     /// Dropped along with the other object (`DROP` needs no CASCADE).
     pub automatic: bool,
+    /// The columns the link goes through: this object's (a view reading
+    /// `orders.total`), or, for a direct link, the selected object's (its
+    /// column typed by this type).
+    pub columns: Vec<String>,
+    /// Steps from the selected object: 1 for a direct link.
+    pub depth: u32,
+    /// For an indirect link, the object one step nearer the selected one.
+    pub via: Option<String>,
     /// The relation's oid, when it is a table, view or sequence, so the
     /// explorer can open it.
     pub relation: Option<u32>,
+    /// The function or procedure's oid, so the explorer can open it.
+    pub routine: Option<u32>,
 }
 
-/// What `object` depends on and what depends on it, from `pg_depend`. A
-/// view's dependencies go through its rewrite rule, so rules are shown as
-/// their views.
+impl Dependency {
+    /// The oid the explorer opens on click: a relation's or a routine's.
+    pub fn openable(&self) -> Option<u32> {
+        self.relation.or(self.routine)
+    }
+}
+
+/// The object whose dependencies to read. Tables, views, sequences and
+/// routines go by oid; the rest by name, resolved on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DependencyTarget {
+    /// A table, view, materialized view, sequence or foreign table.
+    Relation(u32),
+    /// A function or procedure.
+    Routine(u32),
+    /// A type or domain.
+    Type {
+        schema: String,
+        name: String,
+    },
+    Extension(String),
+    /// A trigger of the relation with this oid.
+    Trigger {
+        table: u32,
+        name: String,
+    },
+    /// A constraint of the relation with this oid.
+    Constraint {
+        table: u32,
+        name: String,
+    },
+}
+
+impl From<&DbObject> for DependencyTarget {
+    fn from(object: &DbObject) -> Self {
+        match object.kind {
+            ObjectKind::Function | ObjectKind::Procedure => Self::Routine(object.oid),
+            _ => Self::Relation(object.oid),
+        }
+    }
+}
+
+impl DependencyTarget {
+    /// `(catalog, oid expression)`: the `pg_depend` class and object id.
+    fn class_and_oid(&self) -> (&'static str, String) {
+        match self {
+            Self::Relation(oid) => ("pg_class", format!("{oid}::oid")),
+            Self::Routine(oid) => ("pg_proc", format!("{oid}::oid")),
+            Self::Type { schema, name } => (
+                "pg_type",
+                format!(
+                    "(SELECT t.oid FROM pg_catalog.pg_type t \
+                     JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace \
+                     WHERE n.nspname = {} AND t.typname = {})",
+                    quote_literal(schema),
+                    quote_literal(name)
+                ),
+            ),
+            Self::Extension(name) => (
+                "pg_extension",
+                format!(
+                    "(SELECT oid FROM pg_catalog.pg_extension WHERE extname = {})",
+                    quote_literal(name)
+                ),
+            ),
+            Self::Trigger { table, name } => (
+                "pg_trigger",
+                format!(
+                    "(SELECT oid FROM pg_catalog.pg_trigger \
+                     WHERE tgrelid = {table}::oid AND tgname = {})",
+                    quote_literal(name)
+                ),
+            ),
+            Self::Constraint { table, name } => (
+                "pg_constraint",
+                format!(
+                    "(SELECT oid FROM pg_catalog.pg_constraint \
+                     WHERE conrelid = {table}::oid AND conname = {})",
+                    quote_literal(name)
+                ),
+            ),
+        }
+    }
+}
+
+/// The deepest a transitive walk goes.
+pub const MAX_DEPENDENCY_DEPTH: u32 = 8;
+/// Rows read per direction.
+const DEPENDENCY_ROW_LIMIT: u32 = 500;
+
+/// How far to follow dependencies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DependencyOptions {
+    /// Follow links of links, up to `max_depth` steps.
+    pub transitive: bool,
+    /// Steps to follow when transitive, capped at [`MAX_DEPENDENCY_DEPTH`].
+    pub max_depth: u32,
+}
+
+impl Default for DependencyOptions {
+    /// Direct links only.
+    fn default() -> Self {
+        Self {
+            transitive: false,
+            max_depth: 5,
+        }
+    }
+}
+
+impl DependencyOptions {
+    pub fn transitive() -> Self {
+        Self {
+            transitive: true,
+            ..Self::default()
+        }
+    }
+
+    /// The steps the walk takes.
+    pub fn depth(self) -> u32 {
+        if self.transitive {
+            self.max_depth.clamp(1, MAX_DEPENDENCY_DEPTH)
+        } else {
+            1
+        }
+    }
+}
+
+const PG_CLASS: &str = "'pg_catalog.pg_class'::regclass::oid";
+const PG_TYPE: &str = "'pg_catalog.pg_type'::regclass::oid";
+const PG_REWRITE: &str = "'pg_catalog.pg_rewrite'::regclass::oid";
+const PG_ATTRDEF: &str = "'pg_catalog.pg_attrdef'::regclass::oid";
+
+/// The `pg_depend` keys that stand for node `w`: itself, a view's rewrite
+/// rules, a table's column defaults, a relation's row type and its array,
+/// a composite type's relation and a type's array.
+fn dependency_sources(w: &str) -> String {
+    format!(
+        "SELECT {w}.c AS c, {w}.o AS o \
+         UNION ALL SELECT {PG_REWRITE}, r.oid FROM pg_catalog.pg_rewrite r \
+           WHERE {w}.c = {PG_CLASS} AND r.ev_class = {w}.o \
+         UNION ALL SELECT {PG_ATTRDEF}, ad.oid FROM pg_catalog.pg_attrdef ad \
+           WHERE {w}.c = {PG_CLASS} AND ad.adrelid = {w}.o \
+         UNION ALL SELECT {PG_TYPE}, k.reltype FROM pg_catalog.pg_class k \
+           WHERE {w}.c = {PG_CLASS} AND k.oid = {w}.o AND k.reltype <> 0 \
+         UNION ALL SELECT {PG_TYPE}, t.typarray FROM pg_catalog.pg_class k \
+           JOIN pg_catalog.pg_type t ON t.oid = k.reltype \
+           WHERE {w}.c = {PG_CLASS} AND k.oid = {w}.o AND t.typarray <> 0 \
+         UNION ALL SELECT {PG_CLASS}, t.typrelid FROM pg_catalog.pg_type t \
+           WHERE {w}.c = {PG_TYPE} AND t.oid = {w}.o AND t.typrelid <> 0 \
+         UNION ALL SELECT {PG_TYPE}, t.typarray FROM pg_catalog.pg_type t \
+           WHERE {w}.c = {PG_TYPE} AND t.oid = {w}.o AND t.typarray <> 0"
+    )
+}
+
+/// Maps a `pg_depend` key `(c, o, sub)` to the object a person knows,
+/// with the column it names: a rewrite rule to its view, a column default
+/// to its table and column, a composite type's relation to the type, a
+/// relation's row type to the relation and an array type to its element.
+fn dependency_node(c: &str, o: &str, sub: &str) -> String {
+    format!(
+        "SELECT CASE WHEN rw.oid IS NOT NULL OR ad.oid IS NOT NULL THEN {PG_CLASS} \
+                     WHEN kc.oid IS NOT NULL THEN {PG_TYPE} \
+                     WHEN tr.oid IS NOT NULL THEN {PG_CLASS} \
+                     WHEN te.oid IS NOT NULL THEN {PG_TYPE} \
+                     ELSE x.c END, \
+                CASE WHEN rw.oid IS NOT NULL THEN rw.ev_class \
+                     WHEN ad.oid IS NOT NULL THEN ad.adrelid \
+                     WHEN kc.oid IS NOT NULL THEN kc.reltype \
+                     WHEN tr.oid IS NOT NULL THEN tr.oid \
+                     WHEN te.oid IS NOT NULL THEN te.oid \
+                     ELSE x.o END, \
+                at.attname::text \
+         FROM (SELECT {c} AS c, {o} AS o, {sub} AS sub) x \
+         LEFT JOIN pg_catalog.pg_rewrite rw ON x.c = {PG_REWRITE} AND rw.oid = x.o \
+         LEFT JOIN pg_catalog.pg_attrdef ad ON x.c = {PG_ATTRDEF} AND ad.oid = x.o \
+         LEFT JOIN pg_catalog.pg_class kc \
+           ON x.c = {PG_CLASS} AND kc.oid = x.o AND kc.relkind = 'c' \
+         LEFT JOIN pg_catalog.pg_type t ON x.c = {PG_TYPE} AND t.oid = x.o \
+         LEFT JOIN pg_catalog.pg_type te ON te.oid = t.typelem AND te.typarray = t.oid \
+         LEFT JOIN pg_catalog.pg_class tr \
+           ON tr.oid = COALESCE(te.typrelid, t.typrelid) AND tr.relkind <> 'c' \
+         LEFT JOIN pg_catalog.pg_attribute at \
+           ON at.attrelid = CASE WHEN ad.oid IS NOT NULL THEN ad.adrelid \
+                                 WHEN x.c = {PG_CLASS} THEN x.o END \
+          AND at.attnum = COALESCE(ad.adnum, x.sub) AND at.attnum > 0"
+    )
+}
+
+/// One direction of the walk: `up` follows what a node depends on, else
+/// what depends on it. `UNION` keeps one row per step, object and link,
+/// so an object reached many ways is read once per step, and the depth
+/// cap ends any cycle; the selected object is never stepped onto again.
+fn dependency_walk(name: &str, up: bool, max_depth: u32) -> String {
+    let (join, other, mine) = if up {
+        (
+            "d.classid = s.c AND d.objid = s.o",
+            ("d.refclassid", "d.refobjid", "d.refobjsubid"),
+            ("d.classid", "d.objid", "d.objsubid"),
+        )
+    } else {
+        (
+            "d.refclassid = s.c AND d.refobjid = s.o",
+            ("d.classid", "d.objid", "d.objsubid"),
+            ("d.refclassid", "d.refobjid", "d.refobjsubid"),
+        )
+    };
+    let node = dependency_node(other.0, other.1, other.2);
+    let sources = dependency_sources("w");
+    let (mc, mo, ms) = mine;
+    format!(
+        "{name}(depth, c, o, deptype, col, pc, po) AS ( \
+           SELECT 0, me.c, me.o, NULL::text, NULL::text, NULL::oid, NULL::oid FROM me \
+           UNION \
+           SELECT w.depth + 1, n.c, n.o, d.deptype::text, \
+                  COALESCE(n.col, CASE WHEN w.depth > 0 THEN NULL \
+                       WHEN {mc} = {PG_CLASS} AND {ms} > 0 \
+                       THEN (SELECT a.attname::text FROM pg_catalog.pg_attribute a \
+                             WHERE a.attrelid = {mo} AND a.attnum = {ms}) \
+                       WHEN {mc} = {PG_ATTRDEF} \
+                       THEN (SELECT a.attname::text FROM pg_catalog.pg_attrdef ad \
+                             JOIN pg_catalog.pg_attribute a \
+                               ON a.attrelid = ad.adrelid AND a.attnum = ad.adnum \
+                             WHERE ad.oid = {mo}) END) \
+                    COLLATE \"default\", \
+                  w.c, w.o \
+           FROM {name} w \
+           CROSS JOIN LATERAL ({sources}) s(c, o) \
+           JOIN pg_catalog.pg_depend d ON {join} \
+           CROSS JOIN LATERAL ({node}) n(c, o, col) \
+           CROSS JOIN me \
+           WHERE w.depth < {max_depth} AND d.deptype <> 'p' \
+             AND NOT (n.c = me.c AND n.o = me.o) \
+             AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class k \
+                 JOIN pg_catalog.pg_namespace ns ON ns.oid = k.relnamespace \
+                 WHERE n.c = {PG_CLASS} AND k.oid = n.o AND ns.nspname = 'pg_toast'))"
+    )
+}
+
+/// The query behind [`dependencies`]. Columns: depends on (bool), depth,
+/// type, identity, deptype, columns (`, `-separated), relation oid,
+/// routine oid, via.
+pub fn dependencies_sql(target: &DependencyTarget, options: DependencyOptions) -> String {
+    let (class, oid) = target.class_and_oid();
+    let depth = options.depth();
+    let up = dependency_walk("up", true, depth);
+    let down = dependency_walk("down", false, depth);
+    format!(
+        "WITH RECURSIVE me(c, o) AS (SELECT 'pg_catalog.{class}'::regclass::oid, {oid}), \
+         {up}, {down}, \
+         hits AS ( \
+           SELECT true AS on_it, * FROM up WHERE depth > 0 \
+           UNION ALL SELECT false, * FROM down WHERE depth > 0), \
+         firsts AS ( \
+           SELECT h.*, min(h.depth) OVER (PARTITION BY h.on_it, h.c, h.o) AS first FROM hits h), \
+         nodes AS ( \
+           SELECT on_it, c, o, depth, \
+                  (array_agg(deptype ORDER BY CASE deptype WHEN 'i' THEN 0 WHEN 'P' THEN 1 \
+                       WHEN 'S' THEN 1 WHEN 'e' THEN 2 WHEN 'x' THEN 3 WHEN 'a' THEN 4 \
+                       ELSE 5 END))[1] AS deptype, \
+                  string_agg(DISTINCT col, ', ' ORDER BY col) AS cols, \
+                  (array_agg(pc ORDER BY pc, po))[1] AS pc, \
+                  (array_agg(po ORDER BY pc, po))[1] AS po \
+           FROM firsts WHERE depth = first GROUP BY on_it, c, o, depth), \
+         named AS ( \
+           SELECT n.on_it, n.depth, i.type, i.identity, n.deptype, n.cols, \
+                  CASE WHEN k.relkind IN ('r', 'p', 'f', 'v', 'm', 'S') THEN n.o END AS relation, \
+                  CASE WHEN n.c = 'pg_catalog.pg_proc'::regclass::oid THEN n.o END AS routine, \
+                  CASE WHEN n.depth > 1 THEN \
+                       (SELECT v.identity FROM pg_catalog.pg_identify_object(n.pc, n.po, 0) v) \
+                  END AS via, \
+                  row_number() OVER (PARTITION BY n.on_it ORDER BY n.depth, i.type, i.identity) AS nr \
+           FROM nodes n \
+           CROSS JOIN LATERAL pg_catalog.pg_identify_object(n.c, n.o, 0) i \
+           LEFT JOIN pg_catalog.pg_class k ON n.c = {PG_CLASS} AND k.oid = n.o \
+           WHERE i.identity IS NOT NULL) \
+         SELECT on_it AS depends_on, depth, type, identity, deptype, \
+                cols AS columns, relation, routine, via \
+         FROM named WHERE nr <= {DEPENDENCY_ROW_LIMIT} \
+         ORDER BY on_it DESC, depth, type, identity"
+    )
+}
+
+/// What `target` depends on and what depends on it, from `pg_depend`,
+/// named by `pg_identify_object`. A view's links go through its rewrite
+/// rule, so rules are shown as their views; column defaults as their
+/// tables; row and array types as what they belong to.
+pub async fn dependencies(
+    session: &PinnedSession,
+    target: &DependencyTarget,
+    options: DependencyOptions,
+) -> Result<Vec<Dependency>, EngineError> {
+    let rows = session
+        .query_rows(&dependencies_sql(target, options))
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|row| {
+            let deptype = DependencyType::from_code(&text(row, 4));
+            Dependency {
+                depends_on: text(row, 0) == "t",
+                depth: number(row, 1).unwrap_or(1),
+                kind: text(row, 2),
+                identity: text(row, 3),
+                deptype,
+                automatic: deptype != DependencyType::Normal,
+                columns: row
+                    .get(5)
+                    .cloned()
+                    .flatten()
+                    .map(|s| s.split(", ").map(str::to_string).collect())
+                    .unwrap_or_default(),
+                relation: number(row, 6),
+                routine: number(row, 7),
+                via: row.get(8).cloned().flatten(),
+            }
+        })
+        .collect())
+}
+
+/// Direct dependencies of an explorer object, both ways.
 pub async fn object_dependencies(
     session: &PinnedSession,
     object: &DbObject,
 ) -> Result<Vec<Dependency>, EngineError> {
-    let class = match object.kind {
-        ObjectKind::Function | ObjectKind::Procedure => "pg_catalog.pg_proc",
-        _ => "pg_catalog.pg_class",
-    };
-    let oid = object.oid;
-    let sql = format!(
-        "WITH me AS (SELECT '{class}'::regclass AS classid, {oid}::oid AS objid), \
-         src AS (SELECT classid, objid FROM me \
-                 UNION ALL SELECT 'pg_catalog.pg_rewrite'::regclass, r.oid \
-                 FROM pg_catalog.pg_rewrite r, me \
-                 WHERE me.classid = 'pg_catalog.pg_class'::regclass AND r.ev_class = me.objid), \
-         deps AS ( \
-             SELECT true AS on_it, d.deptype, d.refclassid AS c, d.refobjid AS o \
-             FROM pg_catalog.pg_depend d \
-             JOIN src ON d.classid = src.classid AND d.objid = src.objid \
-             WHERE d.deptype IN ('n', 'a') \
-             UNION \
-             SELECT false, d.deptype, \
-                    CASE WHEN d.classid = 'pg_catalog.pg_rewrite'::regclass \
-                         THEN 'pg_catalog.pg_class'::regclass ELSE d.classid END, \
-                    CASE WHEN d.classid = 'pg_catalog.pg_rewrite'::regclass \
-                         THEN (SELECT r.ev_class FROM pg_catalog.pg_rewrite r WHERE r.oid = d.objid) \
-                         ELSE d.objid END \
-             FROM pg_catalog.pg_depend d, me \
-             WHERE d.refclassid = me.classid AND d.refobjid = me.objid \
-               AND d.deptype IN ('n', 'a')) \
-         SELECT DISTINCT x.on_it, i.type, i.identity, x.deptype = 'a', \
-                CASE WHEN x.c = 'pg_catalog.pg_class'::regclass \
-                     AND (SELECT relkind FROM pg_catalog.pg_class WHERE oid = x.o) \
-                         IN ('r', 'p', 'f', 'v', 'm', 'S') \
-                     THEN x.o END \
-         FROM deps x \
-         CROSS JOIN LATERAL pg_catalog.pg_identify_object(x.c, x.o, 0) i, me \
-         WHERE NOT (x.c = me.classid AND x.o = me.objid) AND i.identity IS NOT NULL \
-         ORDER BY 1 DESC, 2, 3 \
-         LIMIT 500"
-    );
-    let rows = session.query_rows(&sql).await?;
-    Ok(rows
-        .iter()
-        .map(|row| Dependency {
-            depends_on: text(row, 0) == "t",
-            kind: text(row, 1),
-            identity: text(row, 2),
-            automatic: text(row, 3) == "t",
-            relation: number(row, 4),
-        })
-        .collect())
+    dependencies(
+        session,
+        &DependencyTarget::from(object),
+        DependencyOptions::default(),
+    )
+    .await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dependency_sql_is_direct_by_default() {
+        let sql = dependencies_sql(
+            &DependencyTarget::Relation(42),
+            DependencyOptions::default(),
+        );
+        if let Ok(path) = std::env::var("NEXQL_DUMP_DEPS_SQL") {
+            std::fs::write(path, &sql).unwrap();
+        }
+        assert!(sql.starts_with(
+            "WITH RECURSIVE me(c, o) AS (SELECT 'pg_catalog.pg_class'::regclass::oid, 42::oid)"
+        ));
+        // One step each way.
+        assert_eq!(sql.matches("w.depth < 1 ").count(), 2);
+        // Views resolve through their rewrite rules, and both ways are read.
+        assert!(sql.contains("pg_catalog.pg_rewrite r"));
+        assert!(sql.contains("d.classid = s.c AND d.objid = s.o"));
+        assert!(sql.contains("d.refclassid = s.c AND d.refobjid = s.o"));
+        assert!(sql.contains("pg_catalog.pg_identify_object(n.c, n.o, 0)"));
+        assert!(sql.contains("nr <= 500"));
+    }
+
+    #[test]
+    fn dependency_sql_walks_transitively_up_to_the_cap() {
+        let deep = |max_depth| {
+            dependencies_sql(
+                &DependencyTarget::Routine(7),
+                DependencyOptions {
+                    transitive: true,
+                    max_depth,
+                },
+            )
+        };
+        assert!(deep(3).contains("'pg_catalog.pg_proc'::regclass::oid, 7::oid"));
+        assert_eq!(deep(3).matches("w.depth < 3 ").count(), 2);
+        let cap = format!("w.depth < {MAX_DEPENDENCY_DEPTH} ");
+        assert_eq!(deep(1000).matches(cap.as_str()).count(), 2);
+        assert_eq!(deep(0).matches("w.depth < 1 ").count(), 2);
+        assert_eq!(DependencyOptions::transitive().depth(), 5);
+        // Cycle-safe: rows are deduplicated and the start is never revisited.
+        assert!(deep(3).contains("UNION SELECT w.depth + 1"));
+        assert!(deep(3).contains("NOT (n.c = me.c AND n.o = me.o)"));
+    }
+
+    #[test]
+    fn dependency_targets_by_name_are_quoted() {
+        let sql = |t: DependencyTarget| dependencies_sql(&t, DependencyOptions::default());
+        let ty = sql(DependencyTarget::Type {
+            schema: "app".into(),
+            name: "it's".into(),
+        });
+        assert!(ty.contains("'pg_catalog.pg_type'::regclass::oid, (SELECT t.oid"));
+        assert!(ty.contains("n.nspname = 'app' AND t.typname = 'it''s'"));
+        let ext = sql(DependencyTarget::Extension("pgcrypto".into()));
+        assert!(ext.contains("'pg_catalog.pg_extension'::regclass::oid"));
+        assert!(ext.contains("WHERE extname = 'pgcrypto'"));
+        let trigger = sql(DependencyTarget::Trigger {
+            table: 9,
+            name: "audit".into(),
+        });
+        assert!(trigger.contains("tgrelid = 9::oid AND tgname = 'audit'"));
+        let check = sql(DependencyTarget::Constraint {
+            table: 9,
+            name: "positive".into(),
+        });
+        assert!(check.contains("conrelid = 9::oid AND conname = 'positive'"));
+    }
+
+    #[test]
+    fn dependency_types_read_their_letters() {
+        assert_eq!(DependencyType::from_code("n"), DependencyType::Normal);
+        assert_eq!(DependencyType::from_code("a"), DependencyType::Auto);
+        assert_eq!(DependencyType::from_code("i"), DependencyType::Internal);
+        assert_eq!(DependencyType::from_code("e"), DependencyType::Extension);
+        assert_eq!(
+            DependencyType::from_code("x"),
+            DependencyType::AutoExtension
+        );
+        assert_eq!(DependencyType::from_code("P"), DependencyType::Partition);
+        assert_eq!(DependencyType::Internal.label(), "internal");
+        let object = DbObject {
+            oid: 3,
+            schema: "public".into(),
+            name: "f".into(),
+            kind: ObjectKind::Procedure,
+            row_estimate: None,
+            arguments: None,
+            from_extension: false,
+        };
+        assert_eq!(
+            DependencyTarget::from(&object),
+            DependencyTarget::Routine(3)
+        );
+    }
 
     #[test]
     fn table_ddl_lists_columns_constraints_and_other_indexes() {

@@ -477,7 +477,8 @@ impl NexqlDesktopApp {
         add("proxy", if form.proxy_enabled { "on" } else { "off" });
         for (label, input) in [
             ("name", &form.name_input),
-            ("group", &form.group_input),
+            ("folder", &form.group_input),
+            ("tags", &form.tags_input),
             ("host", &form.host_input),
             ("port", &form.port_input),
             ("database", &form.database_input),

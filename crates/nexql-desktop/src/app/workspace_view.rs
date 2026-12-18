@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::grid::RowRef;
 use crate::kit::zpx;
 use crate::open_files::{self, SqlFile};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -289,6 +290,7 @@ impl NexqlDesktopApp {
                 .bg(bg0)
                 .child(self.render_tab_bar(cx))
                 .child(self.render_toolbar(cx))
+                .children(self.render_find_bar(true, cx))
                 .child(
                     div()
                         .flex_1()
@@ -827,6 +829,17 @@ impl NexqlDesktopApp {
                         "Results stream in as rows arrive.",
                     )
                     .into_any_element()
+                } else if self.ws.where_state.base.is_some() {
+                    // The filtered query failed: keep the WHERE box to fix it.
+                    v_flex()
+                        .size_full()
+                        .child(self.render_grid_filter_bar(cx))
+                        .child(self.empty_state(
+                            LucideIcon::Funnel,
+                            "No rows to show",
+                            "Change or clear the WHERE condition above.",
+                        ))
+                        .into_any_element()
                 } else {
                     self.empty_state(
                         LucideIcon::Table2,
@@ -877,17 +890,27 @@ impl NexqlDesktopApp {
                 .when(self.ws.edit_mode || !self.ws.staging.is_empty(), |el| {
                     el.child(self.render_staging_bar(cx))
                 })
+                .child(self.render_grid_filter_bar(cx))
                 .child(
-                    div().flex_1().min_h_0().child(
-                        DataTable::new(&self.ws.table)
-                            .stripe(true)
-                            // Rows are a fixed height, so they grow with the text.
-                            .when(crate::kit::tpx(1.) != gpui_kit::px(1.), |table| {
-                                table.with_size(gpui_kit::component::Size::Size(crate::kit::tpx(
-                                    32.,
-                                )))
-                            }),
-                    ),
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div().flex_1().min_w_0().h_full().child(
+                                DataTable::new(&self.ws.table)
+                                    .stripe(true)
+                                    .header_row_height(crate::kit::tpx(56.))
+                                    // Rows are a fixed height, so they grow with the text.
+                                    .when(crate::kit::tpx(1.) != gpui_kit::px(1.), |table| {
+                                        table.with_size(gpui_kit::component::Size::Size(
+                                            crate::kit::tpx(32.),
+                                        ))
+                                    }),
+                            ),
+                        )
+                        .when(self.ws.value_panel.open, |el| {
+                            el.child(self.render_value_panel(cx))
+                        }),
                 )
                 .into_any_element(),
             ResultTab::Explain => self.render_explain_panel(cx),
@@ -1266,19 +1289,21 @@ impl NexqlDesktopApp {
         }
         let cell = match self.ws.selected_cell {
             Some((row, col)) => {
-                let name = self
-                    .ws
-                    .table
-                    .read(cx)
-                    .delegate()
-                    .schema()
-                    .get(col)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default();
-                match self.ws.new_row_index(row, cx) {
-                    Some(index) => format!("new row {} · {name}", index + 1),
-                    None => format!("row {} · {name}", row + 1),
-                }
+                let (name, label) = {
+                    let delegate = self.ws.table.read(cx).delegate();
+                    let name = delegate
+                        .schema()
+                        .get(col)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_default();
+                    let label = match delegate.row_ref(row) {
+                        Some(RowRef::New(index)) => format!("new row {}", index + 1),
+                        Some(RowRef::Result(source)) => format!("row {}", source + 1),
+                        None => format!("row {}", row + 1),
+                    };
+                    (name, label)
+                };
+                format!("{label} · {name}")
             }
             None => "Click a cell".into(),
         };

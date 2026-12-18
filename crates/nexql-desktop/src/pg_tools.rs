@@ -66,19 +66,28 @@ pub fn check_tool_compatibility(tool_major: u32, server_major: u32) -> Result<()
     Ok(())
 }
 
+/// The major of a server version string such as `"17.2"` or `"18.1 (Debian ...)"`.
+pub fn server_major(version: &str) -> Option<u32> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
+/// The `pg_tools_dir` setting as a folder, when set.
+pub fn user_tools_dir(setting: Option<&str>) -> Option<PathBuf> {
+    setting
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 /// Checks `resolved` against an optional server version string (e.g. `"17.2"` or `"18.1 (Debian ...)"`).
 pub fn ensure_tool_for_server(
     resolved: &ResolvedTool,
     server_version: Option<&str>,
 ) -> Result<(), String> {
-    let Some(ver) = server_version else {
-        return Ok(());
-    };
-    let Some(server_major) = ver
-        .split(|c: char| !c.is_ascii_digit())
-        .find(|s| !s.is_empty())
-        .and_then(|s| s.parse::<u32>().ok())
-    else {
+    let Some(server_major) = server_version.and_then(server_major) else {
         return Ok(());
     };
     if let Some(tool_major) = resolved.major {
@@ -87,9 +96,15 @@ pub fn ensure_tool_for_server(
     Ok(())
 }
 
+/// The folder NexQL downloads client tools into: `<data_dir>/pg-tools`, one
+/// `<major>/bin` per PostgreSQL major (see [`crate::pg_tools_fetch`]).
+pub fn managed_tools_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("pg-tools")
+}
+
 /// Returns major versions cached under `<data_dir>/pg-tools/<major>/bin`, sorted descending.
 pub fn cached_pg_tool_majors(data_dir: &Path) -> Vec<u32> {
-    let root = data_dir.join("pg-tools");
+    let root = managed_tools_root(data_dir);
     let Ok(entries) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
@@ -150,8 +165,9 @@ fn probe_version(binary: &Path) -> (Option<String>, Option<u32>) {
 }
 
 /// Resolves a PostgreSQL CLI binary in order:
-/// 1. `user_dir/<tool>`
-/// 2. `<data_dir>/pg-tools/<major>/bin/<tool>` (highest major `>= min_major` if specified)
+/// 1. `user_dir/<tool>` (the `pg_tools_dir` setting)
+/// 2. `<data_dir>/pg-tools/<major>/bin/<tool>`, downloaded by NexQL (highest
+///    major `>= min_major` if specified; checked against its `SHA256SUMS`)
 /// 3. System `PATH`
 pub fn resolve_tool(
     tool_name: &str,
@@ -178,7 +194,7 @@ pub fn resolve_tool(
         if min_major.is_some_and(|min| major < min) {
             continue;
         }
-        let major_dir = data_dir.join("pg-tools").join(major.to_string());
+        let major_dir = managed_tools_root(data_dir).join(major.to_string());
         let cand = major_dir.join("bin").join(&bin_name);
         if is_file(&cand) && verify_manifest_if_present(&major_dir, &bin_name, &cand) {
             let (version_line, probed_major) = probe_version(&cand);
@@ -288,6 +304,35 @@ mod tests {
         let from_user = resolve_tool("pg_dump", Some(&user_dir), &data_dir, None).unwrap();
         assert_eq!(from_user.source, ToolSource::UserDir);
         assert_eq!(from_user.binary, user_dir.join("pg_dump"));
+    }
+
+    #[test]
+    fn user_dir_then_managed_then_path_and_min_major_skips_old_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let cache_16 = managed_tools_root(&data_dir).join("16/bin");
+        std::fs::create_dir_all(&cache_16).unwrap();
+        let name = exe_name("pg_restore");
+        std::fs::write(cache_16.join(&name), b"").unwrap();
+
+        // A managed copy older than the server is passed over.
+        let skipped = resolve_tool("pg_restore", None, &data_dir, Some(17));
+        assert!(skipped.is_none_or(|r| r.source == ToolSource::SystemPath));
+
+        // A user folder without the tool falls through to the managed copy.
+        let empty_user = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty_user).unwrap();
+        let managed = resolve_tool("pg_restore", Some(&empty_user), &data_dir, None).unwrap();
+        assert_eq!(managed.source, ToolSource::CachedMajor(16));
+
+        // A managed copy whose SHA256SUMS does not match is not used.
+        std::fs::write(
+            managed_tools_root(&data_dir).join("16/SHA256SUMS"),
+            format!("{}  bin/{name}\n", "0".repeat(64)),
+        )
+        .unwrap();
+        let tampered = resolve_tool("pg_restore", None, &data_dir, None);
+        assert!(tampered.is_none_or(|r| r.source == ToolSource::SystemPath));
     }
 
     #[test]

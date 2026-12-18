@@ -30,7 +30,9 @@ use nexql_desktop_engine::catalog::ServerObjectKind;
 type App = Entity<NexqlDesktopApp>;
 
 fn store() -> Arc<StateStore> {
-    Arc::new(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap())
+    Arc::new(crate::first_run::tips_seen(
+        StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap(),
+    ))
 }
 
 fn open_app(
@@ -184,6 +186,57 @@ fn first_run_starts_offline_in_read_mode_with_the_welcome_page(cx: &mut TestAppC
     app.update(&mut cx, |app, cx| app.run_active_sql(cx));
     app.read_with(&cx, |app, _| {
         assert!(app.messages.last().unwrap().contains("Not connected"));
+    });
+}
+
+#[gpui_kit::test]
+fn first_connect_tip_and_found_servers_fill_the_form(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    // No tips seen yet, unlike `store()`.
+    let state = Arc::new(StateStore::open_in_memory(PrivacyMode::Standard).unwrap());
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, Arc::clone(&state));
+    app.update(&mut cx, |app, cx| {
+        assert_eq!(app.ws.access_mode, AccessMode::Read);
+        // As on_connected leaves it for a profile with no access_mode cap.
+        app.ws.access_ceiling = AccessMode::Admin;
+        app.explain_read_mode_once(cx);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(
+            app.toasts[0].actions,
+            [super::toast::ToastAction::Switch(AccessMode::Write)]
+        );
+        app.toasts.clear();
+        // Once ever, kept in the state database.
+        app.explain_read_mode_once(cx);
+        assert!(app.toasts.is_empty());
+    });
+    assert!(crate::first_run::read_mode_explained(&state));
+
+    // A found server opens the form filled in; nothing is saved.
+    let found = crate::local_discovery::Found {
+        source: crate::local_discovery::Source::Container {
+            runtime: "Docker".into(),
+            name: "pg16".into(),
+        },
+        host: "localhost".into(),
+        port: 5433,
+        database: None,
+        user: None,
+        name: "pg16".into(),
+    };
+    app.update(&mut cx, |app, _| app.onboarding.found = vec![found.clone()]);
+    draw(&mut cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.connect_found(&found, window, cx);
+        assert!(app.conn_form.open && app.conn_form.editing_profile.is_none());
+        let value = |input: &Entity<gpui_kit::component::input::InputState>| {
+            input.read(cx).value().to_string()
+        };
+        assert_eq!(value(&app.conn_form.host_input), "localhost");
+        assert_eq!(value(&app.conn_form.port_input), "5433");
+        assert_eq!(value(&app.conn_form.name_input), "pg16");
+        assert!(value(&app.conn_form.password_input).is_empty());
+        assert!(app.profile_names.is_empty());
     });
 }
 
@@ -1761,6 +1814,67 @@ user = "postgres"
 }
 
 #[gpui_kit::test]
+fn connection_folders_nest_fold_and_filter_by_tag(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = r#"
+[profiles.eu]
+host = "eu.internal"
+folder = "prod/eu"
+tags = ["prod", "billing"]
+
+[profiles.us]
+host = "us.internal"
+folder = "prod"
+tags = ["prod"]
+
+[profiles.old]
+host = "old.internal"
+
+[profiles.old.desktop]
+group = "Legacy"
+
+[profiles.local]
+host = "localhost"
+"#;
+    let (app, mut cx) = open_app(cx, dir.path(), config, true, store());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(
+            app.profile_groups.get("eu").map(String::as_str),
+            Some("prod/eu")
+        );
+        assert_eq!(
+            app.profile_groups.get("old").map(String::as_str),
+            Some("Legacy")
+        );
+        assert_eq!(app.profile_groups.get("local"), None);
+    });
+    draw(&mut cx);
+    for selector in [
+        "conn-folder-prod",
+        "conn-folder-prod/eu",
+        "conn-eu",
+        "conn-local",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector} not drawn");
+    }
+
+    app.update(&mut cx, |app, _| app.table_filter = "tag:billing".into());
+    draw(&mut cx);
+    assert!(cx.debug_bounds("conn-eu").is_some());
+    assert!(cx.debug_bounds("conn-us").is_none());
+    assert!(cx.debug_bounds("conn-local").is_none());
+
+    app.update(&mut cx, |app, _| {
+        app.table_filter.clear();
+        app.folded_folders.insert("prod".into());
+    });
+    draw(&mut cx);
+    assert!(cx.debug_bounds("conn-folder-prod").is_some());
+    assert!(cx.debug_bounds("conn-eu").is_none());
+    assert!(cx.debug_bounds("conn-local").is_some());
+}
+
+#[gpui_kit::test]
 fn ddl_dialogs_hand_their_sql_to_the_editor(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
@@ -2544,6 +2658,24 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
     let insert = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
     assert!(insert.starts_with("INSERT INTO public.orders"), "{insert}");
 
+    // One INSERT per row, and HTML as a whole document, from the strip options.
+    app.update(&mut cx, |app, cx| {
+        let view = app.ws.result_views.entry(Some(id)).or_default();
+        view.export.insert_per_row = true;
+        view.export.html_document = true;
+        app.export_view_rows(Some(id), CopyFormat::SqlInsert, Strip::Copy, cx);
+    });
+    let per_row = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert_eq!(per_row.matches("INSERT INTO").count(), 10, "{per_row}");
+    app.update(&mut cx, |app, cx| {
+        app.export_view_rows(Some(id), CopyFormat::Html, Strip::Copy, cx);
+    });
+    let html = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(
+        html.starts_with("<!DOCTYPE html>") && html.contains("<th>status</th>"),
+        "{html}"
+    );
+
     // Saving writes a private file under the exports folder.
     app.update(&mut cx, |app, cx| {
         app.export_view_rows(Some(id), CopyFormat::Json, Strip::Save, cx);
@@ -2578,6 +2710,35 @@ fn cell_outputs_chart_transpose_sum_and_copy(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         assert_eq!(app.result_view_state(Some(id)).mode, ResultMode::Stats);
     });
+}
+
+#[gpui_kit::test]
+fn dependencies_menu_opens_a_read_only_query_for_named_objects(cx: &mut TestAppContext) {
+    use super::object_menu::MenuCommand;
+    use nexql_desktop_engine::catalog::DependencyTarget;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.run_menu_command(
+            MenuCommand::Dependencies(
+                DependencyTarget::Type {
+                    schema: "sales".into(),
+                    name: "money_t".into(),
+                },
+                "sales.money_t".into(),
+            ),
+            window,
+            cx,
+        )
+    });
+    let tab = app.read_with(&cx, |app, _| app.tabs.last().cloned().unwrap());
+    assert_eq!(tab.title, "sales_money_t_dependencies.sql");
+    assert!(tab.sql.starts_with("-- Dependencies of sales.money_t"));
+    assert!(tab.sql.contains("WITH RECURSIVE me(c, o)"));
+    assert!(
+        tab.sql
+            .contains("n.nspname = 'sales' AND t.typname = 'money_t'")
+    );
 }
 
 #[gpui_kit::test]
@@ -2791,7 +2952,7 @@ fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppCo
                     .bindings_for_input(&strokes[..n], &stack);
                 // The editor hears these two first and passes them on; the
                 // tests around this one press them.
-                let passed_on = ["close_overlay", "run"].contains(&command.id);
+                let passed_on = ["close_overlay", "run", "find", "replace"].contains(&command.id);
                 let found = &found[usize::from(passed_on)..];
                 let ok = if n < strokes.len() {
                     pending
@@ -2811,6 +2972,161 @@ fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppCo
         }
     });
     assert!(shadowed.is_empty(), "{shadowed:#?}");
+}
+
+#[gpui_kit::test]
+fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext) {
+    use super::find_bar::FindTarget;
+    use super::notebook_view::CellKey;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |editor, cx| {
+            editor.set_value("select 1;\nselect 2;\nSELECT 3;", window, cx)
+        });
+    });
+    let bar = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, cx| {
+            let bar = app.find.as_ref().expect("find bar");
+            let selected = app.editor.read(cx).selected_range();
+            (
+                bar.open,
+                bar.replace_open,
+                bar.target,
+                bar.label(),
+                selected,
+            )
+        })
+    };
+    let value = |cx: &mut VisualTestContext| {
+        app.read_with(cx, |app, cx| app.editor.read(cx).value().to_string())
+    };
+
+    // Ctrl+F opens find; typing finds every match, case ignored.
+    cx.simulate_keystrokes("ctrl-f");
+    draw(&mut cx);
+    cx.simulate_input("select");
+    draw(&mut cx);
+    let (open, replace, target, label, selected) = bar(&mut cx);
+    assert!(open && !replace);
+    assert_eq!(target, FindTarget::Query);
+    assert_eq!(label, "1 of 3");
+    assert_eq!(selected, 0..6);
+    // Enter, Shift+Enter and F3 move between them.
+    cx.simulate_keystrokes("enter");
+    assert_eq!(bar(&mut cx).3, "2 of 3");
+    cx.simulate_keystrokes("f3");
+    assert_eq!(bar(&mut cx).3, "3 of 3");
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(bar(&mut cx).3, "2 of 3");
+
+    // Match case and an invalid regex.
+    app.update(&mut cx, |app, cx| {
+        app.find.as_mut().unwrap().options.match_case = true;
+        app.refresh_find_from_query(cx);
+    });
+    assert_eq!(
+        bar(&mut cx).3,
+        "2 of 2",
+        "only `select 2` from the caret on"
+    );
+    app.update_in(&mut cx, |app, window, cx| {
+        let bar = app.find.as_mut().unwrap();
+        bar.options.regex = true;
+        bar.query.update(cx, |q, cx| q.set_value("(", window, cx));
+        app.refresh_find_from_query(cx);
+    });
+    assert!(bar(&mut cx).3.starts_with("Invalid regular expression"));
+    app.update_in(&mut cx, |app, window, cx| {
+        let bar = app.find.as_mut().unwrap();
+        bar.options.match_case = false;
+        bar.query
+            .update(cx, |q, cx| q.set_value(r"select (\d)", window, cx));
+        bar.replacement
+            .update(cx, |q, cx| q.set_value("pick $1", window, cx));
+        app.refresh_find_from_query(cx);
+    });
+    assert_eq!(bar(&mut cx).3, "2 of 3");
+
+    // Replace one, then replace all as one undo step.
+    app.update_in(&mut cx, |app, window, cx| app.replace_one(window, cx));
+    assert_eq!(value(&mut cx), "select 1;\npick 2;\nSELECT 3;");
+    assert_eq!(bar(&mut cx).3, "2 of 2");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.replace_all_matches(window, cx)
+    });
+    assert_eq!(value(&mut cx), "pick 1;\npick 2;\npick 3;");
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.tabs[app.active_tab].sql, "pick 1;\npick 2;\npick 3;")
+    });
+    assert_eq!(bar(&mut cx).3, "No results");
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| e.focus(window, cx))
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(value(&mut cx), "select 1;\npick 2;\nSELECT 3;");
+
+    // Escape closes the bar and gives the keys back to the editor.
+    cx.simulate_keystrokes("ctrl-f");
+    draw(&mut cx);
+    cx.simulate_keystrokes("escape");
+    assert!(!bar(&mut cx).0);
+    cx.update(|window, cx| {
+        assert!(
+            gpui_kit::Focusable::focus_handle(app.read(cx).editor.read(cx), cx).is_focused(window)
+        )
+    });
+
+    // Ctrl+H opens replace, seeded with the selection.
+    app.update(&mut cx, |app, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(0..4, cx))
+    });
+    cx.simulate_keystrokes("ctrl-h");
+    draw(&mut cx);
+    let (open, replace, ..) = bar(&mut cx);
+    assert!(open && replace);
+    app.read_with(&cx, |app, cx| {
+        assert_eq!(
+            app.find.as_ref().unwrap().query.read(cx).value().as_str(),
+            "sele"
+        )
+    });
+    cx.simulate_keystrokes("escape");
+
+    // Notebook SQL cells, notes and the plain-SQL view are searchable too.
+    let target =
+        |cx: &mut VisualTestContext| app.read_with(cx, |app, _| app.find.as_ref().unwrap().target);
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Notebooks;
+        app.select_notebook_cell(1, window, cx);
+        app.notebook_cell_key(CellKey::Edit, window, cx);
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("ctrl-f");
+    draw(&mut cx);
+    assert_eq!(target(&mut cx), FindTarget::NotebookSql);
+    cx.simulate_keystrokes("escape");
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.select_notebook_cell(0, window, cx);
+        app.notebook_cell_key(CellKey::Edit, window, cx);
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("ctrl-f");
+    draw(&mut cx);
+    assert_eq!(target(&mut cx), FindTarget::NotebookNote);
+    cx.simulate_keystrokes("escape");
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.toggle_notebook_view(window, cx)
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("ctrl-f");
+    draw(&mut cx);
+    assert_eq!(target(&mut cx), FindTarget::NotebookText);
+    assert!(app.read_with(&cx, |app, _| app.find.as_ref().unwrap().open));
+    cx.simulate_keystrokes("escape");
 }
 
 #[gpui_kit::test]
@@ -5037,6 +5353,174 @@ fn clicking_databases_unfolds_them_side_by_side(cx: &mut TestAppContext) {
         assert_eq!(app.ws.profile.as_deref(), Some("one"));
         assert!(app.folded_conns.is_empty());
     });
+}
+
+#[gpui_kit::test]
+fn expanding_a_schema_under_one_database_does_not_open_it_elsewhere(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+        eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+        return;
+    };
+    const OTHER: &str = "ui_schema_other";
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!("default_profile = \"local\"\n\n[profiles.local]\nurl = \"{url}\"\n");
+    let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    wait_live(&mut cx, &app);
+    let home = app.read_with(&cx, |app, _| app.database_name());
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    let setup = "DROP SCHEMA IF EXISTS ui_probe CASCADE; ".to_string()
+        + "CREATE SCHEMA ui_probe; CREATE TABLE ui_probe.t (id int); "
+        + "CREATE TABLE IF NOT EXISTS public.ui_seed (id int)";
+    run_and_wait(&mut cx, &app, "DROP TABLE IF EXISTS public.ui_seed");
+    run_and_wait(&mut cx, &app, &format!("DROP DATABASE IF EXISTS {OTHER}"));
+    run_and_wait(&mut cx, &app, &format!("CREATE DATABASE {OTHER}"));
+    run_and_wait(&mut cx, &app, &setup);
+    let first = key("local", None);
+    let second = key("local", Some(OTHER));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.switch_database(OTHER, window, cx)
+    });
+    wait_live(&mut cx, &app);
+    app.update(&mut cx, |app, cx| {
+        app.set_access_mode(AccessMode::Write, cx)
+    });
+    run_and_wait(&mut cx, &app, &setup);
+    app.update(&mut cx, |app, _| {
+        app.load_catalog();
+        app.unfold_database(&second);
+    });
+    wait_until(&mut cx, &app, "other catalog", |app, _| {
+        !app.ws.catalog_loading
+            && app
+                .ws
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .any(|o| o.schema == "ui_probe")
+    });
+    app.update_in(&mut cx, |app, window, cx| {
+        app.show_workspace(first.clone(), window, cx);
+        app.load_catalog();
+        app.unfold_database(&first);
+    });
+    wait_until(&mut cx, &app, "home catalog", |app, _| {
+        !app.ws.catalog_loading
+            && app
+                .ws
+                .schema_index
+                .borrow()
+                .objects
+                .iter()
+                .any(|o| o.schema == "ui_probe")
+    });
+    let sets = |cx: &VisualTestContext| {
+        app.read_with(cx, |app, _| {
+            let mut out: Vec<(String, Vec<String>)> = std::iter::once(&app.ws)
+                .chain(app.parked.values())
+                .map(|ws| {
+                    (
+                        ws.key().label(),
+                        ws.expanded_schemas.iter().cloned().collect(),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        })
+    };
+    // Nothing auto-opened the probe schema: both databases have `public` too.
+    assert!(app.read_with(&cx, |app, _| app.unfolded_dbs.contains(&second.label())));
+    assert!(app.read_with(&cx, |app, _| app.unfolded_dbs.contains(&first.label())));
+    let click_schema = |cx: &mut VisualTestContext, db: &str| {
+        let sel: &'static str = Box::leak(format!("schema-{db}-ui_probe").into_boxed_str());
+        draw(cx);
+        let at = cx.debug_bounds(sel).expect("the schema row").center();
+        cx.simulate_event(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: at,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        draw(cx);
+        cx.simulate_event(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: at,
+            modifiers: gpui_kit::Modifiers::none(),
+            click_count: 1,
+        });
+        draw(cx);
+    };
+    let opened = |cx: &VisualTestContext, label: &str| {
+        sets(cx)
+            .iter()
+            .find(|(l, _)| l == label)
+            .is_some_and(|(_, set)| set.iter().any(|s| s == "ui_probe"))
+    };
+
+    // Expanding it under the database on screen leaves the other one alone.
+    click_schema(&mut cx, &home);
+    assert!(opened(&cx, &first.label()), "{}", first.label());
+    assert!(!opened(&cx, &second.label()), "{:?}", sets(&cx));
+
+    // Expanding it under the database beside it leaves the first alone.
+    click_schema(&mut cx, OTHER);
+    assert!(opened(&cx, &second.label()), "{}", second.label());
+    assert!(opened(&cx, &first.label()), "{}", first.label());
+
+    // Closing it under the one beside it leaves the first open.
+    click_schema(&mut cx, OTHER);
+    assert!(!opened(&cx, &second.label()), "{:?}", sets(&cx));
+    assert!(opened(&cx, &first.label()), "{:?}", sets(&cx));
+
+    // The `Schemas` group folds on its own database too.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.show_workspace(first.clone(), window, cx);
+    });
+    app.update(&mut cx, |app, cx| app.toggle_section("db-schemas", cx));
+    app.read_with(&cx, |app, _| {
+        assert!(!app.section_open("db-schemas"));
+        let other = app
+            .parked
+            .values()
+            .find(|ws| ws.key() == second)
+            .expect("the other database");
+        assert!(
+            !other.collapsed_sections.contains("db-schemas"),
+            "folding it here must not fold it there"
+        );
+    });
+
+    // A database opened later starts with no schema opened by this one.
+    app.update(&mut cx, |app, _| {
+        app.note_ui_changes();
+        app.save_workspace_now();
+        assert!(app.ws.expanded_schemas.contains("ui_probe"));
+    });
+    let third = key("local", Some("ui_schema_third"));
+    app.update_in(&mut cx, |app, window, cx| {
+        app.show_workspace(third, window, cx)
+    });
+    app.read_with(&cx, |app, _| {
+        assert!(
+            !app.ws.expanded_schemas.contains("ui_probe"),
+            "a new database starts folded: {:?}",
+            app.ws.expanded_schemas
+        );
+    });
+
+    // Leave the test database as it was found.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.close_connection(second.clone(), window, cx);
+        app.show_workspace(first.clone(), window, cx);
+        app.set_access_mode(AccessMode::Write, cx);
+    });
+    run_and_wait(&mut cx, &app, &format!("DROP DATABASE IF EXISTS {OTHER}"));
+    run_and_wait(&mut cx, &app, "DROP SCHEMA IF EXISTS ui_probe CASCADE");
+    run_and_wait(&mut cx, &app, "DROP TABLE IF EXISTS public.ui_seed");
 }
 
 #[gpui_kit::test]

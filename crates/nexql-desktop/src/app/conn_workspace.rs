@@ -117,6 +117,9 @@ pub(super) struct Workspace {
     /// Reading the schema was started on this connection.
     pub schema_read: bool,
     pub expanded_schemas: BTreeSet<String>,
+    /// Folded sections of this database's part of the tree, kept apart from
+    /// the other open databases.
+    pub collapsed_sections: BTreeSet<&'static str>,
     pub table_tree: TableTree,
     pub server_tree: ServerTree,
     pub selected_object: Option<DbObject>,
@@ -157,6 +160,12 @@ pub(super) struct Workspace {
     /// notebook cell's.
     pub result_views: HashMap<Option<Uuid>, result_view::ResultViewState>,
     pub result_filter_target: Option<Option<Uuid>>,
+    /// Active WHERE clause for re-querying the results grid.
+    pub result_where: Option<String>,
+    /// What the WHERE box filters and why it last refused a condition.
+    pub where_state: crate::result_where::WhereState,
+    /// The cell value side panel of the results grid.
+    pub value_panel: super::value_panel::ValuePanel,
     /// Bumped whenever the results panel is cleared for a new run.
     pub results_gen: u64,
     pub result_snapshot: RefCell<Option<(SnapshotKey, Rc<CellOutput>)>>,
@@ -218,6 +227,7 @@ impl Workspace {
             schema_wanted: false,
             schema_read: false,
             expanded_schemas: BTreeSet::new(),
+            collapsed_sections: BTreeSet::new(),
             table_tree: Default::default(),
             server_tree: Default::default(),
             selected_object: None,
@@ -245,6 +255,10 @@ impl Workspace {
             committing: false,
             result_views: Default::default(),
             result_filter_target: None,
+            // Active WHERE clause for re-querying the results grid.
+            result_where: None,
+            where_state: Default::default(),
+            value_panel: Default::default(),
             results_gen: 0,
             result_snapshot: RefCell::new(None),
             last_sql: String::new(),
@@ -326,6 +340,11 @@ pub(super) fn new_result_table(
     let sub = cx.subscribe_in(&entity, window, |this, _, event, window, cx| match event {
         TableEvent::SelectCell(row, col) => this.select_cell(*row, *col, false, window, cx),
         TableEvent::DoubleClickedCell(row, col) => this.select_cell(*row, *col, true, window, cx),
+        TableEvent::ClearSelection => {
+            this.ws.selected_cell = None;
+            set_value(&this.cell_edit_input, String::new(), window, cx);
+            cx.notify();
+        }
         _ => {}
     });
     ResultTable { entity, _sub: sub }
@@ -442,7 +461,6 @@ impl NexqlDesktopApp {
         let table = new_result_table(&self.palette, spill, window, cx);
         let mut ws = Workspace::new(id, key.profile.clone(), dba, table);
         ws.database_override = key.database.clone();
-        ws.expanded_schemas = self.last_ui.expanded_schemas.iter().cloned().collect();
         ws
     }
 
@@ -519,6 +537,16 @@ impl NexqlDesktopApp {
         set_value(
             &self.result_filter_input,
             filter.unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_value(
+            &self.where_clause_input,
+            self.ws
+                .result_where
+                .as_deref()
+                .unwrap_or_default()
+                .to_string(),
             window,
             cx,
         );

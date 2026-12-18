@@ -270,7 +270,7 @@ fn http_client() -> Result<HttpClient, String> {
 
 /// GETs `url`, following redirects (release downloads redirect to a CDN).
 /// Only `https` is accepted, at every hop. Nothing identifying is sent.
-async fn get(url: &str) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+pub(crate) async fn get(url: &str) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let client = http_client()?;
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {

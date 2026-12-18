@@ -43,7 +43,9 @@ fn env_for(dir: &Path, config: &str) -> AppEnv {
                 .build()
                 .unwrap(),
         ),
-        state_store: Arc::new(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap()),
+        state_store: Arc::new(crate::first_run::tips_seen(
+            StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap(),
+        )),
         hub: None,
         hub_note: "MCP is off in screenshots.".into(),
         allowlist: ClientAllowlist::new(),

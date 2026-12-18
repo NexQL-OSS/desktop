@@ -35,6 +35,74 @@ impl NexqlDesktopApp {
             .child(Input::new(input).small())
     }
 
+    /// Folders already in use that start like what is typed, as pills that
+    /// fill the Folder field. Parent folders count too, so `prod` is offered
+    /// when only `prod/eu` exists.
+    fn folder_suggestions(&self, cx: &mut Context<Self>) -> Option<gpui_kit::Div> {
+        let typed = self
+            .conn_form
+            .group_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let mut known: std::collections::BTreeSet<String> = Default::default();
+        for folder in self.profile_groups.values() {
+            let mut path = String::new();
+            for segment in folder.split('/') {
+                if !path.is_empty() {
+                    path.push('/');
+                }
+                path.push_str(segment);
+                known.insert(path.clone());
+            }
+        }
+        let matches: Vec<String> = known
+            .into_iter()
+            .filter(|f| {
+                let lower = f.to_lowercase();
+                lower != typed && lower.starts_with(&typed)
+            })
+            .take(8)
+            .collect();
+        if matches.is_empty() {
+            return None;
+        }
+        let hover = self.hover_bg();
+        let mut row = h_flex().gap_1().flex_wrap().items_center();
+        for (idx, folder) in matches.into_iter().enumerate() {
+            let pick = folder.clone();
+            row = row.child(
+                h_flex()
+                    .id(("conn-folder-pick", idx))
+                    .h(zpx(22.))
+                    .px_2()
+                    .gap_1()
+                    .items_center()
+                    .rounded(zpx(11.))
+                    .cursor_pointer()
+                    .text_xs()
+                    .bg(self.ca(self.palette.fg0, 0.06))
+                    .text_color(self.c(self.palette.fg1))
+                    .hover(move |s| s.bg(hover))
+                    .child(
+                        Icon::new(LucideIcon::Folder)
+                            .size(zpx(11.))
+                            .text_color(self.c(self.palette.fg_muted)),
+                    )
+                    .child(folder)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let text = pick.clone();
+                        this.conn_form
+                            .group_input
+                            .update(cx, |state, cx| state.set_value(text, window, cx));
+                        cx.notify();
+                    })),
+            );
+        }
+        Some(row)
+    }
+
     /// A rounded pill for one choice among several.
     fn conn_choice(
         &self,
@@ -229,8 +297,10 @@ impl NexqlDesktopApp {
                     } else {
                         self.conn_field("Name", &form.name_input)
                     })
-                    .child(self.conn_field("Group (optional)", &form.group_input)),
+                    .child(self.conn_field("Folder (optional)", &form.group_input)),
             )
+            .children(self.folder_suggestions(cx))
+            .child(self.conn_field("Tags (optional, comma-separated)", &form.tags_input))
             .child(
                 h_flex()
                     .gap_3()

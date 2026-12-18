@@ -5,13 +5,13 @@
 use std::path::Path;
 use std::time::Instant;
 
-use gpui_kit::component::input::InputState;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 use nexql_conn::{ProfileConfig, params_from_url, store_profile_password};
 use nexql_hub::interop::{delete_profile_lossless, set_default_profile_lossless};
 use nexql_hub::{
     DesktopProfile, ProxyProfile, SharedProfileUpdate, SshProfile,
-    load_and_update_profile_lossless, read_desktop_profile,
+    load_and_update_profile_lossless, normalize_folder, parse_tags, read_desktop_profile,
 };
 
 use super::{NexqlDesktopApp, UiEvent};
@@ -139,7 +139,10 @@ pub(super) struct ConnectionFormState {
     pub preset: PlatformPreset,
     pub url_paste_input: Entity<InputState>,
     pub name_input: Entity<InputState>,
+    /// The folder (`prod/eu`), saved as the shared `folder` key.
     pub group_input: Entity<InputState>,
+    /// Comma-separated tags, saved as the shared `tags` key.
+    pub tags_input: Entity<InputState>,
     pub host_input: Entity<InputState>,
     pub port_input: Entity<InputState>,
     pub database_input: Entity<InputState>,
@@ -197,7 +200,15 @@ impl ConnectionFormState {
             cx,
         );
         let name_input = text_input("e.g. production-db", window, cx);
-        let group_input = text_input("Optional folder (e.g. Healthcare)", window, cx);
+        let group_input = text_input("Optional, e.g. prod/eu", window, cx);
+        let tags_input = text_input("Optional, e.g. prod, billing", window, cx);
+        // Folder suggestions follow what is typed.
+        cx.subscribe(&group_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         let host_input = text_input("localhost", window, cx);
         let port_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -243,6 +254,7 @@ impl ConnectionFormState {
             url_paste_input,
             name_input,
             group_input,
+            tags_input,
             host_input,
             port_input,
             database_input,
@@ -424,6 +436,7 @@ impl NexqlDesktopApp {
             &self.conn_form.url_paste_input,
             &self.conn_form.name_input,
             &self.conn_form.group_input,
+            &self.conn_form.tags_input,
             &self.conn_form.host_input,
             &self.conn_form.database_input,
             &self.conn_form.username_input,
@@ -482,6 +495,8 @@ impl NexqlDesktopApp {
         for (key, input) in [
             ("name", self.conn_form.name_input.clone()),
             ("group", self.conn_form.group_input.clone()),
+            ("folder", self.conn_form.group_input.clone()),
+            ("tags", self.conn_form.tags_input.clone()),
             ("host", self.conn_form.host_input.clone()),
             ("port", self.conn_form.port_input.clone()),
             ("database", self.conn_form.database_input.clone()),
@@ -496,6 +511,8 @@ impl NexqlDesktopApp {
                 filled.push(match key {
                     "name" => "name",
                     "group" => "group",
+                    "folder" => "folder",
+                    "tags" => "tags",
                     "host" => "host",
                     "port" => "port",
                     "database" => "database",
@@ -606,7 +623,17 @@ impl NexqlDesktopApp {
         set_input(&self.conn_form.name_input, name, window, cx);
         set_input(
             &self.conn_form.group_input,
-            desktop.group.clone().unwrap_or_default(),
+            profile
+                .folder
+                .clone()
+                .or_else(|| desktop.group.clone())
+                .unwrap_or_default(),
+            window,
+            cx,
+        );
+        set_input(
+            &self.conn_form.tags_input,
+            profile.tags.join(", "),
             window,
             cx,
         );
@@ -993,6 +1020,8 @@ impl NexqlDesktopApp {
             access_mode: Some(self.conn_form.access_mode.clone()),
             max_rows,
             statement_timeout_ms,
+            folder: normalize_folder(self.conn_form.group_input.read(cx).value().as_ref()),
+            tags: parse_tags(self.conn_form.tags_input.read(cx).value().as_ref()),
             ..Default::default()
         };
         let desktop = DesktopProfile {
@@ -1000,7 +1029,7 @@ impl NexqlDesktopApp {
                 .then(|| self.conn_form.pooler_mode.clone()),
             ssh,
             proxy,
-            group: non_empty(&self.conn_form.group_input, cx),
+            group: None,
             environment: (!self.conn_form.environment.is_empty())
                 .then(|| self.conn_form.environment.clone()),
         };
@@ -1238,6 +1267,12 @@ pub(super) fn save_profile_to_disk(
         proxy.password_file = stored_proxy.password_file;
     }
 
+    // `desktop.group` is where Desktop 0.2.1 kept the folder.
+    let folder = parsed
+        .profile
+        .folder
+        .clone()
+        .or_else(|| parsed.desktop.group.as_deref().and_then(normalize_folder));
     let update = SharedProfileUpdate {
         host: parsed.profile.host,
         port: parsed.profile.port,
@@ -1253,7 +1288,7 @@ pub(super) fn save_profile_to_disk(
         desktop_pooler_mode: parsed.desktop.pooler_mode.clone(),
         desktop_ssh: parsed.desktop.ssh.clone(),
         desktop_proxy: proxy.clone(),
-        desktop_group: parsed.desktop.group.clone(),
+        desktop_group: None,
         desktop_environment: parsed.desktop.environment.clone(),
         credential_provider: stored.as_ref().map(|s| s.provider.clone()),
         password_file: stored.and_then(|s| s.password_file),
@@ -1268,8 +1303,11 @@ pub(super) fn save_profile_to_disk(
         clear_desktop_pooler_mode: parsed.desktop.pooler_mode.is_none(),
         clear_desktop_ssh: parsed.desktop.ssh.is_none(),
         clear_desktop_proxy: proxy.is_none(),
-        clear_desktop_group: parsed.desktop.group.is_none(),
+        clear_desktop_group: false,
         clear_desktop_environment: parsed.desktop.environment.is_none(),
+        clear_folder: folder.is_none(),
+        folder,
+        tags: Some(parsed.profile.tags.clone()),
     };
 
     load_and_update_profile_lossless(config_path, &parsed.name, &update)
@@ -1280,6 +1318,39 @@ pub(super) fn save_profile_to_disk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_profile_writes_shared_folder_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let form = |folder: Option<&str>, tags: Vec<String>| ParsedConnectionForm {
+            name: "eu".into(),
+            password: None,
+            proxy_password: None,
+            profile: ProfileConfig {
+                host: Some("eu.internal".into()),
+                port: Some(5432),
+                folder: folder.map(str::to_string),
+                tags,
+                ..Default::default()
+            },
+            desktop: DesktopProfile::default(),
+        };
+        save_profile_to_disk(
+            &config_path,
+            form(Some("prod/eu"), vec!["prod".into(), "billing".into()]),
+        )
+        .unwrap();
+        let (cfg, _) = nexql_conn::load_path_migrated(&config_path).unwrap();
+        assert_eq!(cfg.profiles["eu"].folder.as_deref(), Some("prod/eu"));
+        assert_eq!(cfg.profiles["eu"].tags, vec!["prod", "billing"]);
+        let desktop = read_desktop_profile(&config_path, "eu").unwrap();
+        assert_eq!(desktop.group.as_deref(), Some("prod/eu"));
+
+        save_profile_to_disk(&config_path, form(None, Vec::new())).unwrap();
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains("folder") && !raw.contains("tags") && !raw.contains("group"));
+    }
 
     #[test]
     fn save_profile_round_trips_proxy_and_cloud_password_command() {

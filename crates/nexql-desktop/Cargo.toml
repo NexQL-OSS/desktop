@@ -17,6 +17,9 @@ chrono = { workspace = true }
 calamine = { version = "=0.38.0", features = ["chrono"] }
 rust_xlsxwriter = { version = "=0.106.0", features = ["chrono", "constant_memory"] }
 fs2 = "0.4"
+# Downloaded PostgreSQL client tools are .tar.gz (see pg_tools_fetch.rs).
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
 gpui-kit = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

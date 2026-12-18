@@ -745,6 +745,178 @@ async fn schema_objects_definitions_rebuild_them() {
 }
 
 #[tokio::test]
+async fn dependency_view_reads_types_columns_and_transitive_links() {
+    use catalog::{DependencyOptions, DependencyTarget, DependencyType};
+    let Some(s) = connect().await else { return };
+    let schema = fresh_schema(&s).await;
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {schema}.orders(id serial PRIMARY KEY, total numeric CHECK (total >= 0)); \
+             CREATE VIEW {schema}.big AS SELECT id, total FROM {schema}.orders WHERE total > 100; \
+             CREATE VIEW {schema}.top AS SELECT id FROM {schema}.big ORDER BY id LIMIT 3; \
+             CREATE FUNCTION {schema}.score(o {schema}.orders) RETURNS numeric \
+               LANGUAGE sql AS 'SELECT 1::numeric'; \
+             CREATE FUNCTION {schema}.touch() RETURNS trigger LANGUAGE plpgsql \
+               AS 'BEGIN RETURN NEW; END'; \
+             CREATE TRIGGER audit BEFORE INSERT ON {schema}.orders \
+               FOR EACH ROW EXECUTE FUNCTION {schema}.touch(); \
+             CREATE DOMAIN {schema}.pos AS int CHECK (VALUE > 0); \
+             CREATE TABLE {schema}.lines(qty {schema}.pos, qtys {schema}.pos[])"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let objects = catalog::list_objects(&s).await.unwrap();
+    let find = |name: &str| {
+        objects
+            .iter()
+            .find(|o| o.schema == schema && o.name == name)
+            .unwrap()
+            .clone()
+    };
+    let q = |name: &str| format!("{schema}.{name}");
+    let direct = DependencyOptions::default();
+    let read = |target: DependencyTarget, options| {
+        let s = &s;
+        async move { catalog::dependencies(s, &target, options).await.unwrap() }
+    };
+    let pick = |deps: &[catalog::Dependency], on: bool, identity: &str| {
+        deps.iter()
+            .find(|d| d.depends_on == on && d.identity == identity)
+            .cloned()
+            .unwrap_or_else(|| panic!("{identity} ({on}) missing from {deps:?}"))
+    };
+
+    // The middle view: reads the table's columns, is read by the top view.
+    let big = read(DependencyTarget::from(&find("big")), direct).await;
+    let table = pick(&big, true, &q("orders"));
+    assert_eq!(table.kind, "table");
+    assert_eq!(table.deptype, DependencyType::Normal);
+    assert_eq!(table.columns, vec!["id", "total"]);
+    assert_eq!(table.relation, Some(find("orders").oid));
+    assert_eq!(table.depth, 1);
+    let top = pick(&big, false, &q("top"));
+    assert_eq!(
+        (top.kind.as_str(), top.relation),
+        ("view", Some(find("top").oid))
+    );
+    assert_eq!(top.columns, vec!["id"]);
+    // Shown as views, never as their rewrite rules, and never itself.
+    assert!(
+        big.iter()
+            .all(|d| d.kind != "rule" && d.identity != q("big"))
+    );
+
+    // The table: used by the view, the function taking its row type, its
+    // trigger and constraints; depends on its sequence through a default.
+    let orders = read(DependencyTarget::from(&find("orders")), direct).await;
+    assert_eq!(pick(&orders, false, &q("big")).columns, vec!["id", "total"]);
+    let score = pick(&orders, false, &format!("{schema}.score({schema}.orders)"));
+    assert_eq!(score.kind, "function");
+    assert_eq!(score.routine, Some(find("score").oid));
+    let trigger = pick(&orders, false, &format!("audit on {schema}.orders"));
+    assert_eq!(trigger.kind, "trigger");
+    assert_eq!(trigger.deptype, DependencyType::Auto);
+    let seq = pick(&orders, true, &q("orders_id_seq"));
+    assert_eq!(seq.columns, vec!["id"]);
+    assert_eq!(
+        pick(&orders, false, &q("orders_id_seq")).deptype,
+        DependencyType::Auto
+    );
+    assert!(
+        orders.iter().all(|d| !d.identity.starts_with("pg_toast")),
+        "{orders:?}"
+    );
+    // The top view does not use the table directly.
+    assert!(orders.iter().all(|d| d.identity != q("top")));
+
+    // Transitive: the top view reaches the table through the middle one,
+    // and the table sees the top view two steps away.
+    let deep = DependencyOptions::transitive();
+    let top_deps = read(DependencyTarget::from(&find("top")), deep).await;
+    let far = pick(&top_deps, true, &q("orders"));
+    assert_eq!(
+        (far.depth, far.via.as_deref()),
+        (2, Some(q("big").as_str()))
+    );
+    let orders_deep = read(DependencyTarget::from(&find("orders")), deep).await;
+    let far = pick(&orders_deep, false, &q("top"));
+    assert_eq!(
+        (far.depth, far.via.as_deref()),
+        (2, Some(q("big").as_str()))
+    );
+    assert_eq!(pick(&orders_deep, false, &q("big")).depth, 1);
+
+    // The trigger function: used by the trigger, depends on its language.
+    let touch = read(DependencyTarget::from(&find("touch")), direct).await;
+    assert_eq!(
+        pick(&touch, false, &format!("audit on {schema}.orders")).kind,
+        "trigger"
+    );
+    assert!(touch.iter().any(|d| d.depends_on && d.kind == "language"));
+
+    // By name: the trigger, a constraint, the domain and an extension.
+    let oid = find("orders").oid;
+    let trig = read(
+        DependencyTarget::Trigger {
+            table: oid,
+            name: "audit".into(),
+        },
+        direct,
+    )
+    .await;
+    assert_eq!(
+        pick(&trig, true, &format!("{schema}.touch()")).kind,
+        "function"
+    );
+    assert_eq!(
+        pick(&trig, true, &q("orders")).deptype,
+        DependencyType::Auto
+    );
+    let check = read(
+        DependencyTarget::Constraint {
+            table: oid,
+            name: "orders_total_check".into(),
+        },
+        direct,
+    )
+    .await;
+    assert_eq!(pick(&check, true, &q("orders")).columns, vec!["total"]);
+    let domain = read(
+        DependencyTarget::Type {
+            schema: schema.clone(),
+            name: "pos".into(),
+        },
+        direct,
+    )
+    .await;
+    // Its array type is folded into it, so the table shows both columns.
+    assert_eq!(
+        pick(&domain, false, &q("lines")).columns,
+        vec!["qty", "qtys"]
+    );
+    assert!(
+        domain
+            .iter()
+            .any(|d| !d.depends_on && d.kind == "domain constraint")
+    );
+    let plpgsql = read(DependencyTarget::Extension("plpgsql".into()), direct).await;
+    let member = pick(&plpgsql, false, "plpgsql");
+    assert_eq!(
+        (member.kind.as_str(), member.deptype),
+        ("language", DependencyType::Extension)
+    );
+
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn dependencies_go_both_ways_and_through_views() {
     let Some(s) = connect().await else { return };
     let schema = fresh_schema(&s).await;

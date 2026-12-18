@@ -14,6 +14,7 @@ use nexql_desktop_engine::ObjectKind;
 
 use super::chat_links::Part;
 use super::ddl_dialog::DialogKind;
+use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
 use crate::scripts::ChildKind;
@@ -308,13 +309,18 @@ impl NexqlDesktopApp {
             }
         }
         if let Some(detail) = &self.ws.object_detail
-            && !detail.dependencies.is_empty()
+            && (detail.transitive || !detail.dependencies.is_empty())
         {
             panel = panel.child(
                 self.card(
                     "Dependencies",
-                    self.dependencies_view(&detail.dependencies, cx)
-                        .into_any_element(),
+                    self.dependencies_view(
+                        &detail.dependencies,
+                        detail.transitive,
+                        detail.dependencies_loading,
+                        cx,
+                    )
+                    .into_any_element(),
                 ),
             );
         }
@@ -354,15 +360,54 @@ impl NexqlDesktopApp {
     }
 
     /// Two lists side by side: what the object depends on, and what
-    /// depends on it. Tables and views open on click.
+    /// depends on it, with the kind of link and the columns it goes
+    /// through. Tables, views and routines open on click. The switch above
+    /// them follows links of links too.
     fn dependencies_view(
         &self,
         deps: &[nexql_desktop_engine::catalog::Dependency],
+        transitive: bool,
+        loading: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        use nexql_desktop_engine::catalog::DependencyType;
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
         let hover = self.hover_bg();
+        let toolbar = h_flex()
+            .gap_1()
+            .items_center()
+            .child(
+                self.button(
+                    "dep-direct",
+                    "Direct",
+                    if transitive { Btn::Normal } else { Btn::Active },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if transitive {
+                        this.toggle_transitive_dependencies(cx);
+                    }
+                })),
+            )
+            .child(
+                self.button(
+                    "dep-transitive",
+                    "Transitive",
+                    if transitive { Btn::Active } else { Btn::Normal },
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !transitive {
+                        this.toggle_transitive_dependencies(cx);
+                    }
+                })),
+            )
+            .when(loading, |el| el.child(self.muted("Reading…")))
+            .when(transitive && !loading, |el| {
+                el.child(self.muted(format!(
+                    "· up to {} steps",
+                    nexql_desktop_engine::catalog::DependencyOptions::transitive().depth()
+                )))
+            });
         let column = |title: &'static str, tip: &'static str, on: bool, cx: &mut Context<Self>| {
             let mut list = v_flex().flex_1().min_w_0().gap_0p5().child(
                 h_flex()
@@ -390,7 +435,11 @@ impl NexqlDesktopApp {
                 list = list.child(self.muted("Nothing"));
             }
             for (ix, d) in mine.into_iter().enumerate() {
-                let relation = d.relation;
+                let target = d.openable();
+                let mut name = d.identity.clone();
+                if !d.columns.is_empty() {
+                    name.push_str(&format!(" ({})", d.columns.join(", ")));
+                }
                 let mut row = h_flex()
                     .id(SharedString::from(format!("dep-{on}-{ix}")))
                     .px_1()
@@ -399,6 +448,9 @@ impl NexqlDesktopApp {
                     .items_center()
                     .rounded(zpx(4.))
                     .text_ui()
+                    .when(d.depth > 1, |el| {
+                        el.pl(zpx(4. + 12. * (d.depth - 1).min(4) as f32))
+                    })
                     .child(
                         div()
                             .w(zpx(110.))
@@ -407,13 +459,27 @@ impl NexqlDesktopApp {
                             .text_color(muted)
                             .child(d.kind.clone()),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(d.identity.clone()),
-                    )
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .when_some(d.via.clone(), |el, via| {
+                        el.child(
+                            div()
+                                .max_w(zpx(160.))
+                                .flex_shrink_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(format!("via {via}")),
+                        )
+                    })
+                    .when(d.deptype != DependencyType::Normal, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(d.deptype.label()),
+                        )
+                    })
                     .when(d.automatic, |el| {
                         el.child(self.hint_icon(
                             SharedString::from(format!("dep-auto-{on}-{ix}")),
@@ -422,7 +488,7 @@ impl NexqlDesktopApp {
                             muted,
                         ))
                     });
-                if let Some(oid) = relation {
+                if let Some(oid) = target {
                     row = row
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
@@ -438,16 +504,18 @@ impl NexqlDesktopApp {
             }
             list
         };
-        h_flex()
-            .gap_4()
-            .items_start()
-            .child(column(
-                "Depends on",
-                "dropping these needs CASCADE",
-                true,
-                cx,
-            ))
-            .child(column("Used by", "these break if it is dropped", false, cx))
+        v_flex().gap_2().child(toolbar).child(
+            h_flex()
+                .gap_4()
+                .items_start()
+                .child(column(
+                    "Depends on",
+                    "dropping these needs CASCADE",
+                    true,
+                    cx,
+                ))
+                .child(column("Used by", "these break if it is dropped", false, cx)),
+        )
     }
 
     /// The column, index, constraint or trigger a link or a click picked,

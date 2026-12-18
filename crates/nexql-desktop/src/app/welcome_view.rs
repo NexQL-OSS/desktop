@@ -209,6 +209,7 @@ impl NexqlDesktopApp {
                     .child(hero)
                     .child(actions)
                     .child(lists)
+                    .child(self.render_onboarding(cx))
                     .child(hints),
             )
     }

@@ -181,6 +181,10 @@ impl NexqlDesktopApp {
             }
             PaletteAction::FormatSql => self.format_sql(window, cx),
             PaletteAction::ToggleComment => self.toggle_comment(window, cx),
+            PaletteAction::Find => self.open_find(false, window, cx),
+            PaletteAction::Replace => self.open_find(true, window, cx),
+            PaletteAction::FindNext => self.find_step(true, window, cx),
+            PaletteAction::FindPrevious => self.find_step(false, window, cx),
             PaletteAction::ZoomIn => self.zoom_app(Some(true), window, cx),
             PaletteAction::ZoomOut => self.zoom_app(Some(false), window, cx),
             PaletteAction::ZoomReset => self.zoom_app(None, window, cx),
@@ -193,6 +197,7 @@ impl NexqlDesktopApp {
             PaletteAction::AlignPanel(align) => self.set_panel_align(align, cx),
             PaletteAction::ToggleAiDrawer => self.ai_drawer_open = !self.ai_drawer_open,
             PaletteAction::ToggleEditMode => self.ws.edit_mode = !self.ws.edit_mode,
+            PaletteAction::ToggleValuePanel => self.toggle_value_panel(cx),
             PaletteAction::RefreshSchema => self.load_catalog(),
             PaletteAction::OpenSettings => self.active_rail = RailSection::Settings,
             PaletteAction::OpenSettingsPage(key) => {
@@ -220,6 +225,13 @@ impl NexqlDesktopApp {
             PaletteAction::OpenScheduledJobs => self.show_dba(DbaTab::ScheduledJobs, cx),
             PaletteAction::OpenDataSearch => self.show_dba(DbaTab::DataSearch, cx),
             PaletteAction::OpenDataCompare => self.show_dba(DbaTab::DataCompare, cx),
+            PaletteAction::ShowDependencies => match self.ws.selected_object.clone() {
+                Some(object) => {
+                    self.panel_open = true;
+                    self.select_object(object, window, cx);
+                }
+                None => self.warn("Select a table, view or function first.", cx),
+            },
             PaletteAction::OpenTransfer => self.show_dba(DbaTab::Transfer, cx),
             PaletteAction::OpenPsqlPane => {
                 if self.active_rail == RailSection::Settings {
@@ -230,6 +242,15 @@ impl NexqlDesktopApp {
             PaletteAction::ExportCsv => self.export_results(false, cx),
             PaletteAction::ExportJson => self.export_results(true, cx),
             PaletteAction::ExportXlsx => self.export_results_xlsx(cx),
+            PaletteAction::ExportSqlInsert => {
+                self.export_results_as(crate::row_export::RowFormat::SqlInsert, cx)
+            }
+            PaletteAction::ExportMarkdown => {
+                self.export_results_as(crate::row_export::RowFormat::Markdown, cx)
+            }
+            PaletteAction::ExportHtml => {
+                self.export_results_as(crate::row_export::RowFormat::Html, cx)
+            }
             PaletteAction::TogglePalette => self.toggle_palette(window, cx),
             PaletteAction::OpenPalette(scope) => self.open_palette_with(scope, window, cx),
             PaletteAction::OpenShortcuts => self.open_shortcuts(window, cx),

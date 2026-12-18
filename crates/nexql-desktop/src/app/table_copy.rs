@@ -15,6 +15,7 @@ use super::query::audit;
 use super::{NexqlDesktopApp, UiEvent};
 use crate::copy_options::{self, CopyFormat, CopyOptions};
 use crate::file_import::{self, ColumnMapping, StructuredFormat};
+use crate::row_export::{self, RowExportOptions, RowFormat};
 use crate::xlsx_export::{self, SheetItem};
 
 /// Streams a table into a new CSV file. The data can be sensitive, so the file
@@ -49,12 +50,45 @@ async fn export_table_xlsx(
     path: &Path,
     sheet_name: &str,
 ) -> Result<u64, String> {
-    let (item_tx, item_rx) = std::sync::mpsc::sync_channel::<SheetItem>(4);
     let path_owned = path.to_path_buf();
     let sheet_owned = sheet_name.to_string();
-    let writer = tokio::task::spawn_blocking(move || {
-        xlsx_export::write_file(&path_owned, &sheet_owned, || item_rx.recv().ok())
-    });
+    export_table_streamed(session, sql, move |next| {
+        xlsx_export::write_file(&path_owned, &sheet_owned, next)
+    })
+    .await
+}
+
+/// Streams a `SELECT` query into a new SQL INSERT, Markdown or HTML file.
+async fn export_table_rows(
+    session: &PinnedSession,
+    sql: &str,
+    path: &Path,
+    format: RowFormat,
+    table: &str,
+) -> Result<u64, String> {
+    let path_owned = path.to_path_buf();
+    let table = table.to_string();
+    export_table_streamed(session, sql, move |next| {
+        row_export::write_file(
+            &path_owned,
+            format,
+            &RowExportOptions::default(),
+            &table,
+            next,
+        )
+    })
+    .await
+}
+
+/// Runs `sql` and hands its columns and rows, page by page, to `write` on a
+/// blocking thread, so memory stays bounded however large the table.
+async fn export_table_streamed(
+    session: &PinnedSession,
+    sql: &str,
+    write: impl FnOnce(&mut dyn FnMut() -> Option<SheetItem>) -> Result<u64, String> + Send + 'static,
+) -> Result<u64, String> {
+    let (item_tx, item_rx) = std::sync::mpsc::sync_channel::<SheetItem>(4);
+    let writer = tokio::task::spawn_blocking(move || write(&mut || item_rx.recv().ok()));
 
     let (qtx, mut qrx) = mpsc::channel::<QueryEvent>(8);
     let forward = tokio::spawn(async move {
@@ -92,7 +126,7 @@ async fn export_table_xlsx(
     let _ = forward.await;
     let write_res = writer
         .await
-        .map_err(|e| format!("Excel writer failed: {e}"))?;
+        .map_err(|e| format!("Export writer failed: {e}"))?;
     query_res?;
     write_res
 }
@@ -219,10 +253,18 @@ impl NexqlDesktopApp {
         let (database, mode) = (self.database_name(), self.ws.access_mode);
         let (events, store) = (self.events.clone(), Arc::clone(&self.env.state_store));
         let is_xlsx = options.format == CopyFormat::Xlsx;
+        let row_format = options.format.row_format();
         let sheet_name = object.name.clone();
         self.log(format!("Exporting {table}..."));
         self.env.runtime.spawn(async move {
-            let (mut message, action) = if is_xlsx {
+            let (mut message, action) = if let Some(format) = row_format {
+                let res = export_table_rows(&session, &sql, &path, format, &table).await;
+                let msg = match res {
+                    Ok(rows) => format!("Exported {rows} row(s) of {table} to {}", path.display()),
+                    Err(why) => format!("Export of {table} failed: {why}"),
+                };
+                (msg, format.audit_action())
+            } else if is_xlsx {
                 let res = export_table_xlsx(&session, &sql, &path, &sheet_name).await;
                 let msg = match res {
                     Ok(rows) => format!("Exported {rows} row(s) of {table} to {}", path.display()),

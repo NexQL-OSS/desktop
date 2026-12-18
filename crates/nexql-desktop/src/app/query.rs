@@ -19,7 +19,7 @@ use super::key_nav::{LinkRequest, read_links};
 use super::params_prompt::ParamRunKind;
 use super::toast::BlockedRun;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
-use crate::grid::{export_csv, export_json, export_xlsx};
+use crate::grid::{RowRef, export_csv, export_json, export_xlsx};
 use crate::notebook::CellRunStatus;
 use crate::profiles::mode_label;
 use crate::sent_sql::SentSql;
@@ -304,6 +304,12 @@ impl NexqlDesktopApp {
         if self.run_with_sent(sql, self.ws.access_mode, Origin::Editor, sent, cx) {
             self.show_result_tab(ResultTab::Results);
         }
+    }
+
+    /// Runs the shown result's query again with `clause` as an extra WHERE
+    /// condition. See [`super::grid_filter_bar`].
+    pub(super) fn apply_result_where(&mut self, clause: String, cx: &mut Context<Self>) {
+        self.apply_where_condition(clause, cx);
     }
 
     pub(super) fn explain_active_sql(&mut self, analyze: bool, cx: &mut Context<Self>) {
@@ -1154,21 +1160,27 @@ impl NexqlDesktopApp {
         }
         let rows_blocked = target.rows_blocked.clone();
         let new = (!set_null).then(|| self.cell_edit_input.read(cx).value().to_string());
-        if let Some(index) = self.ws.new_row_index(row, cx) {
+        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        if let Some(RowRef::New(index)) = row_ref {
             self.stage_new_cell(index, col, Some(new), cx);
             return;
         }
+        let Some(RowRef::Result(source)) = row_ref else {
+            return;
+        };
         if let Some(why) = rows_blocked {
             self.warn(format!("Only new rows can be added: {why}."), cx);
             return;
         }
-        let Some(original) = self.ws.table.read(cx).delegate().value(row, col) else {
+        let Some(original) = self.ws.table.read(cx).delegate().value(source, col) else {
             return;
         };
-        self.ws.staging.stage_cell(row, col, &original, new);
-        let staged = self.ws.staging.staged_value(row, col).cloned();
+        self.ws.staging.stage_cell(source, col, &original, new);
+        let staged = self.ws.staging.staged_value(source, col).cloned();
         self.ws.table.update(cx, |table, cx| {
-            table.delegate_mut().set_staged_override(row, col, staged);
+            table
+                .delegate_mut()
+                .set_staged_override(source, col, staged);
             cx.notify();
         });
         self.refresh_staging_preview(cx);
@@ -1183,10 +1195,14 @@ impl NexqlDesktopApp {
         if !self.can_stage(cx) {
             return;
         }
-        if let Some(index) = self.ws.new_row_index(row, cx) {
+        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        if let Some(RowRef::New(index)) = row_ref {
             self.remove_new_row(index, cx);
             return;
         }
+        let Some(RowRef::Result(source)) = row_ref else {
+            return;
+        };
         let rows_blocked = self
             .ws
             .edit_target
@@ -1196,9 +1212,9 @@ impl NexqlDesktopApp {
             self.warn(format!("Only new rows can be added: {why}."), cx);
             return;
         }
-        let deleted = self.ws.staging.toggle_delete_row(row);
+        let deleted = self.ws.staging.toggle_delete_row(source);
         self.ws.table.update(cx, |table, cx| {
-            table.delegate_mut().set_row_deleted(row, deleted);
+            table.delegate_mut().set_row_deleted(source, deleted);
             cx.notify();
         });
         self.refresh_staging_preview(cx);
@@ -1355,6 +1371,55 @@ impl NexqlDesktopApp {
         });
         match outcome {
             Ok(rows) => self.warn(format!("Exported {rows} rows to {}", path.display()), cx),
+            Err(err) => self.warn(format!("Export failed: {err}"), cx),
+        }
+    }
+
+    /// Saves every row of the results panel as SQL INSERT, Markdown or HTML,
+    /// with the options picked in the panel's copy and save strip.
+    pub(super) fn export_results_as(
+        &mut self,
+        format: crate::row_export::RowFormat,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::row_export::{DEFAULT_TABLE, RowWriter, create_private};
+        let dir = self.env.data_dir.join("exports");
+        let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
+        let path = dir.join(format!("nexql_export_{stamp}.{}", format.extension()));
+        let options = self.result_view_state(None).export;
+        let mut sql_for_audit = String::new();
+        let outcome = std::fs::create_dir_all(&dir).and_then(|()| {
+            let delegate = self.ws.table.read(cx).delegate();
+            let set = delegate
+                .active()
+                .ok_or_else(|| std::io::Error::other("there are no results to export"))?;
+            sql_for_audit = set.sql.clone();
+            let table = crate::result_analysis::source_table(&set.sql)
+                .unwrap_or_else(|| DEFAULT_TABLE.into());
+            let names: Vec<String> = set.schema.iter().map(|c| c.name.clone()).collect();
+            let types: Vec<String> = set.schema.iter().map(|c| c.pg_type.clone()).collect();
+            let mut writer = RowWriter::new(create_private(&path)?, format, options, &table);
+            writer.columns(&names, &types)?;
+            set.for_each_row(|values| writer.row(values))?;
+            writer.finish().map(|(_, rows)| rows)
+        });
+        match outcome {
+            Ok(rows) => {
+                let mut msg = format!("Exported {rows} rows to {}", path.display());
+                let profile = self.ws.profile.clone().unwrap_or_default();
+                let database = self.database_name();
+                if let Err(why) = audit(
+                    &self.env.state_store,
+                    &profile,
+                    &database,
+                    self.ws.access_mode,
+                    format.audit_action(),
+                    &sql_for_audit,
+                ) {
+                    msg.push_str(&format!(" (audit log failed: {why})"));
+                }
+                self.warn(msg, cx);
+            }
             Err(err) => self.warn(format!("Export failed: {err}"), cx),
         }
     }

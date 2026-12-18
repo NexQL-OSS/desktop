@@ -32,7 +32,13 @@ pub(super) struct SavedTab {
 }
 
 /// Sidebar sections that can be folded; the explorer's keys are static.
-const SECTION_KEYS: [&str; 4] = ["sec-saved", "db-saved", "db-system", "ext-objects"];
+const SECTION_KEYS: [&str; 5] = [
+    "sec-saved",
+    "db-saved",
+    "db-schemas",
+    "db-system",
+    "ext-objects",
+];
 const RAILS: [RailSection; 5] = [
     RailSection::Sql,
     RailSection::Notebooks,
@@ -210,6 +216,7 @@ impl NexqlDesktopApp {
             collapsed: self
                 .collapsed_sections
                 .iter()
+                .chain(self.ws.collapsed_sections.iter())
                 .map(|s| s.to_string())
                 .collect(),
             expanded_schemas: self.ws.expanded_schemas.iter().cloned().collect(),

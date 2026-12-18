@@ -167,12 +167,12 @@ impl NexqlDesktopApp {
     ) {
         let schema = if object.from_extension {
             // Closed by default, so being listed opens it.
-            self.collapsed_sections.insert("ext-objects");
+            self.ws.collapsed_sections.insert("ext-objects");
             format!("ext:{}", object.schema)
         } else {
             object.schema.clone()
         };
-        self.collapsed_sections.remove("db-schemas");
+        self.ws.collapsed_sections.remove("db-schemas");
         let schema = if super::object_menu::is_system_schema(&object.schema) {
             self.ws.server_tree.system_open = true;
             format!("sys:{schema}")

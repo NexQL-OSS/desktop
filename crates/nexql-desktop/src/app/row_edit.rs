@@ -6,25 +6,26 @@ use gpui_kit::{App, Context};
 use super::NexqlDesktopApp;
 use super::conn_workspace::Workspace;
 use super::result_view::ResultMode;
+use crate::grid::RowRef;
 use crate::staging::{NewRow, duplicate_cells};
 
 impl Workspace {
     /// The place among the staged new rows of grid row `row`, when it is one.
     /// New rows are drawn below the rows that were read.
     pub(super) fn new_row_index(&self, row: usize, cx: &App) -> Option<usize> {
-        row.checked_sub(self.table.read(cx).delegate().total_rows())
-            .filter(|index| *index < self.staging.new_rows().len())
+        self.table.read(cx).delegate().new_row_index(row)
     }
 
     /// What a cell holds now, staged changes included. The outer `None` means
     /// there is no such cell, or a new row leaves it to the server.
     pub(super) fn cell_value(&self, row: usize, col: usize, cx: &App) -> Option<Option<String>> {
-        if let Some(index) = self.new_row_index(row, cx) {
-            return self.staging.new_rows()[index].get(&col).cloned();
-        }
-        match self.staging.staged_value(row, col) {
-            Some(staged) => Some(staged.clone()),
-            None => self.table.read(cx).delegate().value(row, col),
+        let delegate = self.table.read(cx).delegate();
+        match delegate.row_ref(row)? {
+            RowRef::New(index) => self.staging.new_rows().get(index)?.get(&col).cloned(),
+            RowRef::Result(source) => match self.staging.staged_value(source, col) {
+                Some(staged) => Some(staged.clone()),
+                None => delegate.value(source, col),
+            },
         }
     }
 }
@@ -96,7 +97,7 @@ impl NexqlDesktopApp {
         self.ws.edit_mode = true;
         self.ws.result_views.entry(None).or_default().mode = ResultMode::Table;
         self.new_rows_changed(cx);
-        let row = self.ws.table.read(cx).delegate().total_rows() + index;
+        let row = self.ws.table.read(cx).delegate().visible_old_count() + index;
         self.ws.selected_cell = Some((row, col));
         self.ws.table.update(cx, |table, cx| {
             // Its event loads the cell into the value box.

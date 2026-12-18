@@ -1,25 +1,46 @@
+# Maintainer: TODO NexQL-OSS maintainer <email>
+#
+# Builds NexQL Desktop from source. The build needs three sibling checkouts,
+# as in .github/workflows/release.yml: the app, the shared crates (mcp, pinned
+# by Cargo.toml and replaced through its [patch]) and the theme source
+# (nexql-theme/build.rs reads ../../../vsc-themes). Most people want the
+# nexql-desktop-bin package instead (packaging/aur/nexql-desktop-bin).
 pkgname=nexql-desktop
-pkgver=0.2.0
+pkgver=0.2.1
 pkgrel=1
+_mcp_tag=v0.7.4 # keep equal to the nexql-* tag in Cargo.toml
+_themes_rev=main # TODO pin a vsc-themes tag or commit; "main" is not reproducible
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NexQL-OSS/desktop"
-license=('Apache-2.0' 'GPL-3.0-only')
-depends=('vulkan-icd-loader' 'wayland' 'libxkbcommon' 'libxcb' 'dbus' 'fontconfig' 'freetype2' 'openssl')
-makedepends=('cargo' 'clang')
+license=('Apache-2.0 OR GPL-3.0-only')
+depends=('vulkan-icd-loader' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'dbus' 'fontconfig' 'freetype2' 'openssl' 'gcc-libs' 'glibc')
+makedepends=('cargo' 'clang' 'git' 'pkgconf')
 optdepends=('postgresql: local psql, pg_dump, and pg_restore binaries')
-source=("nexql-desktop::git+https://github.com/NexQL-OSS/desktop.git#tag=v${pkgver}")
-sha256sums=('SKIP')
+options=('!lto')
+source=("desktop::git+https://github.com/NexQL-OSS/desktop.git#tag=v${pkgver}"
+        "mcp::git+https://github.com/NexQL-OSS/mcp.git#tag=${_mcp_tag}"
+        "vsc-themes::git+https://github.com/NexQL-OSS/vsc-themes.git#branch=${_themes_rev}")
+sha256sums=('SKIP' 'SKIP' 'SKIP')
+
+prepare() {
+  cd "$srcdir/desktop"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
 
 build() {
-  cd "$srcdir/nexql-desktop"
-  cargo build --release --locked -p nexql-desktop
+  cd "$srcdir/desktop"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --release --frozen -p nexql-desktop
 }
 
 package() {
-  cd "$srcdir/nexql-desktop"
+  cd "$srcdir/desktop"
   install -Dm755 target/release/nexql-desktop "$pkgdir/usr/bin/nexql-desktop"
   install -Dm644 packaging/linux/nexql-desktop.desktop "$pkgdir/usr/share/applications/nexql-desktop.desktop"
   install -Dm644 packaging/linux/nexql-mime.xml "$pkgdir/usr/share/mime/packages/nexql-desktop.xml"
+  install -Dm644 packaging/icons/nexql-desktop.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/nexql-desktop.png"
   install -Dm644 README.md "$pkgdir/usr/share/doc/nexql-desktop/README.md"
 }

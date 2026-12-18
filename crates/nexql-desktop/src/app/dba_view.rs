@@ -448,13 +448,7 @@ impl NexqlDesktopApp {
         };
 
         let tunneled = session.is_tunneled();
-        let user_dir = self
-            .env
-            .settings
-            .pg_tools_dir
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from);
+        let user_dir = crate::pg_tools::user_tools_dir(self.env.settings.pg_tools_dir.as_deref());
         let server_ver = self
             .ws
             .dba
@@ -463,22 +457,36 @@ impl NexqlDesktopApp {
             .as_ref()
             .map(|k| k.version.as_str())
             .filter(|v| !v.is_empty());
-        let resolved =
-            crate::pg_tools::resolve_tool(tool, user_dir.as_deref(), &self.env.data_dir, None);
-        if let Some(ref r) = resolved
-            && let Err(err) = crate::pg_tools::ensure_tool_for_server(r, server_ver)
-        {
+        let server_major = server_ver.and_then(crate::pg_tools::server_major);
+        // A copy at least as new as the server is preferred; an older one is
+        // still found so the version check below can say what is wrong.
+        let resolved = crate::pg_tools::resolve_tool(
+            tool,
+            user_dir.as_deref(),
+            &self.env.data_dir,
+            server_major,
+        )
+        .or_else(|| {
+            crate::pg_tools::resolve_tool(tool, user_dir.as_deref(), &self.env.data_dir, None)
+        });
+        let problem = match &resolved {
+            None => Some(format!(
+                "{tool} was not found. Download the PostgreSQL client tools below, or set their folder in Settings."
+            )),
+            Some(r) => crate::pg_tools::ensure_tool_for_server(r, server_ver).err(),
+        };
+        if let Some(err) = problem {
             if let Some(file) = &partial {
                 let _ = std::fs::remove_file(file);
             }
+            self.note_missing_pg_tool(tool, server_major);
             self.ws.dba.log(err);
             cx.notify();
             return;
         }
-        let binary = resolved
-            .as_ref()
-            .map(|r| r.binary.clone())
-            .unwrap_or_else(|| PathBuf::from(tool));
+        let Some(binary) = resolved.map(|r| r.binary) else {
+            return;
+        };
 
         let (events, workspace) = (self.events.clone(), self.ws.id);
         let job = if restore { Job::Restore } else { Job::Backup };

@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **Connection folders and tags.** The connection dialog has a Folder field (`prod/eu`, with the folders already in use offered as you type) and a Tags field. The explorer lists connections in nested folders that fold, shows each connection's tags, and `tag:prod` in the explorer filter shows only connections with that tag (`tag:bill*` matches a prefix; the rest of the filter still filters objects). Both are saved as shared `folder` and `tags` keys in `config.toml`; a group set in an earlier version shows as a folder. Older nexql-mcp versions keep reading the file, but drop the two keys if they save it.
+
 ## [0.2.1] - 2026-12-17
 
 - **Data compare** of two tables or queries by key, with a reviewable sync script (deletes are commented out), and **Table transfer** between connections with progress, cancel and one transaction on the target.

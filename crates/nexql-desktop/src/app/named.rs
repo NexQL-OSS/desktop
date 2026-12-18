@@ -89,7 +89,7 @@ impl NexqlDesktopApp {
         let waiting = named.kind == NamedKind::SystemRelation;
         match named.kind {
             NamedKind::Schema => {
-                self.collapsed_sections.remove("db-schemas");
+                self.ws.collapsed_sections.remove("db-schemas");
                 if super::object_menu::is_system_schema(&named.name) {
                     self.open_system_objects(cx);
                     self.ws
@@ -138,7 +138,7 @@ impl NexqlDesktopApp {
     }
 
     fn open_system_objects(&mut self, cx: &mut Context<Self>) {
-        self.collapsed_sections.remove("db-schemas");
+        self.ws.collapsed_sections.remove("db-schemas");
         if !self.ws.server_tree.system_open {
             self.toggle_system_schemas(cx);
         }

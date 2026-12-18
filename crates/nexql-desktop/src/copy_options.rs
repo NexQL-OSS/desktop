@@ -14,14 +14,21 @@ pub enum CopyFormat {
     Binary,
     Xlsx,
     Json,
+    /// Written here from streamed rows, not by `COPY`.
+    SqlInsert,
+    Markdown,
+    Html,
 }
 
 impl CopyFormat {
-    pub const EXPORT_ALL: [CopyFormat; 4] = [
+    pub const EXPORT_ALL: [CopyFormat; 7] = [
         CopyFormat::Csv,
         CopyFormat::Text,
         CopyFormat::Binary,
         CopyFormat::Xlsx,
+        CopyFormat::SqlInsert,
+        CopyFormat::Markdown,
+        CopyFormat::Html,
     ];
     pub const IMPORT_ALL: [CopyFormat; 5] = [
         CopyFormat::Csv,
@@ -38,6 +45,9 @@ impl CopyFormat {
             Self::Binary => "Binary",
             Self::Xlsx => "Excel (.xlsx)",
             Self::Json => "JSON",
+            Self::SqlInsert => "SQL INSERT",
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
         }
     }
 
@@ -48,6 +58,9 @@ impl CopyFormat {
             Self::Binary => "bin",
             Self::Xlsx => "xlsx",
             Self::Json => "json",
+            Self::SqlInsert => "sql",
+            Self::Markdown => "md",
+            Self::Html => "html",
         }
     }
 
@@ -55,12 +68,29 @@ impl CopyFormat {
         matches!(self, Self::Xlsx | Self::Json)
     }
 
+    /// The text format rows are written in on this machine, for the formats
+    /// `COPY` has no form of.
+    pub fn row_format(self) -> Option<crate::row_export::RowFormat> {
+        use crate::row_export::RowFormat;
+        match self {
+            Self::SqlInsert => Some(RowFormat::SqlInsert),
+            Self::Markdown => Some(RowFormat::Markdown),
+            Self::Html => Some(RowFormat::Html),
+            _ => None,
+        }
+    }
+
+    /// Exported by reading rows with `SELECT`, not by `COPY ... TO`.
+    pub fn is_client_rendered(self) -> bool {
+        self == Self::Xlsx || self.row_format().is_some()
+    }
+
     fn sql(self) -> &'static str {
         match self {
             Self::Csv => "csv",
             Self::Text => "text",
             Self::Binary => "binary",
-            Self::Xlsx | Self::Json => "text",
+            Self::Xlsx | Self::Json | Self::SqlInsert | Self::Markdown | Self::Html => "text",
         }
     }
 }
@@ -207,7 +237,7 @@ pub fn select_sql(table: &str, options: &CopyOptions) -> Result<String, String> 
 
 /// `COPY (SELECT ...) TO STDOUT`, for the qualified, quoted `table`.
 pub fn export_sql(table: &str, options: &CopyOptions) -> Result<String, String> {
-    if options.format == CopyFormat::Xlsx {
+    if options.format.is_client_rendered() {
         return select_sql(table, options);
     }
     if options.format == CopyFormat::Json {
@@ -392,6 +422,32 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn row_formats_export_by_select() {
+        for format in [
+            CopyFormat::SqlInsert,
+            CopyFormat::Markdown,
+            CopyFormat::Html,
+        ] {
+            assert!(CopyFormat::EXPORT_ALL.contains(&format));
+            assert!(!CopyFormat::IMPORT_ALL.contains(&format));
+            assert!(format.is_client_rendered() && !format.is_structured());
+            let options = CopyOptions {
+                format,
+                header: false,
+                columns: vec!["id".into()],
+                filter: "id > 1".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                export_sql("public.t", &options).unwrap(),
+                "SELECT id FROM public.t WHERE id > 1"
+            );
+        }
+        assert_eq!(CopyFormat::Html.extension(), "html");
+        assert_eq!(CopyFormat::Csv.row_format(), None);
     }
 
     #[test]

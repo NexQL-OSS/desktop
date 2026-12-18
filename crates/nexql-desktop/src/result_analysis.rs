@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
+use crate::row_export::{RowExportOptions, RowFormat};
 use crate::sql_pretty::{self, Kind};
 
 /// Distinct values are counted up to this many.
@@ -558,15 +559,17 @@ pub enum CopyFormat {
     Markdown,
     Json,
     SqlInsert,
+    Html,
 }
 
 impl CopyFormat {
-    pub const ALL: [CopyFormat; 5] = [
+    pub const ALL: [CopyFormat; 6] = [
         CopyFormat::Tsv,
         CopyFormat::Csv,
         CopyFormat::Markdown,
         CopyFormat::Json,
         CopyFormat::SqlInsert,
+        CopyFormat::Html,
     ];
 
     pub fn label(self) -> &'static str {
@@ -576,6 +579,7 @@ impl CopyFormat {
             Self::Markdown => "Markdown table",
             Self::Json => "JSON",
             Self::SqlInsert => "SQL INSERT",
+            Self::Html => "HTML table",
         }
     }
 
@@ -586,6 +590,7 @@ impl CopyFormat {
             Self::Markdown => "md",
             Self::Json => "json",
             Self::SqlInsert => "sql",
+            Self::Html => "html",
         }
     }
 }
@@ -609,31 +614,6 @@ fn delimited(columns: &[String], rows: &[&Row], sep: char) -> String {
             .collect();
         out.push_str(&cells.join(&sep.to_string()));
         out.push('\n');
-    }
-    out
-}
-
-fn markdown(columns: &[String], rows: &[&Row]) -> String {
-    let cell = |v: &str| v.replace('|', "\\|").replace(['\n', '\r'], " ");
-    let mut out = format!(
-        "| {} |\n|{}|\n",
-        columns
-            .iter()
-            .map(|c| cell(c))
-            .collect::<Vec<_>>()
-            .join(" | "),
-        columns
-            .iter()
-            .map(|_| " --- ")
-            .collect::<Vec<_>>()
-            .join("|")
-    );
-    for row in rows {
-        let cells: Vec<String> = row
-            .iter()
-            .map(|v| v.as_deref().map_or_else(|| "NULL".to_string(), cell))
-            .collect();
-        out.push_str(&format!("| {} |\n", cells.join(" | ")));
     }
     out
 }
@@ -671,54 +651,9 @@ fn json(columns: &[String], rows: &[&Row], kinds: &[ColumnKind]) -> String {
     serde_json::to_string_pretty(&list).unwrap_or_default() + "\n"
 }
 
-fn quote_ident(name: &str) -> String {
-    let plain = !name.is_empty()
-        && name
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && name
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-    if plain {
-        name.to_string()
-    } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-}
-
-fn sql_insert(table: &str, columns: &[String], rows: &[&Row], kinds: &[ColumnKind]) -> String {
-    if rows.is_empty() {
-        return String::new();
-    }
-    let cols: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
-    let mut out = format!("INSERT INTO {table} ({}) VALUES\n", cols.join(", "));
-    let lines: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            let values: Vec<String> = row
-                .iter()
-                .enumerate()
-                .map(|(c, v)| match v.as_deref() {
-                    None => "NULL".to_string(),
-                    Some(v)
-                        if kinds.get(c) == Some(&ColumnKind::Numeric)
-                            && parse_number(v).is_some() =>
-                    {
-                        v.to_string()
-                    }
-                    Some(v) => format!("'{}'", v.replace('\'', "''")),
-                })
-                .collect();
-            format!("  ({})", values.join(", "))
-        })
-        .collect();
-    out.push_str(&lines.join(",\n"));
-    out.push_str(";\n");
-    out
-}
-
-/// `rows` in `format`. `table` names the target of SQL `INSERT`.
+/// `rows` in `format` with the default options. `table` names the target
+/// of SQL `INSERT`.
+#[cfg(test)]
 pub fn format_rows(
     format: CopyFormat,
     columns: &[String],
@@ -726,13 +661,49 @@ pub fn format_rows(
     rows: &[&Row],
     table: &str,
 ) -> String {
-    match format {
-        CopyFormat::Csv => delimited(columns, rows, ','),
-        CopyFormat::Tsv => delimited(columns, rows, '\t'),
-        CopyFormat::Markdown => markdown(columns, rows),
-        CopyFormat::Json => json(columns, rows, kinds),
-        CopyFormat::SqlInsert => sql_insert(table, columns, rows, kinds),
-    }
+    format_rows_with(
+        format,
+        columns,
+        &[],
+        kinds,
+        rows,
+        table,
+        &RowExportOptions::default(),
+    )
+}
+
+/// `rows` in `format`, with each column's PostgreSQL type (blank or missing
+/// where unknown, when `kinds` stands in) and the SQL, Markdown and HTML
+/// options.
+pub fn format_rows_with(
+    format: CopyFormat,
+    columns: &[String],
+    types: &[String],
+    kinds: &[ColumnKind],
+    rows: &[&Row],
+    table: &str,
+    options: &RowExportOptions,
+) -> String {
+    let row_format = match format {
+        CopyFormat::Csv => return delimited(columns, rows, ','),
+        CopyFormat::Tsv => return delimited(columns, rows, '\t'),
+        CopyFormat::Json => return json(columns, rows, kinds),
+        CopyFormat::Markdown => RowFormat::Markdown,
+        CopyFormat::SqlInsert => RowFormat::SqlInsert,
+        CopyFormat::Html => RowFormat::Html,
+    };
+    // A type the server did not name is guessed from the values.
+    let types: Vec<String> = (0..columns.len())
+        .map(|c| match types.get(c).map(String::as_str) {
+            Some(t) if !t.is_empty() => t.to_string(),
+            _ => match kinds.get(c) {
+                Some(ColumnKind::Numeric) => "numeric".into(),
+                Some(ColumnKind::Bool) => "bool".into(),
+                _ => String::new(),
+            },
+        })
+        .collect();
+    crate::row_export::render(row_format, options, table, columns, &types, rows)
 }
 
 /// The table a single-table query reads (`FROM a.b`), for SQL `INSERT`.
@@ -960,11 +931,17 @@ mod tests {
             format_rows(CopyFormat::SqlInsert, &columns, &kinds, &rows, "public.t"),
             "INSERT INTO public.t (id, note) VALUES\n  (1, 'it''s, \"ok\"|'),\n  (2, NULL);\n"
         );
+        assert_eq!(
+            format_rows(CopyFormat::Html, &columns, &kinds, &rows, "t"),
+            "<table>\n<thead>\n<tr>\n<th>id</th>\n<th>note</th>\n</tr>\n</thead>\n<tbody>\n\
+             <tr><td class=\"num\">1</td><td>it&#39;s, &quot;ok&quot;|</td></tr>\n\
+             <tr><td class=\"num\">2</td><td class=\"null\">NULL</td></tr>\n</tbody>\n</table>\n"
+        );
         let json = format_rows(CopyFormat::Json, &columns, &kinds, &rows, "t");
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed[0]["id"], 1);
         assert_eq!(parsed[1]["note"], serde_json::Value::Null);
-        assert_eq!(quote_ident("Mixed"), "\"Mixed\"");
+        assert_eq!(crate::row_export::quote_ident("Mixed"), "\"Mixed\"");
     }
 
     #[test]

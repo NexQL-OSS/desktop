@@ -26,8 +26,8 @@ pub use importers::{
 pub use index_cache::{CachedDbIndex, FuzzyObjectHit, IndexCache};
 pub use interop::{
     DesktopProfile, PgsqlCell, PgsqlNotebook, ProxyProfile, SharedProfileUpdate, SshProfile,
-    load_and_update_profile_lossless, read_desktop_profile, write_atomic_keeping_mode,
-    write_private_atomic,
+    load_and_update_profile_lossless, normalize_folder, parse_tags, read_desktop_profile,
+    write_atomic_keeping_mode, write_private_atomic,
 };
 #[cfg(unix)]
 pub use ipc::ChildServer;

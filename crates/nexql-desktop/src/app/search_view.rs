@@ -208,7 +208,7 @@ impl NexqlDesktopApp {
 
     /// Matches from all connections, above the tree while its filter is used.
     pub(super) fn render_search_hits(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let query = self.table_filter.clone();
+        let query = self.object_filter();
         if query.is_empty() {
             return None;
         }

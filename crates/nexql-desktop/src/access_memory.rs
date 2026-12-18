@@ -30,13 +30,19 @@ fn save(store: &StateStore, modes: &BTreeMap<String, String>) -> Result<(), Stri
         .map_err(|e| e.to_string())
 }
 
-/// The mode to start `profile` in: READ unless another was chosen, and never
+/// The mode to start `profile` in: the one chosen last, else `default` (READ,
+/// or WRITE for a development profile, see [`crate::first_run`]), and never
 /// above what the profile allows now.
-pub fn recall(store: &StateStore, profile: &str, ceiling: AccessMode) -> AccessMode {
+pub fn recall_or(
+    store: &StateStore,
+    profile: &str,
+    ceiling: AccessMode,
+    default: AccessMode,
+) -> AccessMode {
     let mode = load(store)
         .get(profile)
         .and_then(|m| m.parse().ok())
-        .unwrap_or(AccessMode::Read);
+        .unwrap_or(default);
     limit_mode(mode, ceiling)
 }
 
@@ -63,7 +69,7 @@ mod tests {
     #[test]
     fn each_connection_keeps_its_own_mode_within_its_limit() {
         let store = StateStore::open_in_memory(PrivacyMode::Standard).unwrap();
-        let recall = |name, ceiling| recall(&store, name, ceiling);
+        let recall = |name, ceiling| recall_or(&store, name, ceiling, AccessMode::Read);
         assert_eq!(recall("a", AccessMode::Admin), AccessMode::Read);
         remember(&store, "a", AccessMode::Admin).unwrap();
         remember(&store, "b", AccessMode::Write).unwrap();
@@ -75,5 +81,15 @@ mod tests {
         forget(&store, "a").unwrap();
         assert_eq!(recall("a", AccessMode::Admin), AccessMode::Read);
         assert_eq!(recall("b", AccessMode::Admin), AccessMode::Write);
+    }
+
+    #[test]
+    fn a_chosen_mode_beats_the_default_and_the_ceiling_beats_both() {
+        let store = StateStore::open_in_memory(PrivacyMode::Standard).unwrap();
+        let dev = |ceiling| recall_or(&store, "dev", ceiling, AccessMode::Write);
+        assert_eq!(dev(AccessMode::Admin), AccessMode::Write);
+        assert_eq!(dev(AccessMode::Read), AccessMode::Read);
+        remember(&store, "dev", AccessMode::Read).unwrap();
+        assert_eq!(dev(AccessMode::Admin), AccessMode::Read);
     }
 }

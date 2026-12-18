@@ -1,0 +1,75 @@
+# Flatpak manifest for NexQL Desktop, built from the released Linux tarball
+# (a binary archive source, no compile). Hashes are rewritten by
+# packaging/update-manifests.sh.
+#
+# TODO app id: dev.nexql.desktop is the id the app sets for itself
+# (crates/nexql-desktop/src/lib.rs, Info.plist). Flathub verifies an id by the
+# domain it names, so the project must control nexql.dev. Confirm first.
+#
+# Test locally:
+#   flatpak-builder --user --install --force-clean build-dir packaging/flatpak/dev.nexql.desktop.yml
+#   flatpak run dev.nexql.desktop
+app-id: dev.nexql.desktop
+runtime: org.freedesktop.Platform
+runtime-version: '25.08' # TODO confirm this is the current freedesktop runtime
+sdk: org.freedesktop.Sdk
+command: nexql-desktop
+
+finish-args:
+  # Reach PostgreSQL servers, SSH jump hosts, AI providers and update checks.
+  - --share=network
+  # Window system: Wayland first, X11 only when there is no Wayland session.
+  - --socket=wayland
+  - --socket=fallback-x11
+  # Needed by X11 shared memory; harmless on Wayland.
+  - --share=ipc
+  # GPUI draws with wgpu: Vulkan needs the GPU device nodes.
+  - --device=dri
+  # Passwords live in the OS keyring (Secret Service).
+  - --talk-name=org.freedesktop.secrets
+  # SSH tunnels use russh in process and read the agent from SSH_AUTH_SOCK.
+  - --socket=ssh-auth
+  # The shared config and schema index (ADR-006), so VS Code and nexql-mcp see
+  # the same profiles. Nothing else under $HOME is opened.
+  - --filesystem=~/.config/nexql:create
+  - --filesystem=~/.local/share/nexql:create
+  # MCP attach socket for AI tools on the host.
+  - --filesystem=xdg-run/nexql:create
+  # .pgsql, .sql and export files go through the file chooser portal; there
+  # is deliberately no --filesystem=home.
+
+modules:
+  - name: nexql-desktop
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 nexql-desktop /app/bin/nexql-desktop
+      # Flatpak wants every exported file named after the app id.
+      - sed -e 's/^Icon=.*/Icon=dev.nexql.desktop/' nexql-desktop.desktop > dev.nexql.desktop.desktop
+      - install -Dm644 dev.nexql.desktop.desktop /app/share/applications/dev.nexql.desktop.desktop
+      - install -Dm644 nexql-mime.xml /app/share/mime/packages/dev.nexql.desktop.xml
+      - install -Dm644 nexql-desktop.png /app/share/icons/hicolor/512x512/apps/dev.nexql.desktop.png
+      - install -Dm644 dev.nexql.desktop.metainfo.xml /app/share/metainfo/dev.nexql.desktop.metainfo.xml
+    sources:
+      - type: archive
+        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.2.1/nexql-desktop-linux-x86_64.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        strip-components: 0
+        only-arches: [x86_64]
+      - type: archive
+        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.2.1/nexql-desktop-linux-aarch64.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+        strip-components: 0
+        only-arches: [aarch64]
+      # Desktop entry, MIME types and icon are not in the tarball: take them
+      # from the same tag.
+      - type: file
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.1/packaging/linux/nexql-desktop.desktop
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: file
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.1/packaging/linux/nexql-mime.xml
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: file
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.1/packaging/icons/nexql-desktop.png
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: file
+        path: dev.nexql.desktop.metainfo.xml

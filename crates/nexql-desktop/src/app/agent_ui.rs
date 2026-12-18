@@ -474,6 +474,8 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
             json!({
                 "name": {"type": "string"},
                 "group": {"type": "string"},
+                "folder": {"type": "string", "description": "Slash-separated folder, e.g. prod/eu"},
+                "tags": {"type": "string", "description": "Comma-separated tags, e.g. prod, billing"},
                 "platform": {"type": "string", "description": "PostgreSQL, Neon, Supabase, TimescaleDB, YugabyteDB, AWS RDS, AWS Aurora, Cloud SQL, AlloyDB or Azure PG"},
                 "host": {"type": "string"},
                 "port": {"type": "integer"},
@@ -1270,6 +1272,7 @@ impl NexqlDesktopApp {
                         json!({
                             "name": name,
                             "group": self.profile_groups.get(name),
+                            "tags": profile.map(|p| p.tags.clone()).unwrap_or_default(),
                             "host": profile.and_then(|p| p.host.clone()),
                             "port": profile.and_then(|p| p.port),
                             "database": profile.and_then(|p| p.dbname.clone()),

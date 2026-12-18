@@ -131,9 +131,20 @@ pub fn print_doctor() {
                     resolved.source.label()
                 );
             }
-            None => println!("tool_{tool}=not_found (install or set pg_tools_dir)"),
+            None => println!(
+                "tool_{tool}=not_found (download from Settings > PostgreSQL client tools, install, or set pg_tools_dir)"
+            ),
         }
     }
+    println!(
+        "pg_tools_managed_dir={} (majors: {:?})",
+        crate::pg_tools::managed_tools_root(&data_dir).display(),
+        cached_pg_tool_majors(&data_dir)
+    );
+    println!(
+        "pg_tools_download_target={}",
+        crate::pg_tools_fetch::current_target().unwrap_or("unsupported")
+    );
     println!("telemetry_opt_in={}", settings.telemetry_opt_in);
     println!("update_channel={}", settings.update_channel.as_str());
     let pm_guard = std::env::current_exe()

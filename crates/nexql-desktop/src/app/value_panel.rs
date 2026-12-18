@@ -1,0 +1,469 @@
+//! The cell value panel beside the results grid. It shows the selected cell
+//! whole: JSON and XML indented, `bytea` as a hex dump or a picture, other
+//! values as wrapped text. JSON can be edited there; a save goes through the
+//! same staging as the grid's value box, so it is committed with the rest.
+
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash as _, Hasher as _};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, relative,
+};
+use nexql_policy::AccessMode;
+
+use super::NexqlDesktopApp;
+use super::ui::{Btn, TextScale as _};
+use crate::cell_value::{self, CellView, ImageKind, Shown, TEXT_CAP, ValueKind};
+use crate::grid::RowRef;
+use crate::kit::zpx;
+
+/// What identifies the value on show: a change to any part reloads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Key {
+    results_gen: u64,
+    row: RowRef,
+    col: usize,
+    /// Hash of the staged value of the cell, if any.
+    staged: u64,
+}
+
+struct Loaded {
+    key: Key,
+    view: Rc<CellView>,
+    column: String,
+    pg_type: String,
+    row_label: String,
+    /// A new row's cell left to the server.
+    server_default: bool,
+    image: Option<Arc<Image>>,
+}
+
+#[derive(Default)]
+pub(crate) struct ValuePanel {
+    pub open: bool,
+    pub editing: bool,
+    /// Why the last save was refused.
+    pub error: Option<String>,
+    editor: Option<Entity<EditorState>>,
+    loaded: Option<Loaded>,
+}
+
+impl NexqlDesktopApp {
+    pub(super) fn toggle_value_panel(&mut self, cx: &mut Context<Self>) {
+        let panel = &mut self.ws.value_panel;
+        panel.open = !panel.open;
+        panel.editing = false;
+        panel.error = None;
+        panel.loaded = None;
+        cx.notify();
+    }
+
+    /// Opens the panel on a cell, from its right-click menu.
+    pub(super) fn show_value_panel(&mut self, cx: &mut Context<Self>) {
+        self.ws.value_panel.open = true;
+        self.ws.value_panel.loaded = None;
+        cx.notify();
+    }
+
+    fn value_key(&self, cx: &Context<Self>) -> Option<Key> {
+        let (row, col) = self.ws.selected_cell?;
+        let row = self.ws.table.read(cx).delegate().row_ref(row)?;
+        let staged = match row {
+            RowRef::Result(source) => self.ws.staging.staged_value(source, col).cloned(),
+            RowRef::New(index) => self
+                .ws
+                .staging
+                .new_rows()
+                .get(index)
+                .and_then(|r| r.get(&col).cloned()),
+        };
+        let mut hasher = DefaultHasher::new();
+        staged.hash(&mut hasher);
+        Some(Key {
+            results_gen: self.ws.results_gen,
+            row,
+            col,
+            staged: hasher.finish(),
+        })
+    }
+
+    /// Loads the selected cell into the panel when it changed. Called while
+    /// the window draws, as the editor needs the window to take new text.
+    pub(super) fn prepare_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ws.value_panel.open {
+            return;
+        }
+        let key = self.value_key(cx);
+        let current = self.ws.value_panel.loaded.as_ref().map(|l| &l.key);
+        if key.as_ref() == current {
+            return;
+        }
+        let panel = &mut self.ws.value_panel;
+        panel.editing = false;
+        panel.error = None;
+        let Some(key) = key else {
+            panel.loaded = None;
+            return;
+        };
+        let Some((row, col)) = self.ws.selected_cell else {
+            return;
+        };
+        let (column, pg_type) = self
+            .ws
+            .table
+            .read(cx)
+            .delegate()
+            .schema()
+            .get(col)
+            .map(|c| (c.name.clone(), c.pg_type.clone()))
+            .unwrap_or_default();
+        let raw = self.ws.cell_value(row, col, cx);
+        let server_default = matches!(key.row, RowRef::New(_)) && raw.is_none();
+        let raw = raw.flatten();
+        let view = Rc::new(cell_value::view(&pg_type, raw.as_deref()));
+        let image = match &view.shown {
+            Shown::Binary {
+                image: Some(info),
+                bytes,
+                ..
+            } => {
+                let format = match info.kind {
+                    ImageKind::Png => ImageFormat::Png,
+                    ImageKind::Jpeg => ImageFormat::Jpeg,
+                    ImageKind::Gif => ImageFormat::Gif,
+                    ImageKind::Webp => ImageFormat::Webp,
+                };
+                Some(Arc::new(Image::from_bytes(format, bytes.clone())))
+            }
+            _ => None,
+        };
+        if let Shown::Text { text, .. } = &view.shown {
+            let editor = self
+                .ws
+                .value_panel
+                .editor
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        EditorState::new(window, cx)
+                            .line_number(false)
+                            .soft_wrap(true)
+                    })
+                })
+                .clone();
+            let text = text.clone();
+            editor.update(cx, |e, cx| e.set_value(text, window, cx));
+        }
+        let row_label = match key.row {
+            RowRef::Result(source) => format!("row {}", source + 1),
+            RowRef::New(index) => format!("new row {}", index + 1),
+        };
+        self.ws.value_panel.loaded = Some(Loaded {
+            key,
+            view,
+            column,
+            pg_type,
+            row_label,
+            server_default,
+            image,
+        });
+    }
+
+    /// Why the shown cell cannot be edited in the panel, if it cannot.
+    fn value_edit_blocked(&self) -> Option<String> {
+        let loaded = self.ws.value_panel.loaded.as_ref()?;
+        if loaded.view.kind != ValueKind::Json {
+            return Some("Only JSON values are edited here.".into());
+        }
+        if self.ws.access_mode == AccessMode::Read {
+            return Some("READ mode: switch the connection to WRITE to edit.".into());
+        }
+        let Some(target) = &self.ws.edit_target else {
+            return Some(self.ws.edit_blocked.clone());
+        };
+        if !target.columns.contains_key(&loaded.key.col) || target.locked.contains(&loaded.key.col)
+        {
+            return Some("This column cannot be edited.".into());
+        }
+        if let Shown::Text {
+            truncated: true, ..
+        } = loaded.view.shown
+        {
+            return Some("The value is too large to edit here.".into());
+        }
+        None
+    }
+
+    /// Checks the edited JSON and stages it for the selected cell.
+    fn save_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(why) = self.value_edit_blocked() {
+            self.ws.value_panel.error = Some(why);
+            cx.notify();
+            return;
+        }
+        let Some(editor) = self.ws.value_panel.editor.clone() else {
+            return;
+        };
+        let text = editor.read(cx).value().to_string();
+        if let Err(why) = cell_value::validate_json(&text) {
+            self.ws.value_panel.error = Some(why);
+            cx.notify();
+            return;
+        }
+        // The panel follows the selection, so the selected cell is the one
+        // on show; staging reads the grid's value box.
+        self.cell_edit_input
+            .update(cx, |input, cx| input.set_value(text, window, cx));
+        self.stage_selected_cell(false, cx);
+        let panel = &mut self.ws.value_panel;
+        panel.editing = false;
+        panel.error = None;
+        panel.loaded = None;
+        cx.notify();
+    }
+
+    fn copy_panel_value(&mut self, cx: &mut Context<Self>) {
+        let Some((row, col)) = self.ws.selected_cell else {
+            return;
+        };
+        let value = self.ws.cell_value(row, col, cx).flatten();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            value.unwrap_or_default(),
+        ));
+        self.log("Copied the value");
+    }
+
+    pub(super) fn render_value_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let muted = self.c(p.fg_muted);
+        let mono = cx.theme().mono_font_family.clone();
+        let panel = &self.ws.value_panel;
+        let shell = v_flex()
+            .w(zpx(380.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(self.c(p.border))
+            .bg(self.c(p.bg0));
+        let Some(loaded) = &panel.loaded else {
+            return shell
+                .child(self.value_panel_header(None, cx))
+                .child(self.empty_state(
+                    LucideIcon::PanelRight,
+                    "No cell selected",
+                    "Click a cell to see its whole value.",
+                ))
+                .into_any_element();
+        };
+        let blocked = self.value_edit_blocked();
+        let editing = panel.editing;
+        let mut body = v_flex().flex_1().min_h_0().gap_1().p_1();
+        if let Some(note) = &loaded.view.note {
+            body = body.child(div().text_small().text_color(muted).child(note.clone()));
+        }
+        body = match &loaded.view.shown {
+            Shown::Null => body.child(div().italic().text_color(muted).child(
+                if loaded.server_default {
+                    "Left to the server's default"
+                } else {
+                    "NULL"
+                },
+            )),
+            Shown::Text { truncated, .. } => {
+                let body = body.when(*truncated, |el| {
+                    el.child(div().text_small().text_color(self.c(p.warn)).child(format!(
+                        "Truncated: showing the first {} MiB. Copy value takes all of it.",
+                        TEXT_CAP / (1024 * 1024)
+                    )))
+                });
+                match &panel.editor {
+                    Some(editor) => body.child(
+                        div().flex_1().min_h_0().child(
+                            Editor::new(editor)
+                                .h(relative(1.0))
+                                .bordered(editing)
+                                .readonly(!editing),
+                        ),
+                    ),
+                    None => body,
+                }
+            }
+            Shown::Binary {
+                total,
+                dump,
+                dumped,
+                image,
+                ..
+            } => {
+                let mut body = body.child(
+                    div()
+                        .text_small()
+                        .text_color(muted)
+                        .child(format!("{total} bytes")),
+                );
+                if let Some(info) = image {
+                    let size = info
+                        .size
+                        .map(|(w, h)| format!(" · {w} × {h}"))
+                        .unwrap_or_default();
+                    body = body.child(
+                        div()
+                            .text_small()
+                            .child(format!("{} image{size}", info.kind.label())),
+                    );
+                    if let Some(image) = &loaded.image {
+                        body = body.child(
+                            div().w_full().h(zpx(220.)).flex_shrink_0().child(
+                                img(image.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain),
+                            ),
+                        );
+                    }
+                }
+                if dumped < total {
+                    body = body.child(
+                        div()
+                            .text_small()
+                            .text_color(muted)
+                            .child(format!("Hex dump of the first {} KiB.", dumped / 1024)),
+                    );
+                }
+                let lines = dump.lines().map(|l| div().child(l.to_string()));
+                body.child(
+                    div()
+                        .id("value-hex-dump")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .font_family(mono)
+                        .text_small()
+                        .whitespace_nowrap()
+                        .children(lines),
+                )
+            }
+        };
+        let footer = h_flex()
+            .gap_1()
+            .p_1()
+            .flex_shrink_0()
+            .items_center()
+            .border_t_1()
+            .border_color(self.c(p.border))
+            .child(
+                self.icon_label_button(
+                    "value-copy-btn",
+                    LucideIcon::Copy,
+                    "Copy value",
+                    Btn::Normal,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.copy_panel_value(cx))),
+            )
+            .when(loaded.view.kind == ValueKind::Json && !editing, |el| {
+                let tip = blocked.clone();
+                el.child(
+                    self.icon_label_button(
+                        "value-edit-btn",
+                        LucideIcon::Pencil,
+                        "Edit",
+                        Btn::Normal,
+                    )
+                    .when_some(tip, |el, tip| {
+                        el.opacity(0.5).tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        })
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        match this.value_edit_blocked() {
+                            Some(why) => this.ws.value_panel.error = Some(why),
+                            None => {
+                                this.ws.value_panel.editing = true;
+                                this.ws.value_panel.error = None;
+                            }
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(editing, |el| {
+                el.child(
+                    self.icon_label_button("value-save-btn", LucideIcon::Save, "Save", Btn::Active)
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_value_panel(window, cx)),
+                        ),
+                )
+                .child(
+                    self.icon_label_button(
+                        "value-cancel-btn",
+                        LucideIcon::X,
+                        "Cancel",
+                        Btn::Normal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let panel = &mut this.ws.value_panel;
+                        panel.editing = false;
+                        panel.error = None;
+                        // Reload drops what was typed.
+                        panel.loaded = None;
+                        cx.notify();
+                    })),
+                )
+            });
+        shell
+            .child(self.value_panel_header(Some(loaded), cx))
+            .child(body)
+            .when_some(panel.error.clone(), |el, why| {
+                el.child(
+                    div()
+                        .px_1()
+                        .text_small()
+                        .text_color(self.c(p.err))
+                        .child(why),
+                )
+            })
+            .child(footer)
+            .into_any_element()
+    }
+
+    fn value_panel_header(&self, loaded: Option<&Loaded>, cx: &mut Context<Self>) -> AnyElement {
+        let p = &self.palette;
+        let title = match loaded {
+            Some(l) => format!(
+                "{} · {} · {} ({})",
+                l.row_label,
+                l.column,
+                l.view.kind.label(),
+                l.pg_type
+            ),
+            None => "Cell value".to_string(),
+        };
+        h_flex()
+            .flex_shrink_0()
+            .px_1()
+            .py_0p5()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(self.c(p.border))
+            .bg(self.c(p.bg1))
+            .child(div().text_small().truncate().min_w_0().child(title))
+            .child(
+                self.icon_button(
+                    "close-value-panel-btn",
+                    LucideIcon::X,
+                    self.tip("Close the value panel", "toggle_value_panel"),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_value_panel(cx))),
+            )
+            .into_any_element()
+    }
+}

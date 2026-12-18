@@ -1615,7 +1615,8 @@ impl NexqlDesktopApp {
         }
         let csv = c.format == CopyFormat::Csv;
         let binary = c.format == CopyFormat::Binary;
-        let structured = c.format.is_structured();
+        // Formats written here from streamed rows have no COPY options.
+        let structured = c.format.is_structured() || c.format.is_client_rendered();
         let structured_import = !export && structured;
         let mut columns = h_flex().gap_1().flex_wrap();
         for (idx, (name, on)) in c.columns.iter().enumerate() {
@@ -1852,6 +1853,8 @@ impl NexqlDesktopApp {
             .when(export, |el| el.child(self.field("WHERE", &c.filter)))
             .child(self.muted(if export && c.format == CopyFormat::Xlsx {
                 "Excel (.xlsx): numbers up to 15 digits stay numbers, dates stay dates, NULLs blank, text never formulas. Private file, works in READ mode."
+            } else if export && c.format.row_format().is_some() {
+                "Rows are read with SELECT and written here: SQL INSERT in batches of 1000, Markdown and HTML tables with NULL shown as NULL. Private file, works in READ mode."
             } else if export {
                 "The file is written only to your machine, readable by you alone. Exports work in READ mode."
             } else if structured_import {

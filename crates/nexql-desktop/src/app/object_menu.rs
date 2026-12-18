@@ -17,6 +17,7 @@ use super::ddl_dialog::DialogKind;
 use super::server_tree::ServerGroup;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
 use crate::ddl_access::GrantObject;
+use crate::grid::RowRef;
 use crate::scripts::{
     ChildKind, ChildScript, DatabaseScript, ExtensionScript, RoleScript, SchemaScript, Script,
     ScriptColumn, ScriptTarget, ServerDatabaseScript, TypeScript, child_script, database_script,
@@ -95,6 +96,9 @@ pub(super) enum MenuCommand {
     History(String, HistoryCommand),
     /// Something done with the server session of this process id.
     Session(i32, SessionCommand),
+    /// Lists what a type, extension, trigger or constraint depends on and
+    /// what depends on it, in a new tab; the label names it there.
+    Dependencies(catalog::DependencyTarget, String),
 }
 
 /// What the right-click menu of a history entry does.
@@ -125,6 +129,8 @@ pub(super) enum CellCommand {
     CopyJson,
     CopyInsert,
     CopyColumn,
+    /// Opens the cell value panel on the cell.
+    ShowValue,
     FilterEqual,
     FilterOther,
     Edit,
@@ -234,6 +240,13 @@ pub(super) fn object_menu(
                 &weak,
                 "Properties",
                 Some(LucideIcon::Info),
+                MenuCommand::Properties(o.clone()),
+            ))
+            // The Object tab lists them, both ways.
+            .item(entry(
+                &weak,
+                "Dependencies",
+                Some(LucideIcon::Workflow),
                 MenuCommand::Properties(o.clone()),
             ))
             .separator();
@@ -542,6 +555,25 @@ pub(super) fn child_menu(
                 MenuCommand::Child(table.clone(), kind, name.clone(), definition.clone(), *s),
             );
             menu = menu.item(if s.destructive() { item.danger() } else { item });
+        }
+        let target = match kind {
+            ChildKind::Trigger => Some(catalog::DependencyTarget::Trigger {
+                table: table.oid,
+                name: name.clone(),
+            }),
+            ChildKind::Constraint => Some(catalog::DependencyTarget::Constraint {
+                table: table.oid,
+                name: name.clone(),
+            }),
+            _ => None,
+        };
+        if let Some(target) = target {
+            menu = menu.separator().item(entry(
+                &weak,
+                "Dependencies",
+                Some(LucideIcon::Workflow),
+                MenuCommand::Dependencies(target, format!("{name} on {}", table.name)),
+            ));
         }
         menu.separator()
             .item(entry(
@@ -979,6 +1011,9 @@ impl NexqlDesktopApp {
             MenuCommand::Cell(row, col, command) => {
                 self.run_cell_command(row, col, command, window, cx)
             }
+            MenuCommand::Dependencies(target, label) => {
+                self.open_dependencies_query(target, label, window, cx)
+            }
         }
         cx.notify();
     }
@@ -1209,6 +1244,11 @@ pub(super) fn cell_menu(
     }
     menu = menu
         .item(cell("Copy column name", None, CellCommand::CopyColumn))
+        .item(cell(
+            "Open in value panel",
+            Some(LucideIcon::PanelRight),
+            CellCommand::ShowValue,
+        ))
         .separator()
         .item(cell(
             "Filter: rows with this value",
@@ -1309,6 +1349,12 @@ impl NexqlDesktopApp {
     ) {
         use crate::row_text;
         let (sql, columns, values) = {
+            let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+            let new_row = matches!(row_ref, Some(RowRef::New(_)));
+            let source = match row_ref {
+                Some(RowRef::Result(source)) => Some(source),
+                _ => None,
+            };
             let delegate = self.ws.table.read(cx).delegate();
             let Some(set) = delegate.active() else {
                 return;
@@ -1318,11 +1364,15 @@ impl NexqlDesktopApp {
                 .iter()
                 .map(|c| (c.name.clone(), c.pg_type.clone()))
                 .collect();
-            let new_row = self.ws.new_row_index(row, cx);
             let values: Vec<Option<String>> = (0..columns.len())
-                .map(|c| match new_row {
-                    Some(_) => self.ws.cell_value(row, c, cx).flatten(),
-                    None => delegate.value(row, c).flatten(),
+                .map(|c| {
+                    if new_row {
+                        self.ws.cell_value(row, c, cx).flatten()
+                    } else {
+                        source
+                            .and_then(|source| delegate.value(source, c))
+                            .flatten()
+                    }
                 })
                 .collect();
             (set.sql.clone(), columns, values)
@@ -1360,6 +1410,13 @@ impl NexqlDesktopApp {
                 copy(self, text, "the row as INSERT", cx);
             }
             CellCommand::CopyColumn => copy(self, name, "the column name", cx),
+            CellCommand::ShowValue => {
+                self.ws
+                    .table
+                    .update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                self.select_cell(row, col, false, window, cx);
+                self.show_value_panel(cx);
+            }
             CellCommand::FilterEqual | CellCommand::FilterOther => {
                 let keep = command == CellCommand::FilterEqual;
                 let text = row_text::filter_sql(&sql, &name, &pg_type, value.as_deref(), keep);
@@ -1581,6 +1638,15 @@ pub(super) fn extension_menu(
                     )
                     .danger(),
                 )
+                .item(entry(
+                    &weak,
+                    "Dependencies",
+                    Some(LucideIcon::Workflow),
+                    MenuCommand::Dependencies(
+                        catalog::DependencyTarget::Extension(extension.clone()),
+                        format!("extension {extension}"),
+                    ),
+                ))
                 .separator();
         } else {
             menu = menu
@@ -1652,7 +1718,18 @@ pub(super) fn type_menu(
     info: catalog::TypeInfo,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _window, _cx| {
-        let mut menu = menu.min_w(zpx(220.));
+        let mut menu = menu.min_w(zpx(220.)).item(entry(
+            &weak,
+            "Dependencies",
+            Some(LucideIcon::Workflow),
+            MenuCommand::Dependencies(
+                catalog::DependencyTarget::Type {
+                    schema: info.schema.clone(),
+                    name: info.name.clone(),
+                },
+                format!("{}.{}", info.schema, info.name),
+            ),
+        ));
         if info.kind == catalog::TypeKind::Domain {
             menu = menu
                 .item(entry(

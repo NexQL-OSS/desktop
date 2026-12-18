@@ -220,6 +220,11 @@ impl NexqlDesktopApp {
     pub(super) fn render_backup_extras(&self, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .gap_3()
+            .children(self.render_missing_pg_tool(
+                "backup-tools-download",
+                &["pg_dump", "pg_restore", "pg_dumpall", "psql"],
+                cx,
+            ))
             .child(self.card("What to back up", self.backup_scope(cx).into_any_element()))
             .child(self.card(
                 "Backup options",

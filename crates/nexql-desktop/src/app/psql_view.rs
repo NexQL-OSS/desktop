@@ -14,7 +14,7 @@ use nexql_state::PrivacyMode;
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, ResultTab};
-use crate::psql::{PsqlOptions, PsqlTerminal, encode_key};
+use crate::psql::{PsqlOptions, PsqlTerminal, encode_key, psql_program};
 
 const ROWS: u16 = 24;
 
@@ -88,7 +88,17 @@ impl NexqlDesktopApp {
             read_only: self.ws.access_mode == AccessMode::Read,
             no_history: self.env.state_store.privacy() == PrivacyMode::HipaaStrict,
         };
-        match PsqlTerminal::spawn(params, options, ROWS, columns_for(window)) {
+        let user_dir = crate::pg_tools::user_tools_dir(self.env.settings.pg_tools_dir.as_deref());
+        let program = match psql_program(user_dir.as_deref(), &self.env.data_dir) {
+            Ok(program) => program,
+            Err(why) => {
+                self.note_missing_pg_tool("psql", None);
+                self.ws.psql_error = Some(why);
+                cx.notify();
+                return;
+            }
+        };
+        match PsqlTerminal::spawn(&program, params, options, ROWS, columns_for(window)) {
             Ok(terminal) => {
                 self.ws.psql = Some(terminal);
                 self.ws.psql_error = None;
@@ -238,6 +248,11 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.err))
                     .child(why.clone()),
             );
+        }
+        if self.ws.psql_error.is_some()
+            && let Some(notice) = self.render_missing_pg_tool("psql-tools-download", &["psql"], cx)
+        {
+            screen = screen.child(notice);
         }
         match &self.ws.psql {
             Some(terminal) => {

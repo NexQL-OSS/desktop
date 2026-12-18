@@ -30,6 +30,8 @@ mod ddl_more_dialog;
 mod erd_view;
 mod explain_view;
 mod explorer;
+mod find_bar;
+mod grid_filter_bar;
 #[cfg(feature = "test-support")]
 pub mod harness;
 mod history_view;
@@ -41,6 +43,7 @@ mod notebook_view;
 mod notify;
 mod object_menu;
 mod object_view;
+mod onboarding_view;
 mod params_prompt;
 mod persist;
 mod pins;
@@ -69,6 +72,7 @@ mod toast;
 mod transfer_view;
 mod ui;
 mod update_ui;
+mod value_panel;
 mod vim_view;
 mod viz_view;
 mod welcome_view;
@@ -400,6 +404,8 @@ pub struct NexqlDesktopApp {
     /// Latest Test result for each saved connection, by name.
     profile_tests: std::collections::HashMap<String, connection_form::ProfileTest>,
 
+    /// Local server discovery and the demo database on the welcome page.
+    onboarding: onboarding_view::Onboarding,
     toasts: Vec<toast::Toast>,
     toast_seq: u64,
     /// The shortcuts in force, by command id.
@@ -410,6 +416,8 @@ pub struct NexqlDesktopApp {
     tabs: Vec<QueryTab>,
     active_tab: usize,
     editor: Entity<EditorState>,
+    /// Find and replace over the SQL or notebook editor; made on first use.
+    find: Option<find_bar::FindBar>,
     filter_input: Entity<InputState>,
     palette_input: Entity<InputState>,
     syntax: Option<SyntaxProblem>,
@@ -436,6 +444,8 @@ pub struct NexqlDesktopApp {
     unfolded_dbs: std::collections::HashSet<String>,
     /// Open connections folded away in the explorer.
     folded_conns: std::collections::HashSet<String>,
+    /// Connection folders (`prod/eu`) folded away in the explorer.
+    folded_folders: std::collections::HashSet<String>,
     /// Trees of the other open databases, built for the explorer being drawn.
     other_trees: std::cell::RefCell<std::collections::HashMap<String, gpui_kit::AnyElement>>,
     /// The same for what hangs off the other open connections.
@@ -489,6 +499,8 @@ pub struct NexqlDesktopApp {
     workspace_focus: FocusHandle,
     /// Filters the rows of the result whose filter box is open.
     result_filter_input: Entity<InputState>,
+    /// The WHERE clause box for the results: re-runs the query with it.
+    where_clause_input: Entity<InputState>,
     notebook_scroll: ScrollHandle,
     /// Vim modes for both editors, used with the `vim` keymap preset.
     vim: vim_view::VimStates,
@@ -658,6 +670,7 @@ impl NexqlDesktopApp {
             .unwrap_or_default()
             .clamped();
         let env_state_store = env.state_store.clone();
+        let collapsed = ui.collapsed_sections();
         let last_rail = ui.rail();
         let last_result_tab = ui.result_tab();
 
@@ -675,9 +688,15 @@ impl NexqlDesktopApp {
         let mut ws = Workspace::new(last_workspace_id, first_key.profile, dba, table);
         ws.database_override = first_key.database;
         ws.expanded_schemas = ui.expanded_schemas.iter().cloned().collect();
+        ws.collapsed_sections = collapsed
+            .iter()
+            .copied()
+            .filter(|k| *k != "sec-saved")
+            .collect();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
+                .searchable(false)
                 .default_value(initial_sql.clone())
         });
         let notebook_sql = notebook
@@ -687,21 +706,29 @@ impl NexqlDesktopApp {
         let notebook_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
+                .searchable(false)
                 .default_value(notebook_sql)
         });
         let notebook_md_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .line_number(false)
+                .searchable(false)
                 .soft_wrap(true)
         });
-        let notebook_text_editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let notebook_text_editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .searchable(false)
+        });
 
         let mut input = |placeholder: &'static str, cx: &mut Context<Self>| {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
-        let filter_input = input("Filter objects...", cx);
+        let filter_input = input("Filter objects, or tag:prod", cx);
         let shortcuts_input = input("Search commands or keys", cx);
         let result_filter_input = input("Filter rows", cx);
+        let where_clause_input =
+            input(r"Filter rows by WHERE ... (e.g. `id > 5`), press Enter", cx);
         let palette_input = input("Type > action, : theme, # connection, @ object", cx);
         let cell_edit_input = input("New value for the selected cell", cx);
         let ssh_passphrase_input = cx.new(|cx| {
@@ -790,6 +817,22 @@ impl NexqlDesktopApp {
                     view.shown = result_view::PAGE_ROWS;
                     cx.notify();
                 }
+            }),
+            cx.subscribe(&where_clause_input, |this, input, event, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = input.read(cx).value().trim().to_string();
+                    if !text.is_empty() {
+                        this.apply_result_where(text, cx);
+                    }
+                }
+                InputEvent::Change => {
+                    let text = input.read(cx).value().trim().to_string();
+                    if text.is_empty() {
+                        this.ws.result_where = None;
+                        cx.notify();
+                    }
+                }
+                _ => {}
             }),
             cx.subscribe(&shortcuts_input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -977,6 +1020,7 @@ impl NexqlDesktopApp {
             ssh_passphrases: std::collections::HashMap::new(),
             ssh_passphrase_input: ssh_passphrase_input.clone(),
             profile_tests: std::collections::HashMap::new(),
+            onboarding: Default::default(),
             toasts: Vec::new(),
             toast_seq: 0,
             keymap,
@@ -1008,6 +1052,7 @@ impl NexqlDesktopApp {
             pins: Default::default(),
             unfolded_dbs: Default::default(),
             folded_conns: Default::default(),
+            folded_folders: Default::default(),
             other_trees: Default::default(),
             other_connections: Default::default(),
             search_cache: Default::default(),
@@ -1017,7 +1062,11 @@ impl NexqlDesktopApp {
             pending_reveal: None,
             pending_by_bot: false,
             reveal_part: Default::default(),
-            collapsed_sections: ui.collapsed_sections(),
+            collapsed_sections: collapsed
+                .iter()
+                .copied()
+                .filter(|k| *k == "sec-saved")
+                .collect(),
             table_filter: String::new(),
             saved_queries,
             explain_raw_mode: false,
@@ -1036,7 +1085,9 @@ impl NexqlDesktopApp {
             notebook_md_editor,
             notebook_text_editor,
             notebook_ui: notebook_view::NotebookUi::default(),
+            find: None,
             result_filter_input,
+            where_clause_input,
             notebook_focus: cx.focus_handle(),
             workspace_focus: cx.focus_handle(),
             notebook_scroll: ScrollHandle::new(),
@@ -1371,6 +1422,7 @@ impl Render for NexqlDesktopApp {
             self.want_schema();
         }
         self.prepare_params_prompt(window, cx);
+        self.prepare_value_panel(window, cx);
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {
             self.shown_rail = self.active_rail;

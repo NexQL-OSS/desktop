@@ -62,10 +62,11 @@ impl Workspace {
         let found = &self.key_links;
         let link = found.links.get(index)?;
         let delegate = self.table.read(cx).delegate();
+        let source = delegate.source_row(row)?;
         let values: Option<Vec<Option<String>>> = link
             .result_columns(&found.schema, col)?
             .into_iter()
-            .map(|col| delegate.value(row, col))
+            .map(|col| delegate.value(source, col))
             .collect();
         link.select_sql(&values?)
     }

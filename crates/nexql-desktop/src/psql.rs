@@ -1,8 +1,10 @@
 //! The embedded `psql` terminal: a real pseudo-terminal, so backslash commands,
 //! line editing, history and password prompts behave as they do in a shell.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::num::NonZeroU16;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use nexql_conn::ConnectionParams;
@@ -101,8 +103,22 @@ pub struct PsqlTerminal {
     _pgpass: Option<PgPassTempFile>,
 }
 
+/// The `psql` to run: the Settings tools folder, then NexQL's downloaded
+/// tools, then `PATH` (see [`crate::pg_tools::resolve_tool`]).
+pub fn psql_program(user_dir: Option<&Path>, data_dir: &Path) -> Result<PathBuf, String> {
+    crate::pg_tools::resolve_tool("psql", user_dir, data_dir, None)
+        .map(|r| r.binary)
+        .ok_or_else(|| {
+            "psql was not found. Download the PostgreSQL client tools, or set their folder in Settings."
+                .to_string()
+        })
+}
+
 impl PsqlTerminal {
+    /// Starts `program` (the `psql` that [`crate::pg_tools::resolve_tool`]
+    /// found) against `params`.
     pub fn spawn(
+        program: &Path,
         params: &ConnectionParams,
         options: PsqlOptions,
         rows: u16,
@@ -110,17 +126,24 @@ impl PsqlTerminal {
     ) -> Result<Self, String> {
         let pgpass = PgPassTempFile::create(params).map_err(|e| e.to_string())?;
         let env = psql_env(params, options, pgpass.as_ref().map(|p| p.path()));
-        Self::spawn_program("psql", &["--no-psqlrc"], &env, rows, cols, pgpass)
+        Self::spawn_program(
+            program.as_os_str(),
+            &["--no-psqlrc"],
+            &env,
+            rows,
+            cols,
+            pgpass,
+        )
     }
 
     /// A terminal that stays running without a server.
     #[cfg(all(test, unix))]
     pub(crate) fn idle_for_test() -> Self {
-        Self::spawn_program("cat", &[], &[], 24, 80, None).expect("spawn cat")
+        Self::spawn_program(OsStr::new("cat"), &[], &[], 24, 80, None).expect("spawn cat")
     }
 
     fn spawn_program(
-        program: &str,
+        program: &OsStr,
         args: &[&str],
         env: &[(String, String)],
         rows: u16,
@@ -145,7 +168,7 @@ impl PsqlTerminal {
         let child = pty
             .slave
             .spawn_command(command)
-            .map_err(|e| format!("start {program}: {e}"))?;
+            .map_err(|e| format!("start {}: {e}", program.to_string_lossy()))?;
         drop(pty.slave);
         let mut reader = pty
             .master
@@ -321,9 +344,32 @@ mod tests {
     }
 
     #[test]
+    fn psql_comes_from_the_tools_folder_then_the_downloaded_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) { "psql.exe" } else { "psql" };
+        let data_dir = tmp.path().join("data");
+        let managed = crate::pg_tools::managed_tools_root(&data_dir).join("18/bin");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::write(managed.join(name), b"").unwrap();
+        assert_eq!(
+            psql_program(None, &data_dir).unwrap(),
+            managed.join(name),
+            "the downloaded copy wins over PATH"
+        );
+
+        let user = tmp.path().join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join(name), b"").unwrap();
+        assert_eq!(
+            psql_program(Some(&user), &data_dir).unwrap(),
+            user.join(name)
+        );
+    }
+
+    #[test]
     fn a_program_sees_a_real_terminal() {
         let mut term = PsqlTerminal::spawn_program(
-            "sh",
+            OsStr::new("sh"),
             &[
                 "-c",
                 "test -t 0 && echo IS_A_TTY; read line; echo got:$line",

@@ -116,7 +116,7 @@ impl NexqlDesktopApp {
             })
             .map(|(key, _)| key.clone())
             .collect();
-        let filter = self.table_filter.to_ascii_lowercase();
+        let filter = self.object_filter().to_ascii_lowercase();
         for key in keys {
             let Some(mut other) = self.parked.remove(&key) else {
                 continue;

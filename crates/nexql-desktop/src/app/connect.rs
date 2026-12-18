@@ -75,19 +75,29 @@ pub(super) fn sorted_profile_names(config: &ConfigFile) -> Vec<String> {
     names
 }
 
+/// Each profile's folder (`prod/eu`): the shared `folder` key, else the
+/// `desktop.group` that Desktop 0.2.1 and older wrote.
 pub(super) fn load_profile_groups(
     config_path: &Path,
     names: &[String],
 ) -> BTreeMap<String, String> {
+    let shared = ConfigFile::load_path(config_path).unwrap_or_default();
     let mut groups = BTreeMap::new();
     for name in names {
-        if let Ok(desktop) = read_desktop_profile(config_path, name)
-            && let Some(group) = desktop.group
-        {
-            let trimmed = group.trim();
-            if !trimmed.is_empty() {
-                groups.insert(name.clone(), trimmed.to_string());
-            }
+        let folder = shared
+            .profiles
+            .get(name)
+            .and_then(|p| p.folder.as_deref())
+            .and_then(nexql_hub::normalize_folder)
+            .or_else(|| {
+                read_desktop_profile(config_path, name)
+                    .ok()?
+                    .group
+                    .as_deref()
+                    .and_then(nexql_hub::normalize_folder)
+            });
+        if let Some(folder) = folder {
+            groups.insert(name.clone(), folder);
         }
     }
     groups
@@ -514,14 +524,18 @@ impl NexqlDesktopApp {
         let name = self.ws.profile.clone().unwrap_or_default();
         self.ws.access_mode = match self.ws.reconnect_mode.take() {
             Some(mode) => limit_mode(mode, self.ws.access_ceiling),
-            None => {
-                crate::access_memory::recall(&self.env.state_store, &name, self.ws.access_ceiling)
-            }
+            None => crate::access_memory::recall_or(
+                &self.env.state_store,
+                &name,
+                self.ws.access_ceiling,
+                crate::first_run::default_mode(self.profile_envs.get(&name).map(String::as_str)),
+            ),
         };
         self.log(format!(
             "Connected to \"{name}\" in {} mode.",
             mode_label(self.ws.access_mode)
         ));
+        self.explain_read_mode_once(cx);
         // Until someone looks inside the database, its server's list of
         // databases is all that is read.
         if self.ws.schema_wanted || self.unfolded_dbs.contains(&self.ws.key().label()) {

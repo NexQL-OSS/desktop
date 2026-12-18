@@ -33,6 +33,11 @@ license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/NexQL-OSS/desktop"
 rust-version = "1.88"
 
+# Line numbers in backtraces, no variable inspection: faster links, less RAM.
+# Use `CARGO_PROFILE_DEV_DEBUG=2 cargo build` for a full debugger build.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package."*"]
 opt-level = 1
 

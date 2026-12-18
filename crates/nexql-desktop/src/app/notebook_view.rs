@@ -839,7 +839,12 @@ impl NexqlDesktopApp {
             list.into_any_element()
         };
 
-        v_flex().size_full().bg(bg0).child(header).child(body)
+        v_flex()
+            .size_full()
+            .bg(bg0)
+            .child(header)
+            .children(self.render_find_bar(false, cx))
+            .child(body)
     }
 
     /// The "+ SQL / + Note" row between cells, shown on hover; the last one

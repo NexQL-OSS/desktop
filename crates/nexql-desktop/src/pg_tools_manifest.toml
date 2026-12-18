@@ -1,0 +1,116 @@
+# Pinned PostgreSQL client-tool archives that NexQL can download on first use
+# (see `pg_tools_fetch.rs`). Each archive is checked against `sha256` before
+# anything in it is unpacked.
+#
+# Source: https://github.com/theseus-rs/postgresql-binaries (relocatable
+# PostgreSQL builds, one `.tar.gz` per target).
+#
+# `sha256 = "PLACEHOLDER"` means the checksum has not been filled in and
+# checked yet: NexQL refuses to download that archive. Fill each in from an
+# independently verified copy of the archive (and its `.sha256` /
+# provenance attestation on the release page) before shipping.
+
+[[archive]]
+major = 19
+version = "19.0.0"
+target = "x86_64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/postgresql-19.0.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 19
+version = "19.0.0"
+target = "aarch64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/postgresql-19.0.0-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 19
+version = "19.0.0"
+target = "x86_64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/postgresql-19.0.0-x86_64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 19
+version = "19.0.0"
+target = "aarch64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/postgresql-19.0.0-aarch64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 19
+version = "19.0.0"
+target = "x86_64-pc-windows-msvc"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/19.0.0/postgresql-19.0.0-x86_64-pc-windows-msvc.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 18
+version = "18.7.0"
+target = "x86_64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 18
+version = "18.7.0"
+target = "aarch64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 18
+version = "18.7.0"
+target = "x86_64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 18
+version = "18.7.0"
+target = "aarch64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-aarch64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 18
+version = "18.7.0"
+target = "x86_64-pc-windows-msvc"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/18.7.0/postgresql-18.7.0-x86_64-pc-windows-msvc.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 17
+version = "17.12.0"
+target = "x86_64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 17
+version = "17.12.0"
+target = "aarch64-unknown-linux-gnu"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-aarch64-unknown-linux-gnu.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 17
+version = "17.12.0"
+target = "x86_64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-x86_64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 17
+version = "17.12.0"
+target = "aarch64-apple-darwin"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-aarch64-apple-darwin.tar.gz"
+sha256 = "PLACEHOLDER"
+
+[[archive]]
+major = 17
+version = "17.12.0"
+target = "x86_64-pc-windows-msvc"
+url = "https://github.com/theseus-rs/postgresql-binaries/releases/download/17.12.0/postgresql-17.12.0-x86_64-pc-windows-msvc.tar.gz"
+sha256 = "PLACEHOLDER"
