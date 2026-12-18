@@ -77,6 +77,7 @@ impl NexqlDesktopApp {
         self.ws.focus = None;
         self.ws.selected_object = None;
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         // A filter could hide the row.
         self.table_filter.clear();
         self.filter_input

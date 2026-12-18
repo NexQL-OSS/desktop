@@ -1,7 +1,7 @@
 //! The cell value panel beside the results grid. It shows the selected cell
 //! whole: JSON and XML indented, `bytea` as a hex dump or a picture, other
-//! values as wrapped text. JSON can be edited there; a save goes through the
-//! same staging as the grid's value box, so it is committed with the rest.
+//! values as wrapped text. Non-binary values can be edited there; a save goes
+//! through the same staging as the grid, so it is committed with the rest.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
@@ -12,7 +12,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
     IntoElement, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
     StyledImage as _, Window, div, img, prelude::FluentBuilder as _, relative,
 };
@@ -51,6 +51,8 @@ pub(crate) struct ValuePanel {
     pub editing: bool,
     /// Why the last save was refused.
     pub error: Option<String>,
+    /// A double-click asked to edit; applied once the cell is loaded.
+    edit_requested: bool,
     editor: Option<Entity<EditorState>>,
     loaded: Option<Loaded>,
 }
@@ -61,6 +63,7 @@ impl NexqlDesktopApp {
         panel.open = !panel.open;
         panel.editing = false;
         panel.error = None;
+        panel.edit_requested = false;
         panel.loaded = None;
         cx.notify();
     }
@@ -68,8 +71,39 @@ impl NexqlDesktopApp {
     /// Opens the panel on a cell, from its right-click menu.
     pub(super) fn show_value_panel(&mut self, cx: &mut Context<Self>) {
         self.ws.value_panel.open = true;
+        self.ws.value_panel.editing = false;
+        self.ws.value_panel.error = None;
+        self.ws.value_panel.edit_requested = false;
         self.ws.value_panel.loaded = None;
         cx.notify();
+    }
+
+    /// Forgets the loaded cell and any edit in progress, so the next draw
+    /// loads the selected cell fresh.
+    pub(super) fn reset_value_panel(&mut self) {
+        let panel = &mut self.ws.value_panel;
+        panel.editing = false;
+        panel.error = None;
+        panel.edit_requested = false;
+        panel.loaded = None;
+    }
+
+    /// Opens the panel on the selected cell and enters edit mode once it is
+    /// loaded, unless editing is blocked.
+    pub(super) fn open_value_panel_for_edit(&mut self, allowed: bool) {
+        self.reset_value_panel();
+        let panel = &mut self.ws.value_panel;
+        panel.open = true;
+        if allowed {
+            panel.editing = true;
+            panel.edit_requested = true;
+        }
+    }
+
+    /// Leaves edit mode, without closing the panel.
+    pub(super) fn stop_value_edit(&mut self) {
+        self.ws.value_panel.editing = false;
+        self.ws.value_panel.edit_requested = false;
     }
 
     fn value_key(&self, cx: &Context<Self>) -> Option<Key> {
@@ -105,11 +139,15 @@ impl NexqlDesktopApp {
         if key.as_ref() == current {
             return;
         }
+        let edit_requested = self.ws.value_panel.edit_requested;
         let panel = &mut self.ws.value_panel;
-        panel.editing = false;
-        panel.error = None;
+        if !edit_requested {
+            panel.editing = false;
+            panel.error = None;
+        }
         let Some(key) = key else {
             panel.loaded = None;
+            panel.edit_requested = false;
             return;
         };
         let Some((row, col)) = self.ws.selected_cell else {
@@ -144,7 +182,12 @@ impl NexqlDesktopApp {
             }
             _ => None,
         };
-        if let Shown::Text { text, .. } = &view.shown {
+        let editor_text = match (&view.shown, view.kind) {
+            (Shown::Text { text, .. }, kind) if kind != ValueKind::Bytea => Some(text.clone()),
+            (Shown::Null, kind) if kind != ValueKind::Bytea => Some(String::new()),
+            _ => None,
+        };
+        if let Some(text) = editor_text {
             let editor = self
                 .ws
                 .value_panel
@@ -157,7 +200,6 @@ impl NexqlDesktopApp {
                     })
                 })
                 .clone();
-            let text = text.clone();
             editor.update(cx, |e, cx| e.set_value(text, window, cx));
         }
         let row_label = match key.row {
@@ -173,34 +215,88 @@ impl NexqlDesktopApp {
             server_default,
             image,
         });
+        if self.ws.value_panel.edit_requested {
+            self.ws.value_panel.edit_requested = false;
+            if self.value_edit_blocked().is_none() {
+                self.ws.value_panel.editing = true;
+                if let Some(editor) = self.ws.value_panel.editor.clone() {
+                    editor.update(cx, |e, cx| e.focus(window, cx));
+                }
+            } else {
+                self.ws.value_panel.editing = false;
+            }
+        }
+        cx.notify();
     }
 
-    /// Why the shown cell cannot be edited in the panel, if it cannot.
-    fn value_edit_blocked(&self) -> Option<String> {
-        let loaded = self.ws.value_panel.loaded.as_ref()?;
-        if loaded.view.kind != ValueKind::Json {
-            return Some("Only JSON values are edited here.".into());
-        }
+    /// Why the shown cell cannot be staged (set to NULL or a default), if it
+    /// cannot. Binary and oversized values can still be set to NULL.
+    fn value_stage_blocked_for(&self, row: RowRef, col: usize) -> Option<String> {
         if self.ws.access_mode == AccessMode::Read {
             return Some("READ mode: switch the connection to WRITE to edit.".into());
         }
         let Some(target) = &self.ws.edit_target else {
             return Some(self.ws.edit_blocked.clone());
         };
-        if !target.columns.contains_key(&loaded.key.col) || target.locked.contains(&loaded.key.col)
-        {
+        if !target.columns.contains_key(&col) || target.locked.contains(&col) {
             return Some("This column cannot be edited.".into());
+        }
+        if matches!(row, RowRef::Result(_))
+            && let Some(why) = &target.rows_blocked
+        {
+            return Some(format!("Only new rows can be added: {why}."));
+        }
+        None
+    }
+
+    fn value_stage_blocked(&self) -> Option<String> {
+        let loaded = self.ws.value_panel.loaded.as_ref()?;
+        self.value_stage_blocked_for(loaded.key.row, loaded.key.col)
+    }
+
+    /// Why the shown cell cannot be edited as text in the panel, if it cannot.
+    fn value_edit_blocked_for(&self, row: RowRef, col: usize, view: &CellView) -> Option<String> {
+        if let Some(why) = self.value_stage_blocked_for(row, col) {
+            return Some(why);
+        }
+        if view.kind == ValueKind::Bytea {
+            return Some("Binary values cannot be edited as text.".into());
         }
         if let Shown::Text {
             truncated: true, ..
-        } = loaded.view.shown
+        } = view.shown
         {
             return Some("The value is too large to edit here.".into());
         }
         None
     }
 
-    /// Checks the edited JSON and stages it for the selected cell.
+    fn value_edit_blocked(&self) -> Option<String> {
+        let loaded = self.ws.value_panel.loaded.as_ref()?;
+        self.value_edit_blocked_for(loaded.key.row, loaded.key.col, &loaded.view)
+    }
+
+    pub(super) fn value_edit_blocked_for_cell(
+        &self,
+        row: usize,
+        col: usize,
+        raw: Option<&str>,
+        cx: &App,
+    ) -> Option<String> {
+        let delegate = self.ws.table.read(cx).delegate();
+        let Some(row_ref) = delegate.row_ref(row) else {
+            return Some("This cell cannot be edited.".into());
+        };
+        let pg_type = delegate
+            .schema()
+            .get(col)
+            .map(|c| c.pg_type.as_str())
+            .unwrap_or_default();
+        let view = cell_value::view(pg_type, raw);
+        self.value_edit_blocked_for(row_ref, col, &view)
+    }
+
+    /// Checks the edited value and stages it for the selected cell.
     fn save_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(why) = self.value_edit_blocked() {
             self.ws.value_panel.error = Some(why);
@@ -211,7 +307,13 @@ impl NexqlDesktopApp {
             return;
         };
         let text = editor.read(cx).value().to_string();
-        if let Err(why) = cell_value::validate_json(&text) {
+        let is_json = self
+            .ws
+            .value_panel
+            .loaded
+            .as_ref()
+            .is_some_and(|l| l.view.kind == ValueKind::Json);
+        if is_json && let Err(why) = cell_value::validate_json(&text) {
             self.ws.value_panel.error = Some(why);
             cx.notify();
             return;
@@ -221,10 +323,29 @@ impl NexqlDesktopApp {
         self.cell_edit_input
             .update(cx, |input, cx| input.set_value(text, window, cx));
         self.stage_selected_cell(false, cx);
-        let panel = &mut self.ws.value_panel;
-        panel.editing = false;
-        panel.error = None;
-        panel.loaded = None;
+        self.reset_value_panel();
+        cx.notify();
+    }
+
+    fn stage_value_panel_null(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.value_stage_blocked() {
+            self.ws.value_panel.error = Some(why);
+            cx.notify();
+            return;
+        }
+        self.stage_selected_cell(true, cx);
+        self.reset_value_panel();
+        cx.notify();
+    }
+
+    fn stage_value_panel_default(&mut self, cx: &mut Context<Self>) {
+        if let Some(why) = self.value_stage_blocked() {
+            self.ws.value_panel.error = Some(why);
+            cx.notify();
+            return;
+        }
+        self.use_default_for_selected_cell(cx);
+        self.reset_value_panel();
         cx.notify();
     }
 
@@ -268,6 +389,17 @@ impl NexqlDesktopApp {
             body = body.child(div().text_small().text_color(muted).child(note.clone()));
         }
         body = match &loaded.view.shown {
+            Shown::Null if editing => match &panel.editor {
+                Some(editor) => body.child(
+                    div().flex_1().min_h_0().child(
+                        Editor::new(editor)
+                            .h(relative(1.0))
+                            .bordered(true)
+                            .readonly(false),
+                    ),
+                ),
+                None => body.child(div().italic().text_color(muted).child("NULL")),
+            },
             Shown::Null => body.child(div().italic().text_color(muted).child(
                 if loaded.server_default {
                     "Left to the server's default"
@@ -349,10 +481,22 @@ impl NexqlDesktopApp {
                 )
             }
         };
+        let stage_blocked = self.value_stage_blocked();
+        let can_stage_here =
+            self.ws.edit_target.is_some() && self.ws.access_mode != AccessMode::Read;
+        let on_new_row = matches!(loaded.key.row, RowRef::New(_));
+        let tooltip_for = |tip: Option<String>, el: gpui_kit::Stateful<gpui_kit::Div>| {
+            el.when_some(tip, |el, tip| {
+                el.opacity(0.5).tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+            })
+        };
         let footer = h_flex()
             .gap_1()
             .p_1()
             .flex_shrink_0()
+            .flex_wrap()
             .items_center()
             .border_t_1()
             .border_color(self.c(p.border))
@@ -365,27 +509,27 @@ impl NexqlDesktopApp {
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.copy_panel_value(cx))),
             )
-            .when(loaded.view.kind == ValueKind::Json && !editing, |el| {
-                let tip = blocked.clone();
+            .when(loaded.view.kind != ValueKind::Bytea && !editing, |el| {
                 el.child(
-                    self.icon_label_button(
-                        "value-edit-btn",
-                        LucideIcon::Pencil,
-                        "Edit",
-                        Btn::Normal,
+                    tooltip_for(
+                        blocked.clone(),
+                        self.icon_label_button(
+                            "value-edit-btn",
+                            LucideIcon::Pencil,
+                            "Edit",
+                            Btn::Normal,
+                        )
+                        .debug_selector(|| "value-edit-btn".into()),
                     )
-                    .when_some(tip, |el, tip| {
-                        el.opacity(0.5).tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                .build(window, cx)
-                        })
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, _, window, cx| {
                         match this.value_edit_blocked() {
                             Some(why) => this.ws.value_panel.error = Some(why),
                             None => {
                                 this.ws.value_panel.editing = true;
                                 this.ws.value_panel.error = None;
+                                if let Some(editor) = this.ws.value_panel.editor.clone() {
+                                    editor.update(cx, |e, cx| e.focus(window, cx));
+                                }
                             }
                         }
                         cx.notify();
@@ -395,6 +539,7 @@ impl NexqlDesktopApp {
             .when(editing, |el| {
                 el.child(
                     self.icon_label_button("value-save-btn", LucideIcon::Save, "Save", Btn::Active)
+                        .debug_selector(|| "value-save-btn".into())
                         .on_click(
                             cx.listener(|this, _, window, cx| this.save_value_panel(window, cx)),
                         ),
@@ -406,15 +551,42 @@ impl NexqlDesktopApp {
                         "Cancel",
                         Btn::Normal,
                     )
+                    .debug_selector(|| "value-cancel-btn".into())
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let panel = &mut this.ws.value_panel;
-                        panel.editing = false;
-                        panel.error = None;
-                        // Reload drops what was typed.
-                        panel.loaded = None;
+                        this.reset_value_panel();
                         cx.notify();
                     })),
                 )
+            })
+            .when(can_stage_here, |el| {
+                el.child(
+                    tooltip_for(
+                        stage_blocked.clone(),
+                        self.icon_label_button(
+                            "stage-null-btn",
+                            LucideIcon::CircleSlash,
+                            "NULL",
+                            Btn::Normal,
+                        )
+                        .debug_selector(|| "stage-null-btn".into()),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.stage_value_panel_null(cx))),
+                )
+                .when(on_new_row, |el| {
+                    el.child(
+                        tooltip_for(
+                            stage_blocked.clone(),
+                            self.icon_label_button(
+                                "stage-default-btn",
+                                LucideIcon::Eraser,
+                                "Default",
+                                Btn::Normal,
+                            )
+                            .debug_selector(|| "stage-default-btn".into()),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.stage_value_panel_default(cx))),
+                    )
+                })
             });
         shell
             .child(self.value_panel_header(Some(loaded), cx))

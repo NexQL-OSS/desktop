@@ -98,6 +98,7 @@ pub enum PanelPage {
     Object,
     History,
     Messages,
+    Exports,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -219,7 +220,7 @@ mod tests {
             found[0].action,
             PaletteAction::SwitchTheme("nexql-sentinel-prod".into())
         );
-        assert_eq!(filter_palette_items(&items, ">export", 10).len(), 6);
+        assert_eq!(filter_palette_items(&items, ">export", 10).len(), 7);
         assert!(
             filter_palette_items(&items, ">psql", 10)
                 .iter()

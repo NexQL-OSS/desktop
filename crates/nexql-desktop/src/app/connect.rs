@@ -248,6 +248,7 @@ impl NexqlDesktopApp {
         self.ws.schema_read = false;
         self.ws.selected_object = None;
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         self.ws.focus = None;
         self.ws.parts.clear();
         self.ws.names.clear();

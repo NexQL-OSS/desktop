@@ -47,10 +47,21 @@ fn megabytes(bytes: u64) -> String {
 impl NexqlDesktopApp {
     /// Why downloads are off, if they are.
     pub(in crate::app) fn pg_tools_download_blocked(&self) -> Option<&'static str> {
-        (self.env.settings.privacy == PrivacyMode::HipaaStrict).then_some(
-            "HIPAA-strict privacy is on, so NexQL does not download anything. Install the \
-             PostgreSQL client tools yourself and set their folder under PostgreSQL client tools \
-             in Settings.",
+        if self.env.settings.privacy == PrivacyMode::HipaaStrict {
+            return Some(
+                "HIPAA-strict privacy is on, so NexQL does not download anything. Install the \
+                 PostgreSQL client tools yourself and set their folder under PostgreSQL client tools \
+                 in Settings.",
+            );
+        }
+        // Until release checksums are pinned, a download could never be verified.
+        let pinned = crate::pg_tools_fetch::manifest().is_ok_and(|m| {
+            m.iter()
+                .any(|a| crate::pg_tools_fetch::checksum_is_usable(&a.sha256).is_ok())
+        });
+        (!pinned).then_some(
+            "This build has no verified PostgreSQL client tools to download yet. Install them \
+             yourself and set their folder under PostgreSQL client tools in Settings.",
         )
     }
 

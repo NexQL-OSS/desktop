@@ -498,6 +498,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "exports",
+        "Show exports",
+        "Exported files in your data folder",
+        Group::Results,
+        "ctrl-g u",
+        PaletteAction::ShowPanel(PanelPage::Exports),
+        true,
+    ),
+    c(
         "commit_edits",
         "Commit staged edits",
         "Write the staged row edits to the table",

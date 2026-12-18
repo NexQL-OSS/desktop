@@ -151,6 +151,7 @@ impl NexqlDesktopApp {
             return;
         };
         self.ws.object_detail = None;
+        self.ws.dep_trail.clear();
         self.pending_reveal = Some(ObjectRef::of(&object));
         self.load_catalog();
     }

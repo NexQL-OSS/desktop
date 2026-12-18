@@ -124,6 +124,8 @@ pub(super) struct Workspace {
     pub server_tree: ServerTree,
     pub selected_object: Option<DbObject>,
     pub object_detail: Option<ObjectDetail>,
+    /// The path taken through the object's dependencies.
+    pub dep_trail: super::dep_trail::DepTrail,
     /// What a link picked: the part of the selected object to show, and
     /// whether the bot's chat picked it.
     pub focus: Option<super::reveal::Focus>,
@@ -232,6 +234,7 @@ impl Workspace {
             server_tree: Default::default(),
             selected_object: None,
             object_detail: None,
+            dep_trail: Default::default(),
             focus: None,
             parts: Vec::new(),
             names: Vec::new(),
@@ -491,6 +494,7 @@ impl NexqlDesktopApp {
         // A link that was waiting here is not followed somewhere else.
         self.pending_reveal = None;
         std::mem::swap(&mut self.ws, &mut other);
+        self.ws.dep_trail.clear();
         if other.worth_keeping(cx) {
             other.last_used = Instant::now();
             self.parked.insert(other.key(), other);

@@ -2,21 +2,21 @@
 
 use std::path::Path;
 
-use crate::grid::RowRef;
 use crate::kit::zpx;
 use crate::open_files::{self, SqlFile};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Diagnostic, DiagnosticSeverity};
-use gpui_kit::component::menu::ContextMenuExt as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, h_flex,
-    input::{Editor, EditorState, Input, RopeExt as _},
+    input::{Editor, EditorState, RopeExt as _},
     table::DataTable,
     tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::{
-    Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    Anchor, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
     prelude::FluentBuilder as _, relative,
 };
@@ -28,6 +28,8 @@ use super::object_menu::{self, TabCommand};
 use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
+use crate::result_analysis::CopyFormat;
+use crate::row_export::RowFormat;
 
 /// Element ids of the results panel's own result view.
 const PANEL_VIEW_SLOT: usize = 1_000_000;
@@ -671,7 +673,7 @@ impl NexqlDesktopApp {
                     .bg(self.selected_bg())
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.active_result_tab = tab;
+                this.show_result_tab(tab);
                 this.use_bot_surface(BotSurface::ResultTab(tab), cx);
                 cx.notify();
             }))
@@ -688,6 +690,8 @@ impl NexqlDesktopApp {
         let has_results = !delegate.results().is_empty();
         let results_badge = has_results.then_some((rows, self.palette.accent));
         let messages_badge = self.ws.last_error.as_ref().map(|_| (1, self.palette.err));
+        let exports_badge = (!self.exports.files.is_empty())
+            .then_some((self.exports.files.len(), self.palette.fg_muted));
         h_flex()
             .h(zpx(PANEL_HEADER_H))
             .flex_shrink_0()
@@ -712,7 +716,13 @@ impl NexqlDesktopApp {
                         messages_badge,
                         cx,
                     ))
-                    .child(self.result_tab_button("psql", ResultTab::Psql, None, cx)),
+                    .child(self.result_tab_button("psql", ResultTab::Psql, None, cx))
+                    .child(self.result_tab_button(
+                        "EXPORTS",
+                        ResultTab::Exports,
+                        exports_badge,
+                        cx,
+                    )),
             )
             .child(
                 h_flex()
@@ -748,33 +758,8 @@ impl NexqlDesktopApp {
                             cx.notify();
                         })),
                     )
-                    .child(
-                        self.icon_button(
-                            "export-csv-btn",
-                            LucideIcon::FileSpreadsheet,
-                            "Export results as CSV",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_results(false, cx))),
-                    )
-                    .child(
-                        self.icon_button(
-                            "export-json-btn",
-                            LucideIcon::FileBraces,
-                            "Export results as JSON",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_results(true, cx))),
-                    )
-                    .child(
-                        self.icon_button(
-                            "export-xlsx-btn",
-                            LucideIcon::Table,
-                            "Export results as Excel (.xlsx)",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.export_results_xlsx(cx))),
-                    )
+                    .child(self.render_results_copy_menu(cx))
+                    .child(self.render_results_export_menu(cx))
                     .child(self.render_panel_align_menu(cx))
                     .child(
                         self.icon_button(
@@ -1095,7 +1080,95 @@ impl NexqlDesktopApp {
                     .into_any_element()
             }
             ResultTab::Psql => self.render_psql_panel(cx).into_any_element(),
+            ResultTab::Exports => self.render_exports_panel(cx),
         }
+    }
+
+    /// The Copy dropdown in the results panel header.
+    fn render_results_copy_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let button = Button::new("results-copy-menu-btn")
+            .ghost()
+            .small()
+            .icon(Icon::new(LucideIcon::Copy).size(zpx(15.)))
+            .label("Copy")
+            .tooltip("Copy results as…")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                for (label, format) in [
+                    ("Copy as CSV", CopyFormat::Csv),
+                    ("Copy as Markdown", CopyFormat::Markdown),
+                    ("Copy as SQL INSERT", CopyFormat::SqlInsert),
+                    ("Copy as JSON", CopyFormat::Json),
+                    ("Copy as TSV", CopyFormat::Tsv),
+                    ("Copy as HTML", CopyFormat::Html),
+                ] {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |app, cx| app.copy_results_as(format, cx));
+                    }));
+                }
+                menu
+            });
+        div()
+            .debug_selector(|| "results-copy-menu-btn".into())
+            .child(button)
+    }
+
+    /// The Export dropdown in the results panel header.
+    fn render_results_export_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        #[derive(Clone, Copy)]
+        enum ExportAction {
+            Csv,
+            Json,
+            Xlsx,
+            SqlInsert,
+            Markdown,
+            Html,
+        }
+        let weak = cx.weak_entity();
+        let manage_weak = cx.weak_entity();
+        let button = Button::new("results-export-menu-btn")
+            .ghost()
+            .small()
+            .icon(Icon::new(LucideIcon::Download).size(zpx(15.)))
+            .label("Export")
+            .tooltip("Export results as…")
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                for (label, action) in [
+                    ("Export as CSV (.csv)", ExportAction::Csv),
+                    ("Export as JSON (.json)", ExportAction::Json),
+                    ("Export as Excel (.xlsx)", ExportAction::Xlsx),
+                    ("Export as SQL INSERT (.sql)", ExportAction::SqlInsert),
+                    ("Export as Markdown (.md)", ExportAction::Markdown),
+                    ("Export as HTML (.html)", ExportAction::Html),
+                ] {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |app, cx| match action {
+                            ExportAction::Csv => app.export_results(false, cx),
+                            ExportAction::Json => app.export_results(true, cx),
+                            ExportAction::Xlsx => app.export_results_xlsx(cx),
+                            ExportAction::SqlInsert => {
+                                app.export_results_as(RowFormat::SqlInsert, cx)
+                            }
+                            ExportAction::Markdown => {
+                                app.export_results_as(RowFormat::Markdown, cx)
+                            }
+                            ExportAction::Html => app.export_results_as(RowFormat::Html, cx),
+                        });
+                    }));
+                }
+                let manage_weak = manage_weak.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Manage exported files…").on_click(move |_, _, cx| {
+                            let _ = manage_weak.update(cx, |app, cx| app.open_exports_panel(cx));
+                        }),
+                    )
+            });
+        div()
+            .debug_selector(|| "results-export-menu-btn".into())
+            .child(button)
     }
 
     /// Table, transpose, chart, statistics and pivot for the panel's rows.
@@ -1244,26 +1317,26 @@ impl NexqlDesktopApp {
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
         let mono = cx.theme().mono_font_family.clone();
-        let mut target = h_flex().px_3().pt_1p5().gap_2().items_center().flex_wrap();
+        let mut row = h_flex().px_3().py_1().gap_1().items_center();
         match &self.ws.edit_target {
             Some(t) => {
                 let keys: Vec<&str> = t.key_columns.iter().map(|(_, n)| n.as_str()).collect();
-                target = target.child(self.icon_chip(
+                row = row.child(self.icon_chip(
                     "edit-target",
                     LucideIcon::Pencil,
                     t.display.clone(),
                     "The table these edits change",
                     self.c(p.warn),
                 ));
-                target = match &t.rows_blocked {
-                    None => target.child(self.icon_chip(
+                row = match &t.rows_blocked {
+                    None => row.child(self.icon_chip(
                         "edit-keys",
                         LucideIcon::KeyRound,
                         keys.join(", "),
                         "Rows are matched on these key columns",
                         muted,
                     )),
-                    Some(why) => target.child(self.icon_chip(
+                    Some(why) => row.child(self.icon_chip(
                         "edit-new-only",
                         LucideIcon::PencilOff,
                         "New rows only".into(),
@@ -1273,7 +1346,7 @@ impl NexqlDesktopApp {
                 };
             }
             None => {
-                target = target
+                row = row
                     .child(
                         Icon::new(LucideIcon::PencilOff)
                             .size(zpx(13.))
@@ -1287,153 +1360,72 @@ impl NexqlDesktopApp {
                     );
             }
         }
-        let cell = match self.ws.selected_cell {
-            Some((row, col)) => {
-                let (name, label) = {
-                    let delegate = self.ws.table.read(cx).delegate();
-                    let name = delegate
-                        .schema()
-                        .get(col)
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default();
-                    let label = match delegate.row_ref(row) {
-                        Some(RowRef::New(index)) => format!("new row {}", index + 1),
-                        Some(RowRef::Result(source)) => format!("row {}", source + 1),
-                        None => format!("row {}", row + 1),
-                    };
-                    (name, label)
-                };
-                format!("{label} · {name}")
-            }
-            None => "Click a cell".into(),
-        };
-
-        let mut bar = v_flex()
+        if self.ws.edit_target.is_some() {
+            let changes = self.ws.staging.change_count();
+            row = row
+                .child(
+                    self.icon_button("stage-add-btn", LucideIcon::ListPlus, "Add row", false)
+                        .on_click(cx.listener(|this, _, _, cx| this.add_new_row(cx))),
+                )
+                .child(
+                    self.icon_button(
+                        "stage-duplicate-btn",
+                        LucideIcon::CopyPlus,
+                        "Duplicate row",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_row(cx))),
+                )
+                .child(
+                    self.icon_button(
+                        "stage-del-btn",
+                        LucideIcon::Trash,
+                        "Delete this row (or undo)",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_delete_selected_row(cx))),
+                )
+                .child(div().flex_1())
+                .child(
+                    self.icon_button(
+                        "stage-discard-btn",
+                        LucideIcon::Undo2,
+                        "Discard every staged change",
+                        false,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.discard_staging(cx))),
+                )
+                .child(
+                    self.icon_label_button(
+                        "stage-commit-btn",
+                        if self.ws.committing {
+                            LucideIcon::LoaderCircle
+                        } else {
+                            LucideIcon::GitCommitHorizontal
+                        },
+                        if self.ws.committing {
+                            "Committing".to_string()
+                        } else {
+                            format!("Commit {changes}")
+                        },
+                        if self.ws.access_mode == AccessMode::Read || changes == 0 {
+                            Btn::Disabled
+                        } else {
+                            Btn::Primary
+                        },
+                    )
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Write the staged changes in one transaction")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.commit_staging(cx))),
+                );
+        }
+        let bar = v_flex()
             .bg(self.c(p.bg1))
             .border_b_1()
             .border_color(self.c(p.border_strong))
-            .child(target);
-        if self.ws.edit_target.is_some() {
-            let changes = self.ws.staging.change_count();
-            let on_new_row = self
-                .ws
-                .selected_cell
-                .is_some_and(|(row, _)| self.ws.new_row_index(row, cx).is_some());
-            bar = bar.child(
-                h_flex()
-                    .px_3()
-                    .py_1()
-                    .gap_1()
-                    .items_center()
-                    .child(self.icon_chip(
-                        "edit-cell",
-                        LucideIcon::Crosshair,
-                        cell,
-                        "The selected cell",
-                        muted,
-                    ))
-                    .child(
-                        div()
-                            .ml_1()
-                            .w(zpx(240.))
-                            .child(Input::new(&self.cell_edit_input).xsmall()),
-                    )
-                    .child(
-                        self.icon_button(
-                            "stage-val-btn",
-                            LucideIcon::Check,
-                            "Stage this value (Enter)",
-                            false,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.stage_selected_cell(false, cx)),
-                        ),
-                    )
-                    .child(
-                        self.icon_button(
-                            "stage-null-btn",
-                            LucideIcon::CircleSlash,
-                            "Set the cell to NULL",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.stage_selected_cell(true, cx))),
-                    )
-                    .when(on_new_row, |el| {
-                        el.child(
-                            self.icon_button(
-                                "stage-default-btn",
-                                LucideIcon::Eraser,
-                                "Leave the cell to the server's default",
-                                false,
-                            )
-                            .on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.use_default_for_selected_cell(cx)
-                                }),
-                            ),
-                        )
-                    })
-                    .child(
-                        self.icon_button("stage-add-btn", LucideIcon::ListPlus, "Add row", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.add_new_row(cx))),
-                    )
-                    .child(
-                        self.icon_button(
-                            "stage-duplicate-btn",
-                            LucideIcon::CopyPlus,
-                            "Duplicate row",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.duplicate_selected_row(cx))),
-                    )
-                    .child(
-                        self.icon_button(
-                            "stage-del-btn",
-                            LucideIcon::Trash,
-                            "Delete this row (or undo)",
-                            false,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.toggle_delete_selected_row(cx)),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        self.icon_button(
-                            "stage-discard-btn",
-                            LucideIcon::Undo2,
-                            "Discard every staged change",
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.discard_staging(cx))),
-                    )
-                    .child(
-                        self.icon_label_button(
-                            "stage-commit-btn",
-                            if self.ws.committing {
-                                LucideIcon::LoaderCircle
-                            } else {
-                                LucideIcon::GitCommitHorizontal
-                            },
-                            if self.ws.committing {
-                                "Committing".to_string()
-                            } else {
-                                format!("Commit {changes}")
-                            },
-                            if self.ws.access_mode == AccessMode::Read || changes == 0 {
-                                Btn::Disabled
-                            } else {
-                                Btn::Primary
-                            },
-                        )
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Write the staged changes in one transaction")
-                                .build(window, cx)
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| this.commit_staging(cx))),
-                    ),
-            );
-        }
+            .child(row);
         bar.when_some(self.ws.staging_preview.as_ref(), |el, preview| {
             let mut block = v_flex().px_3().py_1().gap_0p5().bg(self.c(p.bg0));
             for line in preview.lines().take(8) {

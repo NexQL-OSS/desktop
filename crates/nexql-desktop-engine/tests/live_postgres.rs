@@ -840,11 +840,31 @@ async fn dependency_view_reads_types_columns_and_transitive_links() {
         (far.depth, far.via.as_deref()),
         (2, Some(q("big").as_str()))
     );
+    let labels = |d: &catalog::Dependency| -> Vec<String> {
+        d.path.iter().map(|step| step.label()).collect()
+    };
+    // The full path, including the column each view step goes through.
+    assert_eq!(
+        labels(&far),
+        vec![
+            q("top"),
+            format!("{schema}.big.id"),
+            format!("{schema}.orders.id, total"),
+        ]
+    );
     let orders_deep = read(DependencyTarget::from(&find("orders")), deep).await;
     let far = pick(&orders_deep, false, &q("top"));
     assert_eq!(
         (far.depth, far.via.as_deref()),
         (2, Some(q("big").as_str()))
+    );
+    assert_eq!(
+        labels(&far),
+        vec![
+            format!("{schema}.orders.id, total"),
+            format!("{schema}.big.id"),
+            q("top"),
+        ]
     );
     assert_eq!(pick(&orders_deep, false, &q("big")).depth, 1);
 

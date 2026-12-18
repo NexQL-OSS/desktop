@@ -196,7 +196,14 @@ impl NexqlDesktopApp {
             }
             PaletteAction::AlignPanel(align) => self.set_panel_align(align, cx),
             PaletteAction::ToggleAiDrawer => self.ai_drawer_open = !self.ai_drawer_open,
-            PaletteAction::ToggleEditMode => self.ws.edit_mode = !self.ws.edit_mode,
+            PaletteAction::ToggleEditMode => {
+                self.ws.edit_mode = !self.ws.edit_mode;
+                if self.ws.edit_mode {
+                    self.ws.value_panel.open = true;
+                } else {
+                    self.stop_value_edit();
+                }
+            }
             PaletteAction::ToggleValuePanel => self.toggle_value_panel(cx),
             PaletteAction::RefreshSchema => self.load_catalog(),
             PaletteAction::OpenSettings => self.active_rail = RailSection::Settings,
@@ -285,6 +292,7 @@ impl NexqlDesktopApp {
                     PanelPage::Object => ResultTab::Object,
                     PanelPage::History => ResultTab::History,
                     PanelPage::Messages => ResultTab::Messages,
+                    PanelPage::Exports => ResultTab::Exports,
                 });
             }
             PaletteAction::CommitEdits if self.ws.staging.is_empty() => {}

@@ -2,9 +2,22 @@
 
 ## [Unreleased]
 
-- **Connection folders and tags.** The connection dialog has a Folder field (`prod/eu`, with the folders already in use offered as you type) and a Tags field. The explorer lists connections in nested folders that fold, shows each connection's tags, and `tag:prod` in the explorer filter shows only connections with that tag (`tag:bill*` matches a prefix; the rest of the filter still filters objects). Both are saved as shared `folder` and `tags` keys in `config.toml`; a group set in an earlier version shows as a folder. Older nexql-mcp versions keep reading the file, but drop the two keys if they save it.
+## [0.2.2] - 2026-12-18
 
-## [0.2.1] - 2026-12-17
+0.2.1 was never released on its own; everything in it ships here, listed under "From 0.2.1" below.
+
+### New since 0.2.1
+
+- **Find and replace** in the SQL editor and in notebooks: `Ctrl+F` finds, `Ctrl+H` replaces, `F3` and `Shift+F3` move between matches. Match case, whole word and regular expressions are options, the count reads "3 of 12", and Replace all is one undo step. Vim mode keeps its own `/` search.
+- **Result grid filter and sort.** A filter bar above the grid filters rows by a value per column and shows "N of M rows" with a chip for each filtered column. Column headers sort the rows. A WHERE box runs the query again on the server with your condition; only a single condition is accepted, and READ mode still applies.
+- **Cell value panel** (`Ctrl+E V`, or right-click a cell): JSON and JSONB are indented and can be edited and saved, XML is indented, bytea shows as a hex dump, and PNG, JPEG, GIF and WebP are recognised with their size. Values over 1 MiB are cut for display; Copy value always copies all of it.
+- **Export and copy results** as SQL INSERT, Markdown and HTML, besides CSV, JSON and Excel. INSERT can be one statement per row or batched, and the same formats are in the table export dialog.
+- **Connection folders and tags.** The connection dialog has a Folder field (`prod/eu`, with the folders already in use offered as you type) and a Tags field. The explorer lists connections in nested folders that fold, shows each connection's tags, and `tag:prod` in the explorer filter shows only connections with that tag (`tag:bill*` matches a prefix; the rest of the filter still filters objects). Both are saved as shared `folder` and `tags` keys in `config.toml`; a group set in an earlier version shows as a folder. Older nexql-mcp versions keep reading the file, but drop the two keys if they save it.
+- **Object dependencies.** The object page lists what an object depends on and what uses it, with column-level links, and a Transitive switch that follows the chain up to five steps. A breadcrumb shows the path you took (`orders › v_orders › v_report`; click a crumb to go back), and in Transitive mode each row shows its full chain with the columns it goes through. A breadcrumb above the lists shows the path you took (`orders › v_orders › v_report`); click a crumb to go back to it. In Transitive mode each row shows its full chain, with the columns each step goes through (`top › big (id) › orders (id, total)`), and opening a row adds that whole chain to the breadcrumb. Also under **Show object dependencies** (`Ctrl+G Shift+D`) and the right-click menu of triggers, constraints, types and extensions.
+- **First run.** The welcome page lists PostgreSQL servers found on this machine (local ports, sockets, Docker and Podman containers, `pg_service.conf`); Connect opens the connection form filled in and saves nothing. With your confirmation, **Create demo database** loads a small shop into `nexql_demo` and opens it in READ mode. A tip explains READ mode on your first connection. A profile marked "development" starts in WRITE.
+- The psql pane uses the tools folder from Settings, like backup does.
+
+### From 0.2.1
 
 - **Data compare** of two tables or queries by key, with a reviewable sync script (deletes are commented out), and **Table transfer** between connections with progress, cancel and one transaction on the target.
 - **Search data** looks for a text in the rows of many tables, one read-only statement per table.

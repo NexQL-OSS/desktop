@@ -1331,6 +1331,26 @@ impl DependencyType {
     }
 }
 
+/// One step on the way from the selected object to a dependency: the
+/// object's identity, and the columns of this object used by the next step
+/// toward the root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyPathStep {
+    pub identity: String,
+    pub columns: Vec<String>,
+}
+
+impl DependencyPathStep {
+    /// The identity, with `.columns` when the step goes through columns.
+    pub fn label(&self) -> String {
+        if self.columns.is_empty() {
+            self.identity.clone()
+        } else {
+            format!("{}.{}", self.identity, self.columns.join(", "))
+        }
+    }
+}
+
 /// One object on either side of a dependency.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Dependency {
@@ -1358,6 +1378,9 @@ pub struct Dependency {
     pub relation: Option<u32>,
     /// The function or procedure's oid, so the explorer can open it.
     pub routine: Option<u32>,
+    /// The full chain from the selected object to this one; direct rows
+    /// have two steps (the selected object and this one).
+    pub path: Vec<DependencyPathStep>,
 }
 
 impl Dependency {
@@ -1569,13 +1592,19 @@ fn dependency_walk(name: &str, up: bool, max_depth: u32) -> String {
     let node = dependency_node(other.0, other.1, other.2);
     let sources = dependency_sources("w");
     let (mc, mo, ms) = mine;
+    // Downward walks also carry the referenced parent's columns past the
+    // first step; upward walks already get them from the referenced node.
+    let fallback_guard = if up {
+        "WHEN w.depth > 0 THEN NULL "
+    } else {
+        ""
+    };
     format!(
         "{name}(depth, c, o, deptype, col, pc, po) AS ( \
            SELECT 0, me.c, me.o, NULL::text, NULL::text, NULL::oid, NULL::oid FROM me \
            UNION \
            SELECT w.depth + 1, n.c, n.o, d.deptype::text, \
-                  COALESCE(n.col, CASE WHEN w.depth > 0 THEN NULL \
-                       WHEN {mc} = {PG_CLASS} AND {ms} > 0 \
+                  COALESCE(n.col, CASE {fallback_guard}WHEN {mc} = {PG_CLASS} AND {ms} > 0 \
                        THEN (SELECT a.attname::text FROM pg_catalog.pg_attribute a \
                              WHERE a.attrelid = {mo} AND a.attnum = {ms}) \
                        WHEN {mc} = {PG_ATTRDEF} \
@@ -1608,6 +1637,8 @@ pub fn dependencies_sql(target: &DependencyTarget, options: DependencyOptions) -
     let down = dependency_walk("down", false, depth);
     format!(
         "WITH RECURSIVE me(c, o) AS (SELECT 'pg_catalog.{class}'::regclass::oid, {oid}), \
+         root AS (SELECT i.identity FROM me \
+                  CROSS JOIN LATERAL pg_catalog.pg_identify_object(me.c, me.o, 0) i), \
          {up}, {down}, \
          hits AS ( \
            SELECT true AS on_it, * FROM up WHERE depth > 0 \
@@ -1636,7 +1667,8 @@ pub fn dependencies_sql(target: &DependencyTarget, options: DependencyOptions) -
            LEFT JOIN pg_catalog.pg_class k ON n.c = {PG_CLASS} AND k.oid = n.o \
            WHERE i.identity IS NOT NULL) \
          SELECT on_it AS depends_on, depth, type, identity, deptype, \
-                cols AS columns, relation, routine, via \
+                cols AS columns, relation, routine, via, \
+                (SELECT identity FROM root) AS root \
          FROM named WHERE nr <= {DEPENDENCY_ROW_LIMIT} \
          ORDER BY on_it DESC, depth, type, identity"
     )
@@ -1654,7 +1686,13 @@ pub async fn dependencies(
     let rows = session
         .query_rows(&dependencies_sql(target, options))
         .await?;
-    Ok(rows
+    let root = rows
+        .first()
+        .and_then(|row| row.get(9))
+        .cloned()
+        .flatten()
+        .unwrap_or_default();
+    let mut deps: Vec<Dependency> = rows
         .iter()
         .map(|row| {
             let deptype = DependencyType::from_code(&text(row, 4));
@@ -1674,9 +1712,82 @@ pub async fn dependencies(
                 relation: number(row, 6),
                 routine: number(row, 7),
                 via: row.get(8).cloned().flatten(),
+                path: Vec::new(),
             }
         })
-        .collect())
+        .collect();
+    attach_paths(&mut deps, &root);
+    Ok(deps)
+}
+
+/// Builds each row's full path from `via`/`depth` and the columns of the
+/// referenced step. A row's columns belong to the referenced object: the
+/// row itself when walking up, its parent when walking down.
+fn attach_paths(rows: &mut [Dependency], root: &str) {
+    if root.is_empty() {
+        return;
+    }
+    let index: std::collections::HashMap<(bool, String), usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, d)| ((d.depends_on, d.identity.clone()), i))
+        .collect();
+    let mut paths = Vec::with_capacity(rows.len());
+    for ix in 0..rows.len() {
+        let mut chain = vec![ix];
+        let mut cur = ix;
+        while rows[cur].depth > 1 {
+            let Some(via) = rows[cur].via.as_deref() else {
+                break;
+            };
+            let Some(&parent) = index.get(&(rows[cur].depends_on, via.to_string())) else {
+                break;
+            };
+            if parent == cur || chain.contains(&parent) {
+                break;
+            }
+            chain.push(parent);
+            cur = parent;
+        }
+        chain.reverse();
+        let up = rows[ix].depends_on;
+        let mut steps = Vec::with_capacity(chain.len() + 1);
+        if up {
+            steps.push(DependencyPathStep {
+                identity: root.to_string(),
+                columns: Vec::new(),
+            });
+            for &idx in &chain {
+                steps.push(DependencyPathStep {
+                    identity: rows[idx].identity.clone(),
+                    columns: rows[idx].columns.clone(),
+                });
+            }
+        } else {
+            let root_cols = chain
+                .first()
+                .map(|&idx| rows[idx].columns.clone())
+                .unwrap_or_default();
+            steps.push(DependencyPathStep {
+                identity: root.to_string(),
+                columns: root_cols,
+            });
+            for (pos, &idx) in chain.iter().enumerate() {
+                let columns = chain
+                    .get(pos + 1)
+                    .map(|&next| rows[next].columns.clone())
+                    .unwrap_or_default();
+                steps.push(DependencyPathStep {
+                    identity: rows[idx].identity.clone(),
+                    columns,
+                });
+            }
+        }
+        paths.push(steps);
+    }
+    for (row, path) in rows.iter_mut().zip(paths) {
+        row.path = path;
+    }
 }
 
 /// Direct dependencies of an explorer object, both ways.

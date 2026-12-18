@@ -1126,15 +1126,18 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.ws.selected_cell = Some((row, col));
+        let value = self.ws.cell_value(row, col, cx).flatten();
         if start_editing {
             self.ws.edit_mode = true;
+            let allowed = self
+                .value_edit_blocked_for_cell(row, col, value.as_deref(), cx)
+                .is_none();
+            self.open_value_panel_for_edit(allowed);
+        } else {
+            self.reset_value_panel();
         }
-        let value = self.ws.cell_value(row, col, cx).flatten();
         self.cell_edit_input.update(cx, |input, cx| {
             input.set_value(value.unwrap_or_default(), window, cx);
-            if start_editing {
-                input.focus(window, cx);
-            }
         });
         cx.notify();
     }
@@ -1232,6 +1235,7 @@ impl NexqlDesktopApp {
                 .table
                 .update(cx, |table, cx| table.clear_selection(cx));
         }
+        self.reset_value_panel();
         self.ws.staging.clear();
         self.ws.staging_preview = None;
         self.ws.table.update(cx, |table, cx| {
@@ -1351,6 +1355,18 @@ impl NexqlDesktopApp {
         }
     }
 
+    pub(super) fn copy_results_as(
+        &mut self,
+        format: crate::result_analysis::CopyFormat,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_snapshot(cx).is_none() {
+            self.warn("There are no results to copy.", cx);
+            return;
+        }
+        self.export_view_rows(None, format, super::result_view::Strip::Copy, cx);
+    }
+
     pub(super) fn export_results(&mut self, json: bool, cx: &mut Context<Self>) {
         let dir = self.env.data_dir.join("exports");
         let stamp = chrono::Utc::now().format("%Y%m%d_%H%M%S%3f");
@@ -1370,7 +1386,10 @@ impl NexqlDesktopApp {
             }
         });
         match outcome {
-            Ok(rows) => self.warn(format!("Exported {rows} rows to {}", path.display()), cx),
+            Ok(rows) => {
+                self.refresh_exports_state();
+                self.warn(format!("Exported {rows} rows to {}", path.display()), cx);
+            }
             Err(err) => self.warn(format!("Export failed: {err}"), cx),
         }
     }
@@ -1405,6 +1424,7 @@ impl NexqlDesktopApp {
         });
         match outcome {
             Ok(rows) => {
+                self.refresh_exports_state();
                 let mut msg = format!("Exported {rows} rows to {}", path.display());
                 let profile = self.ws.profile.clone().unwrap_or_default();
                 let database = self.database_name();
@@ -1441,6 +1461,7 @@ impl NexqlDesktopApp {
             });
         match outcome {
             Ok(rows) => {
+                self.refresh_exports_state();
                 let mut msg = format!("Exported {rows} rows to {}", path.display());
                 let profile = self.ws.profile.clone().unwrap_or_default();
                 let database = self.database_name();

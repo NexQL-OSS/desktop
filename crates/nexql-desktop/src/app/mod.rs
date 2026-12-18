@@ -27,9 +27,11 @@ mod database_folds;
 mod dba_view;
 mod ddl_dialog;
 mod ddl_more_dialog;
+mod dep_trail;
 mod erd_view;
 mod explain_view;
 mod explorer;
+mod exports_view;
 mod find_bar;
 mod grid_filter_bar;
 #[cfg(feature = "test-support")]
@@ -144,6 +146,7 @@ enum ResultTab {
     History,
     Messages,
     Psql,
+    Exports,
 }
 
 #[derive(Clone)]
@@ -471,6 +474,7 @@ pub struct NexqlDesktopApp {
     saved_queries: Vec<SavedQuery>,
 
     explain_raw_mode: bool,
+    exports: exports_view::ExportsUi,
     messages: Vec<String>,
     /// Error-jump metadata parallel to `messages` (`None` for non-positioned lines).
     message_marks: Vec<Option<params_prompt::ErrorMark>>,
@@ -994,6 +998,8 @@ impl NexqlDesktopApp {
             "NexQL Desktop ready. Privacy mode: {:?}.",
             env.state_store.privacy()
         ));
+        let mut exports = exports_view::ExportsUi::default();
+        exports.refresh(&env.data_dir);
 
         let mut app = Self {
             env,
@@ -1070,6 +1076,7 @@ impl NexqlDesktopApp {
             table_filter: String::new(),
             saved_queries,
             explain_raw_mode: false,
+            exports,
             message_marks: vec![None; messages.len()],
             messages,
             tab_params: HashMap::new(),
@@ -1386,6 +1393,9 @@ impl NexqlDesktopApp {
         }
         self.active_result_tab = tab;
         self.panel_open = true;
+        if tab == ResultTab::Exports {
+            self.exports.refresh(&self.env.data_dir);
+        }
     }
 
     fn check_syntax(&mut self, sql: &str, cx: &mut Context<Self>) {

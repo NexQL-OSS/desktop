@@ -225,10 +225,41 @@ pub(super) fn gives_way(text: impl Into<SharedString>) -> gpui_kit::Div {
     el
 }
 
+/// A trail crumb for an explorer object.
+pub(super) fn object_crumb(object: &DbObject) -> super::dep_trail::Crumb {
+    super::dep_trail::Crumb::new(
+        object.schema.clone(),
+        object.name.clone(),
+        object.kind.label(),
+        Some(object.oid),
+    )
+}
+
 impl NexqlDesktopApp {
     pub(super) fn select_object(
         &mut self,
         object: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_object_inner(object, true, window, cx);
+    }
+
+    /// Opens `object` without starting a new dependency trail: the trail
+    /// already says how it was reached.
+    pub(super) fn select_object_keeping_trail(
+        &mut self,
+        object: DbObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_object_inner(object, false, window, cx);
+    }
+
+    fn select_object_inner(
+        &mut self,
+        object: DbObject,
+        reset_trail: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -241,6 +272,9 @@ impl NexqlDesktopApp {
         self.reveal_part.borrow_mut().take();
         self.ws.focus = None;
         self.ws.named_focus = None;
+        if reset_trail {
+            self.ws.dep_trail.reset(object_crumb(&object));
+        }
         self.ws.selected_object = Some(object.clone());
         self.ws.object_detail = None;
         self.show_result_tab(ResultTab::Object);
