@@ -106,7 +106,10 @@ impl Completer for HttpCompleter {
         let mut built =
             build_agent_request(&self.cfg, system_prompt, messages, tools, key.as_deref())?;
         // Enable SSE streaming per provider protocol.
-        match self.cfg.kind.wire() {
+        match self.cfg.wire() {
+            Wire::OpenAiResponses => {
+                built.body["stream"] = serde_json::json!(true);
+            }
             Wire::OpenAiChat => {
                 built.body["stream"] = serde_json::json!(true);
                 // Some OpenAI-compatible servers reject `stream_options`.
@@ -129,7 +132,7 @@ impl Completer for HttpCompleter {
         }
 
         let mut parser = SseParser::default();
-        let mut acc = StreamAccumulator::new(self.cfg.kind);
+        let mut acc = StreamAccumulator::new(&self.cfg);
         let body = AiClient
             .post_stream(&built, self.idle_timeout, |chunk| {
                 for ev in parser.push(chunk) {
@@ -145,7 +148,7 @@ impl Completer for HttpCompleter {
             .await?;
         if !body.event_stream {
             // The server ignored the stream flag and sent one JSON body.
-            return parse_agent_response(self.cfg.kind, &body.text);
+            return parse_agent_response(&self.cfg, &body.text);
         }
         if let Some(ev) = parser.finish()
             && let Some(delta) = acc.on_event(&ev)
@@ -390,6 +393,7 @@ impl AgentSession {
             self.messages.push(AgentMessage::Assistant {
                 text: turn.text,
                 tool_calls: turn.tool_calls.clone(),
+                reasoning_items: turn.reasoning_items.clone(),
             });
             if turn.tool_calls.is_empty() {
                 return Ok(StopReason::Done);
@@ -527,6 +531,7 @@ impl AgentSession {
         self.messages.push(AgentMessage::Assistant {
             text,
             tool_calls: Vec::new(),
+            reasoning_items: Vec::new(),
         });
         Ok(StopReason::MaxSteps)
     }
@@ -784,7 +789,7 @@ mod tests {
         // The transcript ends on an answer, not on tool results.
         assert!(matches!(
             s.messages.last(),
-            Some(AgentMessage::Assistant { text, tool_calls }) if tool_calls.is_empty() && text.contains("2 rounds")
+            Some(AgentMessage::Assistant { text, tool_calls, .. }) if tool_calls.is_empty() && text.contains("2 rounds")
         ));
     }
 

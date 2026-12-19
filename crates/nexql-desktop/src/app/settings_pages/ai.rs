@@ -580,6 +580,9 @@ impl NexqlDesktopApp {
                         Some(match kind.wire() {
                             Wire::Cli => "The command name, or its full path.",
                             Wire::OpenAiChat => "The base URL or the full /chat/completions URL.",
+                            Wire::OpenAiResponses => {
+                                "The base URL, /v1, or the full /responses URL. A /chat/completions URL keeps the Chat API."
+                            }
                             _ => "Change only for a proxy or gateway.",
                         }),
                         &self.settings_form.ai_base_url,

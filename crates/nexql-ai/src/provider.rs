@@ -52,8 +52,10 @@ pub enum AiProviderKind {
 pub enum Wire {
     /// No network (the offline rule engine).
     None,
-    /// `POST …/chat/completions` (OpenAI, Ollama, DeepSeek, Mistral, …).
+    /// `POST …/chat/completions` (Ollama, DeepSeek, Mistral, …).
     OpenAiChat,
+    /// `POST …/responses` (OpenAI's current API).
+    OpenAiResponses,
     Anthropic,
     Gemini,
     /// A local agent CLI, spoken to over its standard streams.
@@ -111,6 +113,7 @@ impl AiProviderKind {
     pub fn wire(self) -> Wire {
         match self {
             Self::Offline => Wire::None,
+            Self::OpenAi => Wire::OpenAiResponses,
             Self::Anthropic => Wire::Anthropic,
             Self::Gemini => Wire::Gemini,
             k if k.is_cli() => Wire::Cli,
@@ -220,13 +223,13 @@ impl AiProviderKind {
             Self::Offline => "nexql-offline-advisor",
             Self::LocalOllama => "qwen2.5-coder:14b",
             Self::LmStudio => "local-model",
-            Self::OpenAi => "gpt-4o-mini",
-            Self::Anthropic => "claude-sonnet-4-20250514",
-            Self::Gemini => "gemini-2.5-flash",
-            Self::DeepSeek => "deepseek-chat",
+            Self::OpenAi => "gpt-6.1-sol",
+            Self::Anthropic => "claude-sonnet-5-5",
+            Self::Gemini => "gemini-3.8-flash",
+            Self::DeepSeek => "deepseek-flash",
             Self::Moonshot => "kimi-k2-0905-preview",
             Self::Mistral => "mistral-large-latest",
-            Self::OpenRouter => "anthropic/claude-sonnet-4",
+            Self::OpenRouter => "anthropic/claude-sonnet-5.5",
             Self::Custom => "gpt-3.5-turbo",
             _ => "auto",
         }
@@ -240,21 +243,17 @@ impl AiProviderKind {
             Self::Codex | Self::OpenCode | Self::CopilotCli | Self::Cursor => &["auto"],
             Self::GeminiCli => &["auto"],
             Self::LocalOllama => &["qwen2.5-coder:14b", "llama3.1:8b", "mistral:7b"],
-            Self::OpenAi => &["gpt-4o-mini", "gpt-4o", "gpt-4.1"],
-            Self::Anthropic => &[
-                "claude-sonnet-4-20250514",
-                "claude-opus-4-1-20250805",
-                "claude-3-5-haiku-latest",
-            ],
-            Self::Gemini => &["gemini-2.5-flash", "gemini-2.5-pro"],
-            Self::DeepSeek => &["deepseek-chat", "deepseek-reasoner"],
+            Self::OpenAi => &["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol"],
+            Self::Anthropic => &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"],
+            Self::Gemini => &["gemini-3.8-flash"],
+            Self::DeepSeek => &["deepseek-flash"],
             Self::Moonshot => &["kimi-k2-0905-preview", "moonshot-v1-32k"],
             Self::Mistral => &[
                 "mistral-large-latest",
                 "codestral-latest",
                 "mistral-small-latest",
             ],
-            Self::OpenRouter => &["anthropic/claude-sonnet-4", "openai/gpt-4o-mini"],
+            Self::OpenRouter => &["anthropic/claude-sonnet-5.5", "openai/gpt-6.3-astra"],
         }
     }
 
@@ -270,7 +269,7 @@ impl AiProviderKind {
             Self::GeminiCli => "gemini",
             Self::LocalOllama => "http://127.0.0.1:11434/v1/chat/completions",
             Self::LmStudio => "http://127.0.0.1:1234/v1/chat/completions",
-            Self::OpenAi => "https://api.openai.com/v1/chat/completions",
+            Self::OpenAi => "https://api.openai.com/v1/responses",
             Self::Anthropic => "https://api.anthropic.com/v1/messages",
             Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/models",
             Self::DeepSeek => "https://api.deepseek.com/chat/completions",
@@ -372,30 +371,56 @@ impl AiProviderConfig {
         }
     }
 
-    /// The chat endpoint. Accepts a full `…/chat/completions` URL or just the
-    /// server's base (`http://host:8000/v1`).
+    /// The wire to speak, from the kind and configured URL. OpenAI uses the
+    /// Responses API unless the URL names a Chat Completions endpoint
+    /// (`…/chat/completions`), which keeps proxies and Azure-style endpoints
+    /// on Chat Completions.
+    pub fn wire(&self) -> Wire {
+        if self.kind == AiProviderKind::OpenAi {
+            let base = self.base_url.trim().trim_end_matches('/');
+            if !base.is_empty() && base.ends_with("/chat/completions") {
+                return Wire::OpenAiChat;
+            }
+            return Wire::OpenAiResponses;
+        }
+        self.kind.wire()
+    }
+
+    /// The chat endpoint. Accepts a full endpoint URL or just the server's
+    /// base (`http://host:8000/v1`).
     pub fn endpoint(&self) -> String {
         let base = if self.base_url.trim().is_empty() {
             self.kind.default_base_url().to_string()
         } else {
             self.base_url.trim().trim_end_matches('/').to_string()
         };
-        if self.kind.wire() == Wire::OpenAiChat
-            && !base.is_empty()
-            && !base.ends_with("/chat/completions")
-        {
-            return format!("{base}/chat/completions");
+        match self.wire() {
+            Wire::OpenAiChat if !base.is_empty() && !base.ends_with("/chat/completions") => {
+                format!("{base}/chat/completions")
+            }
+            Wire::OpenAiResponses => {
+                if base.is_empty() || base.ends_with("/responses") {
+                    base
+                } else if base.ends_with("/v1") {
+                    format!("{base}/responses")
+                } else {
+                    format!("{base}/v1/responses")
+                }
+            }
+            _ => base,
         }
-        base
     }
 
     /// The URL that lists models, derived from the chat endpoint.
     pub fn models_url(&self, api_key: Option<&str>) -> Option<String> {
         let endpoint = self.endpoint();
-        match self.kind.wire() {
+        match self.wire() {
             Wire::None | Wire::Cli => None,
             Wire::OpenAiChat => endpoint
                 .strip_suffix("/chat/completions")
+                .map(|base| format!("{base}/models")),
+            Wire::OpenAiResponses => endpoint
+                .strip_suffix("/responses")
                 .map(|base| format!("{base}/models")),
             Wire::Anthropic => endpoint
                 .strip_suffix("/messages")
@@ -405,6 +430,25 @@ impl AiProviderConfig {
                 api_key.unwrap_or_default()
             )),
         }
+    }
+}
+
+/// Reasoning models (o-series, GPT-5/6/7) accept `reasoning`; older chat
+/// models reject it.
+pub(crate) fn is_openai_reasoning_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let bytes = model.as_bytes();
+    (bytes.len() >= 2 && bytes[0] == b'o' && bytes[1].is_ascii_digit())
+        || ["gpt-5", "gpt-6", "gpt-7"]
+            .iter()
+            .any(|prefix| model.starts_with(prefix))
+}
+
+/// Adds the options reasoning models need (and never `temperature`).
+pub(crate) fn add_responses_reasoning_options(body: &mut Value, model: &str) {
+    if is_openai_reasoning_model(model) {
+        body["reasoning"] = json!({ "summary": "auto" });
+        body["include"] = json!(["reasoning.encrypted_content"]);
     }
 }
 
@@ -443,9 +487,9 @@ pub fn auth_headers(
 ) -> Result<Vec<(String, String)>, AiError> {
     let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
     let key = api_key.map(str::trim).filter(|k| !k.is_empty());
-    match cfg.kind.wire() {
+    match cfg.wire() {
         Wire::None | Wire::Cli => {}
-        Wire::OpenAiChat => match key {
+        Wire::OpenAiChat | Wire::OpenAiResponses => match key {
             Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
             None if cfg.kind.needs_key() => return Err(missing_key(cfg)),
             None => {}
@@ -476,11 +520,29 @@ pub fn build_request_json(
     let headers = auth_headers(cfg, api_key)?;
     let base = cfg.endpoint();
 
-    match cfg.kind.wire() {
+    match cfg.wire() {
         Wire::None | Wire::Cli => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "Offline mode does not make HTTP requests".into(),
         )),
+        Wire::OpenAiResponses => {
+            let input: Vec<Value> = messages
+                .iter()
+                .map(|m| json!({ "role": m.role, "content": m.content }))
+                .collect();
+            let mut body = json!({
+                "model": model,
+                "instructions": system_prompt,
+                "input": input,
+                "store": false
+            });
+            add_responses_reasoning_options(&mut body, &model);
+            Ok(BuiltAiRequest {
+                url: base,
+                headers,
+                body,
+            })
+        }
         Wire::OpenAiChat => {
             let mut msg_list = vec![json!({ "role": "system", "content": system_prompt })];
             for m in messages {
@@ -541,10 +603,53 @@ pub fn build_request_json(
     }
 }
 
-pub fn parse_response_json(kind: AiProviderKind, raw: &str) -> Result<AiResponse, AiError> {
+pub fn parse_response_json(cfg: &AiProviderConfig, raw: &str) -> Result<AiResponse, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
-    match kind.wire() {
+    let kind = cfg.kind;
+    match cfg.wire() {
         Wire::None | Wire::Cli => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::OpenAiResponses => {
+            crate::agent::wire::responses_error(&v)?;
+            let output = v
+                .get("output")
+                .and_then(Value::as_array)
+                .ok_or_else(|| AiError::Json("response has no output".into()))?;
+            let mut content = String::new();
+            let mut found_text = false;
+            for item in output {
+                if item.get("type").and_then(Value::as_str) != Some("message") {
+                    continue;
+                }
+                for part in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text")
+                        && let Some(text) = part.get("text").and_then(Value::as_str)
+                    {
+                        found_text = true;
+                        content.push_str(text);
+                    }
+                }
+            }
+            if !found_text {
+                return Err(AiError::Json("missing output_text in response".into()));
+            }
+            let model = v["model"]
+                .as_str()
+                .unwrap_or(kind.default_model())
+                .to_string();
+            let input_tokens = v["usage"]["input_tokens"].as_u64().unwrap_or(0) as usize;
+            let output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0) as usize;
+            Ok(AiResponse {
+                content,
+                input_tokens,
+                output_tokens,
+                model,
+            })
+        }
         Wire::OpenAiChat => {
             let content = v["choices"][0]["message"]["content"]
                 .as_str()
@@ -671,7 +776,7 @@ impl AiClient {
                 request_timeout(cfg.kind),
             )
             .await?;
-        parse_response_json(cfg.kind, &text)
+        parse_response_json(cfg, &text)
     }
 
     /// POSTs a JSON body and returns the response text. A status other than
@@ -848,7 +953,7 @@ impl AiClient {
         let text = self
             .post_json(&built.url, &built.headers, &built.body, DEFAULT_TIMEOUT)
             .await?;
-        let resp = parse_response_json(cfg.kind, &text)?;
+        let resp = parse_response_json(cfg, &text)?;
         Ok(resp.model)
     }
 }
@@ -942,7 +1047,7 @@ pub fn parse_model_list(kind: AiProviderKind, raw: &str) -> Result<Vec<String>, 
                     .collect()
             })
             .unwrap_or_default(),
-        Wire::Anthropic | Wire::OpenAiChat => v["data"]
+        Wire::Anthropic | Wire::OpenAiChat | Wire::OpenAiResponses => v["data"]
             .as_array()
             // Ollama's native shape is `{"models": [{"name": …}]}`.
             .or_else(|| v["models"].as_array())
@@ -1027,7 +1132,7 @@ mod tests {
 
         let oa = AiProviderConfig {
             kind: AiProviderKind::OpenAi,
-            model: "gpt-4o-mini".into(),
+            model: "gpt-6.1-sol".into(),
             base_url: AiProviderKind::OpenAi.default_base_url().into(),
             api_key_env: "OPENAI_API_KEY".into(),
             monthly_budget_usd: 10.0,
@@ -1035,22 +1140,29 @@ mod tests {
             ..Default::default()
         };
         let built = build_request_json(&oa, "SYS", &msgs, Some("sk-test")).unwrap();
-        assert!(built.url.contains("api.openai.com"));
+        assert_eq!(built.url, "https://api.openai.com/v1/responses");
         assert!(
             built
                 .headers
                 .iter()
                 .any(|(k, v)| k == "authorization" && v == "Bearer sk-test")
         );
-        assert_eq!(built.body["messages"][0]["role"], "system");
+        assert_eq!(built.body["instructions"], "SYS");
+        assert_eq!(built.body["input"][0]["role"], "user");
+        assert_eq!(built.body["input"][0]["content"], "Optimize this query");
+        assert_eq!(built.body["store"], false);
+        assert_eq!(built.body["reasoning"]["summary"], "auto");
+        assert_eq!(built.body["include"][0], "reasoning.encrypted_content");
+        assert!(built.body.get("temperature").is_none());
 
         let parsed_oa = parse_response_json(
-            AiProviderKind::OpenAi,
-            r#"{"model":"gpt-4o-mini","choices":[{"message":{"content":"Add an index"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#,
+            &oa,
+            r#"{"model":"gpt-6.1-sol","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"Add an index"}]}],"usage":{"input_tokens":10,"output_tokens":5}}"#,
         )
         .unwrap();
         assert_eq!(parsed_oa.content, "Add an index");
         assert_eq!(parsed_oa.input_tokens, 10);
+        assert_eq!(parsed_oa.output_tokens, 5);
 
         let ant = AiProviderConfig {
             kind: AiProviderKind::Anthropic,
@@ -1059,7 +1171,7 @@ mod tests {
         let built_ant = build_request_json(&ant, "SYS", &msgs, Some("ak-test")).unwrap();
         assert!(built_ant.headers.iter().any(|(k, _)| k == "x-api-key"));
         let parsed_ant = parse_response_json(
-            AiProviderKind::Anthropic,
+            &ant,
             r#"{"model":"claude","content":[{"text":"Run ANALYZE"}],"usage":{"input_tokens":12,"output_tokens":4}}"#,
         )
         .unwrap();
@@ -1072,11 +1184,74 @@ mod tests {
         let built_gem = build_request_json(&gem, "SYS", &msgs, Some("gk-test")).unwrap();
         assert!(built_gem.url.contains(":generateContent?key=gk-test"));
         let parsed_gem = parse_response_json(
-            AiProviderKind::Gemini,
+            &gem,
             r#"{"candidates":[{"content":{"parts":[{"text":"Use btree index"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":3}}"#,
         )
         .unwrap();
         assert_eq!(parsed_gem.content, "Use btree index");
+    }
+
+    #[test]
+    fn openai_responses_endpoint_normalises_bases() {
+        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        assert_eq!(cfg.wire(), Wire::OpenAiResponses);
+        assert_eq!(cfg.endpoint(), "https://api.openai.com/v1/responses");
+        assert_eq!(
+            cfg.models_url(None).as_deref(),
+            Some("https://api.openai.com/v1/models")
+        );
+        cfg.base_url = "https://api.openai.com".into();
+        assert_eq!(cfg.endpoint(), "https://api.openai.com/v1/responses");
+        cfg.base_url = "https://api.openai.com/v1".into();
+        assert_eq!(cfg.endpoint(), "https://api.openai.com/v1/responses");
+        cfg.base_url = "https://api.openai.com/v1/responses/".into();
+        assert_eq!(cfg.endpoint(), "https://api.openai.com/v1/responses");
+        assert_eq!(cfg.wire(), Wire::OpenAiResponses);
+    }
+
+    #[test]
+    fn openai_chat_completions_url_keeps_the_chat_wire() {
+        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        cfg.base_url = "https://proxy.example/v1/chat/completions".into();
+        assert_eq!(cfg.wire(), Wire::OpenAiChat);
+        assert_eq!(cfg.endpoint(), "https://proxy.example/v1/chat/completions");
+        assert_eq!(
+            cfg.models_url(None).as_deref(),
+            Some("https://proxy.example/v1/models")
+        );
+        let msgs = vec![AiMessage {
+            role: "user".into(),
+            content: "hi".into(),
+        }];
+        let built = build_request_json(&cfg, "SYS", &msgs, Some("sk")).unwrap();
+        assert_eq!(built.body["messages"][0]["role"], "system");
+        assert!(built.body.get("input").is_none());
+        let parsed = parse_response_json(
+            &cfg,
+            r#"{"model":"gpt-chat","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1,"completion_tokens":2}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.content, "ok");
+    }
+
+    #[test]
+    fn openai_responses_plain_response_errors_and_incomplete() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let err = parse_response_json(
+            &cfg,
+            r#"{"error":{"message":"model not found","type":"not_found"}}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("model not found"), "{err}");
+        let incomplete = parse_response_json(
+            &cfg,
+            r#"{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"message","content":[{"type":"output_text","text":"cut"}]}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            incomplete.to_string().contains("max_output_tokens"),
+            "{incomplete}"
+        );
     }
 
     /// A server that answers with headers, part of a body, then nothing.
