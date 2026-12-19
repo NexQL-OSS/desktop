@@ -4,7 +4,10 @@ use serde_json::{Map, Value, json};
 
 use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, Usage};
 use crate::error::AiError;
-use crate::provider::{AiProviderConfig, AiProviderKind, BuiltAiRequest, Wire, auth_headers};
+use crate::provider::{
+    AiProviderConfig, AiProviderKind, BuiltAiRequest, Wire, add_responses_reasoning_options,
+    auth_headers,
+};
 
 /// Largest reply asked for, in tokens.
 pub const MAX_OUTPUT_TOKENS: u32 = 4096;
@@ -142,7 +145,7 @@ pub fn build_agent_request(
     let model = cfg.effective_model();
     let base = cfg.endpoint();
     let headers = auth_headers(cfg, api_key)?;
-    match cfg.kind.wire() {
+    match cfg.wire() {
         Wire::None | Wire::Cli => Err(AiError::ProviderNotConfigured(
             "offline".into(),
             "the offline advisor does not call tools".into(),
@@ -151,6 +154,11 @@ pub fn build_agent_request(
             url: base,
             headers,
             body: openai_body(&model, system_prompt, messages, tools),
+        }),
+        Wire::OpenAiResponses => Ok(BuiltAiRequest {
+            url: base,
+            headers,
+            body: openai_responses_body(&model, system_prompt, messages, tools),
         }),
         Wire::Anthropic => Ok(BuiltAiRequest {
             url: base,
@@ -178,7 +186,9 @@ fn openai_body(model: &str, system: &str, messages: &[AgentMessage], tools: &[To
     for m in messages {
         list.push(match m {
             AgentMessage::User(t) => json!({"role": "user", "content": t}),
-            AgentMessage::Assistant { text, tool_calls } => {
+            AgentMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut o = json!({"role": "assistant", "content": text});
                 if !tool_calls.is_empty() {
                     o["tool_calls"] = tool_calls
@@ -219,6 +229,70 @@ fn openai_body(model: &str, system: &str, messages: &[AgentMessage], tools: &[To
     body
 }
 
+fn openai_responses_body(
+    model: &str,
+    system: &str,
+    messages: &[AgentMessage],
+    tools: &[ToolDef],
+) -> Value {
+    let mut input = Vec::new();
+    for m in messages {
+        match m {
+            AgentMessage::User(t) => input.push(json!({"role": "user", "content": t})),
+            AgentMessage::Assistant {
+                text,
+                tool_calls,
+                reasoning_items,
+            } => {
+                // Reasoning items must be replayed verbatim before the next
+                // turn when store is false.
+                for item in reasoning_items {
+                    input.push(item.clone());
+                }
+                if !text.trim().is_empty() {
+                    input.push(json!({"role": "assistant", "content": text}));
+                }
+                for c in tool_calls {
+                    input.push(json!({
+                        "type": "function_call",
+                        "call_id": c.id,
+                        "name": c.name,
+                        "arguments": c.input.to_string()
+                    }));
+                }
+            }
+            AgentMessage::ToolResult {
+                call_id, content, ..
+            } => input.push(json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": content
+            })),
+        }
+    }
+    let mut body = json!({
+        "model": model,
+        "instructions": system,
+        "input": input,
+        "store": false
+    });
+    if !tools.is_empty() {
+        body["tools"] = tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "name": t.name,
+                    "description": t.description,
+                    "parameters": t.input_schema
+                })
+            })
+            .collect();
+    }
+    add_responses_reasoning_options(&mut body, model);
+    body
+}
+
 fn anthropic_body(
     model: &str,
     system: &str,
@@ -236,7 +310,9 @@ fn anthropic_body(
                     json!({"type": "text", "text": t}),
                 );
             }
-            AgentMessage::Assistant { text, tool_calls } => {
+            AgentMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut blocks = Vec::new();
                 if !text.trim().is_empty() {
                     blocks.push(json!({"type": "text", "text": text}));
@@ -289,7 +365,9 @@ fn gemini_body(system: &str, messages: &[AgentMessage], tools: &[ToolDef]) -> Va
     for m in messages {
         match m {
             AgentMessage::User(t) => push_part(&mut contents, "user", "parts", json!({"text": t})),
-            AgentMessage::Assistant { text, tool_calls } => {
+            AgentMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 let mut parts = Vec::new();
                 if !text.trim().is_empty() {
                     parts.push(json!({"text": text}));
@@ -360,6 +438,31 @@ pub fn provider_error(v: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Surface a failed or incomplete OpenAI Responses body.
+pub(crate) fn responses_error(v: &Value) -> Result<(), AiError> {
+    if let Some(err) = provider_error(v) {
+        return Err(AiError::Http(err));
+    }
+    match v.get("status").and_then(Value::as_str) {
+        Some("failed") => Err(AiError::Http(
+            v.pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("OpenAI response failed")
+                .to_string(),
+        )),
+        Some("incomplete") => {
+            let reason = v
+                .pointer("/incomplete_details/reason")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown reason");
+            Err(AiError::Json(format!(
+                "OpenAI response incomplete: {reason}"
+            )))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Reads an OpenAI-style `arguments` value: a JSON string, or an object
 /// from local servers that send one.
 pub(crate) fn openai_args(v: Option<&Value>) -> Value {
@@ -395,19 +498,24 @@ fn usage_at(v: &Value, pointer: &str) -> usize {
 }
 
 /// Parses a whole (not streamed) tool-enabled response.
-pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<AssistantTurn, AiError> {
+pub fn parse_agent_response(cfg: &AiProviderConfig, raw: &str) -> Result<AssistantTurn, AiError> {
     let v: Value = serde_json::from_str(raw).map_err(|e| AiError::Json(e.to_string()))?;
     if let Some(err) = provider_error(&v) {
         return Err(AiError::Http(err));
     }
+    if cfg.wire() == Wire::OpenAiResponses {
+        return parse_openai_responses_turn(&v, cfg.kind);
+    }
+    let kind = cfg.kind;
     let model = v
         .get("model")
         .or_else(|| v.get("modelVersion"))
         .and_then(Value::as_str)
         .unwrap_or(kind.default_model())
         .to_string();
-    match kind.wire() {
+    match cfg.wire() {
         Wire::None | Wire::Cli => Err(AiError::UnsupportedProvider("offline".into())),
+        Wire::OpenAiResponses => unreachable!(),
         Wire::OpenAiChat => {
             let msg = v
                 .pointer("/choices/0/message")
@@ -443,6 +551,7 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                     cache_read_tokens: usage_at(&v, "/usage/prompt_tokens_details/cached_tokens"),
                 },
                 model,
+                reasoning_items: Vec::new(),
             })
         }
         Wire::Anthropic => {
@@ -477,6 +586,7 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                     cache_read_tokens: usage_at(&v, "/usage/cache_read_input_tokens"),
                 },
                 model,
+                reasoning_items: Vec::new(),
             })
         }
         Wire::Gemini => {
@@ -514,9 +624,79 @@ pub fn parse_agent_response(kind: AiProviderKind, raw: &str) -> Result<Assistant
                     cache_read_tokens: usage_at(&v, "/usageMetadata/cachedContentTokenCount"),
                 },
                 model,
+                reasoning_items: Vec::new(),
             })
         }
     }
+}
+
+fn parse_openai_responses_turn(v: &Value, kind: AiProviderKind) -> Result<AssistantTurn, AiError> {
+    responses_error(v)?;
+    let model = v
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(kind.default_model())
+        .to_string();
+    let output = v
+        .get("output")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AiError::Json("response has no output".into()))?;
+    let mut text = String::new();
+    let mut calls = Vec::new();
+    let mut reasoning_items = Vec::new();
+    for item in output {
+        match item.get("type").and_then(Value::as_str) {
+            Some("message") => {
+                for part in item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(Vec::as_slice)
+                    .unwrap_or_default()
+                {
+                    if part.get("type").and_then(Value::as_str) == Some("output_text")
+                        && let Some(t) = part.get("text").and_then(Value::as_str)
+                    {
+                        text.push_str(t);
+                    }
+                }
+            }
+            Some("function_call") => {
+                let name = item.get("name").and_then(Value::as_str).unwrap_or_default();
+                if name.is_empty() {
+                    continue;
+                }
+                let id = item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        item.get("id")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map_or_else(|| format!("call_{}", calls.len()), str::to_string);
+                calls.push(ToolCall {
+                    id,
+                    name: name.to_string(),
+                    input: openai_args(item.get("arguments")),
+                    signature: None,
+                });
+            }
+            Some("reasoning") => reasoning_items.push(item.clone()),
+            _ => {}
+        }
+    }
+    Ok(AssistantTurn {
+        text,
+        tool_calls: calls,
+        usage: Usage {
+            input_tokens: usage_at(v, "/usage/input_tokens"),
+            output_tokens: usage_at(v, "/usage/output_tokens"),
+            cache_read_tokens: usage_at(v, "/usage/input_tokens_details/cached_tokens"),
+        },
+        model,
+        reasoning_items,
+    })
 }
 
 #[cfg(test)]
@@ -553,6 +733,7 @@ mod tests {
             AgentMessage::Assistant {
                 text: String::new(),
                 tool_calls: vec![call("a"), call("b")],
+                reasoning_items: Vec::new(),
             },
             res("a"),
             res("b"),
@@ -561,21 +742,125 @@ mod tests {
 
     #[test]
     fn openai_roundtrip() {
-        let cfg = AiProviderConfig {
-            kind: AiProviderKind::OpenAi,
-            ..Default::default()
-        };
+        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        cfg.base_url = "https://api.openai.com/v1/chat/completions".into();
         let b = build_agent_request(&cfg, "S", &convo(), &[tool()], Some("k")).unwrap();
         assert_eq!(b.body["tools"][0]["function"]["name"], "run_select");
         assert_eq!(b.body["messages"][2]["tool_calls"][1]["id"], "b");
         assert_eq!(b.body["messages"][4]["role"], "tool");
         let t = parse_agent_response(
-            AiProviderKind::OpenAi,
+            &cfg,
             r#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"x","function":{"name":"run_select","arguments":"{\"sql\":\"select 2\"}"}}]}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
         )
         .unwrap();
         assert_eq!(t.tool_calls[0].input["sql"], "select 2");
         assert_eq!(t.usage.input_tokens, 3);
+    }
+
+    #[test]
+    fn openai_responses_roundtrip_and_reasoning_replay() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let first = parse_agent_response(
+            &cfg,
+            r#"{
+                "model":"gpt-6.1-sol","status":"completed",
+                "output":[
+                    {"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"think"}],"encrypted_content":"ENC"},
+                    {"type":"function_call","id":"fc_1","call_id":"call_1","name":"run_select","arguments":"{\"sql\":\"select 1\"}"}
+                ],
+                "usage":{"input_tokens":10,"output_tokens":4,"input_tokens_details":{"cached_tokens":2}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(first.text, "");
+        assert_eq!(first.tool_calls.len(), 1);
+        assert_eq!(first.tool_calls[0].id, "call_1");
+        assert_eq!(first.tool_calls[0].input["sql"], "select 1");
+        assert_eq!(first.usage.input_tokens, 10);
+        assert_eq!(first.usage.output_tokens, 4);
+        assert_eq!(first.usage.cache_read_tokens, 2);
+        assert_eq!(first.reasoning_items.len(), 1);
+        assert_eq!(first.reasoning_items[0]["encrypted_content"], "ENC");
+
+        let msgs = vec![
+            AgentMessage::User("hi".into()),
+            AgentMessage::Assistant {
+                text: String::new(),
+                tool_calls: first.tool_calls.clone(),
+                reasoning_items: first.reasoning_items.clone(),
+            },
+            AgentMessage::ToolResult {
+                call_id: "call_1".into(),
+                name: "run_select".into(),
+                content: "1".into(),
+                is_error: false,
+            },
+        ];
+        let b = build_agent_request(&cfg, "S", &msgs, &[tool()], Some("k")).unwrap();
+        assert_eq!(b.url, "https://api.openai.com/v1/responses");
+        assert_eq!(b.body["model"], "gpt-6.1-sol");
+        assert_eq!(b.body["instructions"], "S");
+        assert_eq!(b.body["store"], false);
+        assert_eq!(b.body["reasoning"]["summary"], "auto");
+        assert_eq!(b.body["include"][0], "reasoning.encrypted_content");
+        assert!(b.body.get("temperature").is_none());
+        assert_eq!(b.body["tools"][0]["type"], "function");
+        assert_eq!(b.body["tools"][0]["name"], "run_select");
+        assert_eq!(b.body["tools"][0]["description"], "d");
+        assert_eq!(b.body["tools"][0]["parameters"]["type"], "object");
+        let input = b.body["input"].as_array().unwrap();
+        assert_eq!(input[0]["role"], "user");
+        assert_eq!(input[0]["content"], "hi");
+        assert_eq!(input[1], first.reasoning_items[0]);
+        assert_eq!(input[2]["type"], "function_call");
+        assert_eq!(input[2]["call_id"], "call_1");
+        assert_eq!(input[2]["name"], "run_select");
+        assert_eq!(input[2]["arguments"], "{\"sql\":\"select 1\"}");
+        assert_eq!(input[3]["type"], "function_call_output");
+        assert_eq!(input[3]["call_id"], "call_1");
+        assert_eq!(input[3]["output"], "1");
+    }
+
+    #[test]
+    fn openai_responses_parses_text_call_and_errors() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let t = parse_agent_response(
+            &cfg,
+            r#"{
+                "model":"gpt-6.1-sol","status":"completed",
+                "output":[
+                    {"type":"message","content":[{"type":"output_text","text":"Let me look."}]},
+                    {"type":"function_call","call_id":"c9","name":"run_select","arguments":"{\"sql\":\"s\"}"}
+                ],
+                "usage":{"input_tokens":3,"output_tokens":2}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(t.text, "Let me look.");
+        assert_eq!(t.tool_calls[0].id, "c9");
+        assert_eq!(t.tool_calls[0].input["sql"], "s");
+        assert_eq!(t.usage.input_tokens, 3);
+        assert_eq!(t.model, "gpt-6.1-sol");
+
+        let e = parse_agent_response(
+            &cfg,
+            r#"{"error":{"message":"quota gone","type":"insufficient_quota"}}"#,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("quota gone"), "{e}");
+        let e = parse_agent_response(
+            &cfg,
+            r#"{"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]}"#,
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("content_filter"), "{e}");
+        // Non-reasoning Responses models do not get `reasoning`/`include`.
+        let mut plain = cfg.clone();
+        plain.model = "chat-model".into();
+        let b = build_agent_request(&plain, "S", &convo(), &[], Some("k")).unwrap();
+        assert!(b.body.get("reasoning").is_none());
+        assert!(b.body.get("include").is_none());
+        assert!(b.body.get("temperature").is_none());
     }
 
     #[test]
@@ -589,7 +874,7 @@ mod tests {
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
         let t = parse_agent_response(
-            AiProviderKind::Anthropic,
+            &cfg,
             r#"{"content":[{"type":"text","text":"ok"},{"type":"tool_use","id":"t1","name":"run_select","input":{"sql":"s"}}],"usage":{"input_tokens":1,"output_tokens":1}}"#,
         )
         .unwrap();
@@ -609,7 +894,7 @@ mod tests {
         let contents = b.body["contents"].as_array().unwrap();
         assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
         let t = parse_agent_response(
-            AiProviderKind::Gemini,
+            &cfg,
             r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"run_select","args":{"sql":"s"}}}]}}]}"#,
         )
         .unwrap();
@@ -658,8 +943,12 @@ mod tests {
 
     #[test]
     fn gemini_call_ids_and_signatures_round_trip() {
+        let gemini = AiProviderConfig {
+            kind: AiProviderKind::Gemini,
+            ..Default::default()
+        };
         let t = parse_agent_response(
-            AiProviderKind::Gemini,
+            &gemini,
             r#"{"candidates":[{"content":{"parts":[
                 {"functionCall":{"id":"fc-7","name":"get_ddl","args":{}},"thoughtSignature":"sig"},
                 {"functionCall":{"name":"list_schemas","args":{}}}]}}]}"#,
@@ -674,6 +963,7 @@ mod tests {
             AgentMessage::Assistant {
                 text: String::new(),
                 tool_calls: t.tool_calls.clone(),
+                reasoning_items: Vec::new(),
             },
             AgentMessage::ToolResult {
                 call_id: "fc-7".into(),
@@ -688,11 +978,7 @@ mod tests {
                 is_error: true,
             },
         ];
-        let cfg = AiProviderConfig {
-            kind: AiProviderKind::Gemini,
-            ..Default::default()
-        };
-        let b = build_agent_request(&cfg, "S", &msgs, &[], Some("k")).unwrap();
+        let b = build_agent_request(&gemini, "S", &msgs, &[], Some("k")).unwrap();
         let contents = b.body["contents"].as_array().unwrap();
         assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "sig");
         assert_eq!(contents[1]["parts"][0]["functionCall"]["id"], "fc-7");
@@ -735,21 +1021,30 @@ mod tests {
 
     #[test]
     fn provider_errors_and_odd_arguments() {
+        let anthropic = AiProviderConfig {
+            kind: AiProviderKind::Anthropic,
+            ..Default::default()
+        };
         let e = parse_agent_response(
-            AiProviderKind::Anthropic,
+            &anthropic,
             r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#,
         )
         .unwrap_err();
         assert!(e.to_string().contains("Overloaded"));
-        let e = parse_agent_response(
-            AiProviderKind::Gemini,
-            r#"{"candidates":[{"finishReason":"SAFETY"}]}"#,
-        )
-        .unwrap_err();
+        let gemini = AiProviderConfig {
+            kind: AiProviderKind::Gemini,
+            ..Default::default()
+        };
+        let e = parse_agent_response(&gemini, r#"{"candidates":[{"finishReason":"SAFETY"}]}"#)
+            .unwrap_err();
         assert!(e.to_string().contains("SAFETY"));
         // Some local servers send arguments as an object, or as "".
+        let ollama = AiProviderConfig {
+            kind: AiProviderKind::LocalOllama,
+            ..Default::default()
+        };
         let t = parse_agent_response(
-            AiProviderKind::LocalOllama,
+            &ollama,
             r#"{"choices":[{"message":{"content":"","tool_calls":[
                 {"function":{"name":"a","arguments":{"x":1}}},
                 {"function":{"name":"b","arguments":""}}]}}]}"#,
@@ -764,10 +1059,7 @@ mod tests {
     fn offline_and_missing_keys_fail_before_any_request() {
         let offline = AiProviderConfig::default();
         assert!(build_agent_request(&offline, "S", &convo(), &[], None).is_err());
-        let openai = AiProviderConfig {
-            kind: AiProviderKind::OpenAi,
-            ..Default::default()
-        };
+        let openai = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
         assert!(build_agent_request(&openai, "S", &convo(), &[], None).is_err());
         let ollama = AiProviderConfig {
             kind: AiProviderKind::LocalOllama,

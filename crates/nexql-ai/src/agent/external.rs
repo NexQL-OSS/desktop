@@ -1130,6 +1130,7 @@ mod tests {
             AgentMessage::Assistant {
                 text: "answer".into(),
                 tool_calls: Vec::new(),
+                reasoning_items: Vec::new(),
             },
         ];
         let prompt = render_prompt("sys", &history, "second", true);

@@ -1149,6 +1149,7 @@ impl NexqlDesktopApp {
                                 AgentMessage::Assistant {
                                     text: "Understood. I will continue from that summary.".into(),
                                     tool_calls: Vec::new(),
+                                    reasoning_items: Vec::new(),
                                 },
                             ];
                         }
@@ -2065,7 +2066,9 @@ fn transcript_text(messages: &[AgentMessage]) -> String {
             AgentMessage::User(t) => {
                 out.push_str(&format!("User: {}\n\n", truncate_chars(t, 3000)))
             }
-            AgentMessage::Assistant { text, tool_calls } => {
+            AgentMessage::Assistant {
+                text, tool_calls, ..
+            } => {
                 if !text.is_empty() {
                     out.push_str(&format!("Assistant: {}\n\n", truncate_chars(text, 3000)));
                 }
@@ -2335,6 +2338,7 @@ async fn run_external(mut turn: ExternalTurn<'_>) -> Result<StopReason, String> 
     turn.session.messages.push(AgentMessage::Assistant {
         text: outcome.text,
         tool_calls: Vec::new(),
+        reasoning_items: Vec::new(),
     });
     Ok(outcome.stop)
 }

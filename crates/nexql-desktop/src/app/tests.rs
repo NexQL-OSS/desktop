@@ -1354,7 +1354,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
     wait_until(&mut cx, &app, "the other database", |app, _| {
         app.live().is_some()
             && !app.ws.catalog_loading
-            && matches!(app.ws.server_tree.databases, Some(Ok(_)))
+            && matches!(
+                &app.ws.server_tree.databases,
+                Some(Ok(l)) if l.iter().any(|d| d.name == "ui_db_tmp2")
+            )
     });
     app.read_with(&cx, |app, _| {
         assert_eq!(app.database_name(), "ui_db_tmp2");

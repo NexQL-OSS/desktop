@@ -36,6 +36,10 @@ pub enum AgentMessage {
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,
+        /// OpenAI Responses output items (reasoning) to replay verbatim on the
+        /// next round; empty for other providers.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reasoning_items: Vec<Value>,
     },
     ToolResult {
         call_id: String,
@@ -68,6 +72,8 @@ pub struct AssistantTurn {
     pub tool_calls: Vec<ToolCall>,
     pub usage: Usage,
     pub model: String,
+    /// OpenAI Responses output items (reasoning) to replay verbatim.
+    pub reasoning_items: Vec<Value>,
 }
 
 /// Outcome of a tool execution.
