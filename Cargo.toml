@@ -49,14 +49,16 @@ panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
-# Shared crates from nexql-mcp, pinned to a release tag (ADR-002). The
-# `[patch]` below swaps them for a sibling `../mcp` checkout; bump the tag
-# here and the `ref:` in .github/workflows/*.yml together.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.5", version = "0.7.5" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.5", version = "0.7.5" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.5", version = "0.7.5" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.5", version = "0.7.5" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", tag = "v0.7.5", version = "0.7.5" }
+# Shared crates from nexql-mcp, always the latest `main` (ADR-002, revised: no
+# tag pin). Cargo.lock records the commit; `cargo update -p nexql-conn -p
+# nexql-policy -p nexql-index -p nexql-tools -p nexql-proto` moves it to the
+# newest mcp. The `[patch]` below swaps them for a sibling `../mcp` checkout.
+# The workflows check out mcp `main` to match.
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
@@ -99,9 +101,9 @@ zeroize = "1"
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 # Co-development override (ADR-002): build the shared crates from a sibling
-# `../mcp` checkout instead of the pinned tag. CI checks out `mcp` at the same
-# tag, and also builds once with this section removed to prove the pin alone
-# resolves. Delete this section to build from the tag.
+# `../mcp` checkout instead of the git `main` branch. CI checks out `mcp` `main`, and also
+# builds once with this section removed to prove the git dependency alone
+# resolves. Delete this section to build from git.
 [patch."https://github.com/NexQL-OSS/mcp"]
 nexql-conn = { path = "../mcp/crates/nexql-conn" }
 nexql-policy = { path = "../mcp/crates/nexql-policy" }

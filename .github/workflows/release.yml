@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: v0.7.5 # keep equal to the mcp tag pinned in Cargo.toml (ADR-002)
+          ref: main # always the latest mcp, matching branch = "main" in Cargo.toml (ADR-002)
           path: mcp
       - uses: actions/checkout@v4
         with:

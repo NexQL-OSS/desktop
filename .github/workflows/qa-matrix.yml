@@ -53,7 +53,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: v0.7.5
+          ref: main
           path: mcp
       - uses: actions/checkout@v4
         with:
