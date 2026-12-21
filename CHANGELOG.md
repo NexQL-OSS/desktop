@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-21
+
+### Changed
+
+- **OpenAI uses the Responses API.** `gpt-4o` and `gpt-4.1` leave the Chat Completions API on 2027-01-14, and the GPT-6 models only call tools through Responses. Streaming, tool calls and reasoning items carry across turns. A provider whose base URL ends in `/chat/completions` keeps the old wire.
+- **Default models are refreshed:** OpenAI `gpt-6.1-sol`, Anthropic `claude-sonnet-5-5`, Gemini `gemini-3.8-flash`, DeepSeek `deepseek-flash`, OpenRouter `anthropic/claude-sonnet-5.5`. Moonshot and Mistral keep their defaults.
+
+### Fixed
+
+- A flaky live-server test no longer fails when the refreshed list arrives late.
+
 ## [0.2.2] - 2026-12-18
 
 0.2.1 was never released on its own; everything in it ships here, listed under "From 0.2.1" below.
