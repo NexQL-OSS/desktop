@@ -3,7 +3,6 @@
     "allow": [
       "mcp__plugin_brain_brain__brain_context",
       "mcp__terminal__read_terminal",
-      "mcp__gortex__explore",
       "mcp__claude-artifacts__read_file",
       "mcp__hearthbot__read_thread",
       "Bash(cargo fmt --all -- --check)",
