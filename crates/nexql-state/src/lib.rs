@@ -14,4 +14,4 @@ pub use models::{
     AiSessionRecord, AiSessionSummary, AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry,
     NewHistoryEntry, PrivacyMode, QueryBaseline, SavedQuery, WorkspaceLayout,
 };
-pub use store::{StateError, StateStore, sanitize_sql_for_storage};
+pub use store::{StateError, StateStore, latest_backup, sanitize_sql_for_storage};

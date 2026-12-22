@@ -1,13 +1,13 @@
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OptionalExtension, params};
 use thiserror::Error;
 use uuid::Uuid;
 
-use crate::migrations::apply_migrations;
+use crate::migrations::{CURRENT_SCHEMA_VERSION, apply_migrations, file_version};
 use crate::models::{
     AiSessionRecord, AiSessionSummary, AuditEntry, CellOutputRecord, HistoryEntry, NewAuditEntry,
     NewHistoryEntry, PrivacyMode, QueryBaseline, SavedQuery, WorkspaceLayout,
@@ -23,6 +23,17 @@ pub enum StateError {
     LockPoisoned,
     #[error("the key does not open this state database")]
     BadKey,
+    /// The file was written by a newer app and says older ones must not use
+    /// it. It has not been changed.
+    #[error("the local database needs {}", match .needs_app {
+        Some(version) => format!("NexQL Desktop {version} or newer"),
+        None => "a newer NexQL Desktop".to_string(),
+    })]
+    TooNew { needs_app: Option<String> },
+    /// The copy made before an update could not be written, so the update did
+    /// not run and the file is as it was.
+    #[error("the local database could not be backed up before updating it: {0}")]
+    Backup(String),
 }
 
 const REDACTED: &str = "/* unparseable SQL redacted under HipaaStrict */";
@@ -100,9 +111,102 @@ fn open_with_key(path: &Path, key_hex: &str) -> Result<Connection, StateError> {
     let conn = Connection::open(path)?;
     conn.execute_batch(&format!("PRAGMA key = \"x'{key_hex}'\";"))?;
     // The key is only checked on the first read.
+    // Only "not a database" means a wrong key: a locked or unreadable file is
+    // some other problem, and the caller moves a file with a wrong key aside.
     conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-        .map_err(|_| StateError::BadKey)?;
+        .map_err(|e| match e.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::NotADatabase) => StateError::BadKey,
+            _ => StateError::Sqlite(e),
+        })?;
     Ok(conn)
+}
+
+/// `state.db.v2.bak`: the copy made before schema version 2 was updated.
+fn backup_path(path: &Path, version: i64) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_owned();
+    name.push(format!(".v{version}.bak"));
+    path.with_file_name(name)
+}
+
+/// The copy made before the last schema update of the database at `path`, if
+/// there is one.
+pub fn latest_backup(path: &Path) -> Option<PathBuf> {
+    backups(path)
+        .into_iter()
+        .max_by_key(|(version, _)| *version)
+        .map(|(_, file)| file)
+}
+
+fn backups(path: &Path) -> Vec<(i64, PathBuf)> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let prefix = format!("{name}.v");
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let version = file
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .strip_suffix(".bak")?
+                .parse()
+                .ok()?;
+            Some((version, entry.path()))
+        })
+        .collect()
+}
+
+/// Writes an encrypted copy of the open database next to it, and removes the
+/// copies of earlier updates once the new one is complete.
+fn back_up(
+    conn: &Connection,
+    path: &Path,
+    version: i64,
+    key_hex: &str,
+) -> Result<PathBuf, StateError> {
+    let target = backup_path(path, version);
+    let mut partial = target.clone().into_os_string();
+    // Two copies of the app may start at once.
+    partial.push(format!(".part-{}", std::process::id()));
+    let partial = PathBuf::from(partial);
+    let failed = |e: String| {
+        let _ = std::fs::remove_file(&partial);
+        StateError::Backup(e)
+    };
+    let _ = std::fs::remove_file(&partial);
+
+    // Exists before SQLite writes to it, so it is never readable by others.
+    std::fs::File::create(&partial).map_err(|e| failed(e.to_string()))?;
+    restrict_to_owner(&partial, 0o600).map_err(|e| failed(e.to_string()))?;
+    let quoted = partial.to_string_lossy().replace('\'', "''");
+    conn.execute_batch(&format!(
+        "ATTACH DATABASE '{quoted}' AS backup KEY \"x'{key_hex}'\";"
+    ))
+    .map_err(|e| failed(e.to_string()))?;
+    let copied = conn.query_row("SELECT sqlcipher_export('backup')", [], |_| Ok(()));
+    let detached = conn.execute_batch("DETACH DATABASE backup;");
+    copied.and(detached).map_err(|e| failed(e.to_string()))?;
+
+    // A copy that does not open is worse than none: it would be trusted.
+    let same = open_with_key(&partial, key_hex)
+        .and_then(|copy| Ok(file_version(&copy)?.schema == version))
+        .map_err(|e| failed(e.to_string()))?;
+    if !same {
+        return Err(failed("the copy is not complete".into()));
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&partial)
+        .and_then(|f| f.sync_all())
+        .and_then(|()| std::fs::rename(&partial, &target))
+        .map_err(|e| failed(e.to_string()))?;
+    for (_, old) in backups(path).into_iter().filter(|(_, f)| *f != target) {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(target)
 }
 
 /// Rewrites a database from an earlier build, which was not encrypted.
@@ -131,7 +235,10 @@ pub struct StateStore {
 impl StateStore {
     /// Opens (or creates) an encrypted `state.db` at `path` and applies
     /// additive migrations. `key_hex` is 32 random bytes in hex. A plaintext
-    /// database found at `path` is encrypted in place.
+    /// database found at `path` is encrypted in place. Before an older schema
+    /// is updated, an encrypted copy is written beside the file (see
+    /// [`latest_backup`]). A file that says it needs a newer app is refused
+    /// and left alone.
     pub fn open(
         path: impl AsRef<Path>,
         privacy: PrivacyMode,
@@ -146,7 +253,16 @@ impl StateStore {
             encrypt_existing(path, key_hex)?;
         }
         let conn = open_with_key(path, key_hex)?;
+        let found = file_version(&conn)?;
+        if found.min_reader > CURRENT_SCHEMA_VERSION {
+            return Err(StateError::TooNew {
+                needs_app: found.min_app,
+            });
+        }
         restrict_to_owner(path, 0o600)?;
+        if (1..CURRENT_SCHEMA_VERSION).contains(&found.schema) {
+            back_up(&conn, path, found.schema, key_hex)?;
+        }
         apply_migrations(&conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -924,5 +1040,180 @@ mod tests {
         ));
         let reopened = StateStore::open(&path, PrivacyMode::Standard, &good).unwrap();
         assert_eq!(reopened.list_history(10).unwrap().len(), 1);
+    }
+
+    const KEY: &str = "3131313131313131313131313131313131313131313131313131313131313131";
+
+    /// A database as an app that knew only schema version 2 left it.
+    fn version_2_file(dir: &Path) -> PathBuf {
+        let path = dir.join("state.db");
+        let store = StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap();
+        store
+            .record_history(&NewHistoryEntry {
+                profile_id: "p".into(),
+                database_name: "db".into(),
+                sql: "SELECT 'kept'".into(),
+                statement_count: 1,
+                duration_ms: 1,
+                row_count: None,
+                succeeded: true,
+                error_code: None,
+                created_at: 1,
+            })
+            .unwrap();
+        store
+            .with_connection(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE state_meta; DELETE FROM schema_migrations WHERE version > 2;",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        path
+    }
+
+    fn schema_of(path: &Path) -> i64 {
+        file_version(&open_with_key(path, KEY).unwrap())
+            .unwrap()
+            .schema
+    }
+
+    #[test]
+    fn an_encrypted_copy_is_made_before_the_schema_is_updated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = version_2_file(dir.path());
+        std::fs::write(dir.path().join("state.db.v1.bak"), b"an earlier update").unwrap();
+
+        let store = StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap();
+        assert_eq!(store.list_history(10).unwrap().len(), 1);
+        drop(store);
+        assert_eq!(schema_of(&path), CURRENT_SCHEMA_VERSION);
+
+        let copy = latest_backup(&path).expect("a copy");
+        assert_eq!(copy, dir.path().join("state.db.v2.bak"));
+        assert_eq!(schema_of(&copy), 2, "from before the update");
+        assert!(!is_plaintext_database(&copy));
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::metadata(&copy).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!dir.path().join("state.db.v1.bak").exists(), "one is kept");
+
+        // Nothing to update: no new copy, and the old one stays.
+        let before = std::fs::read(&copy).unwrap();
+        drop(StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap());
+        assert_eq!(std::fs::read(&copy).unwrap(), before);
+
+        // The copy opens as a database of its own.
+        let restored = StateStore::open(&copy, PrivacyMode::Standard, KEY).unwrap();
+        assert_eq!(
+            restored.list_history(10).unwrap()[0].sql_text,
+            "SELECT 'kept'"
+        );
+    }
+
+    #[test]
+    fn a_new_database_needs_no_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap());
+        assert_eq!(latest_backup(&path), None);
+    }
+
+    #[test]
+    fn a_failed_copy_leaves_the_database_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = version_2_file(dir.path());
+        let earlier = dir.path().join("state.db.v1.bak");
+        std::fs::write(&earlier, b"an earlier update").unwrap();
+        // The copy cannot be put in place: a folder has its name.
+        std::fs::create_dir_all(dir.path().join("state.db.v2.bak/x")).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            StateStore::open(&path, PrivacyMode::Standard, KEY),
+            Err(StateError::Backup(_))
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(schema_of(&path), 2);
+        assert!(earlier.exists(), "the last good copy is kept");
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_file_for_newer_apps_is_refused_and_not_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let store = StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap();
+        store
+            .with_connection(|conn| {
+                conn.execute_batch(&format!(
+                    "UPDATE state_meta SET value = '{}' WHERE key = 'min_reader_version'; \
+                     INSERT INTO state_meta VALUES ('min_reader_app', '2.0.0'); \
+                     INSERT INTO schema_migrations VALUES ({}, 1); \
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                    CURRENT_SCHEMA_VERSION + 1,
+                    CURRENT_SCHEMA_VERSION + 1,
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        let before = std::fs::read(&path).unwrap();
+        let err = StateStore::open(&path, PrivacyMode::Standard, KEY)
+            .err()
+            .expect("refused");
+        assert!(matches!(err, StateError::TooNew { .. }));
+        assert_eq!(
+            err.to_string(),
+            "the local database needs NexQL Desktop 2.0.0 or newer"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Newer, but it does not ask for a newer app: used as it is, and its
+    /// version is not lowered.
+    #[test]
+    fn a_newer_file_that_older_apps_may_use_stays_newer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        let newer = CURRENT_SCHEMA_VERSION + 1;
+        let store = StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap();
+        store
+            .with_connection(|conn| {
+                conn.execute_batch(&format!(
+                    "UPDATE state_meta SET value = '2' WHERE key = 'min_reader_version'; \
+                     INSERT INTO schema_migrations VALUES ({newer}, 1);"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        drop(StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap());
+        let found = file_version(&open_with_key(&path, KEY).unwrap()).unwrap();
+        assert_eq!((found.schema, found.min_reader), (newer, 2));
+        assert_eq!(latest_backup(&path), None);
+    }
+
+    /// The caller moves a file with a wrong key aside, so a file that is only
+    /// busy must not be reported as one.
+    #[test]
+    fn a_locked_file_is_not_a_wrong_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        drop(StateStore::open(&path, PrivacyMode::Standard, KEY).unwrap());
+        let other = open_with_key(&path, KEY).unwrap();
+        other
+            .execute_batch("PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE;")
+            .unwrap();
+        assert!(matches!(
+            StateStore::open(&path, PrivacyMode::Standard, KEY),
+            Err(StateError::Sqlite(_))
+        ));
     }
 }

@@ -87,6 +87,10 @@ pub fn open(data_dir: &Path, privacy: PrivacyMode) -> Result<(StateStore, Option
                 chrono::Utc::now().timestamp()
             ));
             std::fs::rename(&db, &aside).map_err(|e| e.to_string())?;
+            // The newest entries may still be in the write-ahead log.
+            for end in ["-wal", "-shm"] {
+                let _ = std::fs::rename(with_end(&db, end), with_end(&aside, end));
+            }
             let store = StateStore::open(&db, privacy, &key).map_err(|e| e.to_string())?;
             Ok((
                 store,
@@ -96,8 +100,25 @@ pub fn open(data_dir: &Path, privacy: PrivacyMode) -> Result<(StateStore, Option
                 )),
             ))
         }
+        // Written by a newer version that says this one must not touch it.
+        Err(e @ StateError::TooNew { .. }) => {
+            let copy = nexql_state::latest_backup(&db).map_or_else(String::new, |copy| {
+                format!(
+                    " To go on with the copy made before that update, close NexQL, move {} to a safe place and rename {} to state.db.",
+                    db.display(),
+                    copy.display()
+                )
+            });
+            memory_only(format!("{e}.{copy}"))
+        }
         Err(e) => memory_only(e.to_string()),
     }
+}
+
+fn with_end(path: &Path, end: &str) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(end);
+    name.into()
 }
 
 #[cfg(test)]
@@ -136,5 +157,82 @@ mod tests {
             std::fs::read(dir.path().join("state.db")).unwrap(),
             b"precious"
         );
+    }
+
+    #[test]
+    fn a_database_for_a_newer_app_is_left_alone_and_the_copy_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let (store, _) = open(dir.path(), PrivacyMode::Standard).unwrap();
+        store
+            .with_connection(|conn| {
+                conn.execute_batch(
+                    "UPDATE state_meta SET value = '9999' WHERE key = 'min_reader_version'; \
+                     INSERT INTO state_meta VALUES ('min_reader_app', '2.0.0'); \
+                     PRAGMA wal_checkpoint(TRUNCATE);",
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::write(dir.path().join("state.db.v2.bak"), b"copy").unwrap();
+        let before = std::fs::read(&db).unwrap();
+
+        let (_, warning) = open(dir.path(), PrivacyMode::Standard).unwrap();
+        let warning = warning.unwrap();
+        for part in ["will not be saved", "2.0.0 or newer", "state.db.v2.bak"] {
+            assert!(warning.contains(part), "{warning}");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let aside = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains("unreadable"));
+        assert!(!aside, "it is not a wrong key");
+    }
+
+    /// The app was killed, so its newest entry is only in the write-ahead
+    /// log, and then the key file was replaced.
+    #[test]
+    fn a_database_moved_aside_keeps_its_newest_entries() {
+        let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (store, _) = open(dir.path(), PrivacyMode::Standard).unwrap();
+        store
+            .record_audit(&nexql_state::NewAuditEntry {
+                actor: "me".into(),
+                profile_id: "p".into(),
+                database_name: "db".into(),
+                access_mode: "READ".into(),
+                action: "query".into(),
+                sql: "SELECT 1".into(),
+                approved_by: None,
+                created_at: 1,
+            })
+            .unwrap();
+        let there = other.path().join("state.db");
+        for end in ["", "-wal"] {
+            let from = with_end(&dir.path().join("state.db"), end);
+            std::fs::copy(from, with_end(&there, end)).unwrap();
+        }
+        assert!(std::fs::metadata(with_end(&there, "-wal")).unwrap().len() > 0);
+
+        // Stored under one name for the whole computer: the next line makes
+        // a new one.
+        let key = load_or_create_key(dir.path()).unwrap();
+        let (new, warning) = open(other.path(), PrivacyMode::Standard).unwrap();
+        assert!(warning.unwrap().contains("did not match its key"));
+        assert!(new.list_audit(10).unwrap().is_empty());
+
+        let aside = std::fs::read_dir(other.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.to_string_lossy();
+                name.contains("unreadable") && !name.ends_with("-wal") && !name.ends_with("-shm")
+            })
+            .unwrap();
+        let found = StateStore::open(&aside, PrivacyMode::Standard, &key).unwrap();
+        assert_eq!(found.list_audit(10).unwrap().len(), 1);
     }
 }
