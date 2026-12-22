@@ -50,10 +50,10 @@ panic = "abort"
 [workspace.dependencies]
 gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
 # Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change it here,
-# in every mcp `ref:` under .github/workflows and in packaging/linux/PKGBUILD,
-# then run `cargo update -p nexql-conn -p nexql-policy -p nexql-index -p
-# nexql-tools -p nexql-proto`. The `[patch]` below swaps them for a sibling
-# `../mcp` checkout, which has to be at the same commit.
+# in every mcp `ref:` under .github/workflows and in packaging/linux/PKGBUILD.
+# Cargo.lock holds only their version, because the `[patch]` below swaps them
+# for a sibling `../mcp` checkout, which has to be at the same commit.
+# `cargo update -p nexql-conn` and the like also move unrelated crates.
 nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
 nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
 nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
