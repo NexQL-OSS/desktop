@@ -5,7 +5,7 @@ WIN_TARGET ?= x86_64-pc-windows-msvc
 NEXQL_TEST_PG_URL ?= postgres://postgres@127.0.0.1:$(PG_PORT)/postgres?sslmode=disable
 
 .PHONY: help build build-release run run-debug doctor diagnostics smoke gpu-info \
-	fmt fmt-check clippy test check agent-check pg-up pg-down test-live test-ssh test-all package-appdir build-windows package-windows clean-ci
+	dev-mcp fmt fmt-check clippy test check agent-check pg-up pg-down test-live test-ssh test-all package-appdir build-windows package-windows clean-ci
 
 help:
 	@echo "NexQL Desktop targets:"
@@ -20,6 +20,7 @@ help:
 	@echo "  fmt            Format workspace with rustfmt"
 	@echo "  fmt-check      Check formatting without editing"
 	@echo "  clippy         Lint workspace with -D warnings"
+	@echo "  dev-mcp        Check the workspace against the sibling ../mcp checkout"
 	@echo "  test           Run unit tests (cargo test --workspace)"
 	@echo "  check          Run fmt-check + clippy + test"
 	@echo "  agent-check    Fresh test database, then fmt + quiet clippy + tests"
@@ -91,6 +92,13 @@ pg-up:
 
 pg-down:
 	@docker rm -f $(PG_CONTAINER) >/dev/null 2>&1 || true
+
+# Checks the workspace against the sibling ../mcp checkout, then puts the lock
+# file back: the committed one names the pinned mcp commit.
+dev-mcp:
+	@cp Cargo.lock target/Cargo.lock.pinned
+	@cargo --config dev/sibling-mcp.toml check --workspace --all-targets; code=$$?; \
+		mv target/Cargo.lock.pinned Cargo.lock; exit $$code
 
 test-live:
 	NEXQL_TEST_PG_URL='$(NEXQL_TEST_PG_URL)' cargo test --workspace -- --nocapture

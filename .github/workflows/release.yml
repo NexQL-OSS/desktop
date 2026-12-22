@@ -10,6 +10,19 @@ permissions:
   contents: write
 
 jobs:
+  # A tag is only published when these pass on that same tag. A run by hand
+  # builds the packages without them, and publishes nothing.
+  ci:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+  qa:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/qa-matrix.yml
+    permissions:
+      contents: read
+
   build:
     strategy:
       fail-fast: false
@@ -58,16 +71,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
 
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
@@ -90,7 +94,7 @@ jobs:
 
       - name: Build release binary
         working-directory: desktop
-        run: cargo build --release -p nexql-desktop --target ${{ matrix.target }}
+        run: cargo build --release --locked -p nexql-desktop --target ${{ matrix.target }}
 
       # Signing comes before every package, so the archive, the installer and
       # the checksums made later in `publish` all see the signed file.
@@ -275,7 +279,8 @@ jobs:
           if-no-files-found: warn
 
   publish:
-    needs: build
+    # No `always()` here: a failed or skipped job above leaves this one skipped.
+    needs: [build, ci, qa]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

@@ -3,7 +3,7 @@
 Rust workspace for **NexQL Desktop** (GPUI native PostgreSQL workbench).
 
 ## Architecture & Interop Rules
-- Standalone repository reusing `nexql-conn`, `nexql-policy`, `nexql-index`, `nexql-tools`, and `nexql-proto` via pinned deps with local `[patch]` override to `../mcp/crates/*` during co-development (ADR-002).
+- Standalone repository reusing `nexql-conn`, `nexql-policy`, `nexql-index`, `nexql-tools`, and `nexql-proto` via pinned git deps; for co-development against `../mcp` add `--config dev/sibling-mcp.toml` to cargo commands and do not commit the `Cargo.lock` it writes (ADR-002).
 - Never duplicate core PG policy/index/connection logic that belongs in `../mcp/crates/*` — extend shared crates upstream and consume them here.
 - Respect the licensing boundary (ADR-001): dual-licensed `nexql-*` core crates + private `--features pro` crate; keep OSS builds compilable without `--features pro`.
 - Respect the three-way interop contract (ADR-006): canonical `~/.config/nexql/config.toml` + `.nexql/config.toml`, `~/.local/share/nexql/dbindex/`, lossless `.pgsql` round-tripping (never embed outputs in `.pgsql`).

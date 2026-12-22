@@ -1,0 +1,14 @@
+# Builds the shared crates from a sibling `../mcp` checkout instead of the
+# commit pinned in Cargo.toml (ADR-002). Use it on request:
+#
+#   cargo --config dev/sibling-mcp.toml test -p nexql-desktop
+#   make dev-mcp                # cargo check of the workspace this way
+#
+# Cargo rewrites Cargo.lock while this is in use. Undo that before committing
+# (`git checkout Cargo.lock`); scripts/check-pins.sh refuses such a lock file.
+[patch."https://github.com/NexQL-OSS/mcp"]
+nexql-conn = { path = "../mcp/crates/nexql-conn" }
+nexql-policy = { path = "../mcp/crates/nexql-policy" }
+nexql-index = { path = "../mcp/crates/nexql-index" }
+nexql-tools = { path = "../mcp/crates/nexql-tools" }
+nexql-proto = { path = "../mcp/crates/nexql-proto" }

@@ -11,7 +11,7 @@ section lists the commands you run, and the accounts you need.
 | winget | `winget/NexQL-OSS.NexQLDesktop/<version>/` | `nexql-desktop-windows-{x86_64,arm64}.msi` | Needs a PR to `microsoft/winget-pkgs` |
 | Flatpak | `flatpak/dev.nexql.desktop.yml`, `.metainfo.xml` | `nexql-desktop-linux-{x86_64,aarch64}.tar.gz` | Test locally; Flathub review is separate |
 | AUR (binary) | `aur/nexql-desktop-bin/PKGBUILD` | the same tarballs | Recommended |
-| AUR (source) | `linux/PKGBUILD` | git tags of desktop, mcp, vsc-themes | Clones three repos, slow |
+| AUR (source) | `linux/PKGBUILD` | git tag of desktop, commit of vsc-themes | Clones two repos, slow |
 
 ## Every release
 
@@ -112,7 +112,7 @@ Unverified, test before Flathub:
   client-tools download (`pg_tools_fetch.rs`) or add a PostgreSQL extension.
 - Flathub prefers apps built from source. A binary tarball source is accepted
   only case by case, so expect questions in review. A source build needs
-  `flatpak-cargo-generator` and the mcp and vsc-themes checkouts (see `linux/PKGBUILD`).
+  `flatpak-cargo-generator` and the vsc-themes checkout (see `linux/PKGBUILD`).
 - The screenshot URL in the metainfo points to a PNG that does not exist yet
   (`docs/images/workbench.webp` is WebP; Flathub wants PNG or JPEG).
 - The runtime version `25.08` is from memory.
@@ -123,10 +123,8 @@ Needs: an AUR account with your SSH public key added, and `base-devel` plus
 `pacman-contrib` (for `updpkgsums`) on Arch.
 
 `aur/nexql-desktop-bin` (recommended) repackages the release tarball.
-`linux/PKGBUILD` builds from source. That needs the shared crates and theme
-source as siblings (`../mcp`, `../vsc-themes`, see `release.yml`), so it clones
-three repos, and `vsc-themes` still needs a pinned tag (TODO). The previous
-file cloned only the app and could not build from a clean directory.
+`linux/PKGBUILD` builds from source. That needs the theme source as a sibling
+(`../vsc-themes`, see `release.yml`), so it clones two repos.
 
 For each package (`nexql-desktop-bin` shown):
 

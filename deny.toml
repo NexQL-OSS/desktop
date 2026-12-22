@@ -47,10 +47,10 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# Workspace crates and the sibling mcp crates are ours.
+# Workspace crates and the mcp crates are ours.
 ignore = true
 
-# The sibling mcp crates are ours and GPL-3.0-only.
+# The mcp crates are ours and GPL-3.0-only.
 [[licenses.exceptions]]
 crate = "nexql-conn"
 allow = ["GPL-3.0-only"]
@@ -79,3 +79,5 @@ wildcards = "allow"
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# The shared crates, pinned in Cargo.toml.
+allow-git = ["https://github.com/NexQL-OSS/mcp"]

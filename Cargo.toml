@@ -49,11 +49,10 @@ panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
-# Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change it here,
-# in every mcp `ref:` under .github/workflows and in packaging/linux/PKGBUILD.
-# Cargo.lock holds only their version, because the `[patch]` below swaps them
-# for a sibling `../mcp` checkout, which has to be at the same commit.
-# `cargo update -p nexql-conn` and the like also move unrelated crates.
+# Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change the five
+# lines here and set `MCP_PACKAGE` in crates/nexql-ai/src/agent/external.rs, then
+# run `cargo check` to update Cargo.lock and scripts/check-pins.sh to check it.
+# To build from a sibling ../mcp checkout, see dev/sibling-mcp.toml.
 nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
 nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
 nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
@@ -99,14 +98,3 @@ fs2 = "0.4"
 tempfile = "3"
 zeroize = "1"
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
-
-# Co-development override (ADR-002): build the shared crates from a sibling
-# `../mcp` checkout instead of the pinned git commit. CI checks out the same
-# commit, and also builds once with this section removed to prove the git
-# dependency alone resolves. Delete this section to build from git.
-[patch."https://github.com/NexQL-OSS/mcp"]
-nexql-conn = { path = "../mcp/crates/nexql-conn" }
-nexql-policy = { path = "../mcp/crates/nexql-policy" }
-nexql-index = { path = "../mcp/crates/nexql-index" }
-nexql-tools = { path = "../mcp/crates/nexql-tools" }
-nexql-proto = { path = "../mcp/crates/nexql-proto" }

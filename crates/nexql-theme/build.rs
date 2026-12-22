@@ -67,14 +67,25 @@ fn theme_kind_expr(ui_theme: &str) -> &'static str {
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let themes_root = manifest_dir.join("../../../vsc-themes");
+    // The vsc-themes checkout: a sibling of this repository, at the commit in
+    // vsc-themes.ref, unless NEXQL_THEMES_DIR names another folder.
+    println!("cargo:rerun-if-env-changed=NEXQL_THEMES_DIR");
+    let themes_root = match env::var_os("NEXQL_THEMES_DIR").filter(|dir| !dir.is_empty()) {
+        Some(dir) => PathBuf::from(dir),
+        None => manifest_dir.join("../../../vsc-themes"),
+    };
     let themes_dir = themes_root.join("themes");
     let manifest_path = themes_root.join("package.json");
 
     println!("cargo:rerun-if-changed={}", manifest_path.display());
 
     let manifest_raw = fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", manifest_path.display()));
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to read {}: {e}. Check out nexql-oss/vsc-themes there, or set NEXQL_THEMES_DIR",
+                manifest_path.display()
+            )
+        });
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_raw)
         .expect("vsc-themes/package.json must have contributes.themes");
     let entries: Vec<ManifestEntry> = manifest

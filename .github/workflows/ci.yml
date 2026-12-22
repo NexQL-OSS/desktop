@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  # release.yml runs this file on the tag before anything is published.
+  workflow_call:
 
 permissions:
   contents: read
@@ -32,22 +34,12 @@ jobs:
     env:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      # The shared crates are pinned to an mcp commit and overridden by a
-      # `[patch]` to the sibling `../mcp` checkout (ADR-002); the theme source
-      # is a sibling path dependency. Keep `ref` equal to the `rev` in Cargo.toml.
+      # The shared crates come from the mcp commit in Cargo.toml (ADR-002). The
+      # theme source is a sibling checkout, at the commit in vsc-themes.ref.
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
 
       - name: Install system libraries
         run: |
@@ -70,21 +62,13 @@ jobs:
         run: cargo fmt --all -- --check
         working-directory: desktop
       - name: Lint
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
         working-directory: desktop
       - name: Test (unit, headless UI, live PostgreSQL)
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
         working-directory: desktop
       - name: Test SSH tunnel
         run: scripts/test-ssh.sh
-        working-directory: desktop
-      # ADR-002 revisit trigger: the git dependency must build on its own, without
-      # the `../mcp` override. Runs last because it rewrites Cargo.toml/.lock.
-      - name: Check the pinned git mcp without the local override
-        run: |
-          sed -i '/^# Co-development override (ADR-002)/,$d' Cargo.toml
-          ! grep -q '^\[patch' Cargo.toml
-          cargo check --workspace --all-targets
         working-directory: desktop
 
   # Dependency and source hygiene; nothing is compiled. deny.toml lists the
@@ -96,18 +80,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: main
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny,cargo-machete,typos
+      - name: Pinned mcp and themes (scripts/check-pins.sh)
+        run: scripts/check-pins.sh
+        working-directory: desktop
       - name: Licences, advisories, sources (cargo-deny)
         run: cargo deny check
         working-directory: desktop
@@ -146,15 +125,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: main
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -176,7 +147,7 @@ jobs:
       # GPUI only records element bounds (debug_selector) with debug assertions,
       # so the headless UI tests run in the debug and coverage jobs instead.
       - name: Test optimized (unit, result fidelity, live PostgreSQL)
-        run: cargo test --workspace --release -- --skip app::tests
+        run: cargo test --locked --workspace --release -- --skip app::tests
         working-directory: desktop
 
   # Line coverage of the whole workspace, live PostgreSQL included. Two gates:
@@ -210,15 +181,7 @@ jobs:
         with:
           path: desktop
           fetch-depth: 0
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: main
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
       - name: Install system libraries
         run: |
           sudo apt-get update
@@ -290,21 +253,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
-      # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
-      # the mcp `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
         run: |
@@ -325,7 +277,7 @@ jobs:
           workspaces: desktop
           key: ${{ matrix.target }}
       - name: Check
-        run: cargo check -p nexql-desktop --all-targets --target ${{ matrix.target }}
+        run: cargo check --locked -p nexql-desktop --all-targets --target ${{ matrix.target }}
         working-directory: desktop
 
   # Renders the app offscreen on Mesa's software Vulkan driver (lavapipe) and
@@ -350,21 +302,10 @@ jobs:
     env:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
-      # the mcp `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
 
       - name: Install system libraries (with lavapipe)
         run: |

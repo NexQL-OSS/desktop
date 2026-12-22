@@ -2,21 +2,19 @@ name: QA matrix
 
 # The automated half of the release QA matrix (docs/qa-matrix.md) on macOS and
 # Windows, where ci.yml only runs `cargo check`. Linux is covered by ci.yml's
-# `check` and `screenshots` jobs. Runs by hand, and on every release tag; it
-# does not gate the release (release.yml does not wait for it), but the
-# sign-off table in docs/qa-matrix.md asks for a green run per platform.
+# `check` and `screenshots` jobs. Runs by hand, and from release.yml on every
+# release tag: no draft release is made unless every platform here passed.
+# After an infrastructure failure, re-run the failed job; there is no bypass.
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
+  workflow_call:
 
 permissions:
   contents: read
 
 concurrency:
-  group: qa-matrix-${{ github.ref }}
-  cancel-in-progress: true
+  # One group per run: a run by hand must not cancel the one a release waits for.
+  group: qa-matrix-${{ github.run_id }}
 
 jobs:
   qa:
@@ -45,21 +43,10 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: "1"
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
-      # Same sibling layout as ci.yml (ADR-002). Keep `ref` equal to the mcp
-      # `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
-          path: mcp
-      - uses: actions/checkout@v4
-        with:
-          repository: nexql-oss/vsc-themes
-          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
-          path: vsc-themes
+      - uses: ./desktop/.github/actions/themes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -74,7 +61,12 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p qa-out
-          brew install postgresql@17
+          # Bottle downloads fail now and then; brew keeps what it already has.
+          for attempt in 1 2 3; do
+            brew install postgresql@17 && break
+            [ "$attempt" -lt 3 ] || exit 1
+            sleep $((attempt * 20))
+          done
           PGBIN="$(brew --prefix postgresql@17)/bin"
           echo "$PGBIN" >> "$GITHUB_PATH"
           "$PGBIN/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --auth=trust -E UTF8 >/dev/null
@@ -122,7 +114,7 @@ jobs:
       - name: Doctor and diagnostics bundle
         working-directory: desktop
         run: |
-          cargo build -p nexql-desktop
+          cargo build --locked -p nexql-desktop
           cargo run -q -p nexql-desktop -- --doctor | tee "../qa-out/doctor.txt"
           cargo run -q -p nexql-desktop -- --diagnostics-bundle "../qa-out/diagnostics.json"
           # Fails the step when the client tools on PATH were not found.
@@ -130,7 +122,7 @@ jobs:
 
       - name: Test (unit, headless UI, live PostgreSQL)
         working-directory: desktop
-        run: cargo test --workspace 2>&1 | tee "../qa-out/cargo-test.txt"
+        run: cargo test --locked --workspace 2>&1 | tee "../qa-out/cargo-test.txt"
 
       # scripts/test-ssh.sh starts a user-owned sshd and ssh-agent. macOS ships
       # both; the Windows image has no sshd to start, so the tunnel is a manual

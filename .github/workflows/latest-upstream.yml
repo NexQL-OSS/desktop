@@ -1,0 +1,46 @@
+name: Latest mcp and themes
+
+# Builds and tests this repository against the newest nexql-oss/mcp and
+# nexql-oss/vsc-themes, to see early what moving the pins will need. Nothing
+# waits for it: CI and releases use the pinned versions (scripts/check-pins.sh).
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: latest-upstream
+      # No `--locked`: the lock file names the pinned mcp.
+      - name: Test against the newest mcp and themes
+        run: cargo --config dev/sibling-mcp.toml test --workspace
+        working-directory: desktop

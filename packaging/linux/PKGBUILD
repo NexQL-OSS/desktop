@@ -1,15 +1,14 @@
 # Maintainer: TODO NexQL-OSS maintainer <email>
 #
-# Builds NexQL Desktop from source. The build needs three sibling checkouts,
-# as in .github/workflows/release.yml: the app, the shared crates (mcp, pinned
-# by Cargo.toml and replaced through its [patch]) and the theme source
-# (nexql-theme/build.rs reads ../../../vsc-themes). Most people want the
+# Builds NexQL Desktop from source. The build needs two sibling checkouts, as in
+# .github/workflows/release.yml: the app and the theme source (nexql-theme's
+# build.rs reads ../../../vsc-themes). Cargo fetches the shared crates from the
+# mcp commit in Cargo.lock. Most people want the
 # nexql-desktop-bin package instead (packaging/aur/nexql-desktop-bin).
 pkgname=nexql-desktop
 pkgver=0.2.1
 pkgrel=1
-_mcp_tag=v0.7.7 # keep equal to the nexql-mcp version in Cargo.toml
-_themes_rev=1a3a980ca9a6fae75781bde268607f764158eaeb # same as `ref` in .github/workflows/release.yml
+_themes_rev=d0fb61302ca78c6179c35bd26a63154375db654a # same as vsc-themes.ref
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NexQL-OSS/desktop"
@@ -19,9 +18,8 @@ makedepends=('cargo' 'clang' 'git' 'pkgconf')
 optdepends=('postgresql: local psql, pg_dump, and pg_restore binaries')
 options=('!lto')
 source=("desktop::git+https://github.com/NexQL-OSS/desktop.git#tag=v${pkgver}"
-        "mcp::git+https://github.com/NexQL-OSS/mcp.git#tag=${_mcp_tag}"
         "vsc-themes::git+https://github.com/NexQL-OSS/vsc-themes.git#commit=${_themes_rev}")
-sha256sums=('SKIP' 'SKIP' 'SKIP')
+sha256sums=('SKIP' 'SKIP')
 
 prepare() {
   cd "$srcdir/desktop"

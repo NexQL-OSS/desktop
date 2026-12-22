@@ -1,0 +1,15 @@
+name: Check out the themes
+description: >
+  Checks out nexql-oss/vsc-themes next to this repository, at the commit or tag
+  named in vsc-themes.ref. Expects this repository in `desktop/`.
+runs:
+  using: composite
+  steps:
+    - id: ref
+      shell: bash
+      run: echo "ref=$(grep -v '^#' desktop/vsc-themes.ref | head -n 1)" >> "$GITHUB_OUTPUT"
+    - uses: actions/checkout@v4
+      with:
+        repository: nexql-oss/vsc-themes
+        ref: ${{ steps.ref.outputs.ref }}
+        path: vsc-themes
