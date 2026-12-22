@@ -8,3 +8,7 @@ selec = "selec"         # truncated SQL in splitter/completion tests
 ect = "ect"             # second half of a split "SELECT" in splitter tests
 authenticat = "authenticat"  # partial word in a streamed-output test
 unparseable = "unparseable"
+dbe = "dbe"             # DBeaver footnote tags in bench/FEATURES.md
+ths = "ths"             # table header cells in bench/dashboard.py
+hel = "hel"             # partial word in a streamed-output test
+abd = "abd"             # decimal string comparison test

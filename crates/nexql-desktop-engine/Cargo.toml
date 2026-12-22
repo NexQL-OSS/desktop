@@ -34,8 +34,3 @@ zeroize = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
-
-[package.metadata.cargo-machete]
-# Used by the compact date/time columns in columnar.rs (memory-fix branch);
-# drop this entry once that lands.
-ignored = ["chrono"]
