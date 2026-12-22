@@ -424,6 +424,17 @@ fn read_mode_offers_a_way_to_run_the_statement(cx: &mut VisualTestContext, app: 
         assert!(app.toasts.is_empty(), "an ordinary error offers no mode");
     });
 
+    // A function READ mode does not allow offers WRITE as well.
+    run_and_wait(cx, app, "SELECT pg_sleep(0)");
+    app.read_with(cx, |app, _| {
+        let error = app.ws.last_error.as_deref().unwrap();
+        assert!(error.contains("switch to WRITE"), "{error}");
+        assert_eq!(
+            app.toasts[0].actions[0],
+            ToastAction::RunOnce(AccessMode::Write)
+        );
+    });
+
     run_and_wait(cx, app, "DROP TABLE ui_blocked");
     app.update_in(cx, |app, window, cx| {
         app.run_toast_action(ToastAction::SwitchAndRun(AccessMode::Write), window, cx);
@@ -6773,4 +6784,48 @@ fn results_export_menu_exports_and_appears_in_exports_panel(cx: &mut TestAppCont
         }
     });
     draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn a_table_menu_lists_each_entry_once(cx: &mut TestAppContext) {
+    use super::object_menu::{object_menu, tests::ENTRIES};
+    use gpui_kit::component::menu::PopupMenu;
+    use nexql_desktop_engine::{DbObject, ObjectKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    for (schema, imports) in [("public", 1), ("pg_catalog", 0)] {
+        let table = DbObject {
+            oid: 1,
+            schema: schema.into(),
+            name: "orders".into(),
+            kind: ObjectKind::Table,
+            row_estimate: None,
+            arguments: None,
+            from_extension: false,
+        };
+        ENTRIES.with_borrow_mut(Vec::clear);
+        let weak = app.downgrade();
+        cx.update(|window, cx| PopupMenu::build(window, cx, object_menu(weak, table)));
+        let entries = ENTRIES.with_borrow(Vec::clone);
+        let count = |label: &str| entries.iter().filter(|e| *e == label).count();
+        assert_eq!(count("Export data…"), 1, "{entries:?}");
+        assert_eq!(count("Import data…"), imports, "{entries:?}");
+        assert_eq!(count("Back up…"), imports, "{entries:?}");
+        for label in &entries {
+            assert_eq!(count(label), 1, "{label} in {entries:?}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn the_dashboard_entry_switches_the_sidebar(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update_in(&mut cx, |app, window, cx| {
+        app.active_rail = RailSection::Sql;
+        app.run_menu_command(MenuCommand::Dashboard, window, cx);
+        assert_eq!(app.active_rail, RailSection::Dashboard);
+        assert_eq!(app.ws.dba.tab, DbaTab::Dashboard);
+    });
 }
