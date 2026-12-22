@@ -1686,7 +1686,9 @@ fn psql_pane_starts_takes_keys_and_stops(cx: &mut TestAppContext) {
     );
     let (app, mut cx) = connected(cx, dir.path(), &url);
 
-    // No psql anywhere: the pane says so and offers the download.
+    // No psql anywhere: the pane says so and offers the download. The machine
+    // running the tests may well have one on its PATH.
+    crate::pg_tools::TEST_PATH.set(Some(Default::default()));
     app.update_in(&mut cx, |app, window, cx| {
         app.env.settings.pg_tools_dir = Some(dir.path().join("none").display().to_string());
         app.ws.access_mode = AccessMode::Read;

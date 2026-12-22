@@ -139,8 +139,24 @@ fn is_file(path: &Path) -> bool {
     path.is_file()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for `PATH` on this thread. Tests share one process, so they
+    /// cannot change the real one.
+    pub(crate) static TEST_PATH: std::cell::RefCell<Option<std::ffi::OsString>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn search_path() -> Option<std::ffi::OsString> {
+    #[cfg(test)]
+    if let Some(path) = TEST_PATH.with_borrow(Clone::clone) {
+        return Some(path);
+    }
+    std::env::var_os("PATH")
+}
+
 fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+    let path_var = search_path()?;
     for dir in std::env::split_paths(&path_var) {
         let candidate = dir.join(name);
         if is_file(&candidate) {
