@@ -94,7 +94,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: DEFAULT_THEME.into(),
-            results_memory_mb: 256,
+            results_memory_mb: 128,
             idle_close_minutes: 30,
             privacy: PrivacyMode::Standard,
             privacy_chosen: false,
