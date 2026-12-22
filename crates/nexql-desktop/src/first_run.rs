@@ -7,6 +7,7 @@
 //! `[profiles.<name>.desktop]` table, which starts in WRITE (never above the
 //! profile's `access_mode` ceiling).
 
+use nexql_hub::strip_jsonc;
 use nexql_policy::AccessMode;
 use nexql_state::{StateStore, WorkspaceLayout};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,7 @@ const ID: &str = "first-run-hints";
 #[serde(default)]
 struct Hints {
     read_mode_explained: bool,
+    mac_keys_noticed: bool,
 }
 
 fn load(store: &StateStore) -> Hints {
@@ -36,7 +38,34 @@ pub fn read_mode_explained(store: &StateStore) -> bool {
 pub fn mark_read_mode_explained(store: &StateStore) -> Result<(), String> {
     let mut hints = load(store);
     hints.read_mode_explained = true;
-    let layout_json = serde_json::to_string(&hints).map_err(|e| e.to_string())?;
+    save(store, &hints)
+}
+
+/// True once the notice about `Cmd` shortcuts was shown.
+pub fn mac_keys_noticed(store: &StateStore) -> bool {
+    load(store).mac_keys_noticed
+}
+
+pub fn mark_mac_keys_noticed(store: &StateStore) -> Result<(), String> {
+    let mut hints = load(store);
+    hints.mac_keys_noticed = true;
+    save(store, &hints)
+}
+
+/// Whether to say that shortcuts now use `Cmd`: only on a Mac, once, to
+/// someone whose `settings.json` (its text here) shows they used NexQL before
+/// there was a choice.
+pub fn mac_keys_notice_due(mac: bool, settings_json: Option<&str>, noticed: bool) -> bool {
+    if !mac || noticed {
+        return false;
+    }
+    settings_json
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&strip_jsonc(raw)).ok())
+        .is_some_and(|file| file["onboarding_done"] == true && file.get("mac_modifier").is_none())
+}
+
+fn save(store: &StateStore, hints: &Hints) -> Result<(), String> {
+    let layout_json = serde_json::to_string(hints).map_err(|e| e.to_string())?;
     store
         .save_workspace(&WorkspaceLayout {
             id: ID.into(),
@@ -105,6 +134,25 @@ mod tests {
         assert_eq!(default_mode(Some("production")), AccessMode::Read);
         assert_eq!(default_mode(Some("")), AccessMode::Read);
         assert_eq!(default_mode(None), AccessMode::Read);
+    }
+
+    #[test]
+    fn the_cmd_notice_is_for_mac_users_from_before_the_choice() {
+        let before = Some("{\n  // mine\n  \"onboarding_done\": true,\n}");
+        assert!(mac_keys_notice_due(true, before, false));
+        assert!(!mac_keys_notice_due(false, before, false), "not a Mac");
+        assert!(!mac_keys_notice_due(true, before, true), "once");
+        // New users: no file yet, or onboarding not done.
+        for file in [
+            None,
+            Some("{}"),
+            Some(r#"{"onboarding_done": false}"#),
+            Some("not json"),
+            Some(r#"{"onboarding_done": true, "mac_modifier": "cmd"}"#),
+            Some(r#"{"onboarding_done": true, "mac_modifier": "ctrl"}"#),
+        ] {
+            assert!(!mac_keys_notice_due(true, file, false), "{file:?}");
+        }
     }
 
     #[test]

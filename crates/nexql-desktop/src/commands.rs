@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke, NoAction,
+    Action, App, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke, Modifiers,
+    NoAction,
 };
 
 use crate::app::PanelAlign;
@@ -856,11 +857,145 @@ pub fn find(id: &str) -> Option<&'static Command> {
     COMMANDS.iter().find(|c| c.id == id)
 }
 
-pub fn default_keymap() -> Keymap {
+/// Which modifier the default shortcuts are built on. [`Command::keys`] is
+/// the `Ctrl` set; the `Cmd` set, for macOS, is derived from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySet {
+    Ctrl,
+    Cmd,
+}
+
+/// One stroke taken apart, to write its modifiers in one order.
+struct Stroke {
+    ctrl: bool,
+    alt: bool,
+    platform: bool,
+    shift: bool,
+    key: String,
+}
+
+impl Stroke {
+    fn parse(text: &str) -> Self {
+        let mut out = Self {
+            ctrl: false,
+            alt: false,
+            platform: false,
+            shift: false,
+            key: String::new(),
+        };
+        let mut rest = text;
+        // The key itself can be a minus: `ctrl--`.
+        while let Some((name, after)) = rest.split_once('-') {
+            if after.is_empty() {
+                break;
+            }
+            match name.to_ascii_lowercase().as_str() {
+                "ctrl" => out.ctrl = true,
+                "alt" => out.alt = true,
+                "cmd" | "super" | "win" => out.platform = true,
+                "shift" => out.shift = true,
+                _ => break,
+            }
+            rest = after;
+        }
+        // As GPUI reads it: `ctrl-K` is `ctrl-shift-k`.
+        if rest.len() == 1 && rest.as_bytes()[0].is_ascii_uppercase() {
+            out.shift = true;
+        }
+        out.key = rest.to_ascii_lowercase();
+        out
+    }
+
+    /// In the order of [`stroke_text`], which [`clash`] relies on.
+    fn text(&self) -> String {
+        let mut out = String::new();
+        for (held, name) in [
+            (self.ctrl, "ctrl-"),
+            (self.alt, "alt-"),
+            (self.platform, "super-"),
+            (self.shift, "shift-"),
+        ] {
+            if held {
+                out.push_str(name);
+            }
+        }
+        out + &self.key
+    }
+}
+
+/// `keys` as [`stroke_text`] writes them, so that `cmd-j`, `win-j` and
+/// `super-j` are seen to be the same shortcut.
+pub fn normalise_keys(keys: &str) -> String {
+    keys.split_whitespace()
+        .map(|stroke| Stroke::parse(stroke).text())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The default shortcut of `command` in `set`.
+pub fn default_keys(command: &Command, set: KeySet) -> String {
+    let chord = command.keys.contains(' ');
+    let first = command.keys.split(' ').next().unwrap_or_default();
+    // Go-to and layout chords stay on Ctrl, and so does stepping through
+    // tabs: Cmd+Tab belongs to macOS.
+    let stays = set == KeySet::Ctrl
+        || matches!(command.id, "next_tab" | "previous_tab")
+        || (chord && matches!(first, "ctrl-g" | "ctrl-l"));
+    if stays {
+        return command.keys.to_string();
+    }
+    // Cmd+H hides the application.
+    if command.id == "replace" {
+        return "alt-super-f".to_string();
+    }
+    command
+        .keys
+        .split(' ')
+        .map(|text| {
+            let mut stroke = Stroke::parse(text);
+            if stroke.ctrl {
+                stroke.ctrl = false;
+                stroke.platform = true;
+            }
+            stroke.text()
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn default_keymap(set: KeySet) -> Keymap {
     COMMANDS
         .iter()
-        .map(|c| (c.id, c.keys.to_string()))
+        .map(|c| (c.id, default_keys(c, set)))
         .collect()
+}
+
+/// The keys macOS uses to step through matches, beside F3 and Shift+F3.
+const MAC_EXTRA_KEYS: [(&str, &str); 2] =
+    [("find_next", "super-g"), ("find_previous", "super-shift-g")];
+
+/// Second shortcuts in force beside `keymap`. Each stays only while its
+/// command has its default key and nothing else wants the same strokes.
+pub fn extra_keys(keymap: &Keymap, set: KeySet) -> Vec<(&'static str, &'static str)> {
+    MAC_EXTRA_KEYS
+        .into_iter()
+        .filter(|(id, extra)| {
+            set == KeySet::Cmd
+                && find(id).is_some_and(|c| keymap.get(c.id) == Some(&default_keys(c, set)))
+                && !keymap.values().any(|keys| clash(keys, extra))
+        })
+        .collect()
+}
+
+/// Whether a key a view handles itself has its main modifier held: Ctrl, or
+/// also Cmd on macOS.
+pub fn primary_held(modifiers: &Modifiers, mac: bool) -> bool {
+    modifiers.control || (mac && modifiers.platform)
+}
+
+/// What the main modifier is called.
+pub fn mod_name(mac: bool) -> &'static str {
+    if mac { "Cmd" } else { "Ctrl" }
 }
 
 /// Whether two shortcuts cannot both work: they are the same, or one is the
@@ -913,8 +1048,8 @@ pub fn stroke_text(key: &Keystroke) -> String {
 }
 
 /// Shows `ctrl-shift-enter` as `Ctrl Shift Enter`, and a chord's two strokes
-/// with a comma between them.
-pub fn pretty_keys(keys: &str) -> String {
+/// with a comma between them. The platform key is `Cmd` on macOS.
+pub fn pretty_keys(keys: &str, mac: bool) -> String {
     keys.split_whitespace()
         .map(|stroke| {
             // The key itself can be a minus: `ctrl--`.
@@ -927,6 +1062,9 @@ pub fn pretty_keys(keys: &str) -> String {
                 .filter(|part| !part.is_empty())
                 .chain([key])
                 .map(|part| {
+                    if part == "super" && mac {
+                        return "Cmd".to_string();
+                    }
                     let mut chars = part.chars();
                     match chars.next() {
                         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -946,12 +1084,24 @@ pub fn is_stroke(stroke: &str, cx: &App) -> bool {
 }
 
 const KEY_CONTEXT: &str = "NexqlWorkspace";
+/// The `ctrl` keys the text input takes for itself on macOS. Its context is
+/// deeper than the window's, so it would win.
+const MAC_INPUT_KEYS: [&str; 8] = [
+    "ctrl-a",
+    "ctrl-b",
+    "ctrl-e",
+    "ctrl-f",
+    "ctrl-h",
+    "ctrl-k",
+    "ctrl-shift-a",
+    "ctrl-shift-e",
+];
 /// Marks the bindings made here, to replace them and leave the controls' own.
 const OURS: KeyBindingMetaIndex = KeyBindingMetaIndex(0x6e78);
 
 /// Makes `keymap` the shortcuts in force, replacing the ones set before.
 /// Works while the app runs. Returns a message for each one that failed.
-pub fn apply_keymap(keymap: &Keymap, cx: &mut App) -> Vec<String> {
+pub fn apply_keymap(keymap: &Keymap, set: KeySet, on_mac: bool, cx: &mut App) -> Vec<String> {
     let mut problems = Vec::new();
     let mut bindings: Vec<KeyBinding> = cx
         .key_bindings()
@@ -960,14 +1110,24 @@ pub fn apply_keymap(keymap: &Keymap, cx: &mut App) -> Vec<String> {
         .filter(|b| b.meta() != Some(OURS))
         .cloned()
         .collect();
-    for command in COMMANDS {
-        let Some(keys) = keymap.get(command.id).filter(|k| !k.trim().is_empty()) else {
-            continue;
-        };
-        let run: Box<dyn Action> = Box::new(RunCommand { id: command.id });
+    let chosen = COMMANDS
+        .iter()
+        .filter_map(|c| Some((c.id, keymap.get(c.id)?.as_str())))
+        .filter(|(_, keys)| !keys.trim().is_empty());
+    for (id, keys) in chosen.chain(extra_keys(keymap, set)) {
+        let run = || -> Box<dyn Action> { Box::new(RunCommand { id }) };
+        let mut wanted = vec![(KEY_CONTEXT, run())];
+        let first = keys.split_whitespace().next().unwrap_or_default();
         // The second binding hands these keys to psql while it has focus.
-        let none: Box<dyn Action> = Box::new(NoAction);
-        for (context, action) in [(KEY_CONTEXT, run), ("PsqlTerminal", none)] {
+        // Not Cmd on a Mac: a terminal leaves that to the application.
+        if !(on_mac && first.contains("super-")) {
+            wanted.push(("PsqlTerminal", Box::new(NoAction)));
+        }
+        // Added last, so it also wins over the input's own binding.
+        if on_mac && MAC_INPUT_KEYS.contains(&first) {
+            wanted.push(("NexqlWorkspace > Input", run()));
+        }
+        for (context, action) in wanted {
             let predicate = KeyBindingContextPredicate::parse(context).ok().map(Rc::new);
             match KeyBinding::load(keys, action, predicate, false, None, cx) {
                 Ok(binding) => bindings.push(binding.with_meta(OURS)),
@@ -988,7 +1148,7 @@ mod tests {
 
     #[test]
     fn every_command_has_its_own_working_shortcut() {
-        let keymap = default_keymap();
+        let keymap = default_keymap(KeySet::Ctrl);
         assert_eq!(keymap.len(), COMMANDS.len(), "ids are unique");
         for command in COMMANDS {
             assert!(!command.keys.is_empty(), "{} has no shortcut", command.id);
@@ -1009,11 +1169,185 @@ mod tests {
 
     #[test]
     fn shortcuts_read_like_keys() {
-        assert_eq!(pretty_keys("ctrl-shift-enter"), "Ctrl Shift Enter");
-        assert_eq!(pretty_keys("ctrl-k ctrl-t"), "Ctrl K, Ctrl T");
-        assert_eq!(pretty_keys("ctrl--"), "Ctrl -");
-        assert_eq!(pretty_keys("f5"), "F5");
-        assert_eq!(pretty_keys(""), "");
+        for mac in [false, true] {
+            assert_eq!(pretty_keys("ctrl-shift-enter", mac), "Ctrl Shift Enter");
+            assert_eq!(pretty_keys("ctrl-k ctrl-t", mac), "Ctrl K, Ctrl T");
+            assert_eq!(pretty_keys("ctrl--", mac), "Ctrl -");
+            assert_eq!(pretty_keys("f5", mac), "F5");
+            assert_eq!(pretty_keys("", mac), "");
+        }
+        assert_eq!(pretty_keys("alt-super-f", true), "Alt Cmd F");
+        assert_eq!(pretty_keys("super-e r", true), "Cmd E, R");
+        assert_eq!(pretty_keys("alt-super-f", false), "Alt Super F");
+        assert_eq!(pretty_keys("super--", false), "Super -");
+    }
+
+    #[test]
+    fn keys_are_written_one_way() {
+        for (from, to) in [
+            ("cmd-j", "super-j"),
+            ("win-j", "super-j"),
+            ("shift-cmd-ctrl-alt-j", "ctrl-alt-super-shift-j"),
+            ("Shift-Ctrl-enter", "ctrl-shift-enter"),
+            ("ctrl-K", "ctrl-shift-k"),
+            ("cmd--", "super--"),
+            ("ctrl-g shift-d", "ctrl-g shift-d"),
+            ("f3", "f3"),
+            ("-", "-"),
+        ] {
+            assert_eq!(normalise_keys(from), to, "{from}");
+        }
+    }
+
+    #[test]
+    fn the_ctrl_table_is_the_one_written_above() {
+        let keymap = default_keymap(KeySet::Ctrl);
+        for command in COMMANDS {
+            assert_eq!(keymap[command.id], command.keys, "{}", command.id);
+        }
+        assert!(extra_keys(&keymap, KeySet::Ctrl).is_empty());
+    }
+
+    #[test]
+    fn the_cmd_table() {
+        let keymap = default_keymap(KeySet::Cmd);
+        let table: Vec<(&str, &str)> = COMMANDS
+            .iter()
+            .map(|c| (c.id, keymap[c.id].as_str()))
+            .collect();
+        assert_eq!(
+            table,
+            [
+                ("palette", "super-k"),
+                ("shortcuts", "f1"),
+                ("find_object", "super-p"),
+                ("close_overlay", "escape"),
+                ("toast_primary", "alt-1"),
+                ("toast_secondary", "alt-2"),
+                ("switch_theme", "ctrl-g t"),
+                ("run", "super-enter"),
+                ("explain", "super-shift-enter"),
+                ("explain_analyze", "alt-super-enter"),
+                ("cancel_query", "super-shift-x"),
+                ("save_query", "super-s"),
+                ("format_sql", "super-shift-f"),
+                ("toggle_comment", "super-/"),
+                ("find", "super-f"),
+                ("replace", "alt-super-f"),
+                ("find_next", "f3"),
+                ("find_previous", "shift-f3"),
+                ("new_window", "super-shift-w"),
+                ("new_tab", "super-t"),
+                ("open_notebook_file", "super-o"),
+                ("close_tab", "super-w"),
+                ("next_tab", "ctrl-tab"),
+                ("previous_tab", "ctrl-shift-tab"),
+                ("new_notebook", "super-shift-n"),
+                ("refresh_schema", "super-shift-r"),
+                ("switch_connection", "super-shift-o"),
+                ("new_connection", "ctrl-g k"),
+                ("access_mode", "super-shift-m"),
+                ("reconnect", "super-shift-k"),
+                ("toggle_commit_mode", "super-shift-t m"),
+                ("commit_transaction", "super-shift-t c"),
+                ("rollback_transaction", "super-shift-t r"),
+                ("toggle_edit_mode", "super-e r"),
+                ("toggle_value_panel", "super-e v"),
+                ("export_csv", "super-e c"),
+                ("export_json", "super-e j"),
+                ("export_xlsx", "super-e x"),
+                ("export_sql_insert", "super-e s"),
+                ("export_markdown", "super-e m"),
+                ("export_html", "super-e h"),
+                ("results", "ctrl-g r"),
+                ("messages", "ctrl-g w"),
+                ("explain_panel", "ctrl-g x"),
+                ("object_panel", "ctrl-g o"),
+                ("history", "ctrl-g h"),
+                ("exports", "ctrl-g u"),
+                ("commit_edits", "super-shift-s"),
+                ("discard_edits", "super-shift-u"),
+                ("zoom_in", "super-="),
+                ("zoom_out", "super--"),
+                ("zoom_reset", "super-0"),
+                ("toggle_sidebar", "super-b"),
+                ("toggle_panel", "super-j"),
+                ("maximize_panel", "super-shift-j"),
+                ("panel_center", "ctrl-l c"),
+                ("panel_left", "ctrl-l l"),
+                ("panel_right", "ctrl-l r"),
+                ("panel_justify", "ctrl-l j"),
+                ("panel_full", "ctrl-l f"),
+                ("toggle_assistant", "super-shift-b"),
+                ("notebooks", "ctrl-g n"),
+                ("dashboard", "ctrl-g d"),
+                ("erd", "ctrl-g e"),
+                ("activity", "ctrl-g a"),
+                ("locks", "ctrl-g l"),
+                ("maintenance", "ctrl-g m"),
+                ("backup", "ctrl-g b"),
+                ("server_config", "ctrl-g c"),
+                ("schema_diff", "ctrl-g s"),
+                ("data_compare", "ctrl-g v"),
+                ("show_dependencies", "ctrl-g shift-d"),
+                ("data_transfer", "ctrl-g y"),
+                ("server_log", "ctrl-g g"),
+                ("scheduled_jobs", "ctrl-g j"),
+                ("data_search", "ctrl-g f"),
+                ("psql", "ctrl-g p"),
+                ("settings", "super-,"),
+                ("settings_appearance", "ctrl-g 1"),
+                ("settings_editor", "ctrl-g 2"),
+                ("settings_connections", "ctrl-g 3"),
+                ("settings_privacy", "ctrl-g 4"),
+                ("settings_ai", "ctrl-g 5"),
+                ("settings_integrations", "ctrl-g 6"),
+            ]
+        );
+        assert_eq!(
+            extra_keys(&keymap, KeySet::Cmd),
+            [("find_next", "super-g"), ("find_previous", "super-shift-g")]
+        );
+    }
+
+    /// macOS keeps these for itself, so no default may need one.
+    #[test]
+    fn the_cmd_table_is_free_of_system_keys_and_clashes() {
+        let keymap = default_keymap(KeySet::Cmd);
+        let extra = extra_keys(&keymap, KeySet::Cmd);
+        let all: Vec<(&str, &str)> = keymap
+            .iter()
+            .map(|(id, keys)| (*id, keys.as_str()))
+            .chain(extra)
+            .collect();
+        for (n, (id, keys)) in all.iter().enumerate() {
+            assert_eq!(*keys, normalise_keys(keys), "{id}");
+            for stroke in keys.split(' ') {
+                assert!(
+                    !["super-h", "super-m", "super-q", "super-tab", "super-space"]
+                        .contains(&stroke),
+                    "{id}: {stroke}"
+                );
+            }
+            for (other, theirs) in &all[n + 1..] {
+                assert!(!clash(keys, theirs), "{id} and {other} share {keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn extra_keys_give_way_to_a_changed_keymap() {
+        let ids = |keymap: &Keymap| -> Vec<&str> {
+            extra_keys(keymap, KeySet::Cmd)
+                .iter()
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        let mut keymap = default_keymap(KeySet::Cmd);
+        keymap.insert("find_next", "f9".into());
+        assert_eq!(ids(&keymap), ["find_previous"]);
+        keymap.insert("run", "super-shift-g".into());
+        assert!(ids(&keymap).is_empty());
     }
 
     #[test]

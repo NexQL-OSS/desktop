@@ -13,6 +13,7 @@ use nexql_state::HistoryEntry;
 use super::object_menu;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
+use crate::commands::primary_held;
 use crate::dashboard::fmt_duration;
 use crate::sql_pretty;
 use gpui_kit::component::menu::ContextMenuExt as _;
@@ -214,7 +215,12 @@ impl NexqlDesktopApp {
                 })),
             )
             .child(div().flex_1())
-            .child(self.hint_icon("history-shortcuts", LucideIcon::Keyboard, SHORTCUTS, muted));
+            .child(self.hint_icon(
+                "history-shortcuts",
+                LucideIcon::Keyboard,
+                SHORTCUTS.replace("Ctrl", self.mod_name()),
+                muted,
+            ));
 
         let hover = self.hover_bg();
         let border = self.ca(p.border, 0.6);
@@ -348,11 +354,11 @@ impl NexqlDesktopApp {
                 .key_context("HistoryList")
                 .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                     let k = &event.keystroke;
-                    if k.modifiers.platform || k.modifiers.alt {
+                    if (k.modifiers.platform && !this.mac) || k.modifiers.alt {
                         return;
                     }
-                    if let Some(key) =
-                        HistoryKey::from_keystroke(&k.key, k.modifiers.control, k.modifiers.shift)
+                    let ctrl = primary_held(&k.modifiers, this.mac);
+                    if let Some(key) = HistoryKey::from_keystroke(&k.key, ctrl, k.modifiers.shift)
                         && this.history_key(key, window, cx)
                     {
                         cx.stop_propagation();
@@ -379,7 +385,12 @@ impl NexqlDesktopApp {
             .gap_0p5()
             .flex_shrink_0()
             .child(
-                button("copy", LucideIcon::Copy, "Copy (Ctrl+C)").on_click(cx.listener({
+                button(
+                    "copy",
+                    LucideIcon::Copy,
+                    format!("Copy ({}+C)", self.mod_name()),
+                )
+                .on_click(cx.listener({
                     let sql = sql.clone();
                     move |_, _, _, cx| {
                         cx.stop_propagation();
@@ -388,26 +399,33 @@ impl NexqlDesktopApp {
                 })),
             )
             .child(
-                button("open", LucideIcon::SquarePen, "Open in a new tab (E)").on_click(
-                    cx.listener({
-                        let sql = sql.clone();
-                        move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.reopen_query(sql.clone(), false, window, cx);
-                        }
-                    }),
-                ),
+                button(
+                    "open",
+                    LucideIcon::SquarePen,
+                    "Open in a new tab (E)".into(),
+                )
+                .on_click(cx.listener({
+                    let sql = sql.clone();
+                    move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.reopen_query(sql.clone(), false, window, cx);
+                    }
+                })),
             )
             .child(
-                button("run", LucideIcon::Play, "Open and run again (Ctrl+Enter)")
-                    .debug_selector({
-                        let id = id.clone();
-                        move || format!("history-run-{id}")
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.reopen_query(sql.clone(), true, window, cx);
-                    })),
+                button(
+                    "run",
+                    LucideIcon::Play,
+                    format!("Open and run again ({}+Enter)", self.mod_name()),
+                )
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("history-run-{id}")
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.reopen_query(sql.clone(), true, window, cx);
+                })),
             )
     }
 

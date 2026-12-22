@@ -22,6 +22,7 @@ use super::object_menu::{self, SessionCommand};
 use super::query::audit;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
+use crate::commands::primary_held;
 use crate::dashboard::fmt_duration;
 use crate::dba::{
     ACTIVITY_QUERY_SQL, LOCKS_SQL, SessionLevel, SessionRow, cancel_backend_sql, count_sessions,
@@ -608,7 +609,7 @@ impl NexqlDesktopApp {
         right = right.child(self.hint_icon(
             "sessions-shortcuts",
             LucideIcon::Keyboard,
-            SHORTCUTS,
+            SHORTCUTS.replace("Ctrl", self.mod_name()),
             muted,
         ));
         h_flex()
@@ -958,11 +959,11 @@ impl NexqlDesktopApp {
             .key_context("SessionTable")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 let k = &event.keystroke;
-                if k.modifiers.platform || k.modifiers.alt {
+                if (k.modifiers.platform && !this.mac) || k.modifiers.alt {
                     return;
                 }
-                if let Some(key) =
-                    SessionKey::from_keystroke(&k.key, k.modifiers.control, k.modifiers.shift)
+                let ctrl = primary_held(&k.modifiers, this.mac);
+                if let Some(key) = SessionKey::from_keystroke(&k.key, ctrl, k.modifiers.shift)
                     && this.session_key(key, window, cx)
                 {
                     cx.stop_propagation();
@@ -1124,7 +1125,7 @@ impl NexqlDesktopApp {
                 self.icon_button_sized(
                     SharedString::from(fid("copy")),
                     LucideIcon::Copy,
-                    "Copy query (Ctrl+C)",
+                    format!("Copy query ({}+C)", self.mod_name()),
                     false,
                     24.,
                     14.,

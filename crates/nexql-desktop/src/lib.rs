@@ -199,11 +199,13 @@ fn clean_old_spill(dir: &Path) {
     }
 }
 
-fn bind_keys(config_dir: &Path, cx: &mut App) -> Vec<String> {
-    let (keys, mut problems) = load_keymap(&config_dir.join("keymap.json"), |k| {
+fn bind_keys(config_dir: &Path, settings: &Settings, cx: &mut App) -> Vec<String> {
+    let mac = cfg!(target_os = "macos");
+    let set = settings.key_set_on(mac);
+    let (keys, mut problems) = load_keymap(&config_dir.join("keymap.json"), set, |k| {
         commands::is_stroke(k, cx)
     });
-    problems.extend(commands::apply_keymap(&keys, cx));
+    problems.extend(commands::apply_keymap(&keys, set, mac, cx));
     problems
 }
 
@@ -388,7 +390,8 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
                 app::serve_files(inbox, files, cx);
             }
             let mut env = env;
-            env.startup_messages.extend(bind_keys(&config_dir, cx));
+            env.startup_messages
+                .extend(bind_keys(&config_dir, &env.settings, cx));
 
             let bounds = window_state::load(&env.state_store)
                 .map(|saved| saved.to_options(cx))

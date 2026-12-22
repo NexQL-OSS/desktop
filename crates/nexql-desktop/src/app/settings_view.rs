@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
 
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
@@ -203,7 +203,11 @@ impl NexqlDesktopApp {
     /// A settings card in the extension's Settings Hub style: a header band
     /// with the title and a one-line description, then a padded body that
     /// the caller's children fill.
-    pub(super) fn section(&self, title: &'static str, description: &'static str) -> gpui_kit::Div {
+    pub(super) fn section(
+        &self,
+        title: &'static str,
+        description: impl Into<gpui_kit::SharedString>,
+    ) -> gpui_kit::Div {
         self.kit().card(title, Some(description.into()))
     }
 
@@ -271,12 +275,14 @@ impl NexqlDesktopApp {
         for (idx, (value, label)) in options.iter().enumerate() {
             let value = *value;
             let on_pick = on_pick.clone();
-            tray = tray.child(kit.segment((id, idx), *label, value == current).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    on_pick(this, value, window, cx);
-                    cx.notify();
-                }),
-            ));
+            tray = tray.child(
+                kit.segment((id, idx), *label, value == current)
+                    .debug_selector(move || format!("{id}-{idx}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_pick(this, value, window, cx);
+                        cx.notify();
+                    })),
+            );
         }
         tray
     }
@@ -297,36 +303,6 @@ impl NexqlDesktopApp {
                 on_change(this, !on, window, cx);
                 cx.notify();
             }))
-    }
-
-    /// A figure tile (`.pg-stat`): a mono label over a value.
-    pub(super) fn stat_tile(
-        &self,
-        label: &'static str,
-        value: impl Into<gpui_kit::SharedString>,
-        color: Option<u32>,
-        cx: &Context<Self>,
-    ) -> gpui_kit::Div {
-        v_flex()
-            .flex_1()
-            .min_w(zpx(150.))
-            .gap_1()
-            .px_3p5()
-            .py_3()
-            .rounded(zpx(8.))
-            .bg(self.c(self.palette.bg1))
-            .border_1()
-            .border_color(self.c(self.palette.border))
-            .shadow_sm()
-            .child(self.mono_label(label, cx))
-            .child(
-                div()
-                    .text_ui()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .truncate()
-                    .text_color(self.c(color.unwrap_or(self.palette.fg0)))
-                    .child(value.into()),
-            )
     }
 
     pub(super) fn render_settings(&self, cx: &mut Context<Self>) -> impl IntoElement {

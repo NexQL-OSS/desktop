@@ -221,10 +221,16 @@ impl NexqlDesktopApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let key = &event.keystroke;
                 let modifiers = key.modifiers;
-                if modifiers.platform {
+                // Cmd+V pastes on a Mac; other platform keys are the window's.
+                let cmd_v = this.mac
+                    && key.key == "v"
+                    && modifiers.platform
+                    && !modifiers.control
+                    && !modifiers.alt;
+                if modifiers.platform && !cmd_v {
                     return;
                 }
-                if modifiers.control && modifiers.shift && key.key == "v" {
+                if cmd_v || (modifiers.control && modifiers.shift && key.key == "v") {
                     if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                         this.psql_send(text.as_bytes(), cx);
                     }

@@ -521,7 +521,7 @@ impl NexqlDesktopApp {
     /// Points everything the workspaces share at the one now on screen.
     fn after_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ddl_dialog = None;
-        self.toasts.clear();
+        self.clear_offers();
         self.workspace_dirty = true;
         self.install_completion(cx);
 
