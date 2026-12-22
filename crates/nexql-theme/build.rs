@@ -79,13 +79,12 @@ fn main() {
 
     println!("cargo:rerun-if-changed={}", manifest_path.display());
 
-    let manifest_raw = fs::read_to_string(&manifest_path)
-        .unwrap_or_else(|e| {
-            panic!(
-                "failed to read {}: {e}. Check out nexql-oss/vsc-themes there, or set NEXQL_THEMES_DIR",
-                manifest_path.display()
-            )
-        });
+    let manifest_raw = fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
+        panic!(
+            "failed to read {}: {e}. Check out nexql-oss/vsc-themes there, or set NEXQL_THEMES_DIR",
+            manifest_path.display()
+        )
+    });
     let manifest: ExtensionManifest = serde_json::from_str(&manifest_raw)
         .expect("vsc-themes/package.json must have contributes.themes");
     let entries: Vec<ManifestEntry> = manifest

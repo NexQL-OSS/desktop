@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use nexql_conn::{
-    ConnectionParams, ProfileConfig, params_from_url, resolve_profile,
+    ConfigFile, ConnectionParams, ProfileConfig, ResolveInputs, params_from_url,
     resolve_stored_profile_password,
 };
 use nexql_desktop_engine::{
@@ -202,12 +202,42 @@ fn proxy_config(
     })
 }
 
+/// Where libpq keeps saved passwords on Windows. The shared crate looks only at
+/// `$HOME/.pgpass`, which still comes first when it is there.
+fn windows_pgpass(home: Option<PathBuf>, appdata: Option<PathBuf>) -> Option<PathBuf> {
+    home.map(|dir| dir.join(".pgpass"))
+        .filter(|file| file.is_file())
+        .or_else(|| appdata.map(|dir| dir.join("postgresql").join("pgpass.conf")))
+}
+
+/// `resolve_profile` of the shared crate, reading passwords from `pgpass`.
+fn resolve_with_pgpass(
+    name: &str,
+    profile: &ProfileConfig,
+    pgpass: Option<PathBuf>,
+) -> Result<ConnectionParams, nexql_conn::ConnError> {
+    let mut config = ConfigFile::default();
+    config.profiles.insert(name.to_string(), profile.clone());
+    let inputs = ResolveInputs {
+        profile_names: vec![name.to_string()],
+        config: Some(config),
+        pgpass_path: pgpass,
+        ..Default::default()
+    };
+    Ok(nexql_conn::resolve(&inputs)?.params)
+}
+
 /// Finds the password of `profile`. Runs its `password_command`, if it has
 /// one, or talks to the keyring.
 async fn resolve_params(name: String, profile: ProfileConfig) -> Result<ConnectionParams, String> {
     tokio::task::spawn_blocking(move || {
         let profile = cloud_login::enforce_tls(&profile)?.unwrap_or(profile);
-        resolve_profile(&name, &profile).map_err(|e| cloud_login::explain(&profile, &e))
+        let folder = |name| std::env::var_os(name).map(PathBuf::from);
+        // None: the shared crate's own place, `$HOME/.pgpass`.
+        let pgpass = cfg!(windows)
+            .then(|| windows_pgpass(folder("HOME"), folder("APPDATA")))
+            .flatten();
+        resolve_with_pgpass(&name, &profile, pgpass).map_err(|e| cloud_login::explain(&profile, &e))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -453,6 +483,35 @@ async fn open_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_password_comes_from_the_windows_pgpass_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (home, appdata) = (dir.path().join("home"), dir.path().join("appdata"));
+        std::fs::create_dir_all(appdata.join("postgresql")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let theirs = appdata.join("postgresql/pgpass.conf");
+        std::fs::write(&theirs, "db.example:5433:*:ada:from\\:appdata\n").unwrap();
+        let find = || windows_pgpass(Some(home.clone()), Some(appdata.clone()));
+        assert_eq!(find(), Some(theirs));
+
+        let profile = ProfileConfig {
+            url: Some("postgres://ada@db.example:5433/shop".into()),
+            ..Default::default()
+        };
+        let password = |file| {
+            resolve_with_pgpass("pgpass-test", &profile, file)
+                .unwrap()
+                .password
+        };
+        assert_eq!(password(find()).as_deref(), Some("from:appdata"));
+
+        // A `.pgpass` in the home folder is what earlier versions read.
+        std::fs::write(home.join(".pgpass"), "*:*:*:*:from-home\n").unwrap();
+        assert_eq!(password(find()).as_deref(), Some("from-home"));
+        assert_eq!(windows_pgpass(None, None), None);
+    }
+
     use std::time::Duration;
 
     #[test]

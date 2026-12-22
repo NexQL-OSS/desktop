@@ -14,6 +14,9 @@ use crate::commands::{self, Keymap};
 
 pub const DEFAULT_THEME: &str = "nexql-sentinel-prod";
 
+/// The `schema_version` this build writes.
+pub const SETTINGS_VERSION: u32 = 1;
+
 pub const UI_FONT_SIZE: f32 = 13.;
 pub const UI_FONT_SIZES: (f32, f32) = (11., 18.);
 pub const EDITOR_FONT_SIZE: f32 = 13.5;
@@ -36,6 +39,11 @@ pub fn zoom_step(zoom: u32, up: bool) -> u32 {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    /// Version of this file's keys. A key never changes its type or meaning;
+    /// a new one is added instead, so older and newer apps can share the file.
+    /// A higher number from a newer app is kept; 0 is a file from before 0.3,
+    /// which had no version, until it is saved again.
+    pub schema_version: u32,
     pub theme: String,
     /// Result rows kept in memory before they spill to an encrypted file.
     pub results_memory_mb: u32,
@@ -93,6 +101,7 @@ fn default_keymap_preset() -> String {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            schema_version: SETTINGS_VERSION,
             theme: DEFAULT_THEME.into(),
             results_memory_mb: 128,
             idle_close_minutes: 30,
@@ -125,8 +134,10 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Reads the settings file. A broken file gives the defaults and a warning;
-    /// it is never overwritten silently.
+    /// Reads the settings file, each key on its own: a value this version
+    /// cannot use falls back to its default, with a warning, and the rest
+    /// stays. A file that is not JSON gives the defaults. The file itself is
+    /// never overwritten silently.
     pub fn load(path: &Path) -> (Self, Option<String>) {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
@@ -138,25 +149,45 @@ impl Settings {
                 );
             }
         };
-        match serde_json::from_str::<Settings>(&strip_jsonc(&raw)) {
-            Ok(mut settings) => {
-                // HipaaStrict used to be the default and was written to the
-                // file without the person asking for it. Only a mode they
-                // picked (privacy_chosen) is kept.
-                if !settings.privacy_chosen {
-                    settings.privacy = PrivacyMode::Standard;
-                }
-                settings.clamp_appearance();
-                (settings, None)
+        let file = match serde_json::from_str::<Json>(&strip_jsonc(&raw)) {
+            Ok(file) => file,
+            Err(e) => {
+                return (
+                    Self::default(),
+                    Some(format!(
+                        "{} is not valid, using defaults: {e}",
+                        path.display()
+                    )),
+                );
             }
-            Err(e) => (
-                Self::default(),
-                Some(format!(
-                    "{} is not valid, using defaults: {e}",
-                    path.display()
-                )),
-            ),
+        };
+        let (usable, unusable) = usable_values(&file);
+        let mut settings: Self = serde_json::from_value(usable.into()).unwrap_or_default();
+        if !file.contains_key("schema_version") {
+            settings.schema_version = 0;
         }
+        // HipaaStrict used to be the default and was written to the file
+        // without the person asking for it. Only a mode they picked
+        // (privacy_chosen) is kept.
+        if !settings.privacy_chosen {
+            settings.privacy = PrivacyMode::Standard;
+        } else if unusable.iter().any(|key| key == &["privacy"]) {
+            // They asked for something this version does not know: be careful.
+            settings.privacy = PrivacyMode::HipaaStrict;
+        }
+        settings.clamp_appearance();
+        let warning = (!unusable.is_empty()).then(|| {
+            format!(
+                "{}: using the default for {}, because this version cannot use the value there.",
+                path.display(),
+                unusable
+                    .iter()
+                    .map(|key| format!("\"{}\"", key.join(".")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        });
+        (settings, warning)
     }
 
     /// Writes the file. An existing file is edited in place: only changed
@@ -164,10 +195,14 @@ impl Settings {
     /// version does not know about are kept. Refuses to replace a file it
     /// cannot parse.
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        let ours = match serde_json::to_value(self).map_err(|e| e.to_string())? {
+        let mut ours = match serde_json::to_value(self).map_err(|e| e.to_string())? {
             serde_json::Value::Object(map) => map,
             _ => return Err("settings did not serialize to an object".into()),
         };
+        ours.insert(
+            "schema_version".into(),
+            self.schema_version.max(SETTINGS_VERSION).into(),
+        );
         let existing = match std::fs::read_to_string(path) {
             Ok(raw) if !raw.trim().is_empty() => Some(raw),
             Ok(_) => None,
@@ -176,10 +211,32 @@ impl Settings {
         };
         let text = match existing {
             Some(raw) => {
-                let defaults = match serde_json::to_value(Self::default()) {
+                let mut defaults = match serde_json::to_value(Self::default()) {
                     Ok(serde_json::Value::Object(map)) => map,
-                    _ => serde_json::Map::new(),
+                    _ => Json::new(),
                 };
+                // A value we could not use may come from a newer version:
+                // unless it was set since, it stays in the file.
+                if let Ok(file) = serde_json::from_str::<Json>(&strip_jsonc(&raw))
+                    && let Ok(serde_json::Value::Object(loaded)) =
+                        serde_json::to_value(Self::load(path).0)
+                {
+                    for key in usable_values(&file).1 {
+                        if at(&ours, &key) == at(&loaded, &key) {
+                            remove(&mut ours, &key);
+                        }
+                    }
+                }
+                // Defaults are not added to a file, but its version is.
+                defaults.remove("schema_version");
+                // A file nobody changed is not touched only for its version.
+                if self.schema_version == 0 {
+                    let mut only_values = ours.clone();
+                    only_values.remove("schema_version");
+                    if patch_jsonc(&raw, &only_values, &defaults).is_ok_and(|text| text == raw) {
+                        return Ok(());
+                    }
+                }
                 let patched = patch_jsonc(&raw, &ours, &defaults)
                     .map_err(|e| format!("not saving over an invalid {}: {e}", path.display()))?;
                 if patched == raw {
@@ -197,6 +254,12 @@ impl Settings {
             }
         };
         write_atomic_keeping_mode(path, text.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    /// Someone who used a version before 0.3, on their first start since. The
+    /// next save ends it.
+    pub fn just_updated_to_0_3(&self) -> bool {
+        self.schema_version == 0 && self.onboarding_done
     }
 
     /// Brings hand-edited sizes back into the range the window can draw.
@@ -230,6 +293,73 @@ impl Settings {
     }
 }
 
+type Json = serde_json::Map<String, serde_json::Value>;
+
+/// The entries of a settings file this version can use, and the path of each
+/// one it cannot. Values that are objects are looked at key by key too.
+fn usable_values(file: &Json) -> (Json, Vec<Vec<String>>) {
+    let fits = |map: &Json| serde_json::from_value::<Settings>(map.clone().into()).is_ok();
+    if fits(file) {
+        return (file.clone(), Vec::new());
+    }
+    let mut usable = Json::new();
+    let mut unusable = Vec::new();
+    for (key, value) in file {
+        usable.insert(key.clone(), value.clone());
+        if fits(&usable) {
+            continue;
+        }
+        usable.remove(key);
+        let Some(inner) = value.as_object() else {
+            unusable.push(vec![key.clone()]);
+            continue;
+        };
+        let mut kept = Json::new();
+        usable.insert(key.clone(), Json::new().into());
+        if !fits(&usable) {
+            usable.remove(key);
+            unusable.push(vec![key.clone()]);
+            continue;
+        }
+        for (name, value) in inner {
+            let mut with = kept.clone();
+            with.insert(name.clone(), value.clone());
+            usable.insert(key.clone(), with.clone().into());
+            if fits(&usable) {
+                kept = with;
+            } else {
+                unusable.push(vec![key.clone(), name.clone()]);
+            }
+        }
+        usable.insert(key.clone(), kept.into());
+    }
+    (usable, unusable)
+}
+
+fn at<'a>(map: &'a Json, path: &[String]) -> Option<&'a serde_json::Value> {
+    let (first, rest) = path.split_first()?;
+    let value = map.get(first)?;
+    if rest.is_empty() {
+        Some(value)
+    } else {
+        at(value.as_object()?, rest)
+    }
+}
+
+fn remove(map: &mut Json, path: &[String]) {
+    match path {
+        [key] => {
+            map.remove(key);
+        }
+        [key, rest @ ..] => {
+            if let Some(inner) = map.get_mut(key).and_then(|v| v.as_object_mut()) {
+                remove(inner, rest);
+            }
+        }
+        [] => {}
+    }
+}
+
 /// Merges `keymap.json` (`{"run": "f5"}`) over the defaults. An empty value
 /// takes a command's shortcut away. Returns the bindings and a message for
 /// every entry that was ignored.
@@ -239,7 +369,7 @@ pub fn load_keymap(path: &Path, is_valid: impl Fn(&str) -> bool) -> (Keymap, Vec
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (keys, problems);
     };
-    let user: BTreeMap<String, String> = match serde_json::from_str(&strip_jsonc(&raw)) {
+    let user: BTreeMap<String, serde_json::Value> = match serde_json::from_str(&strip_jsonc(&raw)) {
         Ok(user) => user,
         Err(e) => {
             problems.push(format!("keymap.json is not valid, using defaults: {e}"));
@@ -248,6 +378,15 @@ pub fn load_keymap(path: &Path, is_valid: impl Fn(&str) -> bool) -> (Keymap, Vec
     };
     let mut chosen = Vec::new();
     for (command, keystrokes) in user {
+        if commands::RETIRED.contains(&command.as_str()) {
+            continue;
+        }
+        let Some(keystrokes) = keystrokes.as_str() else {
+            problems.push(format!(
+                "keymap.json: the keys of \"{command}\" are not text"
+            ));
+            continue;
+        };
         let Some(known) = commands::find(&command) else {
             problems.push(format!("keymap.json: unknown command \"{command}\""));
             continue;
@@ -348,6 +487,192 @@ mod tests {
     }
 
     #[test]
+    fn one_bad_value_falls_back_alone_and_stays_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "schema_version": 7, // from a newer version
+  "theme": "dracula",
+  "zoom": "huge",
+  "update_channel": "weekly",
+  "ai": { "model": "llama3", "monthly_budget_usd": [1], "kind": "telepathy" },
+  "future_option": {"a": 1},
+}"#,
+        )
+        .unwrap();
+        let (mut s, warning) = Settings::load(&path);
+        assert_eq!(s.theme, "dracula");
+        assert_eq!(s.ai.model, "llama3");
+        let default = Settings::default();
+        assert_eq!((s.zoom, s.update_channel), (100, default.update_channel));
+        assert_eq!(s.ai.monthly_budget_usd, default.ai.monthly_budget_usd);
+        assert_eq!(s.schema_version, 7);
+        let warning = warning.unwrap();
+        for key in [
+            "\"zoom\"",
+            "\"update_channel\"",
+            "\"ai.kind\"",
+            "\"ai.monthly_budget_usd\"",
+        ] {
+            assert!(warning.contains(key), "{warning}");
+        }
+        assert!(!warning.contains("theme"), "{warning}");
+
+        // Saving something else keeps what this version could not use.
+        s.theme = "nord".into();
+        s.ai.model = "qwen".into();
+        s.save(&path).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        for part in [
+            "\"schema_version\": 7, // from a newer version",
+            "\"theme\": \"nord\"",
+            "\"zoom\": \"huge\"",
+            "\"weekly\"",
+            "\"telepathy\"",
+            "\"qwen\"",
+            "\"monthly_budget_usd\": [1]",
+            "\"future_option\"",
+        ] {
+            assert!(raw.contains(part), "{part} in {raw}");
+        }
+
+        // A value the person sets replaces it.
+        s.zoom = 125;
+        s.save(&path).unwrap();
+        let (s, _) = Settings::load(&path);
+        assert_eq!(s.zoom, 125);
+    }
+
+    #[test]
+    fn a_privacy_mode_from_a_newer_version_is_read_as_the_strict_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"privacy": "sealed", "privacy_chosen": true, "zoom": 110}"#,
+        )
+        .unwrap();
+        let (mut s, warning) = Settings::load(&path);
+        assert_eq!(s.privacy, PrivacyMode::HipaaStrict);
+        assert_eq!(s.zoom, 110);
+        assert!(warning.unwrap().contains("privacy"));
+        s.zoom = 90;
+        s.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("sealed"));
+    }
+
+    /// Every key 0.2.4 wrote, none at its default, and one only 0.2.0 had.
+    const FROM_0_2: &str = r#"{
+  "theme": "dracula",
+  "collapse_other_databases": true,
+  "results_memory_mb": 64,
+  "idle_close_minutes": 5,
+  "privacy": "hipaa_strict",
+  "privacy_chosen": true,
+  "autocomplete": false,
+  "onboarding_done": true,
+  "telemetry_opt_in": true,
+  "pg_tools_dir": "/opt/pg/bin",
+  "keymap_preset": "vim",
+  "update_channel": "beta",
+  "auto_update_check": false,
+  "reduce_motion": true,
+  "ai": {
+    "kind": "anthropic",
+    "model": "llama3",
+    "base_url": "http://127.0.0.1:11434",
+    "api_key_env": "MY_KEY",
+    "monthly_budget_usd": 3.5,
+    "allow_cloud_under_hipaa": true,
+    "last_models": { "ollama": "qwen" },
+    "agentic_max_steps": 7,
+    "tool_profile": "query"
+  },
+  "ui_font": "Inter",
+  "ui_font_size": 15.0,
+  "editor_font": "Iosevka",
+  "editor_font_size": 16.0,
+  "zoom": 125,
+  "indent_width": 4,
+  "indent_tabs": true,
+  "word_wrap": false,
+  "format_on_save": true,
+  "ask_parameters": false,
+  "notify_long_queries": false,
+  "notify_after_secs": 60
+}"#;
+
+    /// Updating keeps each value, and going back finds the same keys with the
+    /// same values: 0.2.x gives up on the whole file when one type is wrong.
+    #[test]
+    fn a_file_from_0_2_survives_the_update_and_the_way_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, FROM_0_2).unwrap();
+        let old: Json = serde_json::from_str(FROM_0_2).unwrap();
+        let (mut settings, warning) = Settings::load(&path);
+        assert_eq!(warning, None);
+
+        let same = |now: &Json| {
+            for (key, value) in &old {
+                if key != "collapse_other_databases" {
+                    assert_eq!(now.get(key), Some(value), "{key}");
+                }
+            }
+        };
+        let Ok(serde_json::Value::Object(read)) = serde_json::to_value(&settings) else {
+            panic!("settings are an object");
+        };
+        same(&read);
+        let default = serde_json::to_value(Settings::default()).unwrap();
+        for key in old.keys() {
+            assert_ne!(default.get(key), old.get(key), "{key} proves nothing");
+        }
+
+        settings.connect_at_startup = true;
+        settings.save(&path).unwrap();
+        let saved: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        same(&saved);
+        assert_eq!(saved["collapse_other_databases"], true);
+        assert_eq!(saved["schema_version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn the_first_save_adds_the_version_and_no_other_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\n  \"theme\": \"dracula\"\n}\n").unwrap();
+        let (mut s, _) = Settings::load(&path);
+        assert_eq!(s.schema_version, 0, "from before versions");
+        s.theme = "nord".into();
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).0.schema_version, SETTINGS_VERSION);
+        let file: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(file.len(), 2, "{file:?}");
+        assert_eq!(file["schema_version"], SETTINGS_VERSION);
+    }
+
+    #[test]
+    fn keymap_json_skips_retired_and_odd_entries_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.json");
+        std::fs::write(
+            &path,
+            r#"{"settings_account": "ctrl-g 7", "run": "f5", "find": 3, "nope": "f6"}"#,
+        )
+        .unwrap();
+        let (keys, problems) = load_keymap(&path, |_| true);
+        assert_eq!(keys["run"], "f5");
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems.iter().all(|p| !p.contains("settings_account")));
+        for id in commands::RETIRED {
+            assert!(commands::find(id).is_none(), "{id} is retired and in use");
+        }
+    }
+
+    #[test]
     fn keymap_entries_are_written_in_place() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keymap.json");
@@ -436,8 +761,9 @@ mod tests {
                 "    \"model\": \"llama3\", // local\n",
                 "    \"model\": \"llama3\", // local\n    \"monthly_budget_usd\": 40.0,\n",
             )
-            .replace("  },\n}\n", "  },\n  \"onboarding_done\": true,\n}\n");
+            .replace("  },\n}\n", "  },\n  \"schema_version\": 1,\n  \"onboarding_done\": true,\n}\n");
         assert_eq!(saved, expected);
+        settings.schema_version = SETTINGS_VERSION;
 
         let (reloaded, warning) = Settings::load(&path);
         assert_eq!(warning, None);

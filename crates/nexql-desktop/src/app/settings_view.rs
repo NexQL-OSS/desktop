@@ -1,5 +1,5 @@
 //! Settings: the page frame and navigation, first-run guide, updates and
-//! files, adding and importing connections, MCP client approval, account and
+//! files, adding and importing connections, MCP client approval and
 //! help. The other pages are in `settings_pages`.
 
 use crate::kit::{tpx, zpx};
@@ -13,10 +13,7 @@ use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
-use nexql_account::{
-    AccountTier, PaidFeature, UpdateChannel, detect_package_manager, hash_license_key,
-    open_sync_envelope, require_feature, seal_sync_envelope,
-};
+use nexql_account::{UpdateChannel, detect_package_manager};
 use nexql_hub::{
     ImportSource, ImportedConnection, import_database_url, import_dbeaver_data_sources_json,
     import_env_file, import_pg_service_conf, import_pgadmin_servers_json, import_pgpass,
@@ -477,7 +474,6 @@ impl NexqlDesktopApp {
                 self.render_mcp_section(cx).into_any_element(),
                 self.render_tools_section(cx).into_any_element(),
             ],
-            SettingsPage::Account => self.render_account_section(cx),
             SettingsPage::Help => self.render_help_section(cx),
         };
 
@@ -1204,173 +1200,6 @@ impl NexqlDesktopApp {
             );
         }
         section
-    }
-
-    fn check_license_hash(&mut self, cx: &mut Context<Self>) {
-        let raw = self.license_key_input.read(cx).value().to_string();
-        self.settings_note = if raw.trim().is_empty() {
-            "Enter a license key (NXQL-... or PGST-...) first.".to_string()
-        } else {
-            let digest = hash_license_key(&raw);
-            let short = &digest[..12.min(digest.len())];
-            format!(
-                "Normalized key SHA-256 prefix: {short}... (ready for offline Ed25519 envelope verification)"
-            )
-        };
-        cx.notify();
-    }
-
-    fn test_sync_seal(&mut self, cx: &mut Context<Self>) {
-        const PASS: &str = "local-verification-passphrase";
-        self.settings_note = match require_feature(self.account_tier, PaidFeature::CloudSync) {
-            Ok(()) => {
-                let sample = br#"{"scope":"settings","ok":true}"#;
-                match seal_sync_envelope(&self.device_id, "settings", 1, PASS, sample)
-                    .and_then(|env| open_sync_envelope(&env, PASS))
-                {
-                    Ok(_) => {
-                        "Zero-knowledge sync envelope verified (HKDF-SHA256 + ChaCha20-Poly1305)."
-                            .to_string()
-                    }
-                    Err(err) => format!("Sync test failed: {err}"),
-                }
-            }
-            Err(err) => format!("Sync requires a Sponsor or Singularity license ({err})."),
-        };
-        cx.notify();
-    }
-
-    fn render_account_section(&self, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
-        let tiers: Vec<(AccountTier, &'static str)> = [
-            AccountTier::Free,
-            AccountTier::Sponsor,
-            AccountTier::Singularity,
-        ]
-        .into_iter()
-        .map(|t| (t, t.label()))
-        .collect();
-        let sync_on = PaidFeature::CloudSync.is_enabled(self.account_tier);
-        let short_device: String = self.device_id.chars().take(8).collect();
-        let tiles = h_flex()
-            .gap_3()
-            .flex_wrap()
-            .child(self.stat_tile(
-                "Tier",
-                self.account_tier.label(),
-                Some(self.palette.accent),
-                cx,
-            ))
-            .child(self.stat_tile("Device", format!("{short_device}..."), None, cx))
-            .child(self.stat_tile(
-                "Cloud sync",
-                if sync_on { "Available" } else { "Locked" },
-                Some(if sync_on {
-                    self.palette.ok
-                } else {
-                    self.palette.fg_muted
-                }),
-                cx,
-            ));
-
-        let license = self
-            .section(
-                "License",
-                "Keys are verified offline against an Ed25519 envelope. Only a hash is ever compared.",
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.license_key_input).small()))
-                    .child(
-                        self.kit().action(
-                            "license-verify-btn",
-                            Some(LucideIcon::KeyRound),
-                            "Check key",
-                            if self.license_key_input.read(cx).value().trim().is_empty() {
-                                Btn::Disabled
-                            } else {
-                                Btn::Primary
-                            },
-                        )
-                            .on_click(cx.listener(|this, _, _, cx| this.check_license_hash(cx))),
-                    ),
-            )
-            .child(self.divider())
-            .child(self.setting_row(
-                "Preview tier",
-                "Try the feature gates of another tier locally. Nothing is purchased or unlocked.",
-                self.choice(
-                    "account-tier-preview",
-                    &tiers,
-                    self.account_tier,
-                    cx,
-                    |this, tier, _, _| {
-                        this.account_tier = tier;
-                        this.settings_note =
-                            format!("Previewing {} tier gates locally.", tier.label());
-                    },
-                ),
-            ));
-
-        let mut features = self.section(
-            "Paid features",
-            "What the current tier includes. Everything else in NexQL Desktop is free.",
-        );
-        for (idx, (label, desc, feat)) in [
-            (
-                "Cloud sync",
-                "Settings and saved queries, end-to-end encrypted.",
-                PaidFeature::CloudSync,
-            ),
-            (
-                "Multi-device vault",
-                "Connection secrets shared across your devices.",
-                PaidFeature::MultiDeviceVault,
-            ),
-            (
-                "Shared notebooks",
-                "Team notebooks with review history.",
-                PaidFeature::TeamSharedNotebooks,
-            ),
-            (
-                "Priority AI gateway",
-                "Hosted models without your own key.",
-                PaidFeature::PriorityAiGateway,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let on = feat.is_enabled(self.account_tier);
-            if idx > 0 {
-                features = features.child(self.divider());
-            }
-            features = features.child(self.setting_row(
-                label,
-                desc,
-                self.kit().pill(
-                    if on { "Included" } else { "Locked" },
-                    if on {
-                        self.palette.ok
-                    } else {
-                        self.palette.fg_muted
-                    },
-                ),
-            ));
-        }
-        features = features.child(self.divider()).child(self.setting_row(
-            "Sync self-test",
-            "Seals and opens a sample envelope on this device (HKDF-SHA256 + ChaCha20-Poly1305).",
-            self.kit().action("sync-seal-test-btn", Some(LucideIcon::FlaskConical), "Run test", Btn::Normal)
-                .on_click(cx.listener(|this, _, _, cx| this.test_sync_seal(cx))),
-        ));
-
-        vec![
-            tiles.into_any_element(),
-            license.into_any_element(),
-            features.into_any_element(),
-        ]
     }
 
     fn export_diagnostics_bundle_action(&mut self, filename: &str, cx: &mut Context<Self>) {

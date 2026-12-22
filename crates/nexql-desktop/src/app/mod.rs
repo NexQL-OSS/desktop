@@ -522,9 +522,6 @@ pub struct NexqlDesktopApp {
     psql_epoch: u64,
 
     conn_form: connection_form::ConnectionFormState,
-    license_key_input: Entity<InputState>,
-    device_id: String,
-    account_tier: nexql_account::AccountTier,
     settings_note: String,
     settings_page: settings_view::SettingsPage,
     settings_form: settings_view::SettingsForm,
@@ -740,16 +737,8 @@ impl NexqlDesktopApp {
                 .placeholder("SSH key passphrase")
                 .masked(true)
         });
-        let license_key_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("NXQL-XXXX-XXXX-XXXX or PGST-XXXX-XXXX-XXXX")
-                .masked(true)
-        });
         crate::kit::set_reduce_motion(env.settings.reduce_motion);
         let settings_form = settings_view::SettingsForm::new(&env.settings, window, cx);
-        let device_id = nexql_account::load_or_create_device_id(&env.data_dir)
-            .unwrap_or_else(|_| "ephemeral-device".to_string());
-        let account_tier = nexql_account::AccountTier::Free;
         let ai = ai_chat::AiDrawerState::new(window, cx, env.settings.ai.monthly_budget_usd);
         let ai_prompt_input = ai.prompt_input.clone();
         let ai_setup = ai_setup::AiSetup::new(window, cx);
@@ -909,7 +898,7 @@ impl NexqlDesktopApp {
         for input in settings_form
             .inputs()
             .into_iter()
-            .chain([license_key_input.clone(), ai_setup.key_input.clone()])
+            .chain([ai_setup.key_input.clone()])
         {
             subs.push(cx.subscribe(&input, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) && this.active_rail == RailSection::Settings
@@ -1113,9 +1102,6 @@ impl NexqlDesktopApp {
             psql_focus: cx.focus_handle(),
             psql_epoch: 0,
             conn_form: connection_form::ConnectionFormState::new(window, cx),
-            license_key_input,
-            device_id,
-            account_tier,
             settings_note: String::new(),
             settings_page: ui.settings_page(),
             settings_form,
@@ -1173,6 +1159,12 @@ impl NexqlDesktopApp {
             }
             app.start_background_ticks(cx);
             windows::start_update_checks(cx);
+            if primary {
+                app.tell_what_changed(cx);
+            }
+            if primary && let Ok(exe) = std::env::current_exe() {
+                app.offer_whole_app(&exe, cx);
+            }
             app.scan_ai_keys(cx);
             app.start_dashboard_ticker(cx);
             if startup_connect {

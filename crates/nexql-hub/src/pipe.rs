@@ -101,7 +101,7 @@ where
 {
     if !address.to_string_lossy().starts_with(PIPE_PREFIX) {
         return Err(HubError::Config(
-            "the MCP hub is not available on Windows yet".into(),
+            "AI tools outside NexQL cannot attach to the app on Windows yet. NexQL Bot and the agents it starts work".into(),
         ));
     }
     let mut tries = 0;

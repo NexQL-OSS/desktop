@@ -839,15 +839,14 @@ pub static COMMANDS: &[Command] = &[
         PaletteAction::OpenSettingsPage("integrations"),
         true,
     ),
-    c(
-        "settings_account",
-        "Settings: Account",
-        "License tier and sync",
-        Group::Settings,
-        "ctrl-g 7",
-        PaletteAction::OpenSettingsPage("account"),
-        true,
-    ),
+];
+
+/// Ids of commands that are gone. Someone's `keymap.json` may still name one;
+/// that is no mistake of theirs, so it is ignored without a message. Never
+/// reuse one.
+pub const RETIRED: &[&str] = &[
+    // The Account page, removed in 0.3.
+    "settings_account",
 ];
 
 /// Command id to shortcut. An empty shortcut means none.

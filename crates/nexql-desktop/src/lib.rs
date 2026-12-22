@@ -30,6 +30,7 @@ mod heap;
 pub mod kit;
 mod local_discovery;
 mod local_state;
+mod mac_bundle;
 mod notebook;
 mod notebook_text;
 mod open_files;

@@ -2,7 +2,31 @@
 
 ## [Unreleased]
 
-- **Connect at startup** (Settings › Connections), off by default: NexQL opens with your last connection selected but not connected until you start it; turn it on to connect when NexQL launches, as before.
+## [0.3.0] - Unreleased
+
+macOS gets its own shortcuts and complete updates, and a release is only made when the tests pass on Linux, macOS and Windows.
+
+### New
+
+- **Cmd shortcuts on macOS.** Cmd+Enter runs, Cmd+K opens the command palette, and Cmd+G finds the next match. Prefer the old keys? Choose Ctrl in Settings › Editor & keys. Your own entries in `keymap.json` still win.
+- **Connect at startup** is a setting (Settings › Connections), off by default. NexQL opens with your last connection selected and waits for you.
+- On Windows, passwords are also read from `%APPDATA%\postgresql\pgpass.conf`, where PostgreSQL keeps them.
+
+### Changed
+
+- **Large results use less memory.**
+- **Settings are read key by key.** One bad value no longer resets the rest, and it stays in the file for you to fix.
+- The local database is copied (encrypted) before an update changes it, and a database from a much newer version is left alone instead of being changed.
+- SSH tunnels use a current SSH library. RSA keys always sign with SHA-2. Very old servers may need newer algorithms turned on; the error names what is missing.
+- The spreadsheet import and the encrypted local database use current libraries.
+- On macOS, updating from inside the app replaces the whole app, not only the program in it. If you came from 0.2 that way, NexQL asks you once to install the .dmg over it.
+- The Account page is gone. It never did anything.
+- New app icon.
+
+### Fixed
+
+- macOS: Run, the command palette, Find and the sidebar shortcut work from the editor.
+- A local database that is only locked by another program is no longer treated as one with a wrong key and moved aside.
 
 ## [0.2.4] - Unreleased
 

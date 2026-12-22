@@ -3,7 +3,7 @@
 //! [`crate::updater`]; this file holds the state, the events and the card.
 
 use crate::kit::zpx;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -177,6 +177,31 @@ impl NexqlDesktopApp {
             .unwrap_or_else(|e| InstallSupport::No(e.to_string()));
         self.log(format!("NexQL {} is available.", info.version));
         self.update = UpdateState::Available { info, support };
+    }
+
+    /// Tells someone whose update replaced only the program inside the Mac
+    /// app, once per version, how to get the rest of it.
+    pub(super) fn offer_whole_app(&mut self, exe: &Path, cx: &mut Context<Self>) {
+        let Some(around) = updater::outdated_app_around(exe) else {
+            return;
+        };
+        let told = self.env.data_dir.join("told-about-app");
+        if std::fs::read_to_string(&told).is_ok_and(|v| v == updater::CURRENT_VERSION) {
+            return;
+        }
+        let _ = std::fs::create_dir_all(&self.env.data_dir);
+        if let Err(e) = std::fs::write(&told, updater::CURRENT_VERSION) {
+            self.log(format!("Could not write {}: {e}", told.display()));
+        }
+        self.push_toast(
+            "Download NexQL once more".into(),
+            format!(
+                "The last update replaced only part of the app: macOS still sees version {around}. \
+                 Install the .dmg over it once. Later updates replace everything."
+            ),
+            vec![super::toast::ToastAction::OpenDownloads],
+            cx,
+        );
     }
 
     /// The other windows show the same card.

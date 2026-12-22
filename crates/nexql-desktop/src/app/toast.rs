@@ -53,6 +53,10 @@ pub(super) enum ToastAction {
     Switch(AccessMode),
     /// The profile itself caps the mode; only its settings can change that.
     EditConnection,
+    /// Turns on the setting, and connects now.
+    ConnectAtStartup,
+    /// Opens the page with the installers of this version.
+    OpenDownloads,
 }
 
 impl ToastAction {
@@ -62,6 +66,8 @@ impl ToastAction {
             Self::SwitchAndRun(mode) => format!("Switch to {} and run", mode_label(mode)),
             Self::Switch(mode) => format!("Switch to {}", mode_label(mode)),
             Self::EditConnection => "Edit connection".into(),
+            Self::ConnectAtStartup => "Connect at every start".into(),
+            Self::OpenDownloads => "Open downloads".into(),
         }
     }
 }
@@ -155,6 +161,26 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// What someone coming from a version before 0.3 has to know, once.
+    pub(super) fn tell_what_changed(&mut self, cx: &mut Context<Self>) {
+        if !self.env.settings.just_updated_to_0_3() {
+            return;
+        }
+        // Saving marks the file, so this is not shown again.
+        self.env.settings.schema_version = crate::settings::SETTINGS_VERSION;
+        self.save_settings();
+        if !self.env.settings.connect_at_startup && !self.profile_names.is_empty() {
+            self.push_toast(
+                "NexQL now waits before it connects".into(),
+                "Your last connection is selected but not opened until you start it. \
+                 Change this in Settings › Connections."
+                    .into(),
+                vec![ToastAction::ConnectAtStartup],
+                cx,
+            );
+        }
+    }
+
     fn close_toast(&mut self, id: u64, cx: &mut Context<Self>) {
         self.toasts.retain(|t| t.id != id);
         cx.notify();
@@ -214,6 +240,18 @@ impl NexqlDesktopApp {
                 self.run_blocked(blocked, mode, cx);
             }
             ToastAction::Switch(mode) => self.set_access_mode(mode, cx),
+            ToastAction::ConnectAtStartup => {
+                self.env.settings.connect_at_startup = true;
+                self.save_settings();
+                if self.live().is_none() {
+                    self.connect_current(false, cx);
+                }
+            }
+            ToastAction::OpenDownloads => cx.open_url(&format!(
+                "https://github.com/{}/releases/tag/v{}",
+                crate::updater::REPO,
+                crate::updater::CURRENT_VERSION
+            )),
             ToastAction::EditConnection => {
                 if let Some(name) = self.ws.profile.clone() {
                     self.open_connection_editor_for(&name, window, cx);

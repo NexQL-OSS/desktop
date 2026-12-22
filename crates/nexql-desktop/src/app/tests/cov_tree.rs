@@ -431,9 +431,7 @@ fn check_object_menu(f: &mut Fixture, name: &str) {
     let statistics_at = top.len();
     top.push("sub".into());
     if table {
-        // "Export data…" is listed twice for a table: see the ignored test.
         top.extend([
-            dialog(DialogKind::ExportData),
             dialog(DialogKind::ExportData),
             dialog(DialogKind::ImportData),
             "rail:Dashboard".into(),
@@ -530,7 +528,6 @@ fn view_matview_foreign_sequence_and_routine_menus(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[ignore = "BUG: object_menu.rs:458-480 adds 'Export data…' twice for a table"]
 fn a_table_menu_lists_export_once(cx: &mut TestAppContext) {
     let Some(url) = pg_url() else { return };
     let mut f = fixture(cx, &url, "zz_cov_tree_bug");
@@ -546,7 +543,6 @@ fn a_table_menu_lists_export_once(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-#[ignore = "BUG: object_menu.rs:886 the connection menu's Dashboard does not switch to the Dashboard page"]
 fn the_connection_menu_opens_the_dashboard(cx: &mut TestAppContext) {
     let Some(url) = pg_url() else { return };
     let mut f = fixture(cx, &url, "zz_cov_tree_dash");
@@ -758,8 +754,7 @@ fn schema_connection_and_group_menus(cx: &mut TestAppContext) {
     let top = [
         tab("query_2.sql"),
         "none".into(),
-        // Dashboard only picks the tab: see the ignored test.
-        "none".into(),
+        "rail:Dashboard".into(),
         dialog(DialogKind::CreateSchema),
         dialog(DialogKind::CreateRole),
         "none".into(),

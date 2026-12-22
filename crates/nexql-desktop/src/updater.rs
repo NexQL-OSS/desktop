@@ -1,6 +1,7 @@
 //! Self-update: finds a newer GitHub release, downloads the build for this
 //! platform, checks it against the release's `SHA256SUMS.txt`, swaps the
-//! running binary and restarts.
+//! running binary (on macOS the whole app, see [`crate::mac_bundle`]) and
+//! restarts.
 //!
 //! Installs owned by a package manager (apt, pacman, Homebrew, Flatpak, MSI
 //! in a protected folder, AppImage) are never overwritten: the person is told a
@@ -22,6 +23,8 @@ use nexql_account::{UpdateChannel, detect_package_manager};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
+
+use crate::mac_bundle;
 
 pub const REPO: &str = "NexQL-OSS/desktop";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -156,6 +159,15 @@ pub fn platform_asset_name() -> String {
     asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
+/// The release asset that updates `exe`: a Mac app is replaced as a whole.
+fn update_asset_name(exe: Option<&Path>) -> String {
+    let archive = platform_asset_name();
+    match exe.and_then(mac_bundle::bundle_of) {
+        Some(_) => archive.replace(".tar.gz", ".app.zip"),
+        None => archive,
+    }
+}
+
 fn asset_name_for(os: &str, arch: &str) -> String {
     match os {
         "windows" => {
@@ -248,7 +260,8 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String>
     if !is_newer(CURRENT_VERSION, &release.tag_name) {
         return Ok(None);
     }
-    Ok(Some(to_info(release, &platform_asset_name())))
+    let exe = std::env::current_exe().ok();
+    Ok(Some(to_info(release, &update_asset_name(exe.as_deref()))))
 }
 
 // -------------------------------------------------------------------- http
@@ -450,7 +463,12 @@ pub fn install_support(exe: &Path) -> InstallSupport {
     if std::env::var_os("APPIMAGE").is_some() {
         return InstallSupport::No("Running as an AppImage".to_string());
     }
-    let Some(dir) = exe.parent() else {
+    // What is replaced: the app around the program, or the program.
+    let bundle = mac_bundle::bundle_of(exe);
+    if bundle.as_deref().is_some_and(mac_bundle::is_translocated) {
+        return InstallSupport::No("NexQL runs from its download folder".to_string());
+    }
+    let Some(dir) = bundle.as_deref().unwrap_or(exe).parent() else {
         return InstallSupport::No("The install folder is unknown".to_string());
     };
     let probe = dir.join(format!(".nexql-update-probe-{}", std::process::id()));
@@ -501,6 +519,13 @@ pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
         .join("unpacked");
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
+    if let Some(app) = mac_bundle::bundle_of(exe) {
+        let installed = mac_bundle::unpack(archive, &work)
+            .and_then(|()| install_app(&work, &app, mac_bundle::check_signature));
+        let _ = std::fs::remove_dir_all(&work);
+        let _ = std::fs::remove_file(archive);
+        return installed;
+    }
 
     // `tar` ships with Linux, macOS and Windows 10+, and reads .zip on Windows.
     let output = crate::win_console::hide_window(&mut std::process::Command::new("tar"))
@@ -547,6 +572,36 @@ pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
     swapped
 }
 
+/// Checks the app unpacked in `work` and puts it in the place of `app`.
+fn install_app(
+    work: &Path,
+    app: &Path,
+    check: impl Fn(&Path, &Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let new = mac_bundle::find_app(work).ok_or("the update does not contain the app")?;
+    let size = std::fs::metadata(new.join("Contents/MacOS").join(binary_name()))
+        .map_err(|_| "the update does not contain nexql-desktop")?
+        .len();
+    if size < MIN_BINARY_BYTES {
+        return Err("the unpacked program is too small to be valid".to_string());
+    }
+    let version = mac_bundle::bundle_version(&new).unwrap_or_default();
+    if !is_newer(CURRENT_VERSION, &version) {
+        return Err(format!(
+            "the update has version \"{version}\", which is not newer"
+        ));
+    }
+    check(&new, app)?;
+    mac_bundle::replace(&new, app)
+}
+
+/// The version an app around this program says it has, when that is another
+/// one. Updates made by versions before 0.3 replaced only the program.
+pub fn outdated_app_around(exe: &Path) -> Option<String> {
+    let version = mac_bundle::bundle_version(&mac_bundle::bundle_of(exe)?)?;
+    (version != CURRENT_VERSION).then_some(version)
+}
+
 #[cfg(unix)]
 fn swap(staged: &Path, exe: &Path, old: &Path) -> Result<(), String> {
     // Keep the previous build beside the new one for manual rollback, then an
@@ -572,6 +627,9 @@ pub fn cleanup_after_update() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    if let Some(app) = mac_bundle::bundle_of(&exe) {
+        mac_bundle::clean_up(&app);
+    }
     if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
         let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.old")));
         let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.new")));
@@ -672,6 +730,81 @@ mod tests {
         let binary = format!("{hash} *file.zip");
         assert_eq!(checksum_for(&binary, "file.zip"), Some(hash));
         assert_eq!(checksum_for("short  file.zip", "file.zip"), None);
+    }
+
+    #[test]
+    fn a_mac_app_is_updated_with_an_app() {
+        let app = Path::new("/Applications/NexQL Desktop.app/Contents/MacOS/nexql-desktop");
+        assert_eq!(
+            update_asset_name(None),
+            platform_asset_name(),
+            "a bare program stays one"
+        );
+        assert_eq!(
+            update_asset_name(Some(app)),
+            platform_asset_name().replace(".tar.gz", ".app.zip")
+        );
+        let translocated = "/private/var/folders/T/AppTranslocation/1/d/N.app/Contents/MacOS/n";
+        assert_eq!(
+            install_support(Path::new(translocated)),
+            InstallSupport::No("NexQL runs from its download folder".into())
+        );
+    }
+
+    fn make_app(dir: &Path, version: &str, size: usize) -> PathBuf {
+        let app = dir.join("NexQL Desktop.app");
+        std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+        std::fs::write(
+            app.join("Contents/Info.plist"),
+            include_str!("../../../packaging/macos/Info.plist").replace("@VERSION@", version),
+        )
+        .unwrap();
+        std::fs::write(
+            app.join("Contents/MacOS").join(binary_name()),
+            vec![7u8; size],
+        )
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn an_app_update_is_checked_before_it_replaces_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = make_app(&dir.path().join("installed"), CURRENT_VERSION, 10);
+        let exe = app.join("Contents/MacOS").join(binary_name());
+        let version = || mac_bundle::bundle_version(&app).unwrap();
+        let big = MIN_BINARY_BYTES as usize;
+        let work = |name: &str| dir.path().join(name);
+        let fine = |_: &Path, _: &Path| Ok(());
+
+        std::fs::create_dir_all(work("empty")).unwrap();
+        let err = install_app(&work("empty"), &app, fine).unwrap_err();
+        assert!(err.contains("does not contain the app"), "{err}");
+
+        make_app(&work("small"), "99.0.0", 10);
+        let err = install_app(&work("small"), &app, fine).unwrap_err();
+        assert!(err.contains("too small"), "{err}");
+
+        make_app(&work("same"), CURRENT_VERSION, big);
+        let err = install_app(&work("same"), &app, fine).unwrap_err();
+        assert!(err.contains("not newer"), "{err}");
+
+        make_app(&work("good"), "99.0.0", big);
+        let refuse = |_: &Path, _: &Path| Err("bad signature".to_string());
+        let err = install_app(&work("good"), &app, refuse).unwrap_err();
+        assert_eq!(err, "bad signature");
+        assert_eq!(version(), CURRENT_VERSION, "untouched so far");
+        assert_eq!(outdated_app_around(&exe), None);
+
+        install_app(&work("good"), &app, fine).unwrap();
+        assert_eq!(version(), "99.0.0");
+        // Seen from this older program, as after an update that replaced
+        // only one of the two.
+        assert_eq!(outdated_app_around(&exe).as_deref(), Some("99.0.0"));
+        assert_eq!(
+            outdated_app_around(Path::new("/usr/bin/nexql-desktop")),
+            None
+        );
     }
 
     #[test]

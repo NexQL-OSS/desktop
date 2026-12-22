@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, VisualTestContext};
-use nexql_account::{AccountTier, UpdateChannel};
+use nexql_account::UpdateChannel;
 use nexql_ai::agent::Decision;
 use nexql_hub::{ClientAllowlist, ImportSource};
 use nexql_policy::AccessMode;
@@ -1906,7 +1906,7 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn account_settings_and_device_id_initialize_safely(cx: &mut TestAppContext) {
+fn saved_settings_load_again_and_nothing_identifies_the_device(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let settings_path = dir.path().join("settings.json");
 
@@ -1924,20 +1924,9 @@ fn account_settings_and_device_id_initialize_safely(cx: &mut TestAppContext) {
 
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
     app.read_with(&cx, |app, _| {
-        assert_eq!(app.account_tier, AccountTier::Free);
-        assert!(uuid::Uuid::parse_str(&app.device_id).is_ok());
+        assert_eq!(app.env.settings.keymap_preset, "standard");
     });
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let mode = std::fs::metadata(dir.path().join("data").join("device_id"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
-    }
+    assert!(!dir.path().join("data").join("device_id").exists());
     draw(&mut cx);
 }
 
@@ -6930,6 +6919,72 @@ fn results_export_menu_exports_and_appears_in_exports_panel(cx: &mut TestAppCont
         }
     });
     draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn people_who_update_hear_once_that_connecting_waits(cx: &mut TestAppContext) {
+    use super::toast::ToastAction;
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[profiles.a]\nhost = \"127.0.0.1\"\nport = 1\n";
+    let file = dir.path().join("config").join("settings.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "{\"onboarding_done\": true}").unwrap();
+    let settings = Settings::load(&file).0;
+    let (app, cx) = open_app_with_settings(cx, dir.path(), config, store(), settings);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].actions, [ToastAction::ConnectAtStartup]);
+        assert!(app.live().is_none());
+    });
+    assert!(
+        !Settings::load(&file).0.just_updated_to_0_3(),
+        "not again at the next start"
+    );
+}
+
+#[gpui_kit::test]
+fn a_new_user_is_not_told_what_changed(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = "[profiles.a]\nhost = \"127.0.0.1\"\nport = 1\n";
+    let settings = Settings {
+        onboarding_done: true,
+        ..Default::default()
+    };
+    let (app, cx) = open_app_with_settings(cx, dir.path(), config, store(), settings);
+    app.read_with(&cx, |app, _| assert!(app.toasts.is_empty()));
+}
+
+/// An app folder whose version is not this program's, as an update from 0.2
+/// left it.
+#[gpui_kit::test]
+fn a_half_updated_mac_app_is_told_once(cx: &mut TestAppContext) {
+    use super::toast::ToastAction;
+    let dir = tempfile::tempdir().unwrap();
+    let contents = dir.path().join("NexQL Desktop.app/Contents");
+    std::fs::create_dir_all(contents.join("MacOS")).unwrap();
+    let plist = |version: &str| {
+        let text = include_str!("../../../../packaging/macos/Info.plist");
+        std::fs::write(
+            contents.join("Info.plist"),
+            text.replace("@VERSION@", version),
+        )
+        .unwrap();
+    };
+    let exe = contents.join("MacOS/nexql-desktop");
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let toasts = |cx: &mut VisualTestContext| {
+        app.update(cx, |app, cx| {
+            app.offer_whole_app(&exe, cx);
+            let shown: Vec<_> = app.toasts.iter().map(|t| t.actions.clone()).collect();
+            app.toasts.clear();
+            shown
+        })
+    };
+    plist(crate::updater::CURRENT_VERSION);
+    assert!(toasts(&mut cx).is_empty(), "a whole app");
+    plist("0.2.4");
+    assert_eq!(toasts(&mut cx), [vec![ToastAction::OpenDownloads]]);
+    assert!(toasts(&mut cx).is_empty(), "only once");
 }
 
 #[gpui_kit::test]

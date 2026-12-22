@@ -34,12 +34,11 @@ pub(super) enum SettingsPage {
     Privacy,
     Ai,
     Integrations,
-    Account,
     Help,
 }
 
 impl SettingsPage {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 8] = [
         Self::General,
         Self::Appearance,
         Self::Editor,
@@ -47,7 +46,6 @@ impl SettingsPage {
         Self::Privacy,
         Self::Ai,
         Self::Integrations,
-        Self::Account,
         Self::Help,
     ];
 
@@ -65,7 +63,6 @@ impl SettingsPage {
             Self::Privacy => "privacy",
             Self::Ai => "ai",
             Self::Integrations => "integrations",
-            Self::Account => "account",
             Self::Help => "help",
         }
     }
@@ -76,7 +73,7 @@ impl SettingsPage {
             Self::General | Self::Appearance | Self::Editor => "Workspace",
             Self::Connections | Self::Privacy => "Data",
             Self::Ai | Self::Integrations => "Intelligence",
-            Self::Account | Self::Help => "Account",
+            Self::Help => "Support",
         }
     }
 
@@ -89,7 +86,6 @@ impl SettingsPage {
             Self::Privacy => "Privacy & data",
             Self::Ai => "NexQL Bot",
             Self::Integrations => "Integrations",
-            Self::Account => "Account",
             Self::Help => "Help",
         }
     }
@@ -105,7 +101,6 @@ impl SettingsPage {
             Self::Integrations => {
                 "AI clients that query through this app, and pg_dump / psql tools."
             }
-            Self::Account => "License tier, paid features and encrypted sync.",
             Self::Help => "Shortcuts, diagnostics and filing an issue.",
         }
     }
@@ -119,7 +114,6 @@ impl SettingsPage {
             Self::Privacy => LucideIcon::Shield,
             Self::Ai => LucideIcon::Sparkles,
             Self::Integrations => LucideIcon::Plug,
-            Self::Account => LucideIcon::KeyRound,
             Self::Help => LucideIcon::Info,
         }
     }
