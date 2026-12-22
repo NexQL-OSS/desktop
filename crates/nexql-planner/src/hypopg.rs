@@ -20,7 +20,7 @@ pub fn validate_candidate_index_ddl(ddl: &str) -> Result<String, PlannerError> {
     if trimmed.is_empty() {
         return Err(PlannerError::UnsafeSql("Index DDL cannot be empty".into()));
     }
-    let parsed = pg_query::parse(trimmed)
+    let parsed = nexql_policy::parse_statement(trimmed)
         .map_err(|e| PlannerError::UnsafeSql(format!("Invalid SQL syntax: {e}")))?;
     if parsed.protobuf.stmts.len() != 1 {
         return Err(PlannerError::UnsafeSql(

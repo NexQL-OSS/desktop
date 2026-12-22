@@ -7,6 +7,7 @@
 //! statement touches nothing but catalog metadata. Anything it cannot prove,
 //! including a parse failure, stays blocked.
 
+use nexql_policy::{PolicyError, parse_statement, select_table_refs, sql};
 use pg_query::NodeEnum;
 
 /// Catalog relations that can hold real values (sampled column statistics,
@@ -145,11 +146,7 @@ const SAFE_FUNCTION_PREFIXES: &[&str] = &[
     "pg_extension_",
 ];
 
-fn relation_is_catalog(name: &str) -> bool {
-    let (schema, table) = match name.rsplit_once('.') {
-        Some((s, t)) => (Some(s.rsplit('.').next().unwrap_or(s)), t),
-        None => (None, name),
-    };
+fn relation_is_catalog(schema: Option<&str>, table: &str) -> bool {
     let table = table.to_ascii_lowercase();
     if VALUE_BEARING.contains(&table.as_str()) {
         return false;
@@ -163,42 +160,52 @@ fn relation_is_catalog(name: &str) -> bool {
     }
 }
 
-fn function_is_safe(name: &str) -> bool {
-    let (schema, f) = match name.rsplit_once('.') {
-        Some((s, f)) => (Some(s.to_ascii_lowercase()), f),
-        None => (None, name),
-    };
-    if let Some(s) = schema.as_deref()
+fn function_is_safe(schema: Option<&str>, name: &str) -> bool {
+    if let Some(s) = schema.map(str::to_ascii_lowercase).as_deref()
         && s != "pg_catalog"
         && s != "information_schema"
     {
         return false;
     }
-    let f = f.to_ascii_lowercase();
+    let f = name.to_ascii_lowercase();
     SAFE_FUNCTIONS.contains(&f.as_str()) || SAFE_FUNCTION_PREFIXES.iter().any(|p| f.starts_with(p))
 }
 
 /// True when `sql` is one or more plain SELECTs over catalog metadata only.
 pub fn is_catalog_only(sql: &str) -> bool {
-    let Ok(parsed) = pg_query::parse(sql) else {
-        return false;
-    };
+    catalog_only(sql).unwrap_or(false)
+}
+
+fn catalog_only(sql: &str) -> Result<bool, PolicyError> {
+    let parsed = parse_statement(sql)?;
     if parsed.protobuf.stmts.is_empty() {
-        return false;
+        return Ok(false);
     }
     for raw in &parsed.protobuf.stmts {
         match raw.stmt.as_ref().and_then(|n| n.node.as_ref()) {
             Some(NodeEnum::SelectStmt(s)) if s.into_clause.is_none() => {}
-            _ => return false,
+            _ => return Ok(false),
         }
     }
-    let ctes = &parsed.cte_names;
-    parsed
-        .tables()
+    // `tables` has no `WITH` names; it reports a bare name under `public`.
+    let tables = select_table_refs(sql)?;
+    let relations = sql::relation_refs(sql)?;
+    let is_with_name = |name: &str| {
+        !tables
+            .iter()
+            .any(|t| t.schema == "public" && t.name == name)
+    };
+    Ok(relations
         .iter()
-        .filter(|t| !ctes.contains(t))
-        .all(|t| relation_is_catalog(t))
-        && parsed.functions().iter().all(|f| function_is_safe(f))
+        .filter(|r| r.schema.is_some() || !is_with_name(&r.name))
+        .all(|r| relation_is_catalog(r.schema.as_deref(), &r.name))
+        && sql::routine_refs(sql)?
+            .iter()
+            .all(|f| function_is_safe(f.schema.as_deref(), &f.name))
+        // `x.name` can also be the call `name(x)`.
+        && sql::attribute_refs(sql)?
+            .iter()
+            .all(|a| !a.any_type || function_is_safe(None, &a.name)))
 }
 
 /// The SQL of a tool call, when its input has one (`run_select` takes `sql`).
@@ -223,6 +230,9 @@ mod tests {
             "WITH t AS (SELECT oid FROM pg_class) SELECT count(*) FROM t",
             "SELECT version()",
             "SELECT current_database(); SELECT 1",
+            "WITH RECURSIVE t AS (SELECT oid, 1 AS n FROM pg_class UNION ALL SELECT oid, n + 1 FROM t WHERE n < 3) SELECT max(n) FROM t",
+            "SELECT ARRAY(SELECT a.attname FROM pg_attribute a WHERE a.attrelid = c.oid) FROM pg_class c",
+            "SELECT trim(relname), extract(epoch FROM now()), relname::text FROM pg_catalog.pg_class",
         ] {
             assert!(is_catalog_only(sql), "{sql}");
         }

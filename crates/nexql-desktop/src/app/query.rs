@@ -127,7 +127,7 @@ pub(super) struct Outcome {
 fn outcome_summary(sql: &str, rows: u64) -> String {
     use pg_query::NodeEnum;
     let count = format!("{rows} {}", if rows == 1 { "row" } else { "rows" });
-    let node = pg_query::parse(sql)
+    let node = nexql_policy::parse_statement(sql)
         .ok()
         .and_then(|parsed| parsed.protobuf.stmts.into_iter().next()?.stmt?.node);
     match node {

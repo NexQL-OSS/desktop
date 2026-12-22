@@ -17,6 +17,7 @@ http-body-util = { workspace = true }
 hyper = { workspace = true }
 hyper-rustls = { workspace = true }
 hyper-util = { workspace = true }
+nexql-policy = { workspace = true }
 nexql-state = { workspace = true }
 nexql-tools = { workspace = true }
 pg_query = { workspace = true }

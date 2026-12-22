@@ -32,20 +32,21 @@ jobs:
     env:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
-      # The shared crates are pinned to an mcp tag and overridden by a
+      # The shared crates are pinned to an mcp commit and overridden by a
       # `[patch]` to the sibling `../mcp` checkout (ADR-002); the theme source
-      # is a sibling path dependency. Keep `ref` equal to the tag in Cargo.toml.
+      # is a sibling path dependency. Keep `ref` equal to the `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: main
+          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
           path: mcp
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/vsc-themes
+          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
           path: vsc-themes
 
       - name: Install system libraries
@@ -79,7 +80,7 @@ jobs:
         working-directory: desktop
       # ADR-002 revisit trigger: the git dependency must build on its own, without
       # the `../mcp` override. Runs last because it rewrites Cargo.toml/.lock.
-      - name: Check git mcp main without the local override
+      - name: Check the pinned git mcp without the local override
         run: |
           sed -i '/^# Co-development override (ADR-002)/,$d' Cargo.toml
           ! grep -q '^\[patch' Cargo.toml
@@ -290,18 +291,19 @@ jobs:
     continue-on-error: ${{ matrix.experimental == true }}
     steps:
       # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
-      # the mcp tag in Cargo.toml.
+      # the mcp `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: main
+          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
           path: mcp
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/vsc-themes
+          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
           path: vsc-themes
       - name: Install Linux build libraries
         if: runner.os == 'Linux'
@@ -349,18 +351,19 @@ jobs:
       NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
     steps:
       # Same sibling layout as the check job (ADR-002). Keep `ref` equal to
-      # the mcp tag in Cargo.toml.
+      # the mcp `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: main
+          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
           path: mcp
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/vsc-themes
+          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
           path: vsc-themes
 
       - name: Install system libraries (with lavapipe)

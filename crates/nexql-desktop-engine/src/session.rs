@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt, pin_mut};
 use nexql_conn::ConnectionParams;
 use nexql_conn::tls::{build_rustls_connector, connection_needs_tls, pg_config_from_params};
-use nexql_policy::{AccessMode, SqlDecision, validate_readonly_sql};
+use nexql_policy::{AccessMode, PolicyError, SqlDecision, parse_statement, validate_readonly_sql};
 use pg_query::protobuf::node::Node as NodeEnum;
 use pg_query::protobuf::{ReindexObjectType, TransactionStmtKind};
 use tokio::sync::{broadcast, mpsc};
@@ -135,17 +135,27 @@ impl ActiveQueryRegistry {
 
 /// Rejects any statement that is not allowed while the session is in READ mode.
 pub fn ensure_read_only(sql: &str) -> Result<(), EngineError> {
-    match validate_readonly_sql(sql)? {
-        SqlDecision::Allow => Ok(()),
-        SqlDecision::Reject => {
-            let first_line = sql.trim().lines().next().unwrap_or_default();
-            let preview: String = first_line.chars().take(80).collect();
-            Err(EngineError::ReadOnlyBlocked(format!(
-                "`{preview}` can change data or server state. Only plain SELECT and EXPLAIN run in \
-                 READ mode"
-            )))
+    let why = match validate_readonly_sql(sql) {
+        Ok(SqlDecision::Allow) => return Ok(()),
+        Ok(SqlDecision::Reject) => "can change data or server state".to_string(),
+        // The reasons name the MCP server's access modes ("function x is
+        // blocked in every access mode"); here only READ is limited.
+        Err(PolicyError::SqlRejected(reason)) if !sql.trim().is_empty() => {
+            let what = reason.split(" is ").next().unwrap_or_default();
+            format!("uses {what}, which can reach outside a read-only query")
         }
-    }
+        // Valid SQL, but nested past what the check can read.
+        Err(PolicyError::SqlParse(_)) if pg_query::split_with_parser(sql).is_ok() => {
+            "is too deeply nested to check".to_string()
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let first_line = sql.trim().lines().next().unwrap_or_default();
+    let preview: String = first_line.chars().take(80).collect();
+    Err(EngineError::ReadOnlyBlocked(format!(
+        "`{preview}` {why}. Only plain SELECT and EXPLAIN run in READ mode; switch to WRITE to \
+         run it"
+    )))
 }
 
 /// What a statement does to the session's transaction state.
@@ -157,7 +167,7 @@ enum TxnEffect {
 }
 
 fn parsed_root(sql: &str) -> Option<NodeEnum> {
-    let parsed = pg_query::parse(sql).ok()?;
+    let parsed = parse_statement(sql).ok()?;
     parsed.protobuf.stmts.into_iter().next()?.stmt?.node
 }
 
@@ -1320,8 +1330,58 @@ mod tests {
         ] {
             assert!(ensure_read_only(sql).is_err(), "READ mode allowed: {sql}");
         }
-        assert!(ensure_read_only("SELECT 1").is_ok());
-        assert!(ensure_read_only("EXPLAIN SELECT * FROM t").is_ok());
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM t WHERE a = ANY (ARRAY[1, 2]) ORDER BY b LIMIT 5",
+            "WITH x AS (SELECT a, count(*) AS n FROM t GROUP BY a) SELECT * FROM x WHERE n > 1",
+            "SELECT a, rank() OVER (PARTITION BY b ORDER BY c) FROM t",
+            "SELECT CASE WHEN a THEN (SELECT max(b) FROM u) ELSE 0 END FROM t",
+            "SELECT * FROM t, LATERAL (SELECT 1 FROM u WHERE u.id = t.id) s",
+            "VALUES (1), (2)",
+            "TABLE t",
+            "EXPLAIN SELECT * FROM t",
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM t",
+        ] {
+            assert!(ensure_read_only(sql).is_ok(), "READ mode refused: {sql}");
+        }
+    }
+
+    #[test]
+    fn a_refused_statement_names_write_as_the_way_on() {
+        for sql in [
+            "DELETE FROM t",
+            "SELECT pg_sleep(1)",
+            "SELECT pg_reload_conf()",
+            "SELECT * FROM crosstab('SELECT 1')",
+            &format!("SELECT 1{}", " + 1".repeat(500)),
+        ] {
+            let err = ensure_read_only(sql).unwrap_err();
+            assert!(matches!(err, EngineError::ReadOnlyBlocked(_)), "{sql}");
+            let text = err.to_string();
+            assert!(text.contains("switch to WRITE"), "{text}");
+            assert!(!text.contains("every access mode"), "{text}");
+        }
+        // WRITE would not help with a typing mistake.
+        assert!(matches!(
+            ensure_read_only("SELEC 1").unwrap_err(),
+            EngineError::Policy(_)
+        ));
+    }
+
+    #[test]
+    fn a_very_long_expression_is_handled() {
+        let sql = format!("SELECT 1{}", " + 1".repeat(20_000));
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let _ = ensure_read_only(&sql);
+                let _ = parsed_root(&sql);
+                let _ = split_statements(&sql);
+                let _ = crate::edit::editable_source_table(&sql);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

@@ -166,6 +166,8 @@ fn entry(
     icon: Option<LucideIcon>,
     command: MenuCommand,
 ) -> PopupMenuItem {
+    #[cfg(test)]
+    tests::ENTRIES.with_borrow_mut(|entries| entries.push(label.to_string()));
     let weak = weak.clone();
     let mut item = PopupMenuItem::new(label.to_string());
     if let Some(icon) = icon {
@@ -465,27 +467,18 @@ pub(super) fn object_menu(
         }
         if table && !system {
             menu = menu
-                .separator()
-                .item(entry(
-                    &weak,
-                    "Export data…",
-                    Some(LucideIcon::Download),
-                    MenuCommand::Export(o.clone()),
-                ))
                 .item(entry(
                     &weak,
                     "Import data…",
                     Some(LucideIcon::Upload),
                     MenuCommand::Import(o.clone()),
+                ))
+                .item(entry(
+                    &weak,
+                    "Back up…",
+                    Some(LucideIcon::Archive),
+                    MenuCommand::Backup(o.schema.clone(), Some(o.name.clone())),
                 ));
-        }
-        if table && !system {
-            menu = menu.item(entry(
-                &weak,
-                "Back up…",
-                Some(LucideIcon::Archive),
-                MenuCommand::Backup(o.schema.clone(), Some(o.name.clone())),
-            ));
         }
         if !system && (table || kind == ObjectKind::View || kind == ObjectKind::MaterializedView) {
             menu = menu.item(entry(
@@ -883,7 +876,10 @@ impl NexqlDesktopApp {
                 self.active_rail = RailSection::Sql;
             }
             MenuCommand::Refresh => self.load_catalog(),
-            MenuCommand::Dashboard => self.open_dba_tab(DbaTab::Dashboard, cx),
+            MenuCommand::Dashboard => {
+                self.active_rail = RailSection::Dashboard;
+                self.open_dba_tab(DbaTab::Dashboard, cx);
+            }
             MenuCommand::Connect(profile) => self.open_profile(&profile, window, cx),
             MenuCommand::Disconnect => {
                 self.disconnect(cx);
@@ -2022,5 +2018,16 @@ pub(super) fn server_object_menu(
             ));
         }
         menu
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use std::cell::RefCell;
+
+    thread_local! {
+        /// Labels of the entries built on this thread: `PopupMenu` does not
+        /// show its items.
+        pub(in crate::app) static ENTRIES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     }
 }

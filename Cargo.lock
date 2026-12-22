@@ -5250,7 +5250,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexql-account"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",
@@ -5269,7 +5269,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-ai"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5278,6 +5278,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "nexql-policy",
  "nexql-state",
  "nexql-tools",
  "pg_query",
@@ -5292,7 +5293,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5313,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5362,7 +5363,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop-engine"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5392,7 +5393,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-hub"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5417,7 +5418,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5432,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-planner"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "nexql-desktop-engine",
  "nexql-policy",
@@ -5444,7 +5445,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "pg_query",
  "serde",
@@ -5455,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "async-trait",
  "axum",
@@ -5469,7 +5470,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-spike"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "gpui-kit",
  "nexql-conn",
@@ -5480,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-state"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "chrono",
  "pg_query",
@@ -5493,7 +5494,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-theme"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "gpui-kit",
  "serde",
@@ -5503,7 +5504,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.7.6"
+version = "0.7.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5526,7 +5527,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-viz"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde_json",
 ]
