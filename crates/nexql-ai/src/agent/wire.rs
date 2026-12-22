@@ -1056,6 +1056,244 @@ mod tests {
     }
 
     #[test]
+    fn gemini_schema_edge_shapes() {
+        assert_eq!(gemini_schema(&json!("plain")), json!("plain"));
+        // A union's description is kept when its chosen branch has none.
+        let s = gemini_schema(&json!({"description": "d", "anyOf": [{"type": "string"}]}));
+        assert_eq!(s["type"], "string");
+        assert_eq!(s["description"], "d");
+        // A type that is only null becomes a string; nested items are sanitised.
+        let s = gemini_schema(&json!({
+            "type": ["null"],
+            "items": {"type": "object", "additionalProperties": true,
+                      "properties": {"a": {"type": "integer"}}}
+        }));
+        assert_eq!(s["type"], "string");
+        assert_eq!(s["nullable"], true);
+        assert_eq!(s["items"]["type"], "object");
+        assert_eq!(s["items"]["properties"]["a"]["type"], "integer");
+        assert!(s["items"].get("additionalProperties").is_none());
+        // Properties that are not an object are dropped, and so is a required
+        // list that then has nothing to require.
+        let s = gemini_schema(&json!({"type": "object", "properties": "x", "required": ["a"]}));
+        assert!(s.get("properties").is_none());
+        assert!(s.get("required").is_none());
+        // Enums must be strings.
+        let s = gemini_schema(&json!({"type": "string", "enum": [1, 2], "minimum": 0}));
+        assert!(s.get("enum").is_none());
+        assert_eq!(s["minimum"], 0);
+    }
+
+    #[test]
+    fn a_missing_key_names_the_variable() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        let err = need_key(&cfg, None).unwrap_err();
+        assert!(err.to_string().contains("GEMINI_API_KEY"), "{err}");
+        let mut custom = cfg.clone();
+        custom.api_key_env = " MY_KEY ".into();
+        assert!(
+            need_key(&custom, None)
+                .unwrap_err()
+                .to_string()
+                .contains("MY_KEY")
+        );
+        assert_eq!(need_key(&cfg, Some("k")).unwrap(), "k");
+    }
+
+    #[test]
+    fn assistant_text_and_empty_turns_are_replayed_for_every_wire() {
+        let text = vec![
+            AgentMessage::User("q".into()),
+            AgentMessage::Assistant {
+                text: "thinking".into(),
+                tool_calls: vec![],
+                reasoning_items: vec![json!({"type": "reasoning", "id": "rs_r"})],
+            },
+        ];
+        let oa = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let b = build_agent_request(&oa, "S", &text, &[], Some("k")).unwrap();
+        assert_eq!(b.body["input"][1]["id"], "rs_r");
+        assert_eq!(b.body["input"][2]["content"], "thinking");
+
+        let chat = AiProviderConfig::default().switched_to(AiProviderKind::LocalOllama);
+        let b = build_agent_request(&chat, "S", &text, &[], None).unwrap();
+        assert_eq!(b.body["messages"][2]["content"], "thinking");
+
+        let ant = AiProviderConfig {
+            kind: AiProviderKind::Anthropic,
+            ..Default::default()
+        };
+        let b = build_agent_request(&ant, "S", &text, &[], Some("k")).unwrap();
+        assert_eq!(b.body["messages"][1]["content"][0]["text"], "thinking");
+
+        let gem = AiProviderConfig {
+            kind: AiProviderKind::Gemini,
+            ..Default::default()
+        };
+        let b = build_agent_request(&gem, "S", &text, &[], Some("k")).unwrap();
+        assert_eq!(b.body["contents"][1]["parts"][0]["text"], "thinking");
+
+        // A turn with neither text nor calls still needs a part for the API.
+        let empty = vec![
+            AgentMessage::User("q".into()),
+            AgentMessage::Assistant {
+                text: "  ".into(),
+                tool_calls: vec![],
+                reasoning_items: vec![],
+            },
+        ];
+        let b = build_agent_request(&ant, "S", &empty, &[], Some("k")).unwrap();
+        assert_eq!(b.body["messages"][1]["content"][0]["text"], "(no reply)");
+        let b = build_agent_request(&gem, "S", &empty, &[], Some("k")).unwrap();
+        assert_eq!(b.body["contents"][1]["parts"][0]["text"], "(no reply)");
+
+        // A tool call whose arguments are not an object is sent as an empty one.
+        let odd = vec![
+            AgentMessage::User("q".into()),
+            AgentMessage::Assistant {
+                text: String::new(),
+                tool_calls: vec![ToolCall {
+                    id: "t".into(),
+                    name: "run".into(),
+                    input: json!("oops"),
+                    signature: None,
+                }],
+                reasoning_items: vec![],
+            },
+        ];
+        let b = build_agent_request(&ant, "S", &odd, &[], Some("k")).unwrap();
+        assert_eq!(b.body["messages"][1]["content"][0]["input"], json!({}));
+    }
+
+    #[test]
+    fn responses_errors_and_arguments_are_read_leniently() {
+        assert!(responses_error(&json!({"status": "completed"})).is_ok());
+        assert!(
+            responses_error(&json!({"status": "failed", "error": {"message": "bad"}}))
+                .unwrap_err()
+                .to_string()
+                .contains("bad")
+        );
+        assert!(
+            responses_error(&json!({"status": "failed"}))
+                .unwrap_err()
+                .to_string()
+                .contains("OpenAI response failed")
+        );
+        assert!(
+            responses_error(&json!({"status": "incomplete"}))
+                .unwrap_err()
+                .to_string()
+                .contains("unknown reason")
+        );
+        assert!(
+            responses_error(&json!({"error": "flat"}))
+                .unwrap_err()
+                .to_string()
+                .contains("flat")
+        );
+        assert_eq!(provider_error(&json!({"ok": 1})), None);
+        assert_eq!(
+            provider_error(&json!({"error": {"message": "m"}})).as_deref(),
+            Some("m")
+        );
+
+        assert_eq!(openai_args(None), json!({}));
+        assert_eq!(openai_args(Some(&json!(5))), json!({}));
+        assert_eq!(openai_args(Some(&json!("not json"))), json!({}));
+        assert_eq!(openai_args(Some(&json!("[1,2]"))), json!({}));
+        assert_eq!(openai_args(Some(&json!({"a": 1}))), json!({"a": 1}));
+        assert_eq!(openai_args(Some(&json!("{\"a\":1}"))), json!({"a": 1}));
+    }
+
+    #[test]
+    fn responses_replies_skip_nameless_calls_and_unknown_items() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let t = parse_agent_response(
+            &cfg,
+            r#"{"output":[
+                {"type":"message","content":[{"type":"refusal","text":"no"},{"type":"output_text","text":"A"},{"type":"output_text","text":"B"}]},
+                {"type":"function_call","name":"","call_id":"x"},
+                {"type":"function_call","name":"run","arguments":"{\"sql\":\"s\"}"},
+                {"type":"web_search_call"},
+                {"type":"message"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(t.text, "AB");
+        assert_eq!(t.tool_calls.len(), 1);
+        assert_eq!(t.tool_calls[0].id, "call_0");
+        assert_eq!(t.tool_calls[0].input["sql"], "s");
+        assert_eq!(t.model, AiProviderKind::OpenAi.default_model());
+        assert!(t.reasoning_items.is_empty());
+        let err = parse_agent_response(&cfg, r#"{"status":"completed"}"#).unwrap_err();
+        assert!(err.to_string().contains("no output"), "{err}");
+    }
+
+    #[test]
+    fn chat_replies_skip_nameless_calls_and_need_a_choice() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
+        let t = parse_agent_response(
+            &cfg,
+            r#"{"choices":[{"message":{"content":null,"tool_calls":[
+                {"id":"","function":{"name":"x"}},
+                {"id":"keep","function":{"name":""}},
+                {"id":"c9","function":{"name":"orient"}}
+            ]}}],"usage":{"prompt_tokens":2,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.text, "");
+        assert_eq!(t.tool_calls.len(), 2);
+        assert_eq!(t.tool_calls[0].id, "call_0");
+        assert_eq!(t.tool_calls[1].id, "c9");
+        assert_eq!(t.tool_calls[0].input, json!({}));
+        assert_eq!(t.usage.cache_read_tokens, 1);
+        assert_eq!(t.model, AiProviderKind::DeepSeek.default_model());
+        assert!(parse_agent_response(&cfg, r#"{"choices":[]}"#).is_err());
+    }
+
+    #[test]
+    fn anthropic_and_gemini_replies_join_text_and_report_empty_ones() {
+        let ant = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        let t = parse_agent_response(
+            &ant,
+            r#"{"content":[{"type":"text","text":"one"},{"type":"text","text":"two"},{"type":"thinking","thinking":"x"},{"type":"tool_use","id":"t","name":"run","input":"oops"}],"model":"claude-m","usage":{"input_tokens":5,"output_tokens":2,"cache_read_input_tokens":3}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.text, "one\ntwo");
+        assert_eq!(t.tool_calls[0].input, json!({}));
+        assert_eq!(t.model, "claude-m");
+        assert_eq!(t.usage.cache_read_tokens, 3);
+        assert!(parse_agent_response(&ant, r#"{"id":"x"}"#).is_err());
+
+        let gem = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        let t = parse_agent_response(
+            &gem,
+            r#"{"modelVersion":"gemini-m","candidates":[{"content":{"parts":[{"text":"a"},{"functionCall":{"name":"list","args":{"x":1}}},{"functionCall":{"args":{}}},{"text":"b"}]}}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"cachedContentTokenCount":1}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.text, "ab");
+        assert_eq!(t.tool_calls.len(), 1);
+        assert_eq!(t.tool_calls[0].id, "gemini_1");
+        assert_eq!(t.tool_calls[0].input["x"], 1);
+        assert_eq!(t.model, "gemini-m");
+        assert_eq!(t.usage.input_tokens, 4);
+        assert_eq!(t.usage.cache_read_tokens, 1);
+        let err = parse_agent_response(&gem, r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("SAFETY"), "{err}");
+        let err =
+            parse_agent_response(&gem, r#"{"candidates":[{"content":{"parts":[]}}]}"#).unwrap_err();
+        assert!(err.to_string().contains("empty response"), "{err}");
+
+        let offline = AiProviderConfig::default();
+        assert!(matches!(
+            parse_agent_response(&offline, "{}"),
+            Err(AiError::UnsupportedProvider(_))
+        ));
+    }
+
+    #[test]
     fn offline_and_missing_keys_fail_before_any_request() {
         let offline = AiProviderConfig::default();
         assert!(build_agent_request(&offline, "S", &convo(), &[], None).is_err());

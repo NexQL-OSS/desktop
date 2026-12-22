@@ -1370,6 +1370,564 @@ mod tests {
         assert_eq!(gem, vec!["gemini-x"]);
     }
 
+    /// Reads one HTTP request (head and declared body) from `stream`.
+    fn read_request(stream: &mut std::net::TcpStream) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match stream.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => return,
+            }
+        }
+        let text = String::from_utf8_lossy(&head).to_ascii_lowercase();
+        let len = text
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        let _ = stream.read_exact(&mut body);
+    }
+
+    /// A local server that answers every request with the same response.
+    /// Returns its base URL (no trailing slash).
+    fn canned(status: &'static str, content_type: &'static str, body: &'static str) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                read_request(&mut stream);
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n\
+                     content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// A local server that takes connections and never answers.
+    fn silent_server() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_secs(20));
+                    drop(stream);
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// An address nothing listens on: connecting to it is refused.
+    fn closed_port() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}")
+    }
+
+    fn custom_at(base: &str) -> AiProviderConfig {
+        AiProviderConfig {
+            kind: AiProviderKind::Custom,
+            base_url: format!("{base}/v1"),
+            ..Default::default()
+        }
+    }
+
+    fn user(content: &str) -> Vec<AiMessage> {
+        vec![AiMessage {
+            role: "user".into(),
+            content: content.into(),
+        }]
+    }
+
+    #[test]
+    fn every_provider_has_its_labels_urls_and_key_rules() {
+        for kind in AiProviderKind::ALL {
+            assert!(!kind.label().is_empty(), "{kind:?}");
+            assert!(!kind.blurb().is_empty(), "{kind:?}");
+            assert!(!kind.short_label().is_empty(), "{kind:?}");
+            assert!(!kind.default_model().is_empty(), "{kind:?}");
+            assert_eq!(
+                kind.needs_key(),
+                !kind.default_api_key_env().is_empty(),
+                "{kind:?}: a keyed provider names its variable"
+            );
+            if kind.needs_key() {
+                assert!(kind.key_url().starts_with("https://"), "{kind:?}");
+            }
+            if !matches!(kind, AiProviderKind::Offline | AiProviderKind::Custom) {
+                assert!(!kind.default_base_url().is_empty(), "{kind:?}");
+            }
+            assert_eq!(
+                kind.url_editable(),
+                kind.is_cli()
+                    || matches!(
+                        kind,
+                        AiProviderKind::Custom
+                            | AiProviderKind::LocalOllama
+                            | AiProviderKind::LmStudio
+                    ),
+                "{kind:?}"
+            );
+            assert_eq!(
+                kind.is_local(),
+                matches!(
+                    kind,
+                    AiProviderKind::Offline
+                        | AiProviderKind::LocalOllama
+                        | AiProviderKind::LmStudio
+                ),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(AiProviderKind::Offline.wire(), Wire::None);
+        assert_eq!(AiProviderKind::Anthropic.wire(), Wire::Anthropic);
+        assert_eq!(AiProviderKind::Gemini.wire(), Wire::Gemini);
+        assert_eq!(AiProviderKind::Cursor.wire(), Wire::Cli);
+        assert_eq!(AiProviderKind::DeepSeek.wire(), Wire::OpenAiChat);
+        assert_eq!(AiProviderKind::ClaudeCode.suggested_models()[0], "auto");
+        assert!(AiProviderKind::Custom.suggested_models().is_empty());
+        assert_eq!(AiProviderKind::Gemini.short_label(), "Google Gemini");
+        assert_eq!(AiProviderKind::Offline.key_url(), "");
+    }
+
+    #[test]
+    fn reasoning_model_names_are_recognised() {
+        assert!(is_openai_reasoning_model("o3-mini"));
+        assert!(is_openai_reasoning_model("  O1 "));
+        assert!(is_openai_reasoning_model("gpt-6.1-sol"));
+        assert!(is_openai_reasoning_model("gpt-5"));
+        assert!(!is_openai_reasoning_model("gpt-4o"));
+        assert!(!is_openai_reasoning_model("omni"));
+        assert!(!is_openai_reasoning_model(""));
+        let mut body = json!({});
+        add_responses_reasoning_options(&mut body, "gpt-4o");
+        assert!(body.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn program_and_model_fall_back_to_the_defaults() {
+        let mut cfg = AiProviderConfig {
+            kind: AiProviderKind::ClaudeCode,
+            ..Default::default()
+        };
+        assert_eq!(cfg.program(), "claude");
+        cfg.base_url = "  /opt/claude  ".into();
+        assert_eq!(cfg.program(), "/opt/claude");
+        cfg.model = "  ".into();
+        assert_eq!(cfg.effective_model(), "auto");
+        cfg.model = " opus ".into();
+        assert_eq!(cfg.effective_model(), "opus");
+    }
+
+    #[test]
+    fn each_wire_has_its_own_model_list_url() {
+        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        assert_eq!(
+            cfg.models_url(None).as_deref(),
+            Some("https://api.anthropic.com/v1/models?limit=100")
+        );
+        assert_eq!(cfg.endpoint(), "https://api.anthropic.com/v1/messages");
+        cfg = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        assert_eq!(
+            cfg.models_url(Some("gk")).as_deref(),
+            Some("https://generativelanguage.googleapis.com/v1beta/models?pageSize=200&key=gk")
+        );
+        cfg = AiProviderConfig::default().switched_to(AiProviderKind::Offline);
+        assert_eq!(cfg.models_url(None), None);
+        cfg = AiProviderConfig::default().switched_to(AiProviderKind::ClaudeCode);
+        assert_eq!(cfg.models_url(None), None);
+        cfg = AiProviderConfig::default().switched_to(AiProviderKind::LocalOllama);
+        assert_eq!(
+            cfg.models_url(None).as_deref(),
+            Some("http://127.0.0.1:11434/v1/models")
+        );
+    }
+
+    #[test]
+    fn auth_headers_follow_each_wire() {
+        let anthropic = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        assert!(auth_headers(&anthropic, None).is_err());
+        let headers = auth_headers(&anthropic, Some(" ak ")).unwrap();
+        assert!(headers.iter().any(|(k, v)| k == "x-api-key" && v == "ak"));
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "anthropic-version" && v == "2023-06-01")
+        );
+
+        let gemini = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        assert!(auth_headers(&gemini, None).is_err());
+        let headers = auth_headers(&gemini, Some("gk")).unwrap();
+        assert!(!headers.iter().any(|(k, _)| k == "authorization"));
+
+        let offline = AiProviderConfig::default();
+        let headers = auth_headers(&offline, None).unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0, "content-type");
+
+        let cli = AiProviderConfig::default().switched_to(AiProviderKind::Codex);
+        assert_eq!(auth_headers(&cli, None).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn request_bodies_map_roles_and_refuse_offline() {
+        let gem = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        let msgs = vec![
+            AiMessage {
+                role: "user".into(),
+                content: "q".into(),
+            },
+            AiMessage {
+                role: "assistant".into(),
+                content: "a".into(),
+            },
+        ];
+        let built = build_request_json(&gem, "SYS", &msgs, Some(" gk ")).unwrap();
+        assert!(
+            built.url.ends_with(":generateContent?key=gk"),
+            "{}",
+            built.url
+        );
+        assert_eq!(built.body["contents"][0]["role"], "user");
+        assert_eq!(built.body["contents"][1]["role"], "model");
+        assert_eq!(built.body["systemInstruction"]["parts"][0]["text"], "SYS");
+
+        let err = build_request_json(&AiProviderConfig::default(), "S", &msgs, None).unwrap_err();
+        assert!(err.to_string().contains("Offline mode"), "{err}");
+        let cli = AiProviderConfig::default().switched_to(AiProviderKind::Codex);
+        assert!(build_request_json(&cli, "S", &msgs, None).is_err());
+
+        let ant = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        let built = build_request_json(&ant, "S", &msgs, Some("k")).unwrap();
+        assert_eq!(built.body["max_tokens"], 2048);
+        assert_eq!(built.body["messages"][1]["content"], "a");
+    }
+
+    #[test]
+    fn malformed_provider_replies_are_errors() {
+        let oa = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);
+        let err = parse_response_json(&oa, r#"{"model":"x"}"#).unwrap_err();
+        assert!(err.to_string().contains("no output"), "{err}");
+        let err = parse_response_json(&oa, r#"{"output":[{"type":"reasoning","summary":[]}]}"#)
+            .unwrap_err();
+        assert!(err.to_string().contains("missing output_text"), "{err}");
+        assert!(matches!(
+            parse_response_json(&oa, "not json"),
+            Err(AiError::Json(_))
+        ));
+
+        let chat = custom_at("http://x");
+        let err = parse_response_json(&chat, r#"{"choices":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("choices"), "{err}");
+
+        let ant = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        let err = parse_response_json(&ant, r#"{"content":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("content[0].text"), "{err}");
+        let ok = parse_response_json(&ant, r#"{"content":[{"text":"x"}]}"#).unwrap();
+        assert_eq!(ok.model, AiProviderKind::Anthropic.default_model());
+
+        let gem = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        let err = parse_response_json(&gem, r#"{"candidates":[]}"#).unwrap_err();
+        assert!(err.to_string().contains("candidates"), "{err}");
+
+        let offline = AiProviderConfig::default();
+        assert!(matches!(
+            parse_response_json(&offline, "{}"),
+            Err(AiError::UnsupportedProvider(_))
+        ));
+        let oa_model = parse_response_json(
+            &oa,
+            r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"t"}]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(oa_model.model, AiProviderKind::OpenAi.default_model());
+        assert_eq!(oa_model.input_tokens, 0);
+    }
+
+    #[test]
+    fn status_codes_get_a_short_hint_and_a_bounded_body() {
+        let msg = status_message(StatusCode::UNAUTHORIZED, "");
+        assert!(msg.starts_with("HTTP 401"), "{msg}");
+        assert!(msg.contains("rejected"), "{msg}");
+        assert!(status_message(StatusCode::NOT_FOUND, "nope").contains("Check the model name"));
+        assert!(status_message(StatusCode::TOO_MANY_REQUESTS, "").contains("rate limited"));
+        assert_eq!(
+            status_message(StatusCode::IM_A_TEAPOT, "  "),
+            format!("HTTP {}", StatusCode::IM_A_TEAPOT)
+        );
+        let long = status_message(StatusCode::INTERNAL_SERVER_ERROR, &"word ".repeat(200));
+        assert!(long.ends_with('…'), "{long}");
+        assert!(long.chars().count() < 500, "{}", long.chars().count());
+        assert!(
+            connect_hint("Connection refused (os error 111)").contains("Is the server running")
+        );
+        assert_eq!(connect_hint("other"), "other");
+    }
+
+    #[test]
+    fn parses_gemini_and_local_model_lists() {
+        let gem = parse_model_list(
+            AiProviderKind::Gemini,
+            r#"{"models":[{"name":"models/b"},{"name":"models/a","supportedGenerationMethods":["generateContent"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(gem, vec!["a", "b"]);
+        let ollama = parse_model_list(
+            AiProviderKind::LocalOllama,
+            r#"{"models":[{"name":"qwen"},{"id":"llama"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(ollama, vec!["llama", "qwen"]);
+        assert!(
+            parse_model_list(AiProviderKind::Offline, "{}")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            parse_model_list(AiProviderKind::OpenAi, "nope"),
+            Err(AiError::Json(_))
+        ));
+    }
+
+    #[test]
+    fn timeouts_depend_on_where_the_model_runs() {
+        assert_eq!(
+            request_timeout(AiProviderKind::LocalOllama),
+            Duration::from_secs(300)
+        );
+        assert_eq!(request_timeout(AiProviderKind::Anthropic), DEFAULT_TIMEOUT);
+    }
+
+    #[test]
+    fn keys_come_from_the_environment_or_the_caller() {
+        let mut cfg = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
+        cfg.api_key_env = " PATH ".into();
+        assert!(resolve_api_key(&cfg).is_some());
+        cfg.api_key_env = "NEXQL_TEST_UNSET_VARIABLE_7F3A".into();
+        assert_eq!(resolve_api_key(&cfg), None);
+        let offline = AiProviderConfig::default();
+        assert_eq!(resolve_api_key(&offline), None);
+        assert_eq!(
+            resolve_effective_api_key(&cfg, Some("   ")),
+            None,
+            "a blank key from the caller is no key"
+        );
+        cfg.api_key_env = "PATH".into();
+        assert!(resolve_effective_api_key(&cfg, Some("   ")).is_some());
+    }
+
+    #[tokio::test]
+    async fn requests_reach_a_local_server_and_come_back_parsed() {
+        let client = AiClient;
+        let base = canned("200 OK", "application/json", r#"{"ok":true}"#);
+        let text = client
+            .post_json(
+                &format!("{base}/x"),
+                &[],
+                &json!({"a": 1}),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(text, r#"{"ok":true}"#);
+        let text = client
+            .get_text(
+                &format!("{base}/y"),
+                &[("accept".into(), "application/json".into())],
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert!(text.contains("ok"));
+
+        let rejected = canned("401 Unauthorized", "application/json", r#"{"error":"no"}"#);
+        let err = client
+            .post_json(&rejected, &[], &json!({}), Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("rejected"), "{err}");
+
+        let broken = canned("500 Internal Server Error", "text/plain", "boom");
+        let err = client
+            .get_text(&broken, &[], Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 500"), "{err}");
+
+        let models = canned(
+            "200 OK",
+            "application/json",
+            r#"{"data":[{"id":"zeta"},{"id":"alpha"},{"id":"text-embedding-3"}]}"#,
+        );
+        let cfg = custom_at(&models);
+        assert_eq!(
+            client.list_models(&cfg, None).await.unwrap(),
+            vec!["alpha", "text-embedding-3", "zeta"]
+        );
+        let none = AiProviderConfig::default();
+        assert!(client.list_models(&none, None).await.is_err());
+
+        let reply = canned(
+            "200 OK",
+            "application/json",
+            r#"{"model":"local-x","choices":[{"message":{"content":"hi there"}}],"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+        );
+        let cfg = custom_at(&reply);
+        let resp = client.complete(&cfg, "SYS", &user("hello")).await.unwrap();
+        assert_eq!(resp.content, "hi there");
+        assert_eq!(resp.input_tokens, 3);
+        assert_eq!(client.test_connection(&cfg, None).await.unwrap(), "local-x");
+
+        let responses = canned(
+            "200 OK",
+            "application/json",
+            r#"{"model":"gpt-6.1-sol","output":[{"type":"message","content":[{"type":"output_text","text":"via responses"}]}]}"#,
+        );
+        let cfg = AiProviderConfig {
+            kind: AiProviderKind::OpenAi,
+            base_url: format!("{responses}/v1/responses"),
+            ..Default::default()
+        };
+        let resp = client
+            .complete_with_key(&cfg, "SYS", &user("q"), Some("sk-test"))
+            .await
+            .unwrap();
+        assert_eq!(resp.content, "via responses");
+    }
+
+    #[tokio::test]
+    async fn streams_are_passed_on_or_returned_whole() {
+        let client = AiClient;
+        let req = |url: String| BuiltAiRequest {
+            url,
+            headers: vec![],
+            body: json!({}),
+        };
+
+        let sse = canned("200 OK", "text/event-stream", "data: one\n\ndata: two\n\n");
+        let mut chunks: Vec<u8> = Vec::new();
+        let body = client
+            .post_stream(&req(sse), Duration::from_secs(5), |c| {
+                chunks.extend_from_slice(c)
+            })
+            .await
+            .unwrap();
+        assert!(body.event_stream);
+        assert!(body.text.is_empty());
+        assert_eq!(chunks, b"data: one\n\ndata: two\n\n");
+
+        let plain = canned("200 OK", "application/json", r#"{"a":1}"#);
+        let mut called = false;
+        let body = client
+            .post_stream(&req(plain), Duration::from_secs(5), |_| called = true)
+            .await
+            .unwrap();
+        assert!(!body.event_stream);
+        assert_eq!(body.text, r#"{"a":1}"#);
+        assert!(!called);
+
+        let busy = canned("503 Service Unavailable", "text/event-stream", "busy");
+        let err = client
+            .post_stream(&req(busy), Duration::from_secs(5), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("HTTP 503"), "{err}");
+
+        let err = client
+            .post_stream(&req(closed_port()), Duration::from_secs(5), |_| {})
+            .await;
+        assert!(matches!(err, Err(AiError::Http(_))));
+    }
+
+    #[tokio::test]
+    async fn silent_servers_time_out() {
+        let client = AiClient;
+        let started = std::time::Instant::now();
+        let err = client
+            .get_text(&silent_server(), &[], Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let err = client
+            .post_json(
+                &silent_server(),
+                &[],
+                &json!({}),
+                Duration::from_millis(300),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        let req = BuiltAiRequest {
+            url: silent_server(),
+            headers: vec![],
+            body: json!({}),
+        };
+        let err = client
+            .post_stream(&req, Duration::from_millis(300), |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_server_is_an_http_error() {
+        let client = AiClient;
+        let cfg = custom_at(&closed_port());
+        assert!(matches!(
+            client.list_models(&cfg, None).await,
+            Err(AiError::Http(_))
+        ));
+        assert!(matches!(
+            client.complete(&cfg, "S", &user("q")).await,
+            Err(AiError::Http(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agent_clis_are_checked_by_their_version_line() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("claude");
+        std::fs::write(
+            &path,
+            // `--version` answers at once: the probe leaves stdin open.
+            "#!/bin/sh\necho 'claude 9.9.9'\n[ \"$1\" = --version ] && exit 0\ncat >/dev/null\necho '{\"type\":\"result\",\"result\":\"done\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = AiProviderConfig {
+            kind: AiProviderKind::ClaudeCode,
+            base_url: path.to_string_lossy().into_owned(),
+            model: String::new(),
+            ..Default::default()
+        };
+        let client = AiClient;
+        assert_eq!(
+            client.test_connection(&cfg, None).await.unwrap(),
+            "claude 9.9.9"
+        );
+        let resp = client.complete(&cfg, "S", &user("q")).await.unwrap();
+        // The version line is not a stream event; only the JSON answer counts.
+        assert_eq!(resp.content, "done");
+        assert_eq!(client.list_models(&cfg, None).await.unwrap()[0], "auto");
+    }
+
     #[test]
     fn error_messages_never_echo_a_bearer_token_shape() {
         let msg = status_message(StatusCode::UNAUTHORIZED, r#"{"error":"bad key sk-abc123"}"#);

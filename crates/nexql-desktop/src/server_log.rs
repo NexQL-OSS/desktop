@@ -760,4 +760,253 @@ half a line
         assert_eq!(e[0].level(), Level::Warning);
         assert_eq!(e[0].extra, vec![("DETAIL".to_string(), "d".to_string())]);
     }
+
+    fn cell(v: &str) -> Option<String> {
+        Some(v.to_string())
+    }
+
+    #[test]
+    fn probe_row_reads_privileges_and_recognises_managed_hosts() {
+        assert_eq!(parse_probe(&[]), Probe::default());
+        let rows = vec![vec![
+            cell("on"),
+            cell("stderr,csvlog"),
+            cell("log"),
+            cell("true"),
+            cell("true"),
+            cell("false"),
+            cell("true"),
+            cell("160002"),
+            cell("ann"),
+            cell("pg_monitor,rds_superuser"),
+        ]];
+        let probe = parse_probe(&rows);
+        assert_eq!(probe.collector.as_deref(), Some("on"));
+        assert_eq!(probe.destination.as_deref(), Some("stderr,csvlog"));
+        assert_eq!(probe.directory.as_deref(), Some("log"));
+        assert!(probe.may_find && probe.may_list && probe.may_read_text);
+        assert!(!probe.may_read_binary);
+        assert_eq!(probe.version, 160_002);
+        assert_eq!(probe.role, "ann");
+        assert_eq!(probe.service, Some("Amazon RDS or Aurora"));
+
+        // Nulls and unparsable numbers fall back to empty values.
+        let blank = parse_probe(&[vec![None; 10]]);
+        assert_eq!(blank.version, 0);
+        assert_eq!(blank.role, "");
+        assert_eq!(blank.service, None);
+        assert!(!blank.may_find);
+    }
+
+    #[test]
+    fn a_failed_probe_carries_the_error_as_help() {
+        let p = Problem::failed("connection reset".into());
+        assert_eq!(p.title, "Could not read the server log");
+        assert_eq!(p.help, "connection reset");
+        assert!(p.sql.is_none());
+    }
+
+    #[test]
+    fn old_servers_and_partial_grants_get_their_own_advice() {
+        let old = Probe {
+            version: 90_600,
+            ..allowed()
+        };
+        assert!(problem(&old).unwrap().title.contains("too old"));
+
+        let only_read = Probe {
+            may_list: false,
+            ..allowed()
+        };
+        let sql = problem(&only_read).unwrap().sql.unwrap();
+        assert!(sql.contains("pg_monitor"));
+        assert!(!sql.contains("pg_read_binary_file"));
+
+        let only_text_read = Probe {
+            may_find: false,
+            may_read_binary: false,
+            ..allowed()
+        };
+        let sql = problem(&only_text_read).unwrap().sql.unwrap();
+        assert!(sql.contains("GRANT pg_monitor"));
+    }
+
+    #[test]
+    fn lists_log_files_and_reads_with_the_right_sql() {
+        let rows = vec![
+            vec![cell("a.log"), cell("42"), cell("2026-01-02")],
+            vec![cell("bad"), cell("x"), None],
+            vec![None, cell("1"), None],
+            vec![cell("c.log"), cell("7"), None],
+        ];
+        let files = parse_files(&rows);
+        assert_eq!(
+            files,
+            vec![
+                LogFile {
+                    name: "a.log".into(),
+                    size: 42,
+                    modified: "2026-01-02".into()
+                },
+                LogFile {
+                    name: "c.log".into(),
+                    size: 7,
+                    modified: String::new()
+                },
+            ]
+        );
+
+        assert_eq!(
+            read_sql("log/a.log", 0, 10, false),
+            "SELECT pg_catalog.pg_read_file('log/a.log', 0, 10)"
+        );
+        assert_eq!(current_files_sql(90_000).matches("NULL::text").count(), 1);
+    }
+
+    #[test]
+    fn chooses_files_with_no_hints_or_in_other_folders() {
+        let file = |name: &str| LogFile {
+            name: name.into(),
+            size: 1,
+            modified: String::new(),
+        };
+        let files = [file("b.log")];
+        let none: Vec<Vec<Option<String>>> = vec![vec![None, None, None]];
+        // Nothing to go on: the first listed file in the default folder.
+        let (path, found) = choose_file(None, &none, &files, None).unwrap();
+        assert_eq!((path.as_str(), found.name.as_str()), ("log/b.log", "b.log"));
+        // No files at all: nothing to read.
+        assert!(choose_file(None, &none, &[], None).is_none());
+
+        // The file being written lives in its own folder.
+        let current = vec![vec![cell("/data/pg_log/b.log"), None, None]];
+        let (path, _) = choose_file(None, &current, &files, Some("/elsewhere")).unwrap();
+        assert_eq!(path, "/data/pg_log/b.log");
+    }
+
+    #[test]
+    fn decodes_hex_in_either_case_and_rejects_odd_lengths() {
+        assert_eq!(decode_hex("C3A9"), Some("é".as_bytes().to_vec()));
+        assert_eq!(decode_hex("00ff"), Some(vec![0, 255]));
+        assert_eq!(decode_hex("abc"), None);
+    }
+
+    #[test]
+    fn a_full_tail_drops_its_oldest_lines_and_keeps_the_newest() {
+        let max = MAX_TAIL as usize;
+        // No line break to resync on: the oldest bytes just go.
+        let mut tail = Tail::new("log/a.log", 0, CHUNK);
+        tail.push(&vec![b'q'; max + 10]);
+        assert_eq!(tail.bytes.len(), max);
+        assert!(tail.cut);
+        assert_eq!(tail.next, (max + 10) as i64);
+
+        // A break inside the dropped part: the kept bytes start at that break.
+        let mut tail = Tail::new("log/a.log", 0, CHUNK);
+        let mut data = vec![b'x'; max];
+        data.push(b'\n');
+        data.extend_from_slice(b"zzzz");
+        tail.push(&data);
+        assert!(tail.bytes.starts_with(b"\n"));
+        assert!(tail.bytes.ends_with(b"zzzz"));
+    }
+
+    #[test]
+    fn severities_map_to_levels_and_entries_render_as_text() {
+        let entry = |severity: &str| LogEntry {
+            severity: severity.into(),
+            ..LogEntry::default()
+        };
+        assert_eq!(entry("DEBUG3").level(), Level::Debug);
+        assert_eq!(entry("NOTICE").level(), Level::Info);
+        assert_eq!(entry("WARNING").level(), Level::Warning);
+        assert_eq!(entry("PANIC").level(), Level::Fatal);
+        assert!(Level::Debug < Level::Fatal);
+
+        let full = LogEntry {
+            time: "2026-01-02 03:04:05 UTC".into(),
+            severity: "ERROR".into(),
+            message: "boom".into(),
+            pid: "9".into(),
+            who: "ann@shop".into(),
+            extra: vec![("HINT".into(), "try again".into())],
+        };
+        assert_eq!(
+            full.as_text(),
+            "2026-01-02 03:04:05 UTC [9] ERROR: boom\nHINT: try again"
+        );
+        assert!(full.matches(""));
+        assert!(full.matches("ann@shop") && full.matches("9") && full.matches("try again"));
+        assert!(!full.matches("nothing like this"));
+    }
+
+    #[test]
+    fn csvlog_pieces_that_are_not_whole_records_are_ignored() {
+        // A cut piece with no record start in it yields nothing.
+        assert!(parse_log("log/a.csv", "no record start here\n", true).is_empty());
+        // A short record (not a Postgres csvlog row) is skipped.
+        assert!(parse_log("log/a.csv", "2026-01-02 03:04:05.678 UTC,a,b\n", false).is_empty());
+        // CRLF line endings are read like LF.
+        let row = "2026-01-02 03:04:05.678 UTC,\"ann\",\"shop\",42,\"[local]\",1.2,3,\"SELECT\",2026-01-02 03:00:00 UTC,1/2,0,WARNING,01000,\"careful\",,,,,,\"SELECT 1\",8,,\"psql\"";
+        let text = format!("{row}\r\n");
+        let e = parse_log("log/a.csv", &text, false);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].message, "careful");
+        assert_eq!(e[0].level(), Level::Warning);
+        assert_eq!(
+            e[0].extra,
+            vec![("STATEMENT".to_string(), "SELECT 1".to_string())]
+        );
+    }
+
+    #[test]
+    fn jsonlog_skips_bad_lines_and_names_users_without_a_database() {
+        let text = "not json at all\n{\"timestamp\":\"t\",\"user\":\"ann\",\"pid\":7,\"error_severity\":\"LOG\",\"message\":\"hi\",\"statement\":\"SELECT 2\"}\n";
+        let e = parse_log("log/a.json", text, false);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].who, "ann");
+        assert_eq!(e[0].pid, "7");
+        assert_eq!(
+            e[0].extra,
+            vec![("STATEMENT".to_string(), "SELECT 2".to_string())]
+        );
+    }
+
+    #[test]
+    fn stderr_continuations_join_the_message_or_the_last_extra() {
+        let text = "\
+2026-01-02 03:04:05.678 UTC [5] ERROR:  first
+\tsecond
+plain line
+2026-01-02 03:04:05.678 UTC [5] DETAIL:  d1
+\tmore detail
+2026-01-02 03:04:05.679 UTC [5] LOCATION:  func, file.c:1
+\tlate
+";
+        let e = parse_log("log/a.log", text, false);
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].message, "first\nsecond\nplain line");
+        assert_eq!(
+            e[0].extra,
+            vec![
+                ("DETAIL".to_string(), "d1\nmore detail".to_string()),
+                ("LOCATION".to_string(), "func, file.c:1\nlate".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn stderr_extras_and_stray_lines_without_a_message_are_dropped() {
+        // An extra for a process with no message earlier in the piece.
+        let orphan = parse_log(
+            "log/a.log",
+            "2026-01-02 03:04:05.678 UTC [99] HINT:  x\n",
+            false,
+        );
+        assert!(orphan.is_empty());
+        // Indented text before any message has nowhere to go.
+        let stray = parse_log("log/a.log", "\tstray text\nLOG:  real\n", false);
+        assert_eq!(stray.len(), 1);
+        assert_eq!(stray[0].message, "real");
+    }
 }

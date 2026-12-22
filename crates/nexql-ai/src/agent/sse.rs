@@ -636,6 +636,338 @@ mod tests {
         assert!(err.to_string().contains("Overloaded"));
     }
 
+    use serde_json::json;
+
+    fn ev(data: &str) -> SseEvent {
+        SseEvent {
+            event: None,
+            data: data.into(),
+        }
+    }
+
+    fn responses_stream() -> StreamAccumulator {
+        StreamAccumulator::new(&AiProviderConfig::default().switched_to(AiProviderKind::OpenAi))
+    }
+
+    #[test]
+    fn sse_framing_edge_cases() {
+        let mut p = SseParser::default();
+        // CRLF endings, a comment, an unknown field and a data line without a space.
+        let evs = p.push(b": keep-alive\r\nid: 7\r\nevent: ping\r\ndata: a\r\ndata:b\r\n\r\n");
+        assert_eq!(
+            evs,
+            vec![SseEvent {
+                event: Some("ping".into()),
+                data: "a\nb".into()
+            }]
+        );
+        // An event name with no data is dropped at the blank line.
+        assert!(p.push(b"event: orphan\n\n").is_empty());
+        let evs = p.push(b"data: next\n\n");
+        assert_eq!(evs[0].event, None);
+        // A last frame without a blank line is flushed by finish().
+        assert!(p.push(b"data: tail").is_empty());
+        assert_eq!(p.finish().unwrap().data, "tail");
+        assert_eq!(p.finish(), None);
+        // Text that is not a data line leaves nothing to flush.
+        assert!(p.push(b"junk").is_empty());
+        assert_eq!(p.finish(), None);
+        // An event name alone yields nothing at the end.
+        let mut q = SseParser::default();
+        q.push(b"event: x\n");
+        assert_eq!(q.finish(), None);
+        // A data line without a space after the colon, at the end of input.
+        let mut r = SseParser::default();
+        r.push(b"event: y\n");
+        r.push(b"data:tight");
+        assert_eq!(
+            r.finish(),
+            Some(SseEvent {
+                event: Some("y".into()),
+                data: "tight".into()
+            })
+        );
+    }
+
+    #[test]
+    fn responses_stream_handles_refusals_reasoning_and_noise() {
+        let mut acc = responses_stream();
+        assert_eq!(acc.on_event(&ev("")), None);
+        assert_eq!(acc.on_event(&ev("[DONE]")), None);
+        assert_eq!(acc.on_event(&ev("not json")), None);
+        assert_eq!(
+            acc.on_event(&ev(r#"{"type":"response.output_text.delta","delta":""}"#)),
+            None
+        );
+        assert_eq!(
+            acc.on_event(&ev(r#"{"type":"response.refusal.delta","delta":"No."}"#)),
+            Some("No.".into())
+        );
+        // The event name from the SSE line stands in for a missing type.
+        let named = SseEvent {
+            event: Some("response.output_text.delta".into()),
+            data: r#"{"delta":"!"}"#.into(),
+        };
+        assert_eq!(acc.on_event(&named), Some("!".into()));
+        acc.on_event(&ev(
+            r#"{"type":"response.reasoning_text.delta","delta":"plan"}"#,
+        ));
+        acc.on_event(&ev(r#"{"type":"response.reasoning_summary_part.done"}"#));
+        assert_eq!(acc.take_reasoning().as_deref(), Some("plan\n\n"));
+        assert_eq!(acc.on_event(&ev(r#"{"type":"response.created"}"#)), None);
+        // Arguments that stream in before the call's name is known.
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call"}}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"sql\":"}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"\"x\"}"}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.function_call_arguments.done","output_index":0}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.function_call_arguments.delta","delta":"{}"}"#,
+        ));
+        // Without a name the call is not a call.
+        assert!(acc.into_turn().unwrap().tool_calls.is_empty());
+    }
+
+    #[test]
+    fn responses_completed_event_supplies_the_final_turn() {
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.completed","response":{"model":"gpt-x","usage":{"input_tokens":3,"output_tokens":1,"input_tokens_details":{"cached_tokens":1}},"output":[{"type":"message","content":[{"type":"refusal","text":"x"},{"type":"output_text","text":"Final"}]},{"type":"function_call","name":"","call_id":"c0"},{"type":"function_call","name":"run","call_id":"","id":"fc_9","arguments":"{\"sql\":\"select 2\"}"},{"type":"other"}]}}"#,
+        ));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.text, "Final");
+        assert_eq!(turn.model, "gpt-x");
+        assert_eq!(turn.usage.input_tokens, 3);
+        assert_eq!(turn.usage.cache_read_tokens, 1);
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "fc_9");
+        assert_eq!(turn.tool_calls[0].input["sql"], "select 2");
+
+        // Text already streamed is kept; the closing copy is not added.
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.output_text.delta","delta":"Streamed"}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Other"}]}]}}"#,
+        ));
+        assert_eq!(acc.into_turn().unwrap().text, "Streamed");
+
+        // A completed event without output still records the model.
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.completed","response":{"model":"m"}}"#,
+        ));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.model, "m");
+        assert!(turn.text.is_empty());
+
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#,
+        ));
+        let err = acc.into_turn().unwrap_err();
+        assert!(err.to_string().contains("max_output_tokens"), "{err}");
+    }
+
+    #[test]
+    fn responses_errors_are_kept_and_reported() {
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.failed","response":{"error":{"message":"overloaded"}}}"#,
+        ));
+        acc.on_event(&ev(r#"{"type":"response.failed","response":{}}"#));
+        assert_eq!(acc.take_error().as_deref(), Some("overloaded"));
+        assert_eq!(acc.take_error(), None);
+
+        let mut acc = responses_stream();
+        acc.on_event(&ev(r#"{"type":"response.failed","response":{}}"#));
+        assert!(
+            acc.into_turn()
+                .unwrap_err()
+                .to_string()
+                .contains("OpenAI response failed")
+        );
+
+        let mut acc = responses_stream();
+        acc.on_event(&ev(r#"{"type":"error","message":"top level"}"#));
+        assert!(
+            acc.into_turn()
+                .unwrap_err()
+                .to_string()
+                .contains("top level")
+        );
+
+        let mut acc = responses_stream();
+        acc.on_event(&ev(r#"{"type":"error","error":{"message":"nested"}}"#));
+        assert!(acc.into_turn().unwrap_err().to_string().contains("nested"));
+
+        let mut acc = responses_stream();
+        acc.on_event(&ev(r#"{"type":"error"}"#));
+        assert!(
+            acc.into_turn()
+                .unwrap_err()
+                .to_string()
+                .contains("OpenAI stream error")
+        );
+    }
+
+    #[test]
+    fn responses_calls_take_their_ids_from_either_field() {
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"fc_a","name":"orient","arguments":"{\"q\":1}"}}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"call_a","name":"orient","arguments":"{\"q\":2}"}}"#,
+        ));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].id, "call_a");
+        assert_eq!(turn.tool_calls[0].input["q"], 2);
+
+        // No id at all: a numbered id is made up, and empty arguments are an empty object.
+        let mut acc = responses_stream();
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.added","item":{"type":"function_call","name":"orient"}}"#,
+        ));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.tool_calls[0].id, "call_0");
+        assert_eq!(turn.tool_calls[0].input, json!({}));
+    }
+
+    #[test]
+    fn reasoning_items_are_kept_once() {
+        let mut acc = responses_stream();
+        let done = r#"{"type":"response.output_item.done","item":{"type":"reasoning","id":"rs_2","summary":[]}}"#;
+        acc.on_event(&ev(done));
+        acc.on_event(&ev(done));
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.done","item":{"type":"reasoning","summary":[]}}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"type":"response.output_item.done","item":{"type":"message"}}"#,
+        ));
+        assert_eq!(acc.into_turn().unwrap().reasoning_items.len(), 2);
+    }
+
+    #[test]
+    fn chat_stream_reads_model_usage_and_both_argument_shapes() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::LocalOllama);
+        let mut acc = StreamAccumulator::new(&cfg);
+        acc.on_event(&ev(
+            r#"{"model":"qwen-real","usage":{"prompt_tokens":4,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}},"choices":[{"delta":{"content":"a"}}]}"#,
+        ));
+        // Local servers may send the arguments as an object.
+        acc.on_event(&ev(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"orient","arguments":{"q":3}}}]}}]}"#,
+        ));
+        // A second call with no id, its name split across chunks and no arguments.
+        acc.on_event(&ev(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"lis"}}]}}]}"#,
+        ));
+        acc.on_event(&ev(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"t","arguments":null}}]}}]}"#,
+        ));
+        // A slot that never got a name is not a call.
+        acc.on_event(&ev(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":2}]}}]}"#,
+        ));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.model, "qwen-real");
+        assert_eq!(turn.text, "a");
+        assert_eq!(turn.usage.input_tokens, 4);
+        assert_eq!(turn.usage.output_tokens, 2);
+        assert_eq!(turn.usage.cache_read_tokens, 1);
+        assert_eq!(turn.tool_calls.len(), 2);
+        assert_eq!(turn.tool_calls[0].input["q"], 3);
+        assert_eq!(turn.tool_calls[1].name, "list");
+        assert_eq!(turn.tool_calls[1].id, "call_1");
+        assert_eq!(turn.tool_calls[1].input, json!({}));
+
+        let mut acc = StreamAccumulator::new(&cfg);
+        acc.on_event(&ev(r#"{"error":"rate limit"}"#));
+        assert!(
+            acc.into_turn()
+                .unwrap_err()
+                .to_string()
+                .contains("rate limit")
+        );
+    }
+
+    #[test]
+    fn anthropic_stream_covers_cache_blocks_and_stray_events() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::Anthropic);
+        let mut acc = StreamAccumulator::new(&cfg);
+        acc.on_event(&SseEvent {
+            event: Some("message_start".into()),
+            data: r#"{"type":"message_start","message":{"model":"claude-x","usage":{"input_tokens":9,"cache_read_input_tokens":4}}}"#.into(),
+        });
+        // A text block is not a tool call.
+        acc.on_event(&ev(
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"text"}}"#,
+        ));
+        assert_eq!(
+            acc.on_event(&ev(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta"}}"#
+            )),
+            None
+        );
+        assert_eq!(acc.on_event(&ev(r#"{"type":"ping"}"#)), None);
+        assert_eq!(
+            acc.on_event(&ev(
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#
+            )),
+            Some("Hi".into())
+        );
+        // Arguments for a block that was never opened are dropped.
+        acc.on_event(&ev(
+            r#"{"type":"content_block_delta","index":5,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+        ));
+        acc.on_event(&ev(r#"{"type":"message_delta","delta":{}}"#));
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.model, "claude-x");
+        assert_eq!(turn.usage.input_tokens, 9);
+        assert_eq!(turn.usage.cache_read_tokens, 4);
+        assert_eq!(turn.text, "Hi");
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn gemini_stream_counts_tokens_and_skips_nameless_calls() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::Gemini);
+        let mut acc = StreamAccumulator::new(&cfg);
+        let d = acc.on_event(&ev(
+            r#"{"modelVersion":"gemini-x","usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":5},"candidates":[{"content":{"parts":[{"text":"a"},{"text":"b"},{"functionCall":{"args":{}}}]}}]}"#,
+        ));
+        assert_eq!(d.as_deref(), Some("ab"));
+        assert_eq!(
+            acc.on_event(&ev(r#"{"candidates":[{"content":{"parts":[]}}]}"#)),
+            None
+        );
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.model, "gemini-x");
+        assert_eq!(turn.usage.input_tokens, 11);
+        assert_eq!(turn.usage.output_tokens, 5);
+        assert!(turn.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn a_stream_without_a_provider_yields_nothing() {
+        let mut acc = StreamAccumulator::new(&AiProviderConfig::default());
+        assert_eq!(acc.on_event(&ev(r#"{"x":1}"#)), None);
+        assert_eq!(acc.take_error(), None);
+        let turn = acc.into_turn().unwrap();
+        assert!(turn.text.is_empty() && turn.tool_calls.is_empty());
+    }
+
     #[test]
     fn accumulates_openai_responses_stream() {
         let cfg = AiProviderConfig::default().switched_to(AiProviderKind::OpenAi);

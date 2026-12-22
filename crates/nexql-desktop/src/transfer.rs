@@ -224,7 +224,7 @@ pub async fn run_streaming_transfer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::table_columns::TableColumn;
+    use crate::table_columns::{TableColumn, load_table_layout};
 
     fn layout(schema: &str, table: &str, cols: &[(&str, Option<&str>)]) -> TableLayout {
         TableLayout {
@@ -282,5 +282,126 @@ mod tests {
         let rem = sequence_reminder(&tgt).unwrap();
         assert!(rem.contains("setval('archive.orders_id_seq'"));
         assert!(rem.contains("\"archive\".\"orders\""));
+    }
+
+    #[test]
+    fn plan_without_truncate_copies_straight_into_the_target() {
+        let src = layout("public", "orders", &[("id", None), ("total", None)]);
+        let tgt = layout("archive", "orders", &[("total", None), ("id", None)]);
+        let plan = build_transfer_plan(&src, &tgt, false).unwrap();
+        assert!(plan.before_sql.is_empty());
+        // Columns follow the source order, not the target order.
+        assert_eq!(plan.columns, vec!["id", "total"]);
+        assert_eq!(plan.audit_sql, plan.target_copy_sql);
+        assert!(sequence_reminder(&tgt).is_none());
+    }
+
+    #[test]
+    fn plan_needs_at_least_one_shared_column() {
+        let src = layout("public", "a", &[("id", None)]);
+        let tgt = layout("public", "b", &[("other", None)]);
+        let err = build_transfer_plan(&src, &tgt, true).unwrap_err();
+        assert_eq!(
+            err,
+            "No matching column names between \"public\".\"a\" and \"public\".\"b\"."
+        );
+    }
+
+    fn live_url() -> Option<String> {
+        std::env::var("NEXQL_TEST_PG_URL").ok()
+    }
+
+    async fn open(url: &str) -> PinnedSession {
+        let request = crate::profiles::ConnectRequest {
+            name: "transfer-test".into(),
+            profile: nexql_conn::ProfileConfig {
+                url: Some(url.into()),
+                ..Default::default()
+            },
+            desktop: Default::default(),
+            confirmed_fingerprints: Vec::new(),
+            ssh_passphrase: None,
+            database: None,
+        };
+        crate::profiles::open_single(
+            request,
+            nexql_desktop_engine::ActiveQueryRegistry::default(),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn exec(session: &PinnedSession, sql: &str) {
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        session
+            .execute_script(Uuid::new_v4(), sql, AccessMode::Admin, tx)
+            .await
+            .unwrap();
+        drain.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn streams_rows_into_a_truncated_target_on_a_live_server() {
+        let Some(url) = live_url() else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return;
+        };
+        let source = Arc::new(open(&url).await);
+        let target = Arc::new(open(&url).await);
+        exec(
+            &source,
+            "DROP SCHEMA IF EXISTS cov_transfer_src CASCADE; \
+             DROP SCHEMA IF EXISTS cov_transfer_dst CASCADE; \
+             CREATE SCHEMA cov_transfer_src; CREATE SCHEMA cov_transfer_dst; \
+             CREATE TABLE cov_transfer_src.items (id int PRIMARY KEY, label text, extra int); \
+             INSERT INTO cov_transfer_src.items \
+                SELECT g, 'item ' || g, g * 2 FROM generate_series(1, 250) g; \
+             CREATE TABLE cov_transfer_dst.items (id bigserial PRIMARY KEY, label text); \
+             INSERT INTO cov_transfer_dst.items (id, label) VALUES (-1, 'stale');",
+        )
+        .await;
+
+        let src_layout = load_table_layout(&source, "cov_transfer_src", "items")
+            .await
+            .unwrap();
+        let dst_layout = load_table_layout(&target, "cov_transfer_dst", "items")
+            .await
+            .unwrap();
+        let plan = build_transfer_plan(&src_layout, &dst_layout, true).unwrap();
+        assert_eq!(plan.columns, ["id", "label"]);
+
+        let progress = Arc::new(AtomicU64::new(0));
+        let outcome = run_streaming_transfer(
+            source.clone(),
+            target.clone(),
+            plan,
+            &dst_layout,
+            progress.clone(),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.rows_copied, 250);
+        assert!(outcome.truncated);
+        assert!(outcome.audit_sql.starts_with("TRUNCATE TABLE"));
+        assert!(outcome.sequence_reminder.unwrap().contains("setval"));
+        assert_eq!(progress.load(Ordering::Relaxed), 250);
+
+        let rows = target
+            .query_rows("SELECT count(*), min(id), max(id) FROM cov_transfer_dst.items")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0],
+            vec![Some("250".into()), Some("1".into()), Some("250".into())]
+        );
+
+        exec(
+            &source,
+            "DROP SCHEMA cov_transfer_src CASCADE; DROP SCHEMA cov_transfer_dst CASCADE;",
+        )
+        .await;
     }
 }

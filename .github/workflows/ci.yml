@@ -86,6 +86,186 @@ jobs:
           cargo check --workspace --all-targets
         working-directory: desktop
 
+  # Dependency and source hygiene; nothing is compiled. deny.toml lists the
+  # licences allowed and the known advisories (each with a reason); a new
+  # advisory, licence or source fails the PR.
+  hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: main
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete,typos
+      - name: Licences, advisories, sources (cargo-deny)
+        run: cargo deny check
+        working-directory: desktop
+      - name: Unused dependencies (cargo-machete)
+        run: cargo machete
+        working-directory: desktop
+      - name: Spelling (typos, words in _typos.toml)
+        run: typos
+        working-directory: desktop
+
+  # The shipped build is optimized: run the whole suite optimized too, so code
+  # that only works with debug assertions or debug overflow checks, or breaks
+  # under optimization, fails here. LTO is turned off to keep the build quick;
+  # it does not change behaviour. Also fails on broken doc links.
+  release-tests:
+    needs: check
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_PANIC: unwind
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: main
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: release-tests
+      - name: Docs (no broken links or warnings)
+        run: cargo doc --no-deps --workspace
+        env:
+          RUSTDOCFLAGS: -D warnings
+        working-directory: desktop
+      # GPUI only records element bounds (debug_selector) with debug assertions,
+      # so the headless UI tests run in the debug and coverage jobs instead.
+      - name: Test optimized (unit, result fidelity, live PostgreSQL)
+        run: cargo test --workspace --release -- --skip app::tests
+        working-directory: desktop
+
+  # Line coverage of the whole workspace, live PostgreSQL included. Two gates:
+  # production-code coverage may not fall below COVERAGE_FLOOR (test code is
+  # left out, see scripts/coverage-floor.py),
+  # and on pull requests the changed lines must be at least 80% covered.
+  # The screenshot helper (only run on demand) and the spike prototype are not
+  # counted.
+  coverage:
+    needs: check
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+      # Production code only (scripts/coverage-floor.py). Raise as it grows.
+      COVERAGE_FLOOR: "90"
+      COVERAGE_IGNORE: '(app/screenshots\.rs|nexql-spike/|/mcp/|/vsc-themes/)'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+          fetch-depth: 0
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/mcp
+          ref: main
+          path: mcp
+      - uses: actions/checkout@v4
+        with:
+          repository: nexql-oss/vsc-themes
+          path: vsc-themes
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: coverage
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+      - name: Test with coverage
+        run: |
+          cargo llvm-cov --workspace --ignore-filename-regex "$COVERAGE_IGNORE" \
+            --lcov --output-path lcov.info
+          python3 scripts/coverage-floor.py lcov.info --floor "$COVERAGE_FLOOR" --top 15 \
+            | tee coverage-summary.txt
+        working-directory: desktop
+      - name: Changed lines covered (pull requests)
+        if: github.event_name == 'pull_request'
+        run: |
+          pipx run diff-cover==9.2.0 lcov.info \
+            --compare-branch "origin/${{ github.base_ref }}" --fail-under 80
+        working-directory: desktop
+      - name: Coverage summary
+        if: always()
+        run: |
+          {
+            echo '### Coverage'
+            echo '```'
+            cat coverage-summary.txt 2>/dev/null || echo 'no report'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+        working-directory: desktop
+      - name: Upload lcov
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-lcov
+          path: desktop/lcov.info
+
   # Every platform the release ships has to keep compiling, not only the one
   # the tests run on. Release builds are in release.yml; this is the cheaper
   # `cargo check`, on each pull request.

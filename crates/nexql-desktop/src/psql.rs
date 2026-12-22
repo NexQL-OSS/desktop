@@ -395,4 +395,148 @@ mod tests {
         term.send(b"hello\r").unwrap();
         wait_for(&mut term, "got:hello");
     }
+
+    #[test]
+    fn every_named_key_and_modifier_has_its_terminal_sequence() {
+        let cases: &[(&str, &[u8])] = &[
+            ("enter", b"\r"),
+            ("backspace", b"\x7f"),
+            ("tab", b"\t"),
+            ("escape", b"\x1b"),
+            ("up", b"\x1b[A"),
+            ("down", b"\x1b[B"),
+            ("right", b"\x1b[C"),
+            ("left", b"\x1b[D"),
+            ("home", b"\x1b[H"),
+            ("end", b"\x1b[F"),
+            ("delete", b"\x1b[3~"),
+            ("pageup", b"\x1b[5~"),
+            ("pagedown", b"\x1b[6~"),
+        ];
+        for (key, bytes) in cases {
+            assert_eq!(
+                encode_key(key, None, false, false).as_deref(),
+                Some(*bytes),
+                "{key}"
+            );
+        }
+        // Control letters map to C0 codes, whatever their case.
+        assert_eq!(encode_key("a", None, true, false), Some(vec![1]));
+        assert_eq!(encode_key("Z", None, true, false), Some(vec![26]));
+        // Control with anything that is not one letter sends nothing.
+        assert_eq!(encode_key("1", None, true, false), None);
+        assert_eq!(encode_key("ab", None, true, false), None);
+        // Typed text, with an Alt prefix when asked.
+        assert_eq!(
+            encode_key("x", Some("é"), false, false),
+            Some("é".as_bytes().to_vec())
+        );
+        assert_eq!(
+            encode_key("x", Some("q"), false, true),
+            Some(vec![0x1b, b'q'])
+        );
+        // Space types a space even without text; other unknown keys send nothing.
+        assert_eq!(encode_key("space", None, false, false), Some(b" ".to_vec()));
+        assert_eq!(encode_key("f13", None, false, false), None);
+    }
+
+    /// Polls the terminal until `done` holds, failing after five seconds.
+    fn settle(term: &mut PsqlTerminal, done: impl Fn(&PsqlTerminal) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done(term) {
+            term.poll();
+            assert!(Instant::now() < deadline, "timed out: {:?}", term.lines());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_missing_program_is_reported_by_name() {
+        let err = PsqlTerminal::spawn_program(
+            OsStr::new("/nonexistent/nexql-psql"),
+            &[],
+            &[],
+            24,
+            80,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(err.starts_with("start /nonexistent/nexql-psql"), "{err}");
+    }
+
+    #[test]
+    fn spawn_passes_the_connection_and_notices_when_psql_exits() {
+        let params = ConnectionParams {
+            host: Some("localhost".into()),
+            dbname: Some("app".into()),
+            ..Default::default()
+        };
+        let options = PsqlOptions {
+            read_only: true,
+            no_history: true,
+            ..Default::default()
+        };
+        // `sh` rejects the `--no-psqlrc` argument and exits at once.
+        let mut term = PsqlTerminal::spawn(Path::new("/bin/sh"), &params, options, 24, 80).unwrap();
+        assert!(term.is_running());
+        settle(&mut term, |t| !t.is_running());
+    }
+
+    #[test]
+    fn scrolling_moves_back_through_output_and_typing_returns_to_live() {
+        let mut term =
+            PsqlTerminal::spawn_program(OsStr::new("cat"), &[], &[], 5, 40, None).unwrap();
+        for i in 0..30 {
+            term.send(format!("row {i:02}\r").as_bytes()).unwrap();
+        }
+        settle(&mut term, |t| {
+            t.lines().iter().any(|l| l.contains("row 29"))
+        });
+
+        // The live screen marks the cursor with a bar.
+        assert!(term.lines().iter().any(|l| l.contains('▏')));
+
+        term.scroll(10);
+        assert!(term.parser.screen().scrollback() > 0);
+        let scrolled = term.lines();
+        assert!(
+            !scrolled.iter().any(|l| l.contains("row 29")),
+            "{scrolled:?}"
+        );
+        assert!(
+            !scrolled.iter().any(|l| l.contains('▏')),
+            "no cursor while scrolled back"
+        );
+
+        // Scrolling forward past the newest output stops at the live screen.
+        term.scroll(-1000);
+        assert_eq!(term.parser.screen().scrollback(), 0);
+
+        term.scroll(10);
+        term.send(b"\r").unwrap();
+        assert_eq!(
+            term.parser.screen().scrollback(),
+            0,
+            "typing returns to live"
+        );
+    }
+
+    fn screen_size(term: &PsqlTerminal) -> (u16, u16) {
+        let (rows, cols) = term.parser.screen().size();
+        (rows.get(), cols.get())
+    }
+
+    #[test]
+    fn resize_changes_the_screen_and_clamps_to_one_cell() {
+        let mut term =
+            PsqlTerminal::spawn_program(OsStr::new("cat"), &[], &[], 24, 80, None).unwrap();
+        term.resize(10, 40);
+        assert_eq!(screen_size(&term), (10, 40));
+        term.resize(0, 0);
+        assert_eq!(screen_size(&term), (1, 1));
+        // Same size again: nothing to do.
+        term.resize(1, 1);
+        assert_eq!(screen_size(&term), (1, 1));
+    }
 }

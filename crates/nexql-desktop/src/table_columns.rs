@@ -245,4 +245,133 @@ mod tests {
         assert!(is_numeric_type("int4"));
         assert!(!is_numeric_type("text"));
     }
+    #[test]
+    fn doubled_quotes_stay_inside_quoted_identifiers() {
+        assert_eq!(
+            parse_table_spec("\"a\"\"b\".\"x.y\"").unwrap(),
+            ("a\"b".into(), "x.y".into())
+        );
+        // A dot inside quotes does not split the name.
+        assert_eq!(
+            parse_table_spec("\"odd.name\"").unwrap(),
+            ("public".into(), "odd.name".into())
+        );
+        assert!(parse_table_spec("\"\"").is_err());
+        // Surrounding whitespace is trimmed from both parts.
+        assert_eq!(
+            parse_table_spec("  sales . orders ").unwrap(),
+            ("sales".into(), "orders".into())
+        );
+    }
+
+    #[test]
+    fn layout_helpers_name_and_list_sequence_columns() {
+        let layout = TableLayout {
+            schema: "shop".into(),
+            table: "order items".into(),
+            columns: vec![
+                TableColumn {
+                    name: "id".into(),
+                    pg_type: "bigint".into(),
+                    not_null: true,
+                    default: Some("nextval('shop.items_id_seq'::regclass)".into()),
+                    pk_position: Some(1),
+                    sequence: Some("shop.items_id_seq".into()),
+                },
+                TableColumn {
+                    name: "qty".into(),
+                    pg_type: "integer".into(),
+                    not_null: false,
+                    default: None,
+                    pk_position: None,
+                    sequence: None,
+                },
+            ],
+            primary_key: vec!["id".into()],
+        };
+        assert_eq!(layout.qualified_name(), "\"shop\".\"order items\"");
+        assert_eq!(layout.sequence_columns(), vec![("id", "shop.items_id_seq")]);
+    }
+
+    /// A session on `NEXQL_TEST_PG_URL`, or `None` so the test skips.
+    async fn live_session() -> Option<PinnedSession> {
+        let url = std::env::var("NEXQL_TEST_PG_URL").ok()?;
+        let request = crate::profiles::ConnectRequest {
+            name: "table-columns-test".into(),
+            profile: nexql_conn::ProfileConfig {
+                url: Some(url),
+                ..Default::default()
+            },
+            desktop: Default::default(),
+            confirmed_fingerprints: Vec::new(),
+            ssh_passphrase: None,
+            database: None,
+        };
+        crate::profiles::open_single(
+            request,
+            nexql_desktop_engine::ActiveQueryRegistry::default(),
+        )
+        .await
+        .ok()
+    }
+
+    async fn exec(session: &PinnedSession, sql: &str) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        session
+            .execute_script(
+                uuid::Uuid::new_v4(),
+                sql,
+                nexql_policy::AccessMode::Admin,
+                tx,
+            )
+            .await
+            .unwrap();
+        drain.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loads_columns_key_order_and_sequences_from_a_live_server() {
+        let Some(session) = live_session().await else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return;
+        };
+        exec(
+            &session,
+            "DROP SCHEMA IF EXISTS cov_table_columns CASCADE; \
+             CREATE SCHEMA cov_table_columns; \
+             CREATE TABLE cov_table_columns.items (\
+                id bigserial, \
+                code varchar(20) NOT NULL DEFAULT 'x', \
+                qty int, \
+                note text, \
+                PRIMARY KEY (code, id));",
+        )
+        .await;
+
+        let layout = load_table_layout(&session, "cov_table_columns", "items")
+            .await
+            .unwrap();
+        let names: Vec<&str> = layout.columns.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["id", "code", "qty", "note"]);
+        let code = &layout.columns[1];
+        assert_eq!(code.pg_type, "character varying(20)");
+        assert!(code.not_null);
+        assert!(code.default.is_some());
+        assert_eq!(code.pk_position, Some(1));
+        assert_eq!(layout.columns[0].pk_position, Some(2));
+        assert_eq!(layout.columns[2].pk_position, None);
+        assert!(!layout.columns[2].not_null);
+        assert_eq!(layout.primary_key, ["code", "id"]);
+        let seq = layout.columns[0].sequence.clone().expect("serial sequence");
+        assert!(seq.ends_with("items_id_seq"), "{seq}");
+        assert_eq!(layout.sequence_columns(), vec![("id", seq.as_str())]);
+        assert!(is_text_type(&layout.columns[1].pg_type));
+        assert!(is_numeric_type(&layout.columns[2].pg_type));
+
+        let missing = load_table_layout(&session, "cov_table_columns", "nope").await;
+        assert!(matches!(missing, Err(EngineError::Unsupported(_))));
+
+        exec(&session, "DROP SCHEMA cov_table_columns CASCADE;").await;
+    }
 }

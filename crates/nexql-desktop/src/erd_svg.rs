@@ -484,6 +484,7 @@ pub fn render_svg(layout: &ErdLayout, theme: &ErdSvgTheme) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nexql_desktop_engine::ObjectKind;
 
     fn sample_table(schema: &str, name: &str, cols: &[(&str, &str, Option<&str>)]) -> ErdTable {
         ErdTable {
@@ -563,5 +564,225 @@ mod tests {
         };
         let dark = render_svg(&layout, &dark_theme);
         assert!(dark.contains("fill=\"#111216\""));
+    }
+
+    fn fk(from: (&str, &str, &str), to: (&str, &str, &str), name: &str) -> ForeignKeyEdge {
+        ForeignKeyEdge {
+            constraint_name: name.into(),
+            from_schema: from.0.into(),
+            from_table: from.1.into(),
+            from_column: from.2.into(),
+            to_schema: to.0.into(),
+            to_table: to.1.into(),
+            to_column: to.2.into(),
+        }
+    }
+
+    fn object(schema: &str, name: &str, rows: Option<i64>) -> DbObject {
+        DbObject {
+            oid: 1,
+            schema: schema.into(),
+            name: name.into(),
+            kind: ObjectKind::Table,
+            row_estimate: rows,
+            arguments: None,
+            from_extension: false,
+        }
+    }
+
+    fn column(schema: &str, table: &str, name: &str, type_name: &str) -> CatalogColumn {
+        CatalogColumn {
+            schema: schema.into(),
+            table: table.into(),
+            name: name.into(),
+            type_name: type_name.into(),
+        }
+    }
+
+    #[test]
+    fn palette_conversion_drops_alpha_and_keeps_rgb() {
+        let palette = ThemePalette::from(&nexql_theme::builtin_themes()[0]);
+        let theme = ErdSvgTheme::from_palette(&palette);
+        assert_eq!(theme.bg, format!("#{:06x}", palette.bg0 >> 8));
+        assert_eq!(theme.accent, format!("#{:06x}", palette.accent >> 8));
+        assert_eq!(theme.edge, format!("#{:06x}", palette.warn >> 8));
+        assert_eq!(hex_rgb(0x1122_3344), "#112233");
+        assert_eq!(theme.bg.len(), 7);
+    }
+
+    #[test]
+    fn card_height_caps_columns_and_adds_overflow_row() {
+        assert_eq!(card_height(0, None), HEADER_H + BODY_PAD * 2.0 + ROW_H);
+        assert_eq!(
+            card_height(3, Some(12)),
+            HEADER_H + BODY_PAD * 2.0 + 3.0 * ROW_H
+        );
+        // Past the cap: the shown rows plus one "more columns" line.
+        assert_eq!(
+            card_height(15, Some(12)),
+            HEADER_H + BODY_PAD * 2.0 + 13.0 * ROW_H
+        );
+    }
+
+    #[test]
+    fn build_inputs_filters_by_schema_and_resolves_foreign_keys() {
+        let objects = vec![
+            object("public", "orders", Some(10)),
+            object("public", "customers", None),
+            object("audit", "log", Some(1)),
+        ];
+        let columns = vec![
+            column("public", "orders", "id", "bigint"),
+            column("public", "orders", "customer_id", "bigint"),
+            column("public", "customers", "id", "bigint"),
+            column("audit", "log", "id", "bigint"),
+            // Column of a table that is not listed: ignored.
+            column("public", "ghost", "id", "bigint"),
+        ];
+        let fks = vec![
+            fk(
+                ("public", "orders", "customer_id"),
+                ("public", "customers", "id"),
+                "orders_customer_fk",
+            ),
+            // Points at a table outside the filter: no edge.
+            fk(
+                ("public", "orders", "id"),
+                ("audit", "log", "id"),
+                "orders_log_fk",
+            ),
+        ];
+
+        let (tables, edges) = build_inputs(&objects, &columns, &fks, Some("public"));
+        assert_eq!(tables.len(), 2);
+        assert_eq!(tables[0].key, "public.orders");
+        assert_eq!(tables[0].row_estimate, Some(10));
+        assert_eq!(tables[1].row_estimate, None);
+        // The FK still shows on the column even though its target is filtered out.
+        assert_eq!(
+            tables[0].columns[0].fk_target.as_deref(),
+            Some("audit.log(id)")
+        );
+        assert_eq!(
+            tables[0].columns[1].fk_target.as_deref(),
+            Some("public.customers(id)")
+        );
+        assert!(tables[1].columns.iter().all(|c| c.fk_target.is_none()));
+        assert_eq!(edges.len(), 1, "{edges:?}");
+        assert_eq!(edges[0].constraint_name, "orders_customer_fk");
+        assert_eq!(edges[0].from_key, "public.orders");
+        assert_eq!(edges[0].to_key, "public.customers");
+
+        let (all_tables, all_edges) = build_inputs(&objects, &columns, &fks, None);
+        assert_eq!(all_tables.len(), 3);
+        assert_eq!(all_tables[2].columns.len(), 1);
+        assert_eq!(all_edges.len(), 2);
+    }
+
+    #[test]
+    fn layout_is_empty_for_no_tables_and_clamps_saved_positions() {
+        let empty = compute_layout(&[], &[], &BTreeMap::new(), None);
+        assert!(empty.nodes.is_empty() && empty.edges.is_empty());
+        assert_eq!(empty.width, CANVAS_PAD * 2.0);
+        assert_eq!(empty.height, CANVAS_PAD * 2.0);
+
+        let tables = vec![
+            sample_table("public", "a", &[("id", "bigint", None)]),
+            sample_table("public", "b", &[("id", "bigint", None)]),
+        ];
+        let mut saved = BTreeMap::new();
+        saved.insert("public.b".to_string(), (-50.0, -3.0));
+        let layout = compute_layout(&tables, &[], &saved, Some(12));
+        // Two tables sit side by side in one row by default.
+        assert_eq!(layout.nodes[0].x, CANVAS_PAD);
+        assert_eq!(layout.nodes[0].y, CANVAS_PAD);
+        assert_eq!(layout.nodes[1].x, 8.0);
+        assert_eq!(layout.nodes[1].y, 8.0);
+        assert_eq!(layout.nodes[0].w, CARD_W);
+    }
+
+    #[test]
+    fn svg_draws_row_estimates_fk_markers_and_every_edge_shape() {
+        let mut orders = sample_table(
+            "public",
+            "orders",
+            &[
+                ("id", "bigint", None),
+                ("customer_id", "bigint", Some("public.customers(id)")),
+            ],
+        );
+        orders.row_estimate = Some(12_345);
+        let mut customers = sample_table("public", "customers", &[("id", "bigint", None)]);
+        customers.row_estimate = None;
+        // Wide table: more columns than the canvas cap, so an overflow line appears.
+        let wide_cols: Vec<(String, &str, Option<&str>)> =
+            (0..14).map(|i| (format!("c{i}"), "text", None)).collect();
+        let wide_refs: Vec<(&str, &str, Option<&str>)> = wide_cols
+            .iter()
+            .map(|(n, t, f)| (n.as_str(), *t, *f))
+            .collect();
+        let wide = sample_table("public", "wide", &wide_refs);
+        let employees = sample_table(
+            "public",
+            "employees",
+            &[
+                ("id", "bigint", None),
+                ("manager_id", "bigint", Some("public.employees(id)")),
+            ],
+        );
+        let tables = vec![orders, customers, wide, employees];
+        let edges = vec![
+            // Left-to-right foreign key.
+            ErdEdge {
+                from_key: "public.orders".into(),
+                from_column: "customer_id".into(),
+                to_key: "public.customers".into(),
+                to_column: "id".into(),
+                constraint_name: "f1".into(),
+            },
+            // Self-referencing foreign key (loop on the right edge).
+            ErdEdge {
+                from_key: "public.employees".into(),
+                from_column: "manager_id".into(),
+                to_key: "public.employees".into(),
+                to_column: "id".into(),
+                constraint_name: "f2".into(),
+            },
+            // Target laid out to the left of the source.
+            ErdEdge {
+                from_key: "public.customers".into(),
+                from_column: "id".into(),
+                to_key: "public.orders".into(),
+                to_column: "id".into(),
+                constraint_name: "f3".into(),
+            },
+            // Endpoint that is not on the canvas: skipped.
+            ErdEdge {
+                from_key: "public.ghost".into(),
+                from_column: "id".into(),
+                to_key: "public.orders".into(),
+                to_column: "id".into(),
+                constraint_name: "f4".into(),
+            },
+        ];
+        let layout = compute_layout(&tables, &edges, &BTreeMap::new(), Some(12));
+        let svg = render_svg(&layout, &ErdSvgTheme::light_print());
+        assert!(svg.contains("~12345"), "row estimate shown");
+        assert!(!svg.contains("~None"));
+        assert!(svg.contains(">FK</text>"), "fk marker shown");
+        // The wide card reserves a row for the capped-column overflow.
+        let wide_node = layout
+            .nodes
+            .iter()
+            .find(|n| n.table.name == "wide")
+            .unwrap();
+        assert_eq!(wide_node.h, card_height(14, Some(12)));
+        assert!(svg.contains("id=\"edges\""));
+        assert_eq!(
+            svg.matches("marker-end").count(),
+            3,
+            "ghost edge is skipped"
+        );
+        assert!(svg.contains(" C "), "bezier connectors");
     }
 }

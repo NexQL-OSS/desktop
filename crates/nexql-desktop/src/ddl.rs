@@ -2955,4 +2955,167 @@ mod tests {
                 .contains("Subtype")
         );
     }
+    #[test]
+    fn restricted_words_and_unscannable_names_are_quoted() {
+        assert!(is_restricted_keyword("select"));
+        assert!(is_restricted_keyword("two words"));
+        assert!(is_restricted_keyword("'unclosed"));
+        assert!(!is_restricted_keyword("orders"));
+        assert_eq!(ident("user"), "\"user\"");
+        assert_eq!(ident("9lives"), "\"9lives\"");
+        assert_eq!(ident("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(ident("plain_1$"), "plain_1$");
+    }
+
+    #[test]
+    fn only_a_bare_one_column_select_counts_as_a_plain_expression() {
+        assert!(the_select("SELECT 1").is_some());
+        assert!(the_select("SELECT 1; SELECT 2").is_none());
+        assert!(the_select("DELETE FROM t").is_none());
+        assert!(bare_target(&the_select("SELECT now()").unwrap()).is_some());
+        assert!(bare_target(&the_select("SELECT 1, 2").unwrap()).is_none());
+        assert!(bare_target(&the_select("SELECT 1 FROM t").unwrap()).is_none());
+        assert!(bare_target(&the_select("SELECT 1 WHERE true").unwrap()).is_none());
+        assert!(bare_target(&the_select("SELECT 1 LIMIT 1").unwrap()).is_none());
+    }
+
+    #[test]
+    fn foreign_key_actions_spell_out_their_sql() {
+        let spelled: Vec<&str> = [
+            FkAction::NoAction,
+            FkAction::Restrict,
+            FkAction::Cascade,
+            FkAction::SetNull,
+            FkAction::SetDefault,
+        ]
+        .iter()
+        .map(|a| a.sql())
+        .collect();
+        assert_eq!(
+            spelled,
+            [
+                "NO ACTION",
+                "RESTRICT",
+                "CASCADE",
+                "SET NULL",
+                "SET DEFAULT"
+            ]
+        );
+    }
+
+    #[test]
+    fn column_edits_emit_only_the_changed_parts() {
+        let before = ColumnState {
+            data_type: "integer".into(),
+            not_null: false,
+            default: "0".into(),
+            comment: String::new(),
+        };
+        let base = AlterColumn {
+            schema: "sales".into(),
+            table: "orders".into(),
+            column: "total".into(),
+            before: before.clone(),
+            after: before.clone(),
+            ..Default::default()
+        };
+
+        let mut set_default = base.clone();
+        set_default.after.default = "5".into();
+        let sql = alter_column(&set_default).unwrap();
+        assert!(sql.contains("SET DEFAULT 5"), "{sql}");
+
+        let mut drop_default = base.clone();
+        drop_default.after.default = String::new();
+        assert!(
+            alter_column(&drop_default)
+                .unwrap()
+                .contains("DROP DEFAULT")
+        );
+
+        let mut not_null = base.clone();
+        not_null.after.not_null = true;
+        assert!(alter_column(&not_null).unwrap().contains("SET NOT NULL"));
+
+        let mut nullable = base.clone();
+        nullable.before.not_null = true;
+        assert!(alter_column(&nullable).unwrap().contains("DROP NOT NULL"));
+
+        // USING is only meaningful when the type changes.
+        let mut stray_using = base.clone();
+        stray_using.using = "total::numeric".into();
+        assert!(alter_column(&stray_using).is_err());
+
+        let mut retyped = base.clone();
+        retyped.after.data_type = "numeric".into();
+        retyped.using = "total::numeric".into();
+        assert!(
+            alter_column(&retyped)
+                .unwrap()
+                .contains("USING total::numeric")
+        );
+
+        // Renaming to the same name is not a change.
+        let mut same_name = base.clone();
+        same_name.after.default = "9".into();
+        same_name.rename_to = "total".into();
+        let sql = alter_column(&same_name).unwrap();
+        assert!(!sql.contains("RENAME"), "{sql}");
+    }
+
+    #[test]
+    fn views_pick_their_create_statement_from_the_flags() {
+        let view = |materialized: bool, or_replace: bool, if_not_exists: bool| CreateView {
+            schema: "public".into(),
+            name: "v".into(),
+            or_replace,
+            materialized,
+            query: "SELECT 1".into(),
+            no_data: false,
+            tablespace: String::new(),
+            if_not_exists,
+        };
+        assert!(
+            create_view(&view(false, false, false))
+                .unwrap()
+                .starts_with("CREATE VIEW")
+        );
+        assert!(
+            create_view(&view(false, true, false))
+                .unwrap()
+                .starts_with("CREATE OR REPLACE VIEW")
+        );
+        assert!(
+            create_view(&view(true, false, true))
+                .unwrap()
+                .starts_with("CREATE MATERIALIZED VIEW IF NOT EXISTS")
+        );
+        assert!(
+            create_view(&view(true, false, false))
+                .unwrap()
+                .starts_with("CREATE MATERIALIZED VIEW")
+        );
+        // A materialized view cannot be replaced in place.
+        assert!(create_view(&view(true, true, false)).is_err());
+    }
+
+    #[test]
+    fn function_bodies_come_from_a_single_as_clause() {
+        assert_eq!(
+            function_body("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$SELECT 1$$")
+                .as_deref(),
+            Some("SELECT 1")
+        );
+        assert_eq!(
+            function_body("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 2'").as_deref(),
+            Some("SELECT 2")
+        );
+        // C functions name a library and a symbol instead of a body.
+        assert_eq!(
+            function_body("CREATE FUNCTION f() RETURNS int AS 'lib', 'sym' LANGUAGE c"),
+            None
+        );
+        assert_eq!(function_body("SELECT 1"), None);
+        assert_eq!(function_body("CREATE FUNCTION ("), None);
+    }
 }

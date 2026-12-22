@@ -968,4 +968,83 @@ mod tests {
         assert_eq!(fmt_number(1234.5678), "1,234.6");
         assert_eq!(fmt_number(-1669406.34), "-1,669,406.3");
     }
+
+    #[test]
+    fn aggregates_skip_missing_values_and_name_themselves() {
+        let labels: Vec<&str> = Agg::ALL.iter().map(|a| a.label()).collect();
+        assert_eq!(labels, ["Sum", "Average", "Min", "Max", "Count"]);
+
+        // A group with no numbers averages and extremes to zero.
+        let mut acc = Acc::default();
+        assert_eq!(acc.value(Agg::Avg), 0.);
+        assert_eq!(acc.value(Agg::Min), 0.);
+        assert_eq!(acc.value(Agg::Max), 0.);
+        for v in [4., -2., 10.] {
+            acc.add(v);
+        }
+        assert_eq!(acc.value(Agg::Sum), 12.);
+        assert_eq!(acc.value(Agg::Avg), 4.);
+        assert_eq!(acc.value(Agg::Min), -2.);
+        assert_eq!(acc.value(Agg::Max), 10.);
+        assert_eq!(acc.value(Agg::Count), 3.);
+    }
+
+    #[test]
+    fn charts_order_numeric_and_date_axes_and_cap_categories() {
+        let (columns, types, rows) = sample();
+        let kinds = column_kinds(&types, columns.len(), &rows);
+        // Numbers on the x axis sort by value, not text.
+        let numeric_x = ChartSpec {
+            kind: ChartKind::Line,
+            x: 1,
+            ys: vec![1],
+            agg: Agg::Count,
+        };
+        let with_totals: Vec<Row> = rows.iter().filter(|r| r[1].is_some()).cloned().collect();
+        let by_number = chart_data(&with_totals, &kinds, &numeric_x);
+        let labels: Vec<&str> = by_number.points.iter().map(|p| p.label.as_str()).collect();
+        assert_eq!(labels, ["1.5", "4", "10.5"]);
+
+        // Dates on the x axis sort chronologically.
+        let by_day = ChartSpec {
+            kind: ChartKind::Area,
+            x: 2,
+            ys: vec![],
+            agg: Agg::Count,
+        };
+        let days = chart_data(&rows, &kinds, &by_day);
+        assert_eq!(days.points[0].label, "2026-01-01");
+        assert_eq!(days.points[0].values, vec![2.]);
+        assert_eq!(days.hidden, 0);
+
+        // Far more categories than the chart shows: the rest are counted as hidden.
+        let many: Vec<Row> = (0..CHART_CATEGORIES + 7)
+            .map(|i| r(&[Some(&format!("k{i:03}")), Some("1")]))
+            .collect();
+        let kinds = vec![ColumnKind::Text, ColumnKind::Numeric];
+        let spec = ChartSpec {
+            kind: ChartKind::Bar,
+            x: 0,
+            ys: vec![1],
+            agg: Agg::Sum,
+        };
+        let capped = chart_data(&many, &kinds, &spec);
+        assert_eq!(capped.points.len(), CHART_CATEGORIES);
+        assert_eq!(capped.hidden, 7);
+    }
+
+    #[test]
+    fn default_charts_need_something_to_plot() {
+        assert!(default_chart(&[]).is_none());
+        // Text across the bottom and numbers up the side.
+        let spec =
+            default_chart(&[ColumnKind::Numeric, ColumnKind::Text, ColumnKind::Numeric]).unwrap();
+        assert_eq!(spec.x, 1);
+        assert_eq!(spec.ys, vec![0, 2]);
+        // Nothing numeric: the first column is the axis and no series is drawn.
+        let labels_only = default_chart(&[ColumnKind::Text]).unwrap();
+        assert_eq!(labels_only.x, 0);
+        assert!(labels_only.ys.is_empty());
+        assert_eq!(ChartKind::ALL.len(), 4);
+    }
 }

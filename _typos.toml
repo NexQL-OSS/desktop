@@ -1,0 +1,10 @@
+# Spelling check (`typos`), run in CI. Add real words of this codebase here
+# rather than renaming them.
+[default.extend-words]
+brin = "brin"           # BRIN index access method
+pn = "pn"               # SQL alias for pg_namespace; "PNGs" splits to PN
+ba = "ba"               # vim motion test text
+selec = "selec"         # truncated SQL in splitter/completion tests
+ect = "ect"             # second half of a split "SELECT" in splitter tests
+authenticat = "authenticat"  # partial word in a streamed-output test
+unparseable = "unparseable"

@@ -1145,6 +1145,819 @@ mod tests {
         }
     }
 
+    fn exe() -> String {
+        std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn has_pair(args: &[String], flag: &str, value: &str) -> bool {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    }
+
+    fn request<'a>(
+        kind: AiProviderKind,
+        program: &'a str,
+        model: &'a str,
+        mcp: Option<&'a McpLaunch>,
+        dir: &'a Path,
+    ) -> CliRequest<'a> {
+        CliRequest {
+            kind,
+            program,
+            model,
+            prompt: "hi",
+            mcp,
+            dir,
+        }
+    }
+
+    fn nexql_mcp() -> McpLaunch {
+        McpLaunch {
+            command: "/opt/nexql-mcp".into(),
+            args: vec!["--stdio".into()],
+        }
+    }
+
+    fn read_json(path: &Path) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    /// `probe_version`, retried while the script just written is "Text file
+    /// busy": another test thread forking can briefly hold its write handle.
+    #[cfg(unix)]
+    async fn probe_fresh(program: &str) -> Result<String, String> {
+        let mut out = probe_version(program).await;
+        for _ in 0..50 {
+            match &out {
+                Err(e) if e.contains("busy") => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    out = probe_version(program).await;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn sh(dir: &Path, body: &str) -> Invocation {
+        Invocation {
+            program: PathBuf::from("/bin/sh"),
+            args: vec!["-c".into(), body.into()],
+            env: Vec::new(),
+            stdin: "hello\n".into(),
+            cwd: dir.to_path_buf(),
+        }
+    }
+
+    #[test]
+    fn text_of_flattens_every_shape() {
+        assert_eq!(text_of(&Value::Null), "");
+        assert_eq!(text_of(&json!("plain")), "plain");
+        assert_eq!(
+            text_of(&json!(["a", {"text": "b"}, {"content": [{"text": "c"}]}])),
+            "a\nb\nc"
+        );
+        assert_eq!(text_of(&json!({"other": 1})), r#"{"other":1}"#);
+        assert_eq!(text_of(&json!(42)), "42");
+    }
+
+    #[test]
+    fn prompt_without_tools_says_so_and_skips_empty_turns() {
+        let history = [
+            AgentMessage::Assistant {
+                text: "   ".into(),
+                tool_calls: vec![],
+                reasoning_items: vec![],
+            },
+            AgentMessage::ToolResult {
+                call_id: "1".into(),
+                name: "x".into(),
+                content: "r".into(),
+                is_error: false,
+            },
+        ];
+        let p = render_prompt("  sys  ", &history, "now", false);
+        assert!(p.starts_with("sys"));
+        assert!(p.contains("No database tools are available"));
+        assert!(!p.contains("Conversation so far"));
+        assert!(p.ends_with("## Current request\n\nnow"));
+    }
+
+    #[test]
+    fn find_program_handles_blank_paths_and_files() {
+        assert_eq!(find_program("  "), None);
+        assert_eq!(find_program("/no/such/dir/tool"), None);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tool");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(find_program(file.to_str().unwrap()), Some(file.clone()));
+        #[cfg(unix)]
+        assert!(find_program("sh").is_some());
+    }
+
+    #[test]
+    fn mcp_launch_appends_the_server_args() {
+        // Depends on what is installed here; checked only when one is found.
+        if let Some(launch) = resolve_mcp(vec!["--config".into(), "c.toml".into()]) {
+            assert!(!launch.command.is_empty());
+            assert_eq!(launch.args.last().map(String::as_str), Some("c.toml"));
+        }
+    }
+
+    #[test]
+    fn claude_flags_depend_on_mcp_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe();
+        let mcp = nexql_mcp();
+        let with = build_invocation(&request(
+            AiProviderKind::ClaudeCode,
+            &exe,
+            "opus",
+            Some(&mcp),
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(has_pair(&with.args, "--allowedTools", "mcp__nexql__*"));
+        assert!(has_pair(&with.args, "--model", "opus"));
+        assert!(with.args.iter().any(|a| a.contains("/opt/nexql-mcp")));
+        let without = build_invocation(&request(
+            AiProviderKind::ClaudeCode,
+            &exe,
+            "default",
+            None,
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(has_pair(&without.args, "--disallowedTools", "mcp__*"));
+        assert!(!without.args.iter().any(|a| a == "--model"));
+        assert!(!without.args.iter().any(|a| a == "--mcp-config"));
+    }
+
+    #[test]
+    fn codex_and_opencode_pass_the_server_and_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe();
+        let mcp = nexql_mcp();
+        let codex = build_invocation(&request(
+            AiProviderKind::Codex,
+            &exe,
+            "gpt-x",
+            Some(&mcp),
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(has_pair(&codex.args, "--model", "gpt-x"));
+        assert!(
+            codex
+                .args
+                .contains(&"mcp_servers.nexql.command=\"/opt/nexql-mcp\"".to_string())
+        );
+        assert!(
+            codex
+                .args
+                .contains(&"mcp_servers.nexql.args=[\"--stdio\"]".to_string())
+        );
+        assert!(
+            codex
+                .args
+                .contains(&"mcp_servers.nexql.tool_timeout_sec=240".to_string())
+        );
+        assert_eq!(codex.args.last().map(String::as_str), Some("-"));
+        let plain = build_invocation(&request(
+            AiProviderKind::Codex,
+            &exe,
+            "auto",
+            None,
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(!plain.args.iter().any(|a| a.contains("mcp_servers")));
+        assert!(!plain.args.iter().any(|a| a == "--model"));
+
+        let oc = build_invocation(&request(
+            AiProviderKind::OpenCode,
+            &exe,
+            "anthropic/x",
+            Some(&mcp),
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(has_pair(&oc.args, "--model", "anthropic/x"));
+        assert_eq!(oc.env[0].0, "OPENCODE_CONFIG_CONTENT");
+        let config: Value = serde_json::from_str(&oc.env[0].1).unwrap();
+        assert_eq!(config["mcp"]["nexql"]["command"][0], "/opt/nexql-mcp");
+        assert_eq!(config["mcp"]["nexql"]["command"][1], "--stdio");
+        assert_eq!(config["agent"]["nexql-sql"]["tools"]["nexql_*"], true);
+        assert_eq!(config["permission"]["bash"], "deny");
+        let plain = build_invocation(&request(
+            AiProviderKind::OpenCode,
+            &exe,
+            "",
+            None,
+            dir.path(),
+        ))
+        .unwrap();
+        let config: Value = serde_json::from_str(&plain.env[0].1).unwrap();
+        assert!(config.get("mcp").is_none());
+    }
+
+    #[test]
+    fn copilot_cursor_and_gemini_take_the_server_in_their_own_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = exe();
+        let mcp = nexql_mcp();
+        let cop = build_invocation(&request(
+            AiProviderKind::CopilotCli,
+            &exe,
+            "m1",
+            Some(&mcp),
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(cop.args.contains(&"--available-tools=nexql".to_string()));
+        assert!(cop.args.contains(&"--allow-tool=nexql".to_string()));
+        assert!(has_pair(&cop.args, "--model", "m1"));
+        let idx = cop
+            .args
+            .iter()
+            .position(|a| a == "--additional-mcp-config")
+            .unwrap();
+        let cfg: Value = serde_json::from_str(&cop.args[idx + 1]).unwrap();
+        assert_eq!(cfg["mcpServers"]["nexql"]["type"], "local");
+        assert_eq!(cfg["mcpServers"]["nexql"]["tools"][0], "*");
+        let none = build_invocation(&request(
+            AiProviderKind::CopilotCli,
+            &exe,
+            "",
+            None,
+            dir.path(),
+        ))
+        .unwrap();
+        assert!(none.args.contains(&"--available-tools=none".to_string()));
+
+        let cursor_dir = tempfile::tempdir().unwrap();
+        let cur = build_invocation(&request(
+            AiProviderKind::Cursor,
+            &exe,
+            "auto",
+            Some(&mcp),
+            cursor_dir.path(),
+        ))
+        .unwrap();
+        assert!(!cur.args.iter().any(|a| a == "--model"));
+        assert!(cur.args.contains(&"--trust".to_string()));
+        let servers = read_json(&cursor_dir.path().join(".cursor/mcp.json"));
+        assert_eq!(servers["mcpServers"]["nexql"]["command"], "/opt/nexql-mcp");
+        let perms = read_json(&cursor_dir.path().join(".cursor/cli.json"));
+        assert_eq!(perms["permissions"]["allow"][0], "Mcp(nexql:*)");
+        assert!(
+            perms["permissions"]["deny"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d == "Shell(*)")
+        );
+        let bare_dir = tempfile::tempdir().unwrap();
+        build_invocation(&request(
+            AiProviderKind::Cursor,
+            &exe,
+            "",
+            None,
+            bare_dir.path(),
+        ))
+        .unwrap();
+        let servers = read_json(&bare_dir.path().join(".cursor/mcp.json"));
+        assert!(servers["mcpServers"].as_object().unwrap().is_empty());
+        // A config file that cannot be written is reported, not panicked on.
+        let file = dir.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let err = build_invocation(&request(AiProviderKind::Cursor, &exe, "auto", None, &file))
+            .unwrap_err();
+        assert!(matches!(err, AiError::ProviderNotConfigured(..)));
+
+        let gem_dir = tempfile::tempdir().unwrap();
+        let gem = build_invocation(&request(
+            AiProviderKind::GeminiCli,
+            &exe,
+            "pro",
+            Some(&mcp),
+            gem_dir.path(),
+        ))
+        .unwrap();
+        assert!(has_pair(&gem.args, "--allowed-mcp-server-names", "nexql"));
+        assert!(
+            gem.env
+                .contains(&("GEMINI_CLI_TRUST_WORKSPACE".to_string(), "true".to_string()))
+        );
+        let settings = read_json(&gem_dir.path().join(".gemini/settings.json"));
+        assert_eq!(settings["mcpServers"]["nexql"]["trust"], true);
+        let gem_none_dir = tempfile::tempdir().unwrap();
+        let gem = build_invocation(&request(
+            AiProviderKind::GeminiCli,
+            &exe,
+            "",
+            None,
+            gem_none_dir.path(),
+        ))
+        .unwrap();
+        assert!(!gem.args.iter().any(|a| a == "--allowed-mcp-server-names"));
+        let settings = read_json(&gem_none_dir.path().join(".gemini/settings.json"));
+        assert!(settings["mcpServers"].as_object().unwrap().is_empty());
+
+        let err = build_invocation(&request(
+            AiProviderKind::Anthropic,
+            &exe,
+            "",
+            None,
+            dir.path(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, AiError::UnsupportedProvider(_)));
+    }
+
+    #[test]
+    fn claude_streams_thinking_and_skips_repeats() {
+        let (parser, ev) = events(
+            AiProviderKind::ClaudeCode,
+            &[
+                r#"{"type":"stream_event","event":{"delta":{"type":"thinking_delta","thinking":"hmm"}}}"#,
+                r#"{"type":"stream_event","event":{"delta":{"type":"signature_delta"}}}"#,
+                r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"Hi"}}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hi"}]}}"#,
+                r#"{"type":"unknown_kind"}"#,
+                "not json",
+            ],
+        );
+        assert!(ev.contains(&AgentEvent::ReasoningDelta("hmm".into())));
+        assert_eq!(parser.text, "Hi");
+    }
+
+    #[test]
+    fn claude_result_fills_in_text_only_when_nothing_streamed() {
+        let (p, ev) = events(
+            AiProviderKind::ClaudeCode,
+            &[r#"{"type":"result","is_error":false,"result":"whole answer"}"#],
+        );
+        assert_eq!(p.text, "whole answer");
+        assert!(ev.contains(&AgentEvent::TextDelta("whole answer".into())));
+
+        let (p, _) = events(
+            AiProviderKind::ClaudeCode,
+            &[
+                r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"A"}}}"#,
+                r#"{"type":"result","is_error":false,"result":"A"}"#,
+            ],
+        );
+        assert_eq!(p.text, "A");
+
+        // Whole messages that were not streamed are joined by a blank line.
+        let (p, _) = events(
+            AiProviderKind::ClaudeCode,
+            &[
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"one"}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"two"}]}}"#,
+            ],
+        );
+        assert_eq!(p.text, "one\n\ntwo");
+
+        let (p, _) = events(
+            AiProviderKind::ClaudeCode,
+            &[r#"{"type":"result","is_error":true,"result":"rate limited"}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("rate limited"));
+    }
+
+    #[test]
+    fn tool_steps_are_deduplicated_and_summarised() {
+        let (_, ev) = events(
+            AiProviderKind::ClaudeCode,
+            &[
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"mcp__nexql__query","input":{}}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u1","name":"mcp__nexql__query","input":{}}]}}"#,
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"unknown","content":"x"}]}}"#,
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"","is_error":true}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"u2","name":"mcp__nexql__orient","input":{}}]}}"#,
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"hello"}]}}"#,
+            ],
+        );
+        let starts = ev
+            .iter()
+            .filter(|e| matches!(e, AgentEvent::ToolStarted(_)))
+            .count();
+        assert_eq!(starts, 2);
+        assert!(matches!(
+            &ev[1],
+            AgentEvent::ToolFinished { is_error: true, summary, .. } if summary == "failed"
+        ));
+        assert!(matches!(
+            &ev[3],
+            AgentEvent::ToolFinished { is_error: false, content, summary, .. }
+                if content == "hello" && summary == "5 characters"
+        ));
+    }
+
+    #[test]
+    fn cursor_streams_partials_and_reports_tools() {
+        let (p, ev) = events(
+            AiProviderKind::Cursor,
+            &[
+                r#"{"type":"assistant","timestamp_ms":1,"message":{"content":[{"type":"text","text":"Hel"}]}}"#,
+                r#"{"type":"assistant","timestamp_ms":2,"message":{"content":[{"type":"text","text":"lo"}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Hello"}]}}"#,
+                r#"{"type":"tool_call","subtype":"started","call_id":"c1","tool_call":{"readToolCall":{"args":{"toolName":"nexql-orient","args":{"q":1}}}}}"#,
+                r#"{"type":"tool_call","subtype":"completed","call_id":"c1","tool_call":{"readToolCall":{"result":{"error":{"message":"bad"}}}}}"#,
+                r#"{"type":"tool_call","subtype":"started","call_id":"c2","tool_call":{"writeToolCall":{"args":{"name":"other_tool"}}}}"#,
+                r#"{"type":"tool_call","subtype":"completed","call_id":"c2","tool_call":{"writeToolCall":{"result":{"success":{"content":"ok"}}}}}"#,
+            ],
+        );
+        assert_eq!(p.text, "Hello");
+        assert_eq!(
+            tool_names(&ev),
+            ["orient", "orient", "other_tool", "other_tool"]
+        );
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AgentEvent::ToolFinished { call_id, is_error: true, .. } if call_id == "c1"))
+        );
+
+        let (_, ev) = events(
+            AiProviderKind::Cursor,
+            &[r#"{"type":"tool_call","subtype":"started","call_id":"c3","tool_call":{}}"#],
+        );
+        assert_eq!(tool_names(&ev), ["tool"]);
+    }
+
+    #[test]
+    fn codex_failures_usage_and_reasoning() {
+        let (p, ev) = events(
+            AiProviderKind::Codex,
+            &[
+                r#"{"type":"item.started","item":{"id":"i1","type":"mcp_tool_call","tool":"orient","arguments":{}}}"#,
+                r#"{"type":"item.completed","item":{"id":"i1","type":"mcp_tool_call","status":"failed","error":{"message":"db down"},"result":null}}"#,
+                r#"{"type":"item.completed","item":{"id":"i2","type":"reasoning","text":"thinking"}}"#,
+                r#"{"type":"item.completed","item":{"id":"i3","type":"agent_message","text":"first"}}"#,
+                r#"{"type":"item.completed","item":{"id":"i4","type":"agent_message","text":"second"}}"#,
+                r#"{"type":"turn.completed","usage":{"input_tokens":4,"output_tokens":2,"cached_input_tokens":1}}"#,
+                r#"{"type":"item.started","item":{"id":"i5","type":"command_execution"}}"#,
+            ],
+        );
+        assert!(
+            ev.iter().any(|e| matches!(e, AgentEvent::ToolFinished { is_error: true, content, .. } if content.contains("db down")))
+        );
+        assert!(ev.contains(&AgentEvent::ReasoningDelta("thinking".into())));
+        assert_eq!(p.text, "first\n\nsecond");
+        assert_eq!(p.usage.input_tokens, 4);
+        assert_eq!(p.usage.cache_read_tokens, 1);
+
+        let (p, _) = events(
+            AiProviderKind::Codex,
+            &[r#"{"type":"error","message":"login needed"}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("login needed"));
+    }
+
+    #[test]
+    fn opencode_steps_errors_and_usage() {
+        let (p, ev) = events(
+            AiProviderKind::OpenCode,
+            &[
+                r#"{"type":"reasoning","part":{"text":"plan"}}"#,
+                r#"{"type":"tool_use","part":{"id":"t1","tool":"nexql_orient","state":{"status":"running","input":{}}}}"#,
+                r#"{"type":"tool_use","part":{"callID":"t1","tool":"nexql_orient","state":{"status":"error","input":{},"error":"no such table\nmore"}}}"#,
+                r#"{"type":"tool_use","part":{"callID":"t2","tool":"nexql_query","state":{"status":"completed","input":{},"content":"rows"}}}"#,
+                r#"{"type":"step_finish","part":{"tokens":{"input":5,"output":3,"cache":{"read":2}}}}"#,
+            ],
+        );
+        assert!(ev.contains(&AgentEvent::ReasoningDelta("plan".into())));
+        assert_eq!(tool_names(&ev), ["orient", "orient", "query", "query"]);
+        assert!(matches!(
+            &ev[2],
+            AgentEvent::ToolFinished { is_error: true, summary, .. } if summary == "no such table"
+        ));
+        assert!(matches!(
+            &ev[4],
+            AgentEvent::ToolFinished { content, is_error: false, .. } if content == "rows"
+        ));
+        assert_eq!(p.usage.input_tokens, 5);
+        assert_eq!(p.usage.cache_read_tokens, 2);
+
+        let (p, _) = events(
+            AiProviderKind::OpenCode,
+            &[r#"{"type":"error","error":{"name":"APIError"}}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("APIError"));
+        let (p, _) = events(
+            AiProviderKind::OpenCode,
+            &[r#"{"type":"error","error":"plain"}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("plain"));
+    }
+
+    #[test]
+    fn copilot_reasoning_failures_and_exit_codes() {
+        let (p, ev) = events(
+            AiProviderKind::CopilotCli,
+            &[
+                r#"{"type":"assistant.reasoning_delta","data":{"deltaContent":"ponder"}}"#,
+                r#"{"type":"tool.execution_start","data":{"toolCallId":"k1","toolName":"nexql-orient","arguments":{}}}"#,
+                r#"{"type":"tool.execution_complete","data":{"toolCallId":"k1","success":false,"error":{"message":"denied"}}}"#,
+                r#"{"type":"assistant.message","data":{"content":"whole","outputTokens":7}}"#,
+            ],
+        );
+        assert!(ev.contains(&AgentEvent::ReasoningDelta("ponder".into())));
+        assert_eq!(p.text, "whole");
+        assert_eq!(p.usage.output_tokens, 7);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AgentEvent::ToolFinished { is_error: true, .. }))
+        );
+
+        let (p, _) = events(
+            AiProviderKind::CopilotCli,
+            &[r#"{"type":"session.error","data":{"message":"auth failed"}}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("auth failed"));
+        let (p, _) = events(
+            AiProviderKind::CopilotCli,
+            &[r#"{"type":"result","exitCode":2}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("the run failed"));
+        let (p, _) = events(
+            AiProviderKind::CopilotCli,
+            &[r#"{"type":"result","exitCode":0}"#],
+        );
+        assert!(p.error.is_none());
+    }
+
+    #[test]
+    fn gemini_errors_warnings_and_stats() {
+        let (p, ev) = events(
+            AiProviderKind::GeminiCli,
+            &[
+                r#"{"type":"message","role":"user","content":"ignored"}"#,
+                r#"{"type":"tool_use","tool_id":"g1","tool_name":"orient","parameters":{}}"#,
+                r#"{"type":"tool_result","tool_id":"g1","status":"error","error":{"message":"nope"}}"#,
+                r#"{"type":"error","severity":"warning","message":"slow"}"#,
+                r#"{"type":"result","status":"success","stats":{"input_tokens":6,"output_tokens":1,"cached":3}}"#,
+                r#"{"type":"something_else"}"#,
+            ],
+        );
+        assert_eq!(p.text, "");
+        assert!(p.error.is_none());
+        assert_eq!(p.usage.input_tokens, 6);
+        assert_eq!(p.usage.cache_read_tokens, 3);
+        assert!(
+            ev.iter()
+                .any(|e| matches!(e, AgentEvent::ToolFinished { is_error: true, .. }))
+        );
+        let (p, _) = events(
+            AiProviderKind::GeminiCli,
+            &[r#"{"type":"error","severity":"error","message":"bad key"}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("bad key"));
+        let (p, _) = events(
+            AiProviderKind::GeminiCli,
+            &[r#"{"type":"result","status":"error","error":{"message":"quota"}}"#],
+        );
+        assert_eq!(p.error.as_deref(), Some("quota"));
+    }
+
+    #[test]
+    fn a_kind_without_a_cli_parses_nothing() {
+        let mut parser = StreamParser::new(AiProviderKind::Offline);
+        assert!(parser.push(r#"{"type":"result","result":"x"}"#).is_empty());
+        assert_eq!(parser.text, "");
+    }
+
+    #[test]
+    fn sign_in_failures_get_a_hint() {
+        let e = friendly(AiProviderKind::Codex, " Not signed in: run the login ").to_string();
+        assert!(e.contains("Sign in by running"), "{e}");
+        let e = friendly(AiProviderKind::Codex, "boom").to_string();
+        assert!(!e.contains("Sign in"), "{e}");
+        assert!(e.contains("boom"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_forwards_events_and_returns_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let body = r##"read line; printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"result\":\"got $line $NEXQL_T\",\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}""##;
+        let mut inv = sh(dir.path(), body);
+        inv.env = vec![("NEXQL_T".into(), "envok".into())];
+        let out = run_cli(
+            AiProviderKind::ClaudeCode,
+            inv,
+            &tx,
+            &CancelToken::new(),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.text, "got hello envok");
+        assert_eq!(out.stop, StopReason::Done);
+        drop(tx);
+        let mut seen = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            seen.push(ev);
+        }
+        assert!(seen.contains(&AgentEvent::TextDelta("got hello envok".into())));
+        assert!(seen.contains(&AgentEvent::Usage(Usage {
+            input_tokens: 2,
+            output_tokens: 1,
+            cache_read_tokens: 0,
+        })));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_cli_reports_the_cli_error_stderr_or_silence() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancelToken::new();
+        let body = r#"echo '{"type":"result","is_error":true,"result":"quota gone"}'"#;
+        let err = run_cli(
+            AiProviderKind::ClaudeCode,
+            sh(dir.path(), body),
+            &tx,
+            &cancel,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("quota gone"), "{err}");
+
+        let err = run_cli(
+            AiProviderKind::ClaudeCode,
+            sh(dir.path(), "echo 'please log in' >&2"),
+            &tx,
+            &cancel,
+            10,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("please log in") && msg.contains("Sign in"),
+            "{msg}"
+        );
+
+        let err = run_cli(
+            AiProviderKind::ClaudeCode,
+            sh(dir.path(), "true"),
+            &tx,
+            &cancel,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("returned no answer"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelling_stops_the_process_and_keeps_partial_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = CancelToken::new();
+        cancel.cancel();
+        let out = run_cli(
+            AiProviderKind::ClaudeCode,
+            sh(dir.path(), "exec sleep 30"),
+            &tx,
+            &cancel,
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stop, StopReason::Cancelled);
+        assert_eq!(out.text, "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn tool_budget_stops_a_runaway_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let body = r#"echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a","name":"mcp__nexql__x","input":{}}]}}'; echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"mcp__nexql__x","input":{}}]}}'; exec sleep 30"#;
+        let out = run_cli(
+            AiProviderKind::ClaudeCode,
+            sh(dir.path(), body),
+            &tx,
+            &CancelToken::new(),
+            1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.stop, StopReason::MaxSteps);
+    }
+
+    #[tokio::test]
+    async fn a_program_that_will_not_start_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let inv = Invocation {
+            program: PathBuf::from("/nonexistent/nexql-test-cli"),
+            args: vec![],
+            env: vec![],
+            stdin: String::new(),
+            cwd: dir.path().to_path_buf(),
+        };
+        let err = run_cli(AiProviderKind::ClaudeCode, inv, &tx, &CancelToken::new(), 1)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Claude Code"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn model_lists_and_version_probes_read_the_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "opencode",
+            "echo 'openai/gpt-4o'\necho 'not a model'\necho '  anthropic/claude  '\necho 'x/y z'\necho \"$1\" >/dev/null",
+        );
+        let models = cli_models(AiProviderKind::OpenCode, &program)
+            .await
+            .unwrap();
+        assert_eq!(models, ["auto", "openai/gpt-4o", "anthropic/claude"]);
+
+        let missing = cli_models(AiProviderKind::OpenCode, "/no/such/opencode")
+            .await
+            .unwrap_err();
+        assert!(missing.to_string().contains("was not found"), "{missing}");
+
+        let claude = cli_models(AiProviderKind::ClaudeCode, "claude")
+            .await
+            .unwrap();
+        assert_eq!(claude[0], "auto");
+        assert!(claude.contains(&"opus".to_string()));
+
+        let version = script(dir.path(), "tool-v", "echo\necho 'tool 1.2.3'");
+        assert_eq!(probe_fresh(&version).await.unwrap(), "tool 1.2.3");
+        let broken = script(dir.path(), "tool-bad", "exit 3");
+        let err = probe_fresh(&broken).await.unwrap_err();
+        assert!(err.contains("failed"), "{err}");
+        let err = probe_version("no-such-cli-nexql-test").await.unwrap_err();
+        assert!(err.contains("was not found"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn text_only_questions_run_the_cli_without_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            "claude",
+            r##"cat >/dev/null
+printf '%s\n' '{"type":"result","result":"done"}'"##,
+        );
+        let cfg = AiProviderConfig {
+            kind: AiProviderKind::ClaudeCode,
+            base_url: program,
+            model: String::new(),
+            ..Default::default()
+        };
+        let resp = complete_text(
+            &cfg,
+            "SYS",
+            &[AiMessage {
+                role: "user".into(),
+                content: "Q".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.content, "done");
+        assert_eq!(resp.model, "auto");
+
+        // The program must exist before the kind is checked.
+        let cfg = AiProviderConfig {
+            kind: AiProviderKind::Anthropic,
+            base_url: "/bin/sh".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            complete_text(&cfg, "S", &[]).await,
+            Err(AiError::UnsupportedProvider(_))
+        ));
+    }
+
     /// Runs each installed CLI against the real MCP server with no database
     /// behind it. Spends a little of the person's plan, so it is opt-in:
     /// `cargo test -p nexql-ai -- --ignored live_cli --nocapture`.

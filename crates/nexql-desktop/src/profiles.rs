@@ -453,6 +453,7 @@ async fn open_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn the_mode_toggle_never_passes_the_profile_ceiling() {
@@ -531,5 +532,295 @@ mod tests {
         ));
         assert!(!format!("{:?}", config.server).contains("typed-by-user"));
         assert!(parse_jump("host:abc", "u").is_err());
+    }
+
+    #[test]
+    fn modes_follow_the_ceiling_and_wrap_to_read() {
+        assert_eq!(
+            next_mode(AccessMode::Admin, AccessMode::Admin),
+            AccessMode::Read
+        );
+        assert_eq!(
+            next_mode(AccessMode::Write, AccessMode::Write),
+            AccessMode::Read
+        );
+        assert_eq!(
+            next_mode(AccessMode::Read, AccessMode::Admin),
+            AccessMode::Write
+        );
+        assert_eq!(
+            next_mode(AccessMode::Write, AccessMode::Admin),
+            AccessMode::Admin
+        );
+        assert_eq!(
+            limit_mode(AccessMode::Admin, AccessMode::Write),
+            AccessMode::Write
+        );
+        assert_eq!(
+            limit_mode(AccessMode::Read, AccessMode::Admin),
+            AccessMode::Read
+        );
+        assert_eq!(mode_label(AccessMode::Read), "READ");
+        assert_eq!(mode_label(AccessMode::Write), "WRITE");
+        assert_eq!(mode_label(AccessMode::Admin), "ADMIN");
+    }
+
+    #[test]
+    fn pooler_setting_maps_to_a_mode_with_auto_as_default() {
+        assert_eq!(pooler_mode(Some("session")), PoolerMode::Session);
+        assert_eq!(pooler_mode(Some("transaction")), PoolerMode::Transaction);
+        assert_eq!(pooler_mode(Some("pgbouncer")), PoolerMode::Auto);
+        assert_eq!(pooler_mode(None), PoolerMode::Auto);
+    }
+
+    #[test]
+    fn jump_hosts_default_the_user_and_port_and_reject_empty_hosts() {
+        assert_eq!(
+            parse_jump("bastion", "me").unwrap(),
+            ("me".to_string(), "bastion".to_string(), 22)
+        );
+        assert_eq!(
+            parse_jump("ops@bastion:2200", "me").unwrap(),
+            ("ops".to_string(), "bastion".to_string(), 2200)
+        );
+        assert!(parse_jump(":2222", "me").is_err());
+        assert!(parse_jump("ops@", "me").is_err());
+    }
+
+    #[test]
+    fn a_profile_without_a_url_keeps_its_parts_unchanged() {
+        let params = ConnectionParams {
+            host: Some("h".into()),
+            ..Default::default()
+        };
+        let same = split_url(params.clone()).unwrap();
+        assert_eq!(same.host, params.host);
+        assert!(same.url.is_none());
+    }
+
+    #[test]
+    fn ssh_without_a_key_uses_the_agent_and_no_jump_host() {
+        let ssh = SshProfile {
+            host: "gate.example".into(),
+            port: Some(2200),
+            user: None,
+            identity_file: None,
+            jump: None,
+        };
+        let params = ConnectionParams {
+            host: Some("10.0.0.5".into()),
+            port: Some(5433),
+            ..Default::default()
+        };
+        let config = tunnel_config(
+            &ssh,
+            &params,
+            Path::new("/home/u"),
+            "fallback",
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(config.server.user, "fallback");
+        assert_eq!(config.server.port, 2200);
+        assert!(matches!(config.server.auth, SshAuthMethod::Agent));
+        assert!(config.jump.is_none());
+        assert_eq!(config.target_pg_host, "10.0.0.5");
+        assert_eq!(config.target_pg_port, 5433);
+        assert_eq!(config.confirmed_fingerprints, Vec::<String>::new());
+
+        // Without a target host or port, the tunnel points at the local defaults.
+        let bare = tunnel_config(
+            &ssh,
+            &ConnectionParams::default(),
+            Path::new("/h"),
+            "u",
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(bare.target_pg_host, "127.0.0.1");
+        assert_eq!(bare.target_pg_port, 5432);
+    }
+
+    #[test]
+    fn proxy_passwords_come_from_the_typed_value_or_a_password_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("proxy.pw");
+        std::fs::write(&file, "from-file\n").unwrap();
+        let proxy = ProxyProfile {
+            kind: "http".into(),
+            host: "gate".into(),
+            port: Some(3128),
+            user: None,
+            credential_provider: Some("file".into()),
+            password_file: Some(file.to_string_lossy().into_owned()),
+        };
+        let config = proxy_config("corp", &proxy, None).unwrap();
+        assert_eq!(config.port, 3128);
+        assert_eq!(
+            config.password.as_ref().map(ProxyPassword::expose),
+            Some("from-file")
+        );
+        // A typed password wins over the stored one.
+        let typed = proxy_config("corp", &proxy, Some("typed".into())).unwrap();
+        assert_eq!(
+            typed.password.as_ref().map(ProxyPassword::expose),
+            Some("typed")
+        );
+
+        // A stored password that cannot be read gives the friendly message.
+        let broken = ProxyProfile {
+            password_file: None,
+            ..proxy
+        };
+        let err = proxy_config("corp", &broken, None).unwrap_err();
+        assert!(err.contains("could not be read"), "{err}");
+        assert_eq!(proxy_secret_name("corp"), "proxy-password-corp");
+    }
+
+    #[test]
+    fn connect_errors_keep_the_ssh_prompts_apart_from_failures() {
+        let unknown: ConnectError = EngineError::SshUnknownHost {
+            host: "gate".into(),
+            port: 22,
+            fingerprint: "SHA256:abc".into(),
+        }
+        .into();
+        assert!(matches!(
+            unknown,
+            ConnectError::UnknownHost { ref host, port: 22, .. } if host == "gate"
+        ));
+        let locked: ConnectError = EngineError::SshKeyPassphrase {
+            key_path: PathBuf::from("/keys/id"),
+            wrong: true,
+        }
+        .into();
+        assert!(matches!(
+            locked,
+            ConnectError::KeyPassphrase { wrong: true, .. }
+        ));
+        let other: ConnectError = EngineError::Cancelled.into();
+        assert!(matches!(other, ConnectError::Failed(ref m) if m == "query cancelled"));
+    }
+
+    #[test]
+    fn resolving_a_profile_uses_its_stored_password_and_refresh_is_a_noop_without_a_command() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let profile = ProfileConfig {
+            host: Some("127.0.0.1".into()),
+            port: Some(5432),
+            dbname: Some("shop".into()),
+            user: Some("app".into()),
+            password: Some("stored-pw".into()),
+            ..Default::default()
+        };
+        let params = rt
+            .block_on(resolve_params("prod".into(), profile.clone()))
+            .unwrap();
+        assert_eq!(params.password.as_deref(), Some("stored-pw"));
+        assert_eq!(params.dbname.as_deref(), Some("shop"));
+
+        let untouched = ConnectionParams {
+            password: Some("kept".into()),
+            ..Default::default()
+        };
+        let same = rt
+            .block_on(refresh_login("prod", Some(&profile), untouched.clone()))
+            .unwrap();
+        assert_eq!(same.password.as_deref(), Some("kept"));
+        let none = rt.block_on(refresh_login("prod", None, untouched)).unwrap();
+        assert_eq!(none.password.as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn a_password_command_is_asked_again_when_a_login_is_refreshed() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let profile = ProfileConfig {
+            host: Some("127.0.0.1".into()),
+            password_command: Some("printf refreshed-token".into()),
+            ..Default::default()
+        };
+        let stale = ConnectionParams {
+            host: Some("127.0.0.1".into()),
+            password: Some("expired-token".into()),
+            ..Default::default()
+        };
+        let fresh = rt
+            .block_on(refresh_login("prod", Some(&profile), stale))
+            .unwrap();
+        assert_eq!(fresh.password.as_deref(), Some("refreshed-token"));
+    }
+
+    #[test]
+    fn connections_to_closed_ports_fail_with_an_error_not_a_hang() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let params = ConnectionParams {
+            host: Some("127.0.0.1".into()),
+            port: Some(port),
+            user: Some("app".into()),
+            dbname: Some("shop".into()),
+            ..Default::default()
+        };
+        let proxy = ProxyConfig {
+            kind: ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port,
+            user: None,
+            password: None,
+        };
+        let ssh = SshProfile {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            user: Some("app".into()),
+            identity_file: None,
+            jump: None,
+        };
+        rt.block_on(async {
+            let limit = Duration::from_secs(20);
+            let through_proxy = tokio::time::timeout(
+                limit,
+                open_one(
+                    &params,
+                    PoolerMode::Auto,
+                    None,
+                    Some(&proxy),
+                    &[],
+                    None,
+                    ActiveQueryRegistry::default(),
+                ),
+            )
+            .await
+            .expect("no hang");
+            assert!(through_proxy.is_err());
+
+            let through_ssh = tokio::time::timeout(
+                limit,
+                open_one(
+                    &params,
+                    PoolerMode::Auto,
+                    Some(&ssh),
+                    None,
+                    &[],
+                    None,
+                    ActiveQueryRegistry::default(),
+                ),
+            )
+            .await
+            .expect("no hang");
+            assert!(through_ssh.is_err());
+        });
     }
 }

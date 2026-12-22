@@ -11,7 +11,6 @@ description = "PostgreSQL EXPLAIN parser, PlanDiff, hypopg what-if engine, and p
 nexql-desktop-engine = { workspace = true }
 nexql-policy = { workspace = true }
 pg_query = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }

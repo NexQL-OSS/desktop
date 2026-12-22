@@ -1787,4 +1787,162 @@ mod tests {
         assert_eq!(placeholder("integer[]"), "'{}'");
         assert_eq!(placeholder("character varying(20)"), "''");
     }
+
+    #[test]
+    fn every_menu_entry_has_a_label_and_its_flags() {
+        for s in Script::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = s.destructive();
+        }
+        assert!(Script::DropCascade.destructive() && Script::Truncate.destructive());
+        assert!(!Script::Count.destructive() && !Script::Stats.destructive());
+        assert!(Script::Refresh.applies(ObjectKind::MaterializedView));
+        assert!(Script::AddColumn.applies(ObjectKind::Table));
+        assert!(Script::Call.applies(ObjectKind::Procedure));
+        assert!(!Script::Call.applies(ObjectKind::Table));
+        assert!(Script::EnableRls.applies(ObjectKind::Table));
+        assert!(Script::CreatePartition.applies(ObjectKind::PartitionedTable));
+        assert!(!Script::CreatePartition.applies(ObjectKind::Table));
+
+        for s in SchemaScript::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = s.destructive();
+            pg_query::parse(&schema_script(s, "public")).unwrap();
+        }
+        assert!(SchemaScript::Drop.destructive() && SchemaScript::DropCascade.destructive());
+        assert!(!SchemaScript::TableSizes.destructive());
+
+        for s in DatabaseScript::ALL {
+            assert!(!s.label().is_empty() && !s.tab_title().is_empty(), "{s:?}");
+        }
+
+        for s in RoleScript::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = (s.destructive(), s.is_report());
+        }
+        assert!(RoleScript::Privileges.is_report() && RoleScript::Members.is_report());
+        assert!(RoleScript::Drop.destructive() && !RoleScript::Rename.destructive());
+
+        for s in ExtensionScript::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = s.destructive();
+        }
+        assert!(ExtensionScript::Create.applies(false));
+        assert!(!ExtensionScript::Create.applies(true));
+        assert!(ExtensionScript::Drop.applies(true) && !ExtensionScript::Drop.applies(false));
+        assert!(ExtensionScript::DropCascade.destructive());
+
+        for s in ServerDatabaseScript::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = (s.is_report(), s.destructive());
+        }
+        assert!(ServerDatabaseScript::Sessions.is_report());
+        assert!(ServerDatabaseScript::DropForce.destructive());
+        assert!(ServerDatabaseScript::AllowConnections.applies(false));
+        assert!(!ServerDatabaseScript::AllowConnections.applies(true));
+        assert!(ServerDatabaseScript::DisallowConnections.applies(true));
+
+        for s in TypeScript::ALL {
+            assert!(!s.label().is_empty(), "{s:?}");
+            let _ = s.destructive();
+        }
+        assert!(TypeScript::Drop.destructive() && TypeScript::DropCascade.destructive());
+        assert!(TypeScript::AddValue.applies(TypeKind::Enum));
+        assert!(!TypeScript::AddValue.applies(TypeKind::Domain));
+        assert!(TypeScript::AddCheck.applies(TypeKind::Domain));
+        assert!(!TypeScript::AddCheck.applies(TypeKind::Enum));
+        assert!(TypeScript::Comment.applies(TypeKind::Range));
+    }
+
+    #[test]
+    fn child_kinds_and_child_scripts_are_labelled() {
+        for kind in [
+            ChildKind::Column,
+            ChildKind::Index,
+            ChildKind::Constraint,
+            ChildKind::Trigger,
+            ChildKind::Policy,
+            ChildKind::Partition,
+        ] {
+            assert!(!kind.label().is_empty());
+            for s in ChildScript::for_kind(kind) {
+                assert!(!s.label().is_empty(), "{s:?}");
+                let _ = s.destructive();
+            }
+        }
+        assert!(ChildScript::Drop.destructive() && ChildScript::DropConcurrently.destructive());
+        assert!(!ChildScript::Rename.destructive());
+        assert_eq!(ChildKind::Index.label(), "Indexes");
+        // A script that does not fit the kind is refused, not generated.
+        let err = child_script(
+            ChildScript::Validate,
+            ChildKind::Column,
+            &orders(),
+            "total",
+            "",
+        )
+        .unwrap_err();
+        assert!(err.contains("does not apply here"), "{err}");
+    }
+
+    #[test]
+    fn placeholders_cover_the_common_column_types() {
+        let cases = [
+            ("bigint", "0"),
+            ("double precision", "0"),
+            ("bool", "false"),
+            ("date", "CURRENT_DATE"),
+            ("timestamp", "LOCALTIMESTAMP"),
+            ("timestamptz", "now()"),
+            ("time without time zone", "LOCALTIME"),
+            ("timetz", "CURRENT_TIME"),
+            ("interval", "'0 seconds'"),
+            ("uuid", "gen_random_uuid()"),
+            ("jsonb", "'{}'"),
+            ("bytea", "'\\x'"),
+            ("inet", "'127.0.0.1'"),
+            ("geometry", "''"),
+        ];
+        for (ty, expected) in cases {
+            assert_eq!(placeholder(ty), expected, "{ty}");
+        }
+    }
+
+    #[test]
+    fn where_clauses_fall_back_to_every_column_or_a_condition() {
+        // Without a key, every column is named and the note asks for a narrower filter.
+        let mut no_key = orders();
+        no_key.primary_key.clear();
+        let clause = where_clause(&no_key);
+        assert!(clause.starts_with("-- No primary key"), "{clause}");
+        assert!(clause.contains("\"Status\" = ''"));
+
+        let mut empty = ScriptTarget::new("public", "bare", ObjectKind::Table);
+        empty.primary_key.clear();
+        assert_eq!(where_clause(&empty), "WHERE <condition>");
+
+        // A primary key that names a column the target does not list is ignored.
+        let mut stale = orders();
+        stale.primary_key = vec!["gone".into()];
+        assert!(where_clause(&stale).starts_with("-- No primary key"));
+    }
+
+    #[test]
+    fn argument_lists_split_on_top_level_commas_only() {
+        assert_eq!(
+            split_args("a numeric(10,2), IN b double precision, c text"),
+            vec!["a numeric(10,2)", "IN b double precision", "c text"]
+        );
+        assert_eq!(split_args("  "), Vec::<String>::new());
+        assert_eq!(split_args("x int,"), vec!["x int"]);
+
+        assert_eq!(arg_type("IN rate double precision"), "double precision");
+        assert_eq!(arg_type("VARIADIC items text"), "text");
+        assert_eq!(arg_type("amount numeric"), "numeric");
+        assert_eq!(arg_type("integer"), "integer");
+        assert_eq!(
+            arg_type("OUT ts timestamp with time zone"),
+            "timestamp with time zone"
+        );
+    }
 }

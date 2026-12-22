@@ -1512,4 +1512,162 @@ mod tests {
         assert_eq!(grid.sort(), None);
         assert!(!grid.is_reordered_or_filtered());
     }
+
+    #[test]
+    fn staged_edits_deletes_and_new_rows_are_tracked_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(usize::MAX, dir.path());
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("ok", "bool"),
+        ];
+        grid.begin_result(0, "select".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(&schema, &[&[Some("1"), Some("t")], &[Some("2"), None]]),
+        )
+        .unwrap();
+
+        grid.set_spill_budget(4096);
+        assert_eq!(grid.spill.budget_bytes, 4096);
+
+        grid.set_staged_override(0, 1, Some(None));
+        assert_eq!(grid.staged_overrides.get(&(0, 1)), Some(&None));
+        grid.set_staged_override(0, 1, None);
+        assert!(!grid.staged_overrides.contains_key(&(0, 1)));
+
+        grid.set_row_deleted(1, true);
+        assert!(grid.deleted_rows.contains(&1));
+        grid.set_row_deleted(1, false);
+        assert!(!grid.deleted_rows.contains(&1));
+
+        let mut new_row = NewRow::new();
+        new_row.insert(0, Some("9".into()));
+        new_row.insert(1, None);
+        grid.set_new_rows(vec![new_row]);
+        let staged = grid
+            .new_row(2)
+            .expect("the staged row is drawn after the read rows");
+        assert_eq!(ResultGridDelegate::new_cell_text(staged, 0), "[NEW] 9");
+        assert_eq!(ResultGridDelegate::new_cell_text(staged, 1), "NULL");
+        assert_eq!(
+            ResultGridDelegate::new_cell_text(&NewRow::from([(1, Some("x".into()))]), 1),
+            "x"
+        );
+        assert_eq!(
+            ResultGridDelegate::new_cell_text(&NewRow::new(), 1),
+            "default"
+        );
+
+        grid.set_staged_override(0, 0, Some(Some("5".into())));
+        grid.set_row_deleted(0, true);
+        grid.clear_staging();
+        assert!(grid.staged_overrides.is_empty());
+        assert!(grid.deleted_rows.is_empty());
+        assert_eq!(grid.new_rows.len(), 0);
+    }
+
+    #[test]
+    fn cells_show_null_and_booleans_as_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(usize::MAX, dir.path());
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("ok", "bool"),
+        ];
+        grid.begin_result(0, "select".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(&schema, &[&[Some("7"), Some("f")], &[None, Some("t")]]),
+        )
+        .unwrap();
+        assert_eq!(grid.cell_display(0, 0), Some(("7".into(), false)));
+        assert_eq!(grid.cell_display(0, 1), Some(("false".into(), false)));
+        assert_eq!(grid.cell_display(1, 0), Some(("NULL".into(), true)));
+        assert_eq!(grid.cell_display(1, 1), Some(("true".into(), false)));
+        assert_eq!(grid.cell_display(9, 0), None);
+
+        assert_eq!(display_text(None, false), "NULL");
+        assert_eq!(display_text(Some("t"), true), "true");
+        assert_eq!(display_text(Some("x"), true), "false");
+        assert_eq!(display_text(Some("plain"), false), "plain");
+    }
+
+    #[test]
+    fn sort_keys_put_nulls_last_and_compare_numbers_by_value() {
+        use std::cmp::Ordering::*;
+        assert_eq!(compare_keys(None, None, false), Equal);
+        assert_eq!(compare_keys(None, Some("a"), false), Greater);
+        assert_eq!(compare_keys(Some("a"), None, false), Less);
+        assert_eq!(compare_keys(Some("10"), Some("9"), true), Greater);
+        assert_eq!(compare_keys(Some("10"), Some("9"), false), Less);
+        // Text that is not a number falls back to string order.
+        assert_eq!(compare_keys(Some("x10"), Some("9"), true), Greater);
+        assert!(is_numeric_type("numeric") && !is_numeric_type("text"));
+    }
+
+    #[test]
+    fn column_filters_match_display_text_and_long_cells_are_cut() {
+        let schema = vec![
+            ColumnSchema::new("name", "text"),
+            ColumnSchema::new("ok", "bool"),
+        ];
+        let rows = page(&schema, &[&[Some("Alice"), Some("t")], &[None, Some("f")]]);
+        let text_filter = [(0usize, "ali".to_string(), false)];
+        assert!(page_row_matches(&rows, 0, &text_filter));
+        assert!(!page_row_matches(&rows, 1, &text_filter));
+        let bool_filter = [(1usize, "false".to_string(), true)];
+        assert!(page_row_matches(&rows, 1, &bool_filter));
+        let missing_column = [(7usize, "x".to_string(), false)];
+        assert!(!page_row_matches(&rows, 0, &missing_column));
+
+        let values = vec![Some("Bob".to_string()), None];
+        assert!(values_match(&values, &[(0, "o".into(), false)]));
+        assert!(!values_match(&values, &[(5, "o".into(), false)]));
+
+        let long = "x".repeat(MAX_CELL_CHARS + 3);
+        let cut = one_line(&long);
+        assert_eq!(cut.chars().count(), MAX_CELL_CHARS + 1);
+        assert!(cut.ends_with('…'));
+        assert_eq!(one_line("a\tb\nc"), "a b c");
+        assert_eq!(one_line("short"), "short");
+    }
+
+    #[test]
+    fn json_values_keep_numbers_booleans_and_json_typed() {
+        assert_eq!(json_value("bool", Some("t")), serde_json::Value::Bool(true));
+        assert_eq!(json_value("int8", Some("42")), serde_json::json!(42));
+        assert_eq!(json_value("int8", Some("4x")), serde_json::json!("4x"));
+        assert_eq!(json_value("float8", Some("1.5")), serde_json::json!(1.5));
+        assert_eq!(json_value("float8", Some("NaN")), serde_json::json!("NaN"));
+        assert_eq!(
+            json_value("jsonb", Some("{\"a\":1}")),
+            serde_json::json!({"a": 1})
+        );
+        assert_eq!(json_value("text", None), serde_json::Value::Null);
+        assert_eq!(json_value("text", Some("hi")), serde_json::json!("hi"));
+    }
+
+    #[test]
+    fn xlsx_export_writes_the_active_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(usize::MAX, dir.path());
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("label", "text"),
+        ];
+        grid.begin_result(0, "select".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(&schema, &[&[Some("1"), Some("one")], &[Some("2"), None]]),
+        )
+        .unwrap();
+        let path = dir.path().join("out.xlsx");
+        let written = export_xlsx(&path, &grid.results()[0]).unwrap();
+        assert_eq!(written, 2);
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    }
 }

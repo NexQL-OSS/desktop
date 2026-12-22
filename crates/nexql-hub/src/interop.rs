@@ -1004,4 +1004,253 @@ mod tests {
             vec!["prod", "Billing", "eu-west"]
         );
     }
+
+    #[test]
+    fn desktop_reads_are_lenient_about_missing_parts_and_strict_about_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.toml");
+        assert_eq!(
+            read_desktop_profile(&missing, "prod").unwrap(),
+            DesktopProfile::default()
+        );
+
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[profiles.a]\nhost = \"h\"\n[profiles.b.desktop]\ngroup = \"g\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_desktop_profile(&path, "a").unwrap(),
+            DesktopProfile::default()
+        );
+        assert_eq!(
+            read_desktop_profile(&path, "b").unwrap().group.as_deref(),
+            Some("g")
+        );
+
+        let cases = [
+            ("[profiles.c.desktop.ssh]\nuser = \"u\"\n", "needs a `host`"),
+            (
+                "[profiles.c.desktop.ssh]\nhost = \"h\"\nport = 70000\n",
+                "out of range",
+            ),
+            (
+                "[profiles.c.desktop.proxy]\nkind = \"socks4\"\nhost = \"p\"\n",
+                "must be \"socks5\" or \"http\"",
+            ),
+            (
+                "[profiles.c.desktop.proxy]\nport = 1080\n",
+                "desktop.proxy needs a `host`",
+            ),
+        ];
+        for (body, expect) in cases {
+            fs::write(&path, body).unwrap();
+            let err = read_desktop_profile(&path, "c").unwrap_err();
+            assert!(err.to_string().contains(expect), "{body}: {err}");
+        }
+
+        fs::write(
+            &path,
+            "[profiles.c.desktop.proxy]\nhost = \"p\"\nport = 1080\n",
+        )
+        .unwrap();
+        let proxy = read_desktop_profile(&path, "c").unwrap().proxy.unwrap();
+        assert_eq!(proxy.kind, "socks5", "socks5 is the default kind");
+        assert_eq!(proxy.port, Some(1080));
+    }
+
+    #[test]
+    fn non_table_shapes_in_the_config_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let update = SharedProfileUpdate::default();
+
+        fs::write(&path, "profiles = 5\n").unwrap();
+        let err = load_and_update_profile_lossless(&path, "p", &update).unwrap_err();
+        assert!(err.to_string().contains("`profiles` must be a TOML table"));
+
+        fs::write(&path, "[profiles]\np = 5\n").unwrap();
+        let err = load_and_update_profile_lossless(&path, "p", &update).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("profile entry must be a TOML table")
+        );
+
+        fs::write(&path, "[profiles.p]\ndesktop = 5\n").unwrap();
+        let err = load_and_update_profile_lossless(
+            &path,
+            "p",
+            &SharedProfileUpdate {
+                desktop_group: Some("g".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("`desktop` must be a TOML table"));
+    }
+
+    #[test]
+    fn clearing_desktop_fields_and_optional_ports_removes_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[profiles.p]\naccess_mode = \"read\"\n\
+             [profiles.p.desktop]\npooler_mode = \"session\"\ngroup = \"g\"\nenvironment = \"prod\"\n\
+             [profiles.p.desktop.ssh]\nhost = \"b\"\nport = 22\nuser = \"u\"\njump = \"j\"\nidentity_file = \"k\"\n\
+             [profiles.p.desktop.proxy]\nkind = \"http\"\nhost = \"px\"\nport = 3128\nuser = \"pu\"\n\
+             credential_provider = \"keyring\"\npassword_file = \"pf\"\n",
+        )
+        .unwrap();
+
+        load_and_update_profile_lossless(
+            &path,
+            "p",
+            &SharedProfileUpdate {
+                clear_access_mode: true,
+                clear_desktop_pooler_mode: true,
+                clear_desktop_group: true,
+                clear_desktop_environment: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d = read_desktop_profile(&path, "p").unwrap();
+        assert!(d.pooler_mode.is_none() && d.group.is_none() && d.environment.is_none());
+        let (cfg, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert_eq!(cfg.profiles["p"].access_mode, None);
+
+        // Optional ports and fields that are set to nothing are removed.
+        load_and_update_profile_lossless(
+            &path,
+            "p",
+            &SharedProfileUpdate {
+                desktop_group: Some("g2".into()),
+                desktop_ssh: Some(SshProfile {
+                    host: "b2".into(),
+                    port: None,
+                    user: None,
+                    identity_file: None,
+                    jump: None,
+                }),
+                desktop_proxy: Some(ProxyProfile {
+                    kind: "socks5".into(),
+                    host: "px2".into(),
+                    port: None,
+                    user: None,
+                    credential_provider: None,
+                    password_file: None,
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d = read_desktop_profile(&path, "p").unwrap();
+        assert_eq!(d.group.as_deref(), Some("g2"));
+        let ssh = d.ssh.unwrap();
+        assert_eq!((ssh.host.as_str(), ssh.port, ssh.user), ("b2", None, None));
+        assert_eq!((ssh.identity_file, ssh.jump), (None, None));
+        let proxy = d.proxy.unwrap();
+        assert_eq!(
+            (proxy.kind.as_str(), proxy.port, proxy.user),
+            ("socks5", None, None)
+        );
+
+        load_and_update_profile_lossless(
+            &path,
+            "p",
+            &SharedProfileUpdate {
+                clear_desktop_ssh: true,
+                clear_desktop_proxy: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let d = read_desktop_profile(&path, "p").unwrap();
+        assert!(d.ssh.is_none() && d.proxy.is_none());
+    }
+
+    #[test]
+    fn default_profile_is_set_cleared_and_handed_on_when_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fresh").join("config.toml");
+        set_default_profile_lossless(&path, Some("beta")).unwrap();
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("default_profile = \"beta\"")
+        );
+        set_default_profile_lossless(&path, None).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("default_profile")
+        );
+
+        // Deleting the default hands it to the first remaining profile by name.
+        fs::write(
+            &path,
+            "default_profile = \"gamma\"\n[profiles.gamma]\nhost = \"g\"\n\
+             [profiles.alpha]\nhost = \"a\"\n[profiles.beta]\nhost = \"b\"\n",
+        )
+        .unwrap();
+        assert!(delete_profile_lossless(&path, "gamma").unwrap());
+        assert!(
+            fs::read_to_string(&path)
+                .unwrap()
+                .contains("default_profile = \"alpha\"")
+        );
+        // Deleting a profile that is not the default leaves the default alone.
+        assert!(delete_profile_lossless(&path, "beta").unwrap());
+        assert!(!delete_profile_lossless(&path, "beta").unwrap());
+        // Deleting the last profile clears the default.
+        assert!(delete_profile_lossless(&path, "alpha").unwrap());
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("default_profile")
+        );
+        assert!(!delete_profile_lossless(dir.path().join("none.toml"), "x").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_mode_and_links_stay_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+
+        let target = dir.path().join("real.toml");
+        fs::write(&target, "a").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        write_atomic_keeping_mode(&target, b"b").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"b");
+        assert_eq!(mode(&target), 0o640);
+
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_atomic_keeping_mode(&link, b"c").unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"c");
+
+        let fresh = dir.path().join("fresh.toml");
+        write_atomic_keeping_mode(&fresh, b"d").unwrap();
+        assert_eq!(mode(&fresh), 0o600, "new files are owner-only");
+
+        // A failed replace leaves no temporary file behind.
+        let blocked = dir.path().join("dir-target");
+        fs::create_dir(&blocked).unwrap();
+        assert!(write_atomic_keeping_mode(&blocked, b"x").is_err());
+        assert!(!dir.path().join("dir-target.tmp").exists());
+
+        let private = dir.path().join("private.toml");
+        write_private_atomic(&private, b"secret").unwrap();
+        assert_eq!(mode(&private), 0o600);
+    }
 }

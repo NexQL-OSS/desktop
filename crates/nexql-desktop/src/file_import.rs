@@ -637,4 +637,314 @@ mod tests {
         assert_eq!(preview.rows[1][0].as_deref(), Some("9007199254740993"));
         assert_eq!(preview.rows[1][1], None);
     }
+
+    fn raw(text: &str) -> Box<RawValue> {
+        RawValue::from_string(text.to_string()).unwrap()
+    }
+
+    fn write_xlsx(path: &Path) {
+        let mut items = vec![
+            SheetItem::Columns(vec![
+                ColumnSchema::new("id", "int8"),
+                ColumnSchema::new("label", "text"),
+            ]),
+            SheetItem::Rows(vec![
+                vec![Some("1".into()), Some("first".into())],
+                vec![Some("2".into()), None],
+            ]),
+            SheetItem::End,
+        ]
+        .into_iter();
+        write_file(path, "orders", move || items.next()).unwrap();
+    }
+
+    fn drain(rx: &mut mpsc::Receiver<CopyChunk>) -> (Vec<u8>, usize, bool) {
+        let (mut bytes, mut chunks, mut saw_end) = (Vec::new(), 0, false);
+        while let Ok(chunk) = rx.try_recv() {
+            match chunk {
+                CopyChunk::Data(b) => {
+                    chunks += 1;
+                    bytes.extend_from_slice(&b);
+                }
+                CopyChunk::End => saw_end = true,
+            }
+        }
+        (bytes, chunks, saw_end)
+    }
+
+    #[test]
+    fn recognises_spreadsheet_and_json_extensions() {
+        for name in ["a.XLSX", "b.xls", "c.ods", "d.xlsb", "e.xlsm"] {
+            assert_eq!(
+                StructuredFormat::from_path(Path::new(name)),
+                Some(StructuredFormat::Xlsx),
+                "{name}"
+            );
+        }
+        for name in ["a.json", "b.JSONL", "c.ndjson"] {
+            assert_eq!(
+                StructuredFormat::from_path(Path::new(name)),
+                Some(StructuredFormat::Json),
+                "{name}"
+            );
+        }
+        assert_eq!(StructuredFormat::from_path(Path::new("notes.txt")), None);
+        assert_eq!(StructuredFormat::from_path(Path::new("no_extension")), None);
+        assert_eq!(StructuredFormat::Xlsx.audit_action(), "import_xlsx");
+        assert_eq!(StructuredFormat::Json.audit_action(), "import_json");
+    }
+
+    #[test]
+    fn spreadsheet_cells_become_postgres_text() {
+        assert_eq!(xlsx_cell_to_text(&Data::Empty), Ok(None));
+        assert_eq!(
+            xlsx_cell_to_text(&Data::String("hi".into())),
+            Ok(Some("hi".into()))
+        );
+        assert_eq!(xlsx_cell_to_text(&Data::Int(-7)), Ok(Some("-7".into())));
+        // Whole numbers lose the ".0" Excel adds; fractions keep theirs.
+        assert_eq!(xlsx_cell_to_text(&Data::Float(42.0)), Ok(Some("42".into())));
+        assert_eq!(xlsx_cell_to_text(&Data::Float(2.5)), Ok(Some("2.5".into())));
+        assert_eq!(
+            xlsx_cell_to_text(&Data::Float(1e300)),
+            Ok(Some(format!("{}", 1e300f64)))
+        );
+        assert_eq!(
+            xlsx_cell_to_text(&Data::Float(f64::NAN)),
+            Ok(Some("NaN".into()))
+        );
+        assert_eq!(
+            xlsx_cell_to_text(&Data::Bool(true)),
+            Ok(Some("true".into()))
+        );
+        assert_eq!(
+            xlsx_cell_to_text(&Data::Bool(false)),
+            Ok(Some("false".into()))
+        );
+        // Serial 44197 is 2021-01-01; a day with a time keeps the time.
+        let day =
+            calamine::ExcelDateTime::new(44197.0, calamine::ExcelDateTimeType::DateTime, false);
+        assert_eq!(
+            xlsx_cell_to_text(&Data::DateTime(day)),
+            Ok(Some("2021-01-01".into()))
+        );
+        let noon =
+            calamine::ExcelDateTime::new(44197.5, calamine::ExcelDateTimeType::DateTime, false);
+        assert_eq!(
+            xlsx_cell_to_text(&Data::DateTime(noon)),
+            Ok(Some("2021-01-01 12:00:00".into()))
+        );
+        assert_eq!(
+            xlsx_cell_to_text(&Data::DateTimeIso("2020-01-02T03:04:05".into())),
+            Ok(Some("2020-01-02T03:04:05".into()))
+        );
+        assert_eq!(
+            xlsx_cell_to_text(&Data::DurationIso("PT1H".into())),
+            Ok(Some("PT1H".into()))
+        );
+        let err = xlsx_cell_to_text(&Data::Error(calamine::CellErrorType::Div0)).unwrap_err();
+        assert!(err.starts_with("Excel formula/cell error"), "{err}");
+    }
+
+    #[test]
+    fn json_values_keep_their_text_and_strings_are_decoded() {
+        assert_eq!(raw_json_to_text(&raw("null")), Ok(None));
+        assert_eq!(raw_json_to_text(&raw("\"a\\tb\"")), Ok(Some("a\tb".into())));
+        assert_eq!(
+            raw_json_to_text(&raw("12345678901234567890")),
+            Ok(Some("12345678901234567890".into()))
+        );
+        assert_eq!(raw_json_to_text(&raw("true")), Ok(Some("true".into())));
+        assert_eq!(
+            raw_json_to_text(&raw("{\"k\": [1, 2]}")),
+            Ok(Some("{\"k\": [1, 2]}".into()))
+        );
+        assert_eq!(raw_json_to_text(&raw("[1,2]")), Ok(Some("[1,2]".into())));
+    }
+
+    #[test]
+    fn json_files_must_be_an_array_or_one_object_per_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).unwrap();
+            path
+        };
+
+        let empty = write("empty.json", "  \n ");
+        assert_eq!(
+            parse_json_objects(&empty, None).unwrap_err(),
+            "The JSON file is empty."
+        );
+        let scalar = write("scalar.json", "hello");
+        assert!(
+            parse_json_objects(&scalar, None)
+                .unwrap_err()
+                .starts_with("JSON import expects")
+        );
+        let broken = write("broken.json", "[{\"a\":");
+        assert!(
+            parse_json_objects(&broken, None)
+                .unwrap_err()
+                .starts_with("Expected a JSON array of objects")
+        );
+        let bom_array = write("bom.json", "\u{feff}[{\"a\":1},{\"a\":2},{\"a\":3}]");
+        assert_eq!(parse_json_objects(&bom_array, None).unwrap().len(), 3);
+        assert_eq!(parse_json_objects(&bom_array, Some(2)).unwrap().len(), 2);
+
+        let lines = write(
+            "lines.ndjson",
+            "\u{feff}{\"a\":1}\n\n   \n{\"a\":2}\n{\"a\":3}\n",
+        );
+        assert_eq!(parse_json_objects(&lines, None).unwrap().len(), 3);
+        assert_eq!(parse_json_objects(&lines, Some(2)).unwrap().len(), 2);
+        let bad_line = write("bad.ndjson", "{\"a\":1}\nnot json\n");
+        assert!(
+            parse_json_objects(&bad_line, None)
+                .unwrap_err()
+                .starts_with("Line 2 is not a valid JSON object")
+        );
+
+        let missing = dir.path().join("missing.json");
+        assert!(
+            parse_json_objects(&missing, None)
+                .unwrap_err()
+                .starts_with("Could not open")
+        );
+        // A directory opens but cannot be read.
+        assert!(
+            parse_json_objects(dir.path(), None)
+                .unwrap_err()
+                .starts_with("Could not")
+        );
+
+        let no_objects = write("none.json", "[]");
+        assert!(
+            inspect_json(&no_objects)
+                .unwrap_err()
+                .contains("contains no objects")
+        );
+    }
+
+    #[test]
+    fn xlsx_preview_without_a_header_reads_every_row_as_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        write_xlsx(&path);
+
+        // An unknown sheet name falls back to the first sheet.
+        let preview = inspect_file(&path, StructuredFormat::Xlsx, Some("nope"), false).unwrap();
+        assert_eq!(preview.active_sheet.as_deref(), Some("orders"));
+        assert_eq!(preview.source_columns, ["column_1", "column_2"]);
+        assert_eq!(preview.rows.len(), 3, "header row is data here");
+        assert_eq!(preview.rows[0][0].as_deref(), Some("id"));
+        assert_eq!(preview.rows[2][1], None);
+
+        let not_a_book = dir.path().join("plain.xlsx");
+        std::fs::write(&not_a_book, "not a spreadsheet").unwrap();
+        assert!(
+            inspect_file(&not_a_book, StructuredFormat::Xlsx, None, true)
+                .unwrap_err()
+                .starts_with("Could not open workbook")
+        );
+    }
+
+    #[test]
+    fn streams_selected_columns_as_copy_text_with_nulls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.xlsx");
+        write_xlsx(&path);
+        let only_label = vec![ColumnMapping {
+            source_index: 1,
+            source_name: "label".into(),
+            target_column: Some("label".into()),
+        }];
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent = stream_to_copy(
+            &path,
+            StructuredFormat::Xlsx,
+            Some("orders"),
+            true,
+            &only_label,
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(sent, 2);
+        let (bytes, _, saw_end) = drain(&mut rx);
+        assert!(saw_end);
+        assert_eq!(String::from_utf8(bytes).unwrap(), "first\n\\N\n");
+
+        // Without a header the first row is streamed too.
+        let (tx, mut rx) = mpsc::channel(8);
+        let sent =
+            stream_to_copy(&path, StructuredFormat::Xlsx, None, false, &only_label, &tx).unwrap();
+        assert_eq!(sent, 3);
+        let (bytes, _, _) = drain(&mut rx);
+        assert!(String::from_utf8(bytes).unwrap().starts_with("label\n"));
+
+        // Nothing mapped: nothing to stream.
+        let unmapped = vec![ColumnMapping {
+            source_index: 0,
+            source_name: "id".into(),
+            target_column: None,
+        }];
+        let (tx, _rx) = mpsc::channel(8);
+        assert!(
+            stream_to_copy(&path, StructuredFormat::Xlsx, None, true, &unmapped, &tx)
+                .unwrap_err()
+                .starts_with("Map at least one")
+        );
+    }
+
+    #[test]
+    fn json_stream_fills_missing_keys_and_flushes_large_imports_in_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.ndjson");
+        let mut body = String::new();
+        for i in 0..20_000 {
+            body.push_str(&format!(
+                "{{\"id\": {i}, \"note\": \"padding padding padding\"}}\n"
+            ));
+        }
+        std::fs::write(&path, body).unwrap();
+        let mappings = vec![
+            ColumnMapping {
+                source_index: 0,
+                source_name: "id".into(),
+                target_column: Some("id".into()),
+            },
+            ColumnMapping {
+                source_index: 1,
+                source_name: "absent".into(),
+                target_column: Some("absent".into()),
+            },
+        ];
+        let (tx, mut rx) = mpsc::channel(256);
+        let sent =
+            stream_to_copy(&path, StructuredFormat::Json, None, true, &mappings, &tx).unwrap();
+        assert_eq!(sent, 20_000);
+        let (bytes, chunks, saw_end) = drain(&mut rx);
+        assert!(saw_end);
+        assert!(chunks >= 2, "more than one 64 KiB chunk");
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.starts_with("0\t\\N\n1\t\\N\n"));
+        assert_eq!(text.lines().count(), 20_000);
+    }
+
+    #[test]
+    fn a_closed_receiver_aborts_the_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows.json");
+        std::fs::write(&path, "[{\"id\": 1}]").unwrap();
+        let mappings = vec![ColumnMapping {
+            source_index: 0,
+            source_name: "id".into(),
+            target_column: Some("id".into()),
+        }];
+        let (tx, rx) = mpsc::channel(8);
+        drop(rx);
+        let err =
+            stream_to_copy(&path, StructuredFormat::Json, None, true, &mappings, &tx).unwrap_err();
+        assert!(err.starts_with("Import was cancelled"), "{err}");
+    }
 }

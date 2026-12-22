@@ -174,4 +174,71 @@ mod tests {
         };
         assert!(!is_local_profile(&local, &tunnelled));
     }
+
+    #[test]
+    fn connect_failures_pass_through_and_other_errors_get_the_sidebar_hint() {
+        assert_eq!(
+            connect_error(profiles::ConnectError::Failed("connection refused".into())),
+            "connection refused"
+        );
+        assert_eq!(
+            connect_error(profiles::ConnectError::KeyPassphrase {
+                key_path: std::path::PathBuf::from("/home/me/.ssh/id_ed25519"),
+                wrong: true,
+            }),
+            "Connect to this server once from the sidebar first."
+        );
+    }
+
+    /// Drops the demo database if an earlier run left it behind.
+    async fn drop_demo(request: ConnectRequest) {
+        let Ok(server) = profiles::open_single(request, ActiveQueryRegistry::default()).await
+        else {
+            return;
+        };
+        let _ = run(&server, &format!("DROP DATABASE IF EXISTS {DEMO_DATABASE}")).await;
+    }
+
+    #[tokio::test]
+    async fn create_seeds_the_demo_once_and_then_leaves_it_alone() {
+        let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return;
+        };
+        let request = ConnectRequest {
+            name: "demo-test".into(),
+            profile: ProfileConfig {
+                url: Some(url),
+                ..Default::default()
+            },
+            desktop: Default::default(),
+            confirmed_fingerprints: Vec::new(),
+            ssh_passphrase: None,
+            database: None,
+        };
+        drop_demo(request.clone()).await;
+
+        assert_eq!(create(request.clone()).await.unwrap(), DemoOutcome::Created);
+
+        let demo = ConnectRequest {
+            database: Some(DEMO_DATABASE.into()),
+            ..request.clone()
+        };
+        let session = profiles::open_single(demo, ActiveQueryRegistry::default())
+            .await
+            .unwrap();
+        let rows = session
+            .query_rows("SELECT count(*) FROM customers")
+            .await
+            .unwrap();
+        let customers: i64 = rows[0][0].as_deref().unwrap().parse().unwrap();
+        assert!(customers > 0, "the seed loads customers");
+        drop(session);
+
+        assert_eq!(
+            create(request.clone()).await.unwrap(),
+            DemoOutcome::AlreadyThere
+        );
+        drop_demo(request).await;
+    }
 }

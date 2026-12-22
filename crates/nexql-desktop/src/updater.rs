@@ -712,4 +712,401 @@ mod tests {
         let beta = pick_release(list(), UpdateChannel::Beta).unwrap();
         assert_eq!(beta.tag_name, "v0.3.0-beta.1");
     }
+
+    fn release_with(tag: &str, body: Option<String>, assets: Vec<(&str, u64)>) -> GhRelease {
+        GhRelease {
+            tag_name: tag.into(),
+            body,
+            html_url: format!("https://github.com/{REPO}/releases/tag/{tag}"),
+            draft: false,
+            prerelease: false,
+            assets: assets
+                .into_iter()
+                .map(|(name, size)| GhAsset {
+                    name: name.into(),
+                    browser_download_url: format!("https://github.com/dl/{name}"),
+                    size,
+                })
+                .collect(),
+        }
+    }
+
+    fn unused_local_url(path: &str) -> String {
+        // Bind then drop, so the port is closed and connecting is refused.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("https://127.0.0.1:{port}{path}")
+    }
+
+    #[test]
+    fn parse_version_accepts_v_prefix_and_build_metadata() {
+        assert_eq!(
+            parse_version("V1.2.3+build.7"),
+            Some(Version {
+                core: [1, 2, 3],
+                pre: None
+            })
+        );
+        assert_eq!(
+            parse_version(" v2.0.1-rc.2 "),
+            Some(Version {
+                core: [2, 0, 1],
+                pre: Some("rc.2".into())
+            })
+        );
+        assert!(parse_version("1.2").is_none());
+        assert!(parse_version("1.2.3.4").is_none());
+        assert!(parse_version("1.x.3").is_none());
+    }
+
+    #[test]
+    fn prerelease_identifiers_compare_numerically_then_lexically() {
+        assert_eq!(compare_pre("1", "2"), Ordering::Less);
+        assert_eq!(compare_pre("alpha", "alpha"), Ordering::Equal);
+        assert_eq!(compare_pre("alpha", "alpha.1"), Ordering::Less);
+        assert_eq!(compare_pre("alpha.1", "alpha"), Ordering::Greater);
+        // Numeric identifiers sort before alphanumeric ones.
+        assert_eq!(compare_pre("1", "alpha"), Ordering::Less);
+        assert_eq!(compare_pre("alpha", "1"), Ordering::Greater);
+        assert!(is_newer("1.0.0-beta", "1.0.0-rc.1"));
+        assert!(!is_newer("1.0.0-rc.1", "1.0.0-beta"));
+    }
+
+    #[test]
+    fn fmt_tag_normalises_and_rejects_junk() {
+        assert_eq!(fmt_tag("v1.2.3+meta"), "1.2.3");
+        assert_eq!(fmt_tag("v1.2.3-rc.1"), "1.2.3-rc.1");
+        assert_eq!(fmt_tag("nightly"), "");
+    }
+
+    #[test]
+    fn to_info_selects_platform_archive_and_checksums() {
+        let release = release_with(
+            "v0.4.0",
+            Some("notes".into()),
+            vec![
+                ("nexql-desktop-linux-x86_64.tar.gz", 5_000),
+                ("SHA256SUMS.txt", 100),
+            ],
+        );
+        let info = to_info(release, "nexql-desktop-linux-x86_64.tar.gz");
+        assert_eq!(info.version, "0.4.0");
+        assert_eq!(info.notes, "notes");
+        assert_eq!(
+            info.page_url,
+            format!("https://github.com/{REPO}/releases/tag/v0.4.0")
+        );
+        let asset = info.asset.expect("platform asset present");
+        assert_eq!(asset.name, "nexql-desktop-linux-x86_64.tar.gz");
+        assert_eq!(asset.size, 5_000);
+        assert_eq!(
+            info.sums_url.as_deref(),
+            Some("https://github.com/dl/SHA256SUMS.txt")
+        );
+    }
+
+    #[test]
+    fn to_info_without_matching_assets_or_body() {
+        let release = release_with("V0.5.0", None, vec![("other.zip", 1)]);
+        let info = to_info(release, "nexql-desktop-linux-x86_64.tar.gz");
+        assert_eq!(info.version, "0.5.0");
+        assert_eq!(info.notes, "");
+        assert!(info.asset.is_none());
+        assert!(info.sums_url.is_none());
+    }
+
+    #[test]
+    fn long_release_notes_are_cut_to_1500_chars() {
+        let body = "é".repeat(2_000);
+        let release = release_with("v0.6.0", Some(body), vec![]);
+        let info = to_info(release, "x");
+        assert_eq!(info.notes.chars().count(), 1_501);
+        assert!(info.notes.ends_with('…'));
+        // Short notes are kept whole.
+        let short = to_info(release_with("v0.6.0", Some("ok".into()), vec![]), "x");
+        assert_eq!(short.notes, "ok");
+    }
+
+    #[test]
+    fn pick_release_ignores_junk_and_returns_highest() {
+        assert!(pick_release(vec![], UpdateChannel::Stable).is_none());
+        let only_junk = vec![release("nightly", false, false)];
+        assert!(pick_release(only_junk, UpdateChannel::Nightly).is_none());
+        let list = vec![
+            release("v0.2.0", false, false),
+            release("v0.10.0", false, false),
+            release("junk", false, false),
+            release("v0.10.0-rc.1", false, true),
+        ];
+        let stable = pick_release(list, UpdateChannel::Stable).unwrap();
+        assert_eq!(stable.tag_name, "v0.10.0");
+        let nightly = vec![
+            release("v1.0.0-rc.1", false, true),
+            release("v0.9.0", false, false),
+        ];
+        let picked = pick_release(nightly, UpdateChannel::Nightly).unwrap();
+        assert_eq!(picked.tag_name, "v1.0.0-rc.1");
+    }
+
+    #[test]
+    fn asset_names_fall_back_to_linux_for_unknown_systems() {
+        assert_eq!(
+            asset_name_for("windows", "x86_64"),
+            "nexql-desktop-windows-x86_64.zip"
+        );
+        assert_eq!(
+            asset_name_for("freebsd", "x86_64"),
+            "nexql-desktop-linux-x86_64.tar.gz"
+        );
+        let current = platform_asset_name();
+        assert!(current.starts_with("nexql-desktop-"));
+        assert!(current.ends_with(".zip") || current.ends_with(".tar.gz"));
+    }
+
+    #[test]
+    fn redirect_helpers_handle_bare_hosts_and_unknown_hosts() {
+        assert_eq!(
+            resolve_redirect("https://github.com", "/x/y").unwrap(),
+            "https://github.com/x/y"
+        );
+        assert_eq!(host_of("https://objects.example/a/b"), "objects.example");
+        assert_eq!(host_of("no-scheme-here"), "the update server");
+    }
+
+    #[test]
+    fn checksum_lookup_normalises_case_and_rejects_bad_lines() {
+        let upper = "A".repeat(64);
+        let sums = format!("{upper}  file.tar.gz\n");
+        assert_eq!(checksum_for(&sums, "file.tar.gz"), Some("a".repeat(64)));
+        // A non-hex digest is not a checksum.
+        let bad = format!("{}z  file.tar.gz", "a".repeat(63));
+        assert_eq!(checksum_for(&bad, "file.tar.gz"), None);
+        // A line with no separator is skipped.
+        assert_eq!(checksum_for("nosplithere", "nosplithere"), None);
+    }
+
+    #[test]
+    fn network_requests_fail_cleanly_when_nothing_listens() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let closed = unused_local_url("/releases");
+            let Err(err) = get(&closed).await else {
+                panic!("a closed port must fail")
+            };
+            assert!(err.starts_with("could not reach 127.0.0.1:"), "{err}");
+            // Plain http is refused by the https-only connector.
+            assert!(get("http://127.0.0.1:9/x").await.is_err());
+            let fetched = fetch_bytes(&closed, 10).await;
+            assert!(fetched.is_err());
+        });
+    }
+
+    #[test]
+    fn download_checks_its_preconditions_before_fetching() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        rt.block_on(async {
+            let mut info = UpdateInfo {
+                version: "9.9.9".into(),
+                notes: String::new(),
+                page_url: String::new(),
+                asset: None,
+                sums_url: None,
+            };
+            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            assert!(err.starts_with("this release has no build for "), "{err}");
+
+            info.asset = Some(Asset {
+                name: "nexql-desktop-linux-x86_64.tar.gz".into(),
+                url: unused_local_url("/a.tar.gz"),
+                size: 10,
+            });
+            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            assert!(err.contains("no SHA256SUMS.txt"), "{err}");
+
+            info.sums_url = Some(unused_local_url("/SHA256SUMS.txt"));
+            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            assert!(err.starts_with("could not reach"), "{err}");
+        });
+        // Nothing was written before the checksum was known.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn install_support_reports_why_a_system_package_is_not_replaced() {
+        assert_eq!(
+            install_support(Path::new("/usr/bin/nexql-desktop")),
+            InstallSupport::No("Installed with system-package".into())
+        );
+        assert_eq!(
+            install_support(Path::new("/opt/homebrew/bin/nexql-desktop")),
+            InstallSupport::No("Installed with homebrew".into())
+        );
+    }
+
+    #[test]
+    fn install_support_detects_unwritable_and_writable_folders() {
+        if std::env::var_os("APPIMAGE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing").join("nexql-desktop");
+        match install_support(&missing) {
+            InstallSupport::No(why) => assert!(why.ends_with("is not writable"), "{why}"),
+            InstallSupport::Yes => panic!("a missing folder cannot be written"),
+        }
+        let exe = dir.path().join("nexql-desktop");
+        assert_eq!(install_support(&exe), InstallSupport::Yes);
+        // The probe file is removed again.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(
+            install_support(Path::new("")),
+            InstallSupport::No("The install folder is unknown".into())
+        );
+    }
+
+    #[test]
+    fn find_binary_respects_the_depth_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let shallow = dir.path().join("a").join("b");
+        std::fs::create_dir_all(&shallow).unwrap();
+        std::fs::write(shallow.join(binary_name()), b"x").unwrap();
+        assert_eq!(
+            find_binary(dir.path(), 2),
+            Some(shallow.join(binary_name()))
+        );
+        assert!(find_binary(dir.path(), 1).is_none());
+
+        let deep = dir.path().join("x").join("y").join("z");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join(binary_name()), b"x").unwrap();
+        assert!(find_binary(&dir.path().join("x"), 1).is_none());
+        assert!(find_binary(&dir.path().join("nope"), 2).is_none());
+    }
+
+    #[cfg(unix)]
+    fn make_archive(dir: &Path, size: usize) -> PathBuf {
+        let src = dir.join("src").join("bin");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("nexql-desktop"), vec![7u8; size]).unwrap();
+        let archive = dir.join("dl").join("nexql-desktop-linux-x86_64.tar.gz");
+        std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(dir.join("src"))
+            .arg("bin")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        archive
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_unpacks_and_swaps_the_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("APPIMAGE").is_some() {
+            return;
+        }
+        let archive = make_archive(dir.path(), MIN_BINARY_BYTES as usize + 16);
+        let install_dir = dir.path().join("install");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        let exe = install_dir.join("nexql-desktop");
+        std::fs::write(&exe, b"old build").unwrap();
+
+        install(&archive, &exe).unwrap();
+
+        let new = std::fs::read(&exe).unwrap();
+        assert_eq!(new.len(), MIN_BINARY_BYTES as usize + 16);
+        assert_eq!(
+            std::fs::read(install_dir.join("nexql-desktop.old")).unwrap(),
+            b"old build"
+        );
+        assert!(!archive.exists(), "archive is removed after install");
+        assert!(!archive.parent().unwrap().join("unpacked").exists());
+        assert!(!install_dir.join("nexql-desktop.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_rejects_bad_archives_and_leaves_exe_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        if std::env::var_os("APPIMAGE").is_some() {
+            return;
+        }
+        let exe_dir = dir.path().join("install");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("nexql-desktop");
+        std::fs::write(&exe, b"keep me").unwrap();
+
+        // A truncated binary is refused.
+        let small = make_archive(&dir.path().join("small"), 10);
+        let err = install(&small, &exe).unwrap_err();
+        assert!(err.contains("too small"), "{err}");
+
+        // An archive without the program is refused.
+        let empty_src = dir.path().join("empty");
+        std::fs::create_dir_all(empty_src.join("dl")).unwrap();
+        std::fs::write(empty_src.join("dl").join("readme.txt"), b"hi").unwrap();
+        let no_binary = empty_src.join("dl").join("pack.tar.gz");
+        let status = std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(&no_binary)
+            .arg("-C")
+            .arg(empty_src.join("dl"))
+            .arg("readme.txt")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let err = install(&no_binary, &exe).unwrap_err();
+        assert!(err.contains("does not contain nexql-desktop"), "{err}");
+
+        // Bytes that are not an archive fail to unpack.
+        let garbage = empty_src.join("garbage.tar.gz");
+        std::fs::write(&garbage, b"not an archive at all").unwrap();
+        let err = install(&garbage, &exe).unwrap_err();
+        assert!(err.starts_with("unpacking failed"), "{err}");
+
+        assert_eq!(std::fs::read(&exe).unwrap(), b"keep me");
+        // Package-managed installs are refused before anything is unpacked.
+        let err = install(&garbage, Path::new("/usr/bin/nexql-desktop")).unwrap_err();
+        assert_eq!(err, "Installed with system-package");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn swap_moves_the_staged_file_into_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("nexql-desktop");
+        let staged = dir.path().join("nexql-desktop.new");
+        let old = dir.path().join("nexql-desktop.old");
+        std::fs::write(&exe, b"v1").unwrap();
+        std::fs::write(&staged, b"v2").unwrap();
+        swap(&staged, &exe, &old).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"v2");
+        assert_eq!(std::fs::read(&old).unwrap(), b"v1");
+        assert!(!staged.exists());
+
+        let err = swap(&dir.path().join("absent"), &exe, &old).unwrap_err();
+        assert!(err.starts_with("cannot replace"), "{err}");
+    }
+
+    #[test]
+    fn cleanup_and_relaunch_do_not_fail() {
+        // Cleanup only removes `<exe>.old` / `<exe>.new`, which the test binary never has.
+        cleanup_after_update();
+        // The relaunch helper spawns a shell that waits and then tries the path;
+        // spawning itself succeeds.
+        let missing = Path::new("/nonexistent/nexql-desktop");
+        assert!(relaunch(missing).is_ok());
+    }
 }

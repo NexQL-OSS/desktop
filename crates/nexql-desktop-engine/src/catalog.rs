@@ -1962,4 +1962,168 @@ mod tests {
         assert_eq!(quote_literal("O'Brien"), "'O''Brien'");
         assert_eq!(quote_literal("a\\'; DROP"), "E'a\\\\''; DROP'");
     }
+
+    #[test]
+    fn table_ddl_disables_triggers_that_are_off() {
+        let info = TableInfo {
+            oid: 2,
+            schema: "public".into(),
+            name: "orders".into(),
+            relkind: 'r',
+            columns: vec![ColumnInfo {
+                attnum: 1,
+                name: "id".into(),
+                type_name: "int".into(),
+                not_null: false,
+                default: None,
+                comment: String::new(),
+            }],
+            primary_key: Vec::new(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            triggers: vec![
+                (
+                    "audit".into(),
+                    "CREATE TRIGGER audit AFTER INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION log()"
+                        .into(),
+                    false,
+                ),
+                (
+                    "touch".into(),
+                    "CREATE TRIGGER touch BEFORE UPDATE ON public.orders FOR EACH ROW EXECUTE FUNCTION now_fn()"
+                        .into(),
+                    true,
+                ),
+            ],
+            policies: Vec::new(),
+            rls_enabled: false,
+            partitions: Vec::new(),
+        };
+        let ddl = table_ddl(&info);
+        assert!(ddl.contains("CREATE TRIGGER audit"));
+        assert!(ddl.contains("ALTER TABLE \"public\".\"orders\" DISABLE TRIGGER \"audit\";"));
+        assert!(!ddl.contains("DISABLE TRIGGER \"touch\""));
+    }
+
+    #[test]
+    fn labels_and_codes_for_server_objects_and_dependencies() {
+        let labels: Vec<&str> = [
+            ServerObjectKind::Subscription,
+            ServerObjectKind::ForeignDataWrapper,
+            ServerObjectKind::ForeignServer,
+            ServerObjectKind::UserMapping,
+            ServerObjectKind::EventTrigger,
+            ServerObjectKind::Collation,
+            ServerObjectKind::TextSearchConfig,
+            ServerObjectKind::Aggregate,
+            ServerObjectKind::Operator,
+        ]
+        .into_iter()
+        .map(ServerObjectKind::label)
+        .collect();
+        assert_eq!(
+            labels,
+            [
+                "subscription",
+                "foreign data wrapper",
+                "foreign server",
+                "user mapping",
+                "event trigger",
+                "collation",
+                "text search configuration",
+                "aggregate",
+                "operator",
+            ]
+        );
+
+        let kinds = |code: &str| DependencyType::from_code(code).label();
+        assert_eq!(kinds("n"), "normal");
+        assert_eq!(kinds("a"), "auto");
+        assert_eq!(kinds("i"), "internal");
+        assert_eq!(kinds("e"), "extension");
+        assert_eq!(kinds("x"), "auto extension");
+        assert_eq!(kinds("P"), "partition");
+        assert_eq!(kinds("S"), "partition");
+        assert_eq!(kinds("?"), "normal", "unknown codes read as normal");
+    }
+
+    fn step_dep(
+        depends_on: bool,
+        identity: &str,
+        depth: u32,
+        via: Option<&str>,
+        columns: &[&str],
+    ) -> Dependency {
+        Dependency {
+            depends_on,
+            kind: "table".into(),
+            identity: identity.into(),
+            deptype: DependencyType::Normal,
+            automatic: false,
+            columns: columns.iter().map(|c| c.to_string()).collect(),
+            depth,
+            via: via.map(str::to_string),
+            relation: None,
+            routine: None,
+            path: Vec::new(),
+        }
+    }
+
+    fn identities(path: &[DependencyPathStep]) -> Vec<(&str, Vec<&str>)> {
+        path.iter()
+            .map(|s| {
+                (
+                    s.identity.as_str(),
+                    s.columns.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dependency_paths_run_from_the_selected_object_outward() {
+        // Things that depend on the root, reached through A.
+        let mut rows = vec![
+            step_dep(false, "A", 1, None, &["x"]),
+            step_dep(false, "B", 2, Some("A"), &["y"]),
+        ];
+        attach_paths(&mut rows, "root");
+        assert_eq!(
+            identities(&rows[0].path),
+            [("root", vec!["x"]), ("A", vec![])]
+        );
+        assert_eq!(
+            identities(&rows[1].path),
+            [("root", vec!["x"]), ("A", vec!["y"]), ("B", vec![])]
+        );
+
+        // Things the root depends on, reached through C.
+        let mut rows = vec![
+            step_dep(true, "C", 1, None, &["c"]),
+            step_dep(true, "D", 2, Some("C"), &["d"]),
+        ];
+        attach_paths(&mut rows, "root");
+        assert_eq!(
+            identities(&rows[1].path),
+            [("root", vec![]), ("C", vec!["c"]), ("D", vec!["d"])]
+        );
+
+        // A link that loops back does not hang the walk.
+        let mut rows = vec![
+            step_dep(false, "E", 2, Some("F"), &[]),
+            step_dep(false, "F", 2, Some("E"), &[]),
+        ];
+        attach_paths(&mut rows, "root");
+        assert!(!rows[0].path.is_empty() && !rows[1].path.is_empty());
+
+        // An indirect link without its middle step keeps what it has.
+        let mut rows = vec![step_dep(false, "G", 3, Some("missing"), &[])];
+        attach_paths(&mut rows, "root");
+        assert_eq!(identities(&rows[0].path).len(), 2);
+
+        // Without a root name there is nothing to attach.
+        let mut rows = vec![step_dep(false, "H", 1, None, &[])];
+        attach_paths(&mut rows, "");
+        assert!(rows[0].path.is_empty());
+    }
 }

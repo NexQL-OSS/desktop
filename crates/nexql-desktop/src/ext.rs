@@ -496,4 +496,154 @@ mod tests {
         assert_ne!(a.target_key(), new_password.target_key());
         assert!(!a.target_key().to_string().contains("s3cret"));
     }
+
+    #[test]
+    fn default_prompts_match_each_intent() {
+        assert_eq!(AgentIntent::Focus.default_prompt(), None);
+        assert_eq!(
+            AgentIntent::TestIndex {
+                ddl: "CREATE INDEX ON t (a)".into()
+            }
+            .default_prompt(),
+            None
+        );
+        assert_eq!(
+            AgentIntent::Ask("why is it slow?".into()).default_prompt(),
+            Some("why is it slow?".into())
+        );
+        let explain = AgentIntent::ExplainError {
+            sql: "select 1".into(),
+            error: "relation missing".into(),
+        }
+        .default_prompt()
+        .unwrap();
+        assert!(explain.starts_with("Explain why the query"));
+        assert!(explain.ends_with("Error:\nrelation missing"));
+        let fix = AgentIntent::FixQuery {
+            sql: "selec 1".into(),
+            error: "syntax".into(),
+        }
+        .default_prompt()
+        .unwrap();
+        assert!(fix.contains("```sql block"));
+        assert!(fix.ends_with("Error:\nsyntax"));
+        let optimize = AgentIntent::Optimize {
+            sql: "select 1".into(),
+        }
+        .default_prompt()
+        .unwrap();
+        assert!(optimize.contains("missing indexes"));
+        let plan = AgentIntent::AnalyzePlan {
+            sql: "select 1".into(),
+            plan: "Seq Scan".into(),
+        }
+        .default_prompt()
+        .unwrap();
+        assert!(plan.contains("EXPLAIN plan"));
+    }
+
+    #[test]
+    fn mcp_config_is_read_only_and_keeps_the_password_in_its_own_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = ConnectionParams {
+            host: Some("db.internal".into()),
+            port: Some(5433),
+            user: Some("reader".into()),
+            password: Some("hunter2-secret".into()),
+            sslmode: Some("require".into()),
+            ..Default::default()
+        };
+        let scope = ToolScope::new("prod", "shop", params, None);
+        let path = scope.write_mcp_config(dir.path()).unwrap();
+        assert_eq!(path, dir.path().join("config.toml"));
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("hunter2-secret"),
+            "password leaked into config"
+        );
+        let parsed: nexql_conn::ConfigFile = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.default_profile.as_deref(), Some("prod"));
+        assert_eq!(parsed.update_check, Some(false));
+        let profile = parsed.profiles.get("prod").expect("profile written");
+        assert_eq!(profile.host.as_deref(), Some("db.internal"));
+        assert_eq!(profile.port, Some(5433));
+        assert_eq!(profile.dbname.as_deref(), Some("shop"));
+        assert_eq!(profile.user.as_deref(), Some("reader"));
+        assert_eq!(profile.sslmode.as_deref(), Some("require"));
+        assert_eq!(profile.access_mode.as_deref(), Some("read"));
+        assert!(profile.password.is_none());
+
+        let pgpass = dir.path().join("pgpass");
+        assert_eq!(
+            profile.password_file.as_deref(),
+            Some(pgpass.to_string_lossy().as_ref())
+        );
+        assert_eq!(std::fs::read_to_string(&pgpass).unwrap(), "hunter2-secret");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&pgpass).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+
+        // A second write into the same folder refuses to overwrite.
+        assert!(scope.write_mcp_config(dir.path()).is_err());
+    }
+
+    #[test]
+    fn mcp_config_without_a_password_writes_no_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = ConnectionParams {
+            host: Some("localhost".into()),
+            ..Default::default()
+        };
+        let scope = ToolScope::new("local", "postgres", params, None);
+        let path = scope.write_mcp_config(dir.path()).unwrap();
+        assert!(!dir.path().join("pgpass").exists());
+        let parsed: nexql_conn::ConfigFile =
+            toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert!(parsed.profiles["local"].password_file.is_none());
+    }
+
+    #[test]
+    fn write_private_creates_new_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("secret.txt");
+        write_private(&file, "one").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+        assert!(write_private(&file, "two").is_err());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "one");
+    }
+
+    #[test]
+    fn tool_sessions_open_for_a_profile_without_touching_the_window() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let params = ConnectionParams {
+            host: Some("127.0.0.1".into()),
+            port: Some(1),
+            user: Some("reader".into()),
+            dbname: Some("shop".into()),
+            ..Default::default()
+        };
+        let scope = ToolScope::new("prod", "shop", params, None);
+        let read = rt
+            .block_on(read_only_tool_session(scope.clone()))
+            .expect("agent session opens without a live server");
+        assert_eq!(read.access_mode(), AccessMode::Read);
+        let policy = read.connection_policy("prod").expect("profile registered");
+        assert_eq!(policy.access_mode, AccessMode::Read);
+        assert!(policy.caps.statement_timeout_ms <= AGENT_STATEMENT_TIMEOUT_MS);
+
+        // Even when the window is in WRITE mode, the connection policy built by
+        // `agent_policy` stays READ, so the assistant's session cannot write.
+        // (The `tool_session` doc says "no more than mode"; this is stricter.)
+        let write = rt
+            .block_on(tool_session(scope, AccessMode::Write))
+            .expect("session opens");
+        assert_eq!(write.access_mode(), AccessMode::Read);
+    }
 }

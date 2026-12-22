@@ -1031,4 +1031,260 @@ mod tests {
             "expected tools/list_changed notification, got: {notif_line}"
         );
     }
+
+    struct NoTools;
+    #[async_trait::async_trait]
+    impl ToolBackend for NoTools {
+        async fn list_tools(&self) -> Vec<ToolDescriptor> {
+            Vec::new()
+        }
+        async fn call_tool(&self, _name: &str, _arguments: serde_json::Value) -> ToolCallResult {
+            ToolCallResult {
+                text: "ok".into(),
+                structured: None,
+                is_error: false,
+            }
+        }
+    }
+
+    #[test]
+    fn secrets_hash_and_compare_safely() {
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(constant_time_eq(b"ab", b"ab"));
+        assert!(!constant_time_eq(b"ab", b"ac"));
+        assert!(!constant_time_eq(b"ab", b"abc"));
+        let secret = generate_token_secret();
+        assert!(secret.starts_with("nexql_tok_"));
+        assert_eq!(secret.len(), 74);
+        assert_ne!(secret, generate_token_secret());
+        assert_eq!(
+            child_address(Path::new("/run/nexql")),
+            PathBuf::from("/run/nexql/app.sock")
+        );
+    }
+
+    #[test]
+    fn change_events_reach_subscribers() {
+        let list = ClientAllowlist::new();
+        let mut rx = list.subscribe();
+        list.notify_resources_changed();
+        list.notify_tools_changed();
+        assert_eq!(rx.try_recv().unwrap(), HubEvent::ResourcesListChanged);
+        assert_eq!(rx.try_recv().unwrap(), HubEvent::ToolsListChanged);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn approvals_and_tokens_load_from_disk_and_bad_files_start_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp-clients.json");
+        let secret = "nexql_tok_fixture";
+        let stored = PairedToken {
+            id: "tok-1".into(),
+            label: "Fixture".into(),
+            token_hash: sha256_hex(secret),
+            allow_control: false,
+        };
+        std::fs::write(&path, r#"["/bin/fixture"]"#).unwrap();
+        std::fs::write(
+            token_store_path(&path),
+            serde_json::to_vec(&vec![&stored]).unwrap(),
+        )
+        .unwrap();
+        let list = ClientAllowlist::load(&path);
+        assert!(list.is_approved("/bin/fixture"));
+        assert_eq!(list.approved(), vec!["/bin/fixture".to_string()]);
+        assert_eq!(
+            list.verify_token(secret).map(|t| t.label),
+            Some("Fixture".to_string())
+        );
+        assert_eq!(list.tokens().len(), 1);
+
+        // A stored hash of the wrong length never matches and does not panic.
+        let short = PairedToken {
+            id: "tok-2".into(),
+            label: "Short".into(),
+            token_hash: "abc".into(),
+            allow_control: true,
+        };
+        std::fs::write(
+            token_store_path(&path),
+            serde_json::to_vec(&vec![&short]).unwrap(),
+        )
+        .unwrap();
+        let list = ClientAllowlist::load(&path);
+        assert!(list.verify_token(secret).is_none());
+        assert!(list.may_control("token:tok-2"));
+
+        std::fs::write(&path, "{not json").unwrap();
+        std::fs::write(token_store_path(&path), "[oops").unwrap();
+        let list = ClientAllowlist::load(&path);
+        assert!(list.approved().is_empty() && list.tokens().is_empty());
+    }
+
+    #[test]
+    fn control_grants_pending_requests_and_revocations_bookkeep() {
+        let list = ClientAllowlist::new();
+        assert!(!list.allow_control("/bin/x"), "not approved");
+        assert!(!list.allow_control("token:missing"));
+        list.approve("/bin/a");
+        list.approve("/bin/b");
+        assert!(list.allow_control("/bin/a"));
+        assert!(list.may_control("/bin/a") && !list.may_control("/bin/b"));
+        list.stop_control("/bin/a");
+        assert!(!list.may_control("/bin/a") && !list.any_control());
+
+        let (tok, _) = list.issue_token("Ctl", true);
+        let key = format!("token:{}", tok.id);
+        assert!(list.any_control());
+        list.stop_all_control();
+        assert!(!list.may_control(&key) && !list.any_control());
+        assert!(list.allow_control(&key));
+        list.stop_control(&key);
+        assert!(!list.may_control(&key));
+        assert!(list.is_approved(&key));
+
+        // Waiting requests are de-duplicated, capped at eight, and dismissable.
+        for i in 0..10 {
+            list.request(PendingClient {
+                key: format!("/bin/p{i}"),
+                command: "p".into(),
+            });
+        }
+        list.request(PendingClient {
+            key: "/bin/p0".into(),
+            command: "again".into(),
+        });
+        let pending = list.pending();
+        assert_eq!(pending.len(), 8);
+        assert_eq!(pending[0].command, "p");
+        list.dismiss("/bin/p0");
+        assert_eq!(list.pending().len(), 7);
+        list.approve("/bin/p1");
+        assert_eq!(list.pending().len(), 6);
+        assert!(list.is_approved("/bin/p1"));
+
+        assert!(!list.revoke("/bin/none"));
+        assert!(list.revoke("/bin/p1"));
+        assert!(!list.is_approved("/bin/p1"));
+        assert!(list.revoke(&key), "token keys revoke the paired token");
+        assert!(list.tokens().is_empty());
+        assert!(!list.revoke_token("missing"));
+    }
+
+    #[test]
+    fn failed_saves_are_logged_and_changes_still_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        // Both files are directories, so every write fails.
+        let path = dir.path().join("mcp-clients.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::create_dir(token_store_path(&path)).unwrap();
+        let list = ClientAllowlist::load(&path);
+        list.approve("/bin/kept");
+        assert!(list.is_approved("/bin/kept"));
+        let (tok, secret) = list.issue_token("Still works", false);
+        assert!(list.verify_token(&secret).is_some());
+        assert!(list.revoke_token(&tok.id));
+    }
+
+    #[tokio::test]
+    async fn revoked_programs_lose_their_calls() {
+        let allowlist = ClientAllowlist::new();
+        let rev = Revocable {
+            inner: Arc::new(NoTools),
+            allowlist: allowlist.clone(),
+            key: "/bin/agent".into(),
+        };
+        assert!(rev.call_tool("x", serde_json::json!({})).await.is_error);
+        allowlist.approve("/bin/agent");
+        assert!(!rev.call_tool("x", serde_json::json!({})).await.is_error);
+        allowlist.revoke("/bin/agent");
+        assert!(rev.call_tool("x", serde_json::json!({})).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn hub_socket_refuses_a_second_server_and_replaces_stale_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("hub").join("mcp.sock");
+        let factory: BackendFactory = Arc::new(|_| Arc::new(NoTools));
+
+        let first = McpHubServer::bind(
+            &sock,
+            current_uid(),
+            ClientAllowlist::new(),
+            factory.clone(),
+        )
+        .unwrap();
+        assert_eq!(first.socket_path(), sock.as_path());
+        let second = McpHubServer::bind(
+            &sock,
+            current_uid(),
+            ClientAllowlist::new(),
+            factory.clone(),
+        );
+        assert!(matches!(second, Err(HubError::Config(ref m)) if m.contains("already serving")));
+        drop(first);
+
+        // A leftover file that nothing listens behind is replaced.
+        std::fs::write(&sock, b"stale").unwrap();
+        let third =
+            McpHubServer::bind(&sock, current_uid(), ClientAllowlist::new(), factory).unwrap();
+        drop(third);
+    }
+
+    #[tokio::test]
+    async fn clients_from_another_uid_are_hung_up_on() {
+        use tokio::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mcp.sock");
+        let factory: BackendFactory = Arc::new(|_| Arc::new(NoTools));
+        let _hub = McpHubServer::bind(
+            &sock,
+            current_uid().wrapping_add(1),
+            ClientAllowlist::new(),
+            factory,
+        )
+        .unwrap();
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let next = tokio::time::timeout(std::time::Duration::from_secs(2), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            next.is_none(),
+            "the hub must close a foreign UID's connection"
+        );
+    }
+
+    #[tokio::test]
+    async fn unpaired_client_waits_for_approval_and_long_hellos_are_not_tokens() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixStream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("mcp.sock");
+        let allowlist = ClientAllowlist::new();
+        let factory: BackendFactory = Arc::new(|_| Arc::new(NoTools));
+        let _hub = McpHubServer::bind(&sock, current_uid(), allowlist.clone(), factory).unwrap();
+
+        // An oversized first line cannot carry a token, so the client waits.
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let big = "x".repeat(5000);
+        stream
+            .write_all(format!("{big}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut waited = 0;
+        while allowlist.pending().is_empty() && waited < 300 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            waited += 1;
+        }
+        assert_eq!(allowlist.pending().len(), 1);
+        assert!(allowlist.approved().is_empty());
+    }
 }

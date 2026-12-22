@@ -813,9 +813,9 @@ mod tests {
         parse(&v.to_string(), &NoTables).unwrap()
     }
 
-    fn chart(d: &Doc) -> &Chart {
+    fn chart(d: &Doc) -> Chart {
         match &d.blocks[0] {
-            Block::Chart(c) => c,
+            Block::Chart(c) => c.clone(),
             other => panic!("not a chart: {other:?}"),
         }
     }
@@ -969,5 +969,557 @@ mod tests {
         let xs: Vec<usize> = (0..1000).collect();
         let d = doc(json!({"type": "line", "x": xs.clone(), "y": xs}));
         assert_eq!(chart(&d).x.len(), MAX_POINTS);
+    }
+
+    #[test]
+    fn errors_name_the_block_and_display_plainly() {
+        let err = VizError("plain message".into());
+        assert_eq!(err.to_string(), "plain message");
+        let boxed: Box<dyn std::error::Error> = Box::new(err.clone());
+        assert_eq!(boxed.to_string(), "plain message");
+
+        let e = parse("5", &NoTables).unwrap_err();
+        assert!(e.0.contains("expected an object or an array"), "{e}");
+        let e = parse("[1]", &NoTables).unwrap_err();
+        assert!(e.0.contains("block 1: expected an object"), "{e}");
+        let e = parse(r#"{"kind":"radar","x":[1],"y":[1]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("block 1 (radar)"), "{e}");
+        let e = parse(r#"{"x":[],"y":[1]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("block 1 (chart): there are no points"), "{e}");
+    }
+
+    #[test]
+    fn wrapper_objects_and_block_limits() {
+        let d = doc(json!({"blocks": [{"type": "stats", "items": [[1, "a"]]}]}));
+        assert_eq!(d.blocks.len(), 1);
+        assert!(d.warnings.is_empty());
+
+        let many: Vec<Value> = (0..13)
+            .map(|i| json!({"type": "stats", "items": [[i, "a"]]}))
+            .collect();
+        let d = doc(Value::Array(many));
+        assert_eq!(d.blocks.len(), MAX_BLOCKS);
+        assert!(d.warnings[0].contains("only the first 12 blocks"));
+    }
+
+    #[test]
+    fn block_kinds_are_inferred_or_named() {
+        let d = doc(json!([
+            {"items": [[1, "a"]]},
+            {"cols": ["a"], "rows": [["1"]]},
+            {"x": [1, 2], "y": [1, 2]},
+        ]));
+        assert!(matches!(d.blocks[0], Block::Stats(_)));
+        assert!(matches!(d.blocks[1], Block::Table(_)));
+        assert!(matches!(&d.blocks[2], Block::Chart(c) if c.kind == ChartKind::Line));
+
+        for (name, kind) in [
+            ("Area", ChartKind::Area),
+            ("column", ChartKind::Bar),
+            ("columns", ChartKind::Bar),
+            ("barh", ChartKind::HBar),
+            ("hbar", ChartKind::HBar),
+            ("pie", ChartKind::Pie),
+            ("donut", ChartKind::Pie),
+        ] {
+            let c = chart(&doc(json!({"type": name, "x": ["a", "b"], "y": [1, 2]}))).clone();
+            assert_eq!(c.kind, kind, "{name}");
+            assert_eq!(c.donut, name == "donut", "{name}");
+        }
+        assert!(chart(&doc(json!({"type": "hbar", "x": ["a"], "y": [1]}))).labels);
+        assert!(!chart(&doc(json!({"type": "bar", "x": ["a"], "y": [1]}))).labels);
+        for name in ["kpi", "tiles", "stat"] {
+            let d = doc(json!({"type": name, "items": [[1, "a"]]}));
+            assert!(matches!(d.blocks[0], Block::Stats(_)), "{name}");
+        }
+    }
+
+    #[test]
+    fn chart_height_is_clamped_and_pies_are_shorter() {
+        let h = |v: Value| chart(&doc(v)).height;
+        assert_eq!(h(json!({"type": "pie", "x": ["a"], "y": [1]})), 160.0);
+        assert_eq!(h(json!({"type": "bar", "x": ["a"], "y": [1]})), 180.0);
+        assert_eq!(
+            h(json!({"type": "bar", "x": ["a"], "y": [1], "h": 10})),
+            80.0
+        );
+        assert_eq!(
+            h(json!({"type": "bar", "x": ["a"], "y": [1], "height": 9000})),
+            420.0
+        );
+        assert_eq!(
+            h(json!({"type": "bar", "x": ["a"], "y": [1], "h": "120"})),
+            120.0
+        );
+        let c = chart(&doc(
+            json!({"type": "bar", "x": ["a"], "y": [1], "donut": true}),
+        ));
+        assert!(c.donut);
+    }
+
+    #[test]
+    fn loose_values_are_read_as_numbers_and_labels() {
+        let c = chart(&doc(json!({
+            "type": "bar",
+            "x": [true, 1.5, null, {"a": 1}],
+            "y": ["1,200", "45%", "3", null],
+        })));
+        assert_eq!(c.x.labels[0], "true");
+        assert_eq!(c.x.labels[2], "");
+        assert_eq!(c.x.labels[3], r#"{"a":1}"#);
+        assert_eq!(
+            c.series[0].values,
+            vec![Some(1200.0), Some(45.0), Some(3.0), None]
+        );
+        assert_eq!(c.series[0].name, "value");
+
+        let c = chart(&doc(
+            json!({"type": "line", "name": "Revenue", "x": [1], "y": [5]}),
+        ));
+        assert_eq!(c.series[0].name, "Revenue");
+    }
+
+    #[test]
+    fn time_labels_depend_on_their_span() {
+        let labels = |xs: Value| {
+            chart(&doc(json!({"type": "bar", "x": xs, "y": [1, 2]})))
+                .x
+                .labels
+                .clone()
+        };
+        assert_eq!(
+            labels(json!(["2026-12-12 14:00", "2026-12-12 15:30"])),
+            ["14:00", "15:30"]
+        );
+        assert_eq!(
+            labels(json!(["2026-12-11T00:00:00", "2026-12-12T00:00:00"])),
+            ["12-11", "12-12"]
+        );
+        assert_eq!(
+            labels(json!(["2026-12-11 09:00", "2026-12-12 10:00"])),
+            ["12-11 09:00", "12-12 10:00"]
+        );
+        assert_eq!(
+            labels(json!(["2025-12-31", "2026-01-01"])),
+            ["2025-12-31", "2026-01-01"]
+        );
+        assert_eq!(
+            labels(json!(["abcd-12-12 14:00", "x"])),
+            ["abcd-12-12 14:00", "x"]
+        );
+    }
+
+    #[test]
+    fn x_must_be_labels_or_a_known_column() {
+        let e = parse(r#"{"type":"line","x":5,"y":[1]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("x must be a list"), "{e}");
+        let e = parse(r#"{"type":"line","x":"hour","y":[1]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("no result"), "{e}");
+        let tables = vec![(
+            "q".to_string(),
+            Table {
+                columns: vec!["hour".into()],
+                rows: vec![vec![json!("09")]],
+            },
+        )];
+        let e = parse(r#"{"type":"line","x":"nope","y":[1]}"#, &tables).unwrap_err();
+        assert!(e.0.contains("columns: hour"), "{e}");
+        let c = chart(&parse(r#"{"type":"bar","x":"hour","y":[1]}"#, &tables).unwrap());
+        assert_eq!(c.x.labels, ["09"]);
+    }
+
+    #[test]
+    fn series_can_be_given_in_every_shape() {
+        // Rows of numbers, named by "names" (the rest get numbered).
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2], "y": [[1, 2], [3, 4]], "names": ["up"],
+        })));
+        assert_eq!(c.series[0].name, "up");
+        assert_eq!(c.series[1].name, "series 2");
+        assert_eq!(c.series[1].values, vec![Some(3.0), Some(4.0)]);
+
+        // Objects with their own name, tone, axis and values under another key.
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2],
+            "y": [
+                {"name": "a", "y": [1, 2], "tone": "teal", "axis2": true},
+                {"values": [3, 4]},
+                {"name": "b", "y": [3, 4], "tone": "chartreuse"},
+            ],
+        })));
+        assert_eq!(c.series[0].tone, Tone::Teal);
+        assert!(c.series[0].axis2);
+        assert_eq!(c.series[1].name, "series 2");
+        assert_eq!(c.series[2].tone, Tone::CYCLE[2]);
+
+        let e = parse(r#"{"type":"line","x":[1],"y":[{"name":"c"}]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("series \"c\" has no y"), "{e}");
+        let e = parse(
+            r#"{"type":"line","x":[1],"y":[{"name":"d","y":true}]}"#,
+            &NoTables,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("series \"d\" must be a list"), "{e}");
+        let e = parse(r#"{"type":"line","x":[1],"y":{"e":true}}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("series \"e\" must be a list"), "{e}");
+
+        // Column names need a result to read from.
+        let e = parse(r#"{"type":"bar","x":[1],"y":["a","b"]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("names columns"), "{e}");
+        let e = parse(r#"{"type":"bar","x":[1],"y":"orders"}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("names the column \"orders\""), "{e}");
+
+        // Shapes that carry no series.
+        for bad in [
+            r#"{"type":"line","x":[1],"y":true}"#,
+            r#"{"type":"line","x":[1],"y":[]}"#,
+            r#"{"type":"line","x":[1],"y":{}}"#,
+        ] {
+            assert!(parse(bad, &NoTables).is_err(), "{bad}");
+        }
+        let e = parse(r#"{"type":"line","x":[1],"y":{}}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("y has no series"), "{e}");
+    }
+
+    #[test]
+    fn column_series_use_the_column_name_unless_named() {
+        let tables = vec![(
+            "q".to_string(),
+            Table {
+                columns: vec!["hour".into(), "orders".into(), "sessions".into()],
+                rows: vec![
+                    vec![json!("09"), json!(4), json!(90)],
+                    vec![json!("10"), json!(6), json!(120)],
+                ],
+            },
+        )];
+        let c = chart(&parse(r#"{"type":"line","x":"hour","y":"orders"}"#, &tables).unwrap());
+        assert_eq!(c.series[0].name, "orders");
+        let c = chart(
+            &parse(
+                r#"{"type":"line","x":"hour","y":"orders","name":"Orders"}"#,
+                &tables,
+            )
+            .unwrap(),
+        );
+        assert_eq!(c.series[0].name, "Orders");
+        let c = chart(
+            &parse(
+                r#"{"type":"line","x":"hour","y":[{"name":"s","col":"sessions"}]}"#,
+                &tables,
+            )
+            .unwrap(),
+        );
+        assert_eq!(c.series[0].values, vec![Some(90.0), Some(120.0)]);
+    }
+
+    #[test]
+    fn too_many_or_mismatched_series_are_cut_or_padded_with_notes() {
+        let nine: serde_json::Map<String, Value> =
+            (0..9).map(|i| (format!("s{i}"), json!([1, 2]))).collect();
+        let d = doc(json!({"type": "line", "x": [1, 2], "y": nine}));
+        assert_eq!(chart(&d).series.len(), MAX_SERIES);
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("only the first 8 series"))
+        );
+
+        let d = doc(json!({"type": "line", "x": [1, 2], "y": [1, 2, 3]}));
+        assert_eq!(chart(&d).series[0].values.len(), 2);
+        assert!(d.warnings.iter().any(|w| w.contains("it was cut")));
+
+        let d = doc(json!({"type": "line", "x": [1, 2, 3], "y": [1]}));
+        assert!(d.warnings.iter().any(|w| w.contains("it was padded")));
+
+        let long: Vec<usize> = (0..(MAX_POINTS + 5)).collect();
+        let d = doc(json!({"type": "line", "x": long.clone(), "y": long}));
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("only the first 400 points"))
+        );
+    }
+
+    #[test]
+    fn second_scale_colours_and_text_are_read() {
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2],
+            "y": {"a": [1, 2], "b": [3, 4], "c": [5, 6]},
+            "y2": "b", "tones": {"a": "blue"},
+        })));
+        assert!(c.series[1].axis2 && !c.series[0].axis2);
+        assert_eq!(c.series[0].tone, Tone::Blue);
+        assert_eq!(c.series[2].tone, Tone::CYCLE[2]);
+        assert!(c.legend);
+
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2], "y": {"a": [1, 2], "b": [3, 4]},
+            "y2": ["a"], "colors": {"b": "orange"},
+        })));
+        assert!(c.series[0].axis2);
+        assert_eq!(c.series[1].tone, Tone::Warn);
+
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2], "y": [1, 2], "y2": 5, "tone": "purple",
+        })));
+        assert!(!c.series[0].axis2);
+        assert_eq!(c.series[0].tone, Tone::Purple);
+
+        let c = chart(&doc(json!({
+            "type": "bar", "x": ["a", "b"],
+            "y": [{"name": "s", "y": [1, 2], "tone": "teal"}],
+            "text": ["one", 2], "legend": false, "stack": true,
+            "unit": "ms", "title": "T",
+        })));
+        assert_eq!(c.series[0].tone, Tone::Teal);
+        assert_eq!(c.text, Some(vec!["one".to_string(), "2".to_string()]));
+        assert!(!c.legend && c.stack);
+        assert_eq!(c.unit.as_deref(), Some("ms"));
+        assert_eq!(c.title.as_deref(), Some("T"));
+    }
+
+    #[test]
+    fn area_charts_place_numeric_labels_by_value() {
+        let c = chart(&doc(
+            json!({"type": "area", "x": ["1", "2.5"], "y": [1, 2]}),
+        ));
+        assert_eq!(c.x.values, Some(vec![1.0, 2.5]));
+        let c = chart(&doc(json!({"type": "line", "x": ["a", "2"], "y": [1, 2]})));
+        assert_eq!(c.x.values, None);
+    }
+
+    #[test]
+    fn marks_are_ordered_checked_and_toned() {
+        let d = doc(json!({
+            "type": "line", "x": [1, 2, 3, 4], "y": [1, 2, 3, 4],
+            "mark": {"from": 2, "label": "spike"},
+        }));
+        let c = chart(&d);
+        assert_eq!((c.marks[0].from, c.marks[0].to), (2.0, 2.0));
+        assert_eq!(c.marks[0].label.as_deref(), Some("spike"));
+        assert_eq!(c.marks[0].tone, Tone::Bad);
+
+        let d = doc(json!({
+            "type": "line", "x": [1, 2, 3, 4], "y": [1, 2, 3, 4],
+            "marks": [
+                "not an object",
+                {"from": 3, "to": 1, "tone": "good"},
+                {"from": 2.5, "to": 3.5, "tone": "nope"},
+                {"label": "no bounds"},
+                {"from": "nope", "to": "nope"},
+            ],
+        }));
+        let c = chart(&d);
+        assert_eq!(c.marks.len(), 2);
+        assert_eq!((c.marks[0].from, c.marks[0].to), (1.0, 3.0));
+        assert_eq!(c.marks[0].tone, Tone::Good);
+        assert_eq!((c.marks[1].from, c.marks[1].to), (2.5, 3.5));
+        assert_eq!(c.marks[1].tone, Tone::Bad);
+        assert!(d.warnings.iter().any(|w| w.contains("needs from and to")));
+        assert!(d.warnings.iter().any(|w| w.contains("not on the x axis")));
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("unknown tone \"nope\""))
+        );
+    }
+
+    #[test]
+    fn rules_are_horizontal_values_or_vertical_positions() {
+        let d = doc(json!({
+            "type": "line", "x": [1, 2, 3, 4], "y": [1, 2, 3, 4],
+            "rules": [
+                "skip me",
+                {"y": 50, "label": "target"},
+                {"at": 3, "label": "deploy", "tone": "warn"},
+                {"at": "nope"},
+                {"label": "nothing to place"},
+            ],
+        }));
+        let c = chart(&d);
+        assert_eq!(c.rules.len(), 2);
+        assert!(c.rules[0].horizontal && c.rules[0].at == 50.0);
+        assert_eq!(c.rules[0].tone, Tone::Muted);
+        assert!(!c.rules[1].horizontal && c.rules[1].at == 3.0);
+        assert_eq!(c.rules[1].tone, Tone::Warn);
+        assert!(d.warnings.iter().any(|w| w.contains("rule at nope")));
+
+        let c = chart(&doc(json!({
+            "type": "line", "x": [1, 2, 3, 4], "y": [1, 2, 3, 4],
+            "ref": {"y": 2},
+        })));
+        assert_eq!(c.rules.len(), 1);
+    }
+
+    #[test]
+    fn pivot_reports_what_is_missing() {
+        let tables = vec![(
+            "q".to_string(),
+            Table {
+                columns: vec!["hour".into(), "device".into(), "errors".into()],
+                rows: vec![vec![json!("10"), json!("mobile"), json!(3)]],
+            },
+        )];
+        let e = parse(r#"{"type":"bar","y":"errors","by":"device"}"#, &tables).unwrap_err();
+        assert!(e.0.contains("x must be a column name"), "{e}");
+        let e = parse(r#"{"type":"bar","x":"hour","by":"device"}"#, &tables).unwrap_err();
+        assert!(e.0.contains("y must be a column name"), "{e}");
+        let e = parse(
+            r#"{"type":"bar","x":"hour","y":"errors","by":"nope"}"#,
+            &tables,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("columns: hour"), "{e}");
+        let e = parse(
+            r#"{"type":"bar","x":"hour","y":"errors","by":"device"}"#,
+            &NoTables,
+        )
+        .unwrap_err();
+        assert!(e.0.contains("groups rows"), "{e}");
+    }
+
+    #[test]
+    fn stat_tiles_accept_arrays_objects_and_plain_values() {
+        let d = doc(json!({"type": "stats", "items": [
+            "plain",
+            42,
+            [1, "label", "good", "up 3%"],
+            {"v": "5 ms", "name": "latency", "delta": "+2"},
+            {"value": 3, "unit": "%", "title": "share", "note": "of total"},
+        ]}));
+        let Block::Stats(s) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(s[0].value, "plain");
+        assert_eq!(s[1].value, "42");
+        assert_eq!(s[2].tone, Some(Tone::Good));
+        assert_eq!(s[2].note.as_deref(), Some("up 3%"));
+        assert_eq!(s[3].value, "5 ms");
+        assert_eq!(s[3].label, "latency");
+        assert_eq!(s[3].note.as_deref(), Some("+2"));
+        assert!(s[4].value.starts_with('3') && s[4].value.ends_with('%'));
+        assert_eq!(s[4].label, "share");
+
+        let single = doc(json!({"type": "stat", "value": 7, "label": "n"}));
+        let Block::Stats(s) = &single.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(s.len(), 1);
+        assert_eq!(s[0].label, "n");
+
+        let e = parse(r#"{"type":"stats","items":[{"label":"x"}]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("no value"), "{e}");
+        let e = parse(r#"{"type":"stats","items":[]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("no stats"), "{e}");
+
+        let many: Vec<Value> = (0..9).map(|i| json!([i, "x"])).collect();
+        let d = doc(json!({"type": "stats", "items": many}));
+        let Block::Stats(s) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(s.len(), MAX_STATS);
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("only the first 8 stats"))
+        );
+    }
+
+    #[test]
+    fn inline_tables_limit_rows_and_columns_and_mark_nulls() {
+        let d = doc(json!({
+            "type": "table", "title": "T", "cols": ["a", "b"],
+            "rows": [[1, "x"], [2, "y"], [3, "z"]], "limit": 2,
+        }));
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(t.title.as_deref(), Some("T"));
+        assert_eq!(t.rows.len(), 2);
+        assert_eq!(t.more, 1);
+        assert_eq!(t.numeric, vec![true, false]);
+
+        let d = doc(json!({"type": "table", "cols": ["a"], "rows": [[1], [2]], "limit": 0}));
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(t.rows.len(), 1);
+        assert_eq!(t.more, 1);
+
+        let d = doc(json!({
+            "type": "table", "cols": ["a", "b"],
+            "rows": [[null, {"v": null, "tone": "good"}]],
+        }));
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(t.rows[0][0].text, "–");
+        assert_eq!(t.rows[0][1].text, "–");
+        assert_eq!(t.rows[0][1].tone, Some(Tone::Good));
+        assert_eq!(t.more, 0);
+
+        let wide: Vec<String> = (0..11).map(|i| format!("c{i}")).collect();
+        let row: Vec<usize> = (0..11).collect();
+        let d = doc(json!({"type": "table", "cols": wide, "rows": [row]}));
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(t.columns.len(), MAX_TABLE_COLS);
+        assert!(
+            d.warnings
+                .iter()
+                .any(|w| w.contains("only the first 10 columns"))
+        );
+
+        let e = parse(r#"{"type":"table","rows":[[1]]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("needs cols"), "{e}");
+    }
+
+    #[test]
+    fn tables_bound_to_results_pick_columns_and_format_numbers() {
+        let tables = vec![(
+            "run_select".to_string(),
+            Table {
+                columns: vec!["step".into(), "errors".into(), "p95".into()],
+                rows: vec![
+                    vec![json!("payment"), json!("2914"), json!(7.9)],
+                    vec![json!("shipping"), Value::Null, json!(null)],
+                ],
+            },
+        )];
+        let d = parse(
+            r#"{"type":"table","from":"run_select","cols":["step","errors"],"title":"Errors","tone":{"step":"muted"},"limit":1}"#,
+            &tables,
+        )
+        .unwrap();
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert_eq!(t.columns, ["step", "errors"]);
+        assert_eq!(t.numeric, vec![false, true]);
+        assert_eq!(t.rows[0][1].text, "2,914");
+        assert_eq!(t.rows[0][0].tone, Some(Tone::Muted));
+        assert_eq!(t.more, 1);
+
+        let d = parse(r##"{"type":"table","from":"#1","cols":["p95"]}"##, &tables).unwrap();
+        let Block::Table(t) = &d.blocks[0] else {
+            panic!()
+        };
+        assert!(t.rows[0][0].text.starts_with("7.9"));
+        assert_eq!(t.rows[1][0].text, "–");
+        assert!(t.numeric[0]);
+
+        let e = parse(r#"{"type":"table","cols":["nope"]}"#, &tables).unwrap_err();
+        assert!(e.0.contains("is not in the result"), "{e}");
+        let e = parse(r#"{"type":"table","cols":["a"]}"#, &NoTables).unwrap_err();
+        assert!(e.0.contains("no result"), "{e}");
+    }
+
+    #[test]
+    fn unknown_tones_are_reported_not_fatal() {
+        let d = doc(json!({"type": "bar", "x": [1], "y": [1], "tone": "chartreuse"}));
+        assert!(d.warnings.iter().any(|w| w.contains("unknown tone")));
+        assert_eq!(chart(&d).series[0].tone, Tone::CYCLE[0]);
     }
 }

@@ -427,6 +427,183 @@ enabled = false
         assert_eq!(exposed_name(&"a".repeat(80), "t").len(), 64);
     }
 
+    #[test]
+    fn server_files_load_merge_and_report_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("none.toml");
+        assert!(load_mcp_servers(&missing).unwrap().is_empty());
+        // A directory is not a file: the read error is reported.
+        assert!(matches!(
+            load_mcp_servers(dir.path()),
+            Err(AiError::Http(_))
+        ));
+        let a = dir.path().join("a.toml");
+        std::fs::write(
+            &a,
+            "[mcp_servers.shared]\ncommand = \"old\"\n[mcp_servers.only_a]\ncommand = \"a\"\n",
+        )
+        .unwrap();
+        let b = dir.path().join("b.toml");
+        std::fs::write(&b, "[mcp_servers.shared]\ncommand = \"new\"\n").unwrap();
+        let paths = [a.as_path(), b.as_path(), missing.as_path()];
+        let merged = load_mcp_servers_merged(&paths).unwrap();
+        let pairs: Vec<(&str, &str)> = merged
+            .iter()
+            .map(|s| (s.name.as_str(), s.command.as_str()))
+            .collect();
+        assert_eq!(pairs, [("only_a", "a"), ("shared", "new")]);
+        std::fs::write(&b, "not = [toml").unwrap();
+        assert!(matches!(
+            load_mcp_servers_merged(&paths),
+            Err(AiError::Json(_))
+        ));
+        assert!(McpServerConfig::default().enabled);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_will_not_start_is_reported_not_fatal() {
+        let gone = McpServerConfig {
+            name: "gone".into(),
+            command: "/nonexistent/nexql-mcp-test".into(),
+            ..Default::default()
+        };
+        let refuses = McpServerConfig {
+            name: "refuses".into(),
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"while read -r l; do echo '{"jsonrpc":"2.0","id":1,"error":{"message":"no thanks"}}'; done"#.into(),
+            ],
+            ..Default::default()
+        };
+        let hub = McpHub::start(&[gone, refuses]).await;
+        assert!(matches!(
+            &hub.status()[0],
+            (name, ServerStatus::Failed(msg)) if name == "gone" && msg.contains("spawn")
+        ));
+        assert!(matches!(
+            &hub.status()[1],
+            (name, ServerStatus::Failed(msg)) if name == "refuses" && msg.contains("no thanks")
+        ));
+        assert!(hub.tools().is_empty());
+        assert!(hub.call("gone__x", json!({})).await.is_error);
+    }
+
+    /// A stdio server with pagination, server-initiated requests, the
+    /// different result shapes and a tool that exits without answering.
+    const PAGED_SERVER: &str = r##"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"protocolVersion\":\"2025-06-18\"}}"
+      echo '{"jsonrpc":"2.0","id":77,"method":"ping"}'
+      echo '{"jsonrpc":"2.0","id":78,"method":"sampling/createMessage"}';;
+    *'"cursor":"p2"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"second\",\"inputSchema\":\"bad\"},{\"description\":\"no name\"}]}}";;
+    *'"method":"tools/list"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"e\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},{\"name\":\"structured\"},{\"name\":\"fail\"},{\"name\":\"exit\"}],\"nextCursor\":\"p2\"}}";;
+    *'"name":"echo"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"},{\"type\":\"image\",\"data\":\"x\"},{\"type\":\"resource\"}]}}";;
+    *'"name":"structured"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"structuredContent\":{\"rows\":2}}}";;
+    *'"name":"second"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"boom\"}],\"isError\":true}}";;
+    *'"name":"fail"'*)
+      echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-1}}";;
+    *'"name":"exit"'*)
+      exit 0;;
+  esac
+done
+"##;
+
+    #[tokio::test]
+    async fn pages_tools_and_maps_every_result_shape() {
+        let cfg = McpServerConfig {
+            name: "t".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), PAGED_SERVER.into()],
+            ..Default::default()
+        };
+        let client = McpClient::connect(&cfg).await.unwrap();
+        let names: Vec<&str> = client.tool_defs().iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "t__echo",
+                "t__structured",
+                "t__fail",
+                "t__exit",
+                "t__second"
+            ]
+        );
+        let echo = &client.tool_defs()[0];
+        assert!(echo.read_only);
+        assert_eq!(echo.server, "t");
+        let second = client
+            .tool_defs()
+            .iter()
+            .find(|t| t.name == "t__second")
+            .unwrap();
+        assert_eq!(second.input_schema, json!({"type": "object"}));
+        assert!(!second.read_only);
+
+        assert_eq!(
+            client.call_tool("t__echo", json!({})).await,
+            ToolResult::ok("pong\n[image content omitted]\n[resource content omitted]")
+        );
+        assert_eq!(
+            client.call_tool("t__structured", json!({})).await,
+            ToolResult::ok(r#"{"rows":2}"#)
+        );
+        assert_eq!(
+            client.call_tool("t__second", json!({})).await,
+            ToolResult::err("boom")
+        );
+        let failed = client.call_tool("t__fail", json!({})).await;
+        assert!(failed.is_error);
+        assert!(failed.content.contains("MCP error"), "{}", failed.content);
+        assert_eq!(
+            client.call_tool("t__nope", json!({})).await,
+            ToolResult::err("unknown tool `t__nope`")
+        );
+        // The server exits while a call waits: the call fails instead of hanging.
+        let gone = client.call_tool("t__exit", json!({})).await;
+        assert!(gone.is_error);
+        assert!(
+            gone.content.contains("MCP server exited"),
+            "{}",
+            gone.content
+        );
+    }
+
+    #[tokio::test]
+    async fn hub_routes_calls_to_the_server_that_owns_the_tool() {
+        let cfg = McpServerConfig {
+            name: "t".into(),
+            command: "sh".into(),
+            args: vec!["-c".into(), PAGED_SERVER.into()],
+            ..Default::default()
+        };
+        let hub = McpHub::start(&[cfg]).await;
+        assert_eq!(hub.status()[0].1, ServerStatus::Connected { tools: 5 });
+        assert_eq!(hub.tools().len(), 5);
+        assert_eq!(
+            hub.call("t__structured", json!({})).await,
+            ToolResult::ok(r#"{"rows":2}"#)
+        );
+        assert_eq!(
+            hub.call("t__nope", json!({})).await,
+            ToolResult::err("unknown tool `t__nope`")
+        );
+    }
+
+    #[test]
+    fn tool_names_are_stable_and_safe() {
+        assert_eq!(exposed_name("srv", "tool"), "srv__tool");
+        assert_eq!(exposed_name("a.b", "c/d"), "a_b__c_d");
+    }
+
     /// End-to-end against a tiny shell-script MCP server.
     #[tokio::test]
     async fn talks_to_stdio_server() {
