@@ -16,6 +16,7 @@ use super::dba_view::{DbaReply, DbaTab};
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
+use crate::commands::primary_held;
 use crate::dba::{BackupFormat, MaintenanceOp, PROGRESS_VACUUM_SQL, build_maintenance_sql};
 
 const OPS: [MaintenanceOp; 5] = [
@@ -217,8 +218,11 @@ impl NexqlDesktopApp {
                         Btn::Primary
                     },
                 )
-                .tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new("Run (Ctrl+Enter)").build(window, cx)
+                .tooltip({
+                    let tip = format!("Run ({}+Enter)", self.mod_name());
+                    move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    }
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.run_maintenance(cx))),
             )
@@ -275,7 +279,7 @@ impl NexqlDesktopApp {
             .gap_3()
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
                 let k = &event.keystroke;
-                if k.key == "enter" && k.modifiers.control && !k.modifiers.shift {
+                if k.key == "enter" && primary_held(&k.modifiers, this.mac) && !k.modifiers.shift {
                     this.run_maintenance(cx);
                     cx.stop_propagation();
                 }

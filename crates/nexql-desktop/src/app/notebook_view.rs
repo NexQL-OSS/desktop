@@ -38,10 +38,10 @@ M / Y  make it a note / SQL\n\
 Alt+↑ / Alt+↓  move it\n\
 \n\
 In a cell or in command mode:\n\
-Ctrl+Enter  run the cell\n\
+{run}  run the cell\n\
 Shift+Enter  run it and go to the next one\n\
 Alt+Enter  run it and add a cell below\n\
-Ctrl+S  save the notebook";
+{save}  save the notebook";
 
 /// The most lines a cell's editor shows before it scrolls.
 const EDITOR_MAX_ROWS: usize = 40;
@@ -266,6 +266,14 @@ impl NexqlDesktopApp {
             }
             return;
         }
+    }
+
+    /// The keys of the notebook, as they are bound now.
+    fn notebook_key_help(&self) -> String {
+        let keys = |id| self.keys_for(id).unwrap_or_else(|| "Unbound".into());
+        SHORTCUTS
+            .replace("{run}", &keys("run"))
+            .replace("{save}", &keys("save_query"))
     }
 
     /// Ctrl+Enter in the notebook: the cell under the cursor in the plain
@@ -744,7 +752,12 @@ impl NexqlDesktopApp {
                 )
             })
             .child(div().flex_1())
-            .child(self.hint_icon("nb-keys", LucideIcon::Keyboard, SHORTCUTS, muted))
+            .child(self.hint_icon(
+                "nb-keys",
+                LucideIcon::Keyboard,
+                self.notebook_key_help(),
+                muted,
+            ))
             .child(
                 self.icon_button(
                     "nb-view-toggle",
@@ -933,7 +946,7 @@ impl NexqlDesktopApp {
                         } else {
                             LucideIcon::Play
                         },
-                        "Run cell (Ctrl+Enter)",
+                        self.tip("Run cell", "run"),
                         false,
                         26.,
                         14.,

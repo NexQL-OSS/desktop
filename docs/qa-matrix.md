@@ -123,8 +123,10 @@ Use a throwaway database: no real host names, user names or data in a picture.
    screenshots (on Windows, `"C:\Program Files\NexQL Desktop\nexql-desktop.exe" --doctor`
    from `cmd`; the release exe attaches to the calling console).
 
-Shortcuts below are the defaults from `crates/nexql-desktop/src/commands.rs`.
-They are `Ctrl` on every platform, including macOS. `Ctrl+K` opens the command
+Shortcuts below are the defaults from `crates/nexql-desktop/src/commands.rs`
+on Linux and Windows. macOS uses `Cmd` for most of them (`Cmd+K` for `Ctrl+K`;
+the `Ctrl+G` and `Ctrl+L` chords stay on `Ctrl`) unless **Settings** >
+**Editor & keys** > **Shortcut keys** is `Ctrl`. `Ctrl+K` opens the command
 palette; every action below is also reachable by typing its name there.
 
 ## Scenarios
@@ -399,8 +401,9 @@ confirmed one.
 - **Windows, PSQL**: the pseudo-terminal tests are `#[cfg(unix)]`; ConPTY is
   never exercised by a test.
 - **Windows, screenshots**: no headless renderer, so no automated screenshots.
-- **macOS, shortcuts**: defaults are `Ctrl+...` on macOS too; no `Cmd`
-  equivalents were found in `commands.rs`. Check that this is intended.
+- **macOS, shortcuts**: defaults are `Cmd+...`, derived from the `Ctrl` table in
+  `commands.rs`. Tested on Linux by simulation only; check them on a Mac, with
+  both choices of **Shortcut keys**.
 - **macOS/Windows, tests**: before qa-matrix.yml, `cargo test` ran on Linux
   only (ci.yml `portability` is `cargo check`). Expect the first run to surface
   platform-specific test failures.

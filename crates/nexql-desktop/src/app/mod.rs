@@ -565,6 +565,9 @@ pub struct NexqlDesktopApp {
     /// The first window: the only one whose tabs, layout and position are
     /// saved and restored.
     primary: bool,
+    /// Whether this is a Mac, which decides the modifier of shortcuts. A
+    /// field so that tests elsewhere can act as one.
+    mac: bool,
     /// Names this window's entries in the saved queries; see
     /// `keep_unsaved_text`.
     recovery_id: Uuid,
@@ -754,9 +757,12 @@ impl NexqlDesktopApp {
         let ai_prompt_input = ai.prompt_input.clone();
         let ai_setup = ai_setup::AiSetup::new(window, cx);
 
-        let (keymap, _) = crate::settings::load_keymap(&env.config_dir.join("keymap.json"), |k| {
-            crate::commands::is_stroke(k, cx)
-        });
+        let mac = cfg!(target_os = "macos");
+        let (keymap, _) = crate::settings::load_keymap(
+            &env.config_dir.join("keymap.json"),
+            env.settings.key_set_on(mac),
+            |k| crate::commands::is_stroke(k, cx),
+        );
 
         let mut subs = vec![
             cx.observe_window_bounds(window, |this, window, _| {
@@ -1141,6 +1147,7 @@ impl NexqlDesktopApp {
             seq,
             bus,
             primary,
+            mac,
             recovery_id: Uuid::new_v4(),
             kept_text: Default::default(),
             _subs: subs,
@@ -1170,6 +1177,7 @@ impl NexqlDesktopApp {
         if !smoke_mode {
             if primary {
                 let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
+                app.offer_ctrl_keys_once(cx);
             }
             app.start_background_ticks(cx);
             windows::start_update_checks(cx);

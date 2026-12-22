@@ -2301,7 +2301,7 @@ fn shortcuts_are_recorded_searched_and_reset(cx: &mut TestAppContext) {
     key(&mut cx, "a");
     key(&mut cx, "enter");
     app.read_with(&cx, |app, _| assert_eq!(app.keymap, keys));
-    key(&mut cx, "ctrl-k");
+    key(&mut cx, &on_platform("ctrl-k"));
     key(&mut cx, "ctrl-alt-shift-j");
     key(&mut cx, "ctrl-alt-shift-h");
     key(&mut cx, "escape");
@@ -2371,9 +2371,10 @@ fn shortcuts_are_recorded_searched_and_reset(cx: &mut TestAppContext) {
                 if !app.shortcuts.open {
                     app.open_shortcuts(window, cx);
                 }
-                crate::commands::COMMANDS
-                    .iter()
-                    .all(|c| app.keymap.get(c.id).map(String::as_str) == Some(c.keys))
+                crate::commands::COMMANDS.iter().all(|c| {
+                    let default = crate::commands::default_keys(c, key_set());
+                    app.keymap.get(c.id) == Some(&default)
+                })
             })
         },
     );
@@ -2398,7 +2399,7 @@ fn shortcuts_are_recorded_searched_and_reset(cx: &mut TestAppContext) {
         cx.notify();
     });
     draw(&mut cx);
-    key(&mut cx, "ctrl-s");
+    key(&mut cx, &on_platform("ctrl-s"));
     key(&mut cx, "escape");
 
     // Searching by the keys pressed.
@@ -2407,7 +2408,7 @@ fn shortcuts_are_recorded_searched_and_reset(cx: &mut TestAppContext) {
     });
     draw(&mut cx);
     let all = app.read_with(&cx, |app, cx| app.shortcut_matches(cx).len());
-    key(&mut cx, "ctrl-s");
+    key(&mut cx, &on_platform("ctrl-s"));
     app.read_with(&cx, |app, cx| assert!(app.shortcut_matches(cx).len() < all));
     key(&mut cx, "ctrl-alt-shift-f12");
     key(&mut cx, "escape");

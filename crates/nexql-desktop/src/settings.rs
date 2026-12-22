@@ -10,7 +10,7 @@ use nexql_hub::{patch_jsonc, strip_jsonc, write_atomic_keeping_mode};
 use nexql_state::PrivacyMode;
 use serde::{Deserialize, Serialize};
 
-use crate::commands::{self, Keymap};
+use crate::commands::{self, KeySet, Keymap};
 
 pub const DEFAULT_THEME: &str = "nexql-sentinel-prod";
 
@@ -54,6 +54,9 @@ pub struct Settings {
     pub telemetry_opt_in: bool,
     pub pg_tools_dir: Option<String>,
     pub keymap_preset: String,
+    /// On macOS, the modifier of the default shortcuts: `cmd`, or `ctrl` for
+    /// the set Linux and Windows use. Anything else reads as `cmd`.
+    pub mac_modifier: String,
     pub update_channel: UpdateChannel,
     /// Looks for a new release a few seconds after start and every few hours.
     pub auto_update_check: bool,
@@ -103,6 +106,7 @@ impl Default for Settings {
             telemetry_opt_in: false,
             pg_tools_dir: None,
             keymap_preset: default_keymap_preset(),
+            mac_modifier: "cmd".into(),
             update_channel: UpdateChannel::Stable,
             auto_update_check: true,
             reduce_motion: false,
@@ -199,6 +203,21 @@ impl Settings {
         write_atomic_keeping_mode(path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
+    /// The default shortcuts in force on this machine.
+    #[cfg(test)]
+    pub fn key_set(&self) -> KeySet {
+        self.key_set_on(cfg!(target_os = "macos"))
+    }
+
+    /// The default shortcuts in force, on a Mac or elsewhere.
+    pub fn key_set_on(&self, mac: bool) -> KeySet {
+        if mac && !self.mac_modifier.eq_ignore_ascii_case("ctrl") {
+            KeySet::Cmd
+        } else {
+            KeySet::Ctrl
+        }
+    }
+
     /// Brings hand-edited sizes back into the range the window can draw.
     pub fn clamp_appearance(&mut self) {
         let size = |v: f32, (low, high): (f32, f32), or: f32| {
@@ -233,8 +252,12 @@ impl Settings {
 /// Merges `keymap.json` (`{"run": "f5"}`) over the defaults. An empty value
 /// takes a command's shortcut away. Returns the bindings and a message for
 /// every entry that was ignored.
-pub fn load_keymap(path: &Path, is_valid: impl Fn(&str) -> bool) -> (Keymap, Vec<String>) {
-    let mut keys = commands::default_keymap();
+pub fn load_keymap(
+    path: &Path,
+    set: KeySet,
+    is_valid: impl Fn(&str) -> bool,
+) -> (Keymap, Vec<String>) {
+    let mut keys = commands::default_keymap(set);
     let mut problems = Vec::new();
     let Ok(raw) = std::fs::read_to_string(path) else {
         return (keys, problems);
@@ -253,8 +276,7 @@ pub fn load_keymap(path: &Path, is_valid: impl Fn(&str) -> bool) -> (Keymap, Vec
             continue;
         };
         if keystrokes.split_whitespace().all(&is_valid) {
-            let keystrokes = keystrokes.split_whitespace().collect::<Vec<_>>().join(" ");
-            keys.insert(known.id, keystrokes);
+            keys.insert(known.id, commands::normalise_keys(&keystrokes));
             chosen.push(known.id);
         } else {
             problems.push(format!(
@@ -352,7 +374,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keymap.json");
         set_keymap_entries(&path, &[("run", "f5".into())]).unwrap();
-        let (keys, problems) = load_keymap(&path, |_| true);
+        let (keys, problems) = load_keymap(&path, KeySet::Ctrl, |_| true);
         assert!(problems.is_empty());
         assert_eq!(keys["run"], "f5");
 
@@ -361,7 +383,7 @@ mod tests {
         set_keymap_entries(&path, &[("run", "  ctrl-r  ".into())]).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(raw.contains("// mine"));
-        let (keys, _) = load_keymap(&path, |_| true);
+        let (keys, _) = load_keymap(&path, KeySet::Ctrl, |_| true);
         assert_eq!(keys["run"], "ctrl-r");
         assert_eq!(keys["palette"], "ctrl-p");
 
@@ -371,7 +393,7 @@ mod tests {
         assert!(set_keymap_entries(&path, &[("nope", "f1".into())]).is_err());
         // Blank means no shortcut, and it stays that way.
         set_keymap_entries(&path, &[("run", "   ".into())]).unwrap();
-        let (keys, problems) = load_keymap(&path, |_| true);
+        let (keys, problems) = load_keymap(&path, KeySet::Ctrl, |_| true);
         assert_eq!(keys["run"], "");
         assert!(problems.is_empty());
     }
@@ -501,7 +523,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("keymap.json");
         std::fs::write(&path, r#"{"run": "f5", "explain": "??", "fly": "f1"}"#).unwrap();
-        let (keys, problems) = load_keymap(&path, |k| k != "??");
+        let (keys, problems) = load_keymap(&path, KeySet::Ctrl, |k| k != "??");
         assert_eq!(keys["run"], "f5");
         assert_eq!(keys["explain"], "ctrl-shift-enter");
         assert_eq!(problems.len(), 2);
@@ -554,6 +576,39 @@ mod privacy_tests {
                 PrivacyMode::Standard,
                 "start={start:?}\nfile:\n{raw}"
             );
+        }
+    }
+
+    #[test]
+    fn keymap_entries_win_under_the_cmd_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("keymap.json");
+        std::fs::write(&path, r#"{"palette": "cmd-j", "run": "ctrl-enter"}"#).unwrap();
+        let (keys, problems) = load_keymap(&path, KeySet::Cmd, |_| true);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(keys["palette"], "super-j");
+        // Its default was on the chosen key.
+        assert_eq!(keys["toggle_panel"], "");
+        assert_eq!(keys["run"], "ctrl-enter");
+        assert_eq!(keys["save_query"], "super-s");
+    }
+
+    #[test]
+    fn the_mac_modifier_setting_picks_the_key_set() {
+        for (text, on_mac) in [
+            ("{}", KeySet::Cmd),
+            (r#"{"mac_modifier": "cmd"}"#, KeySet::Cmd),
+            (r#"{"mac_modifier": "ctrl"}"#, KeySet::Ctrl),
+            (r#"{"mac_modifier": "Ctrl"}"#, KeySet::Ctrl),
+            (r#"{"mac_modifier": "hyper"}"#, KeySet::Cmd),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, text).unwrap();
+            let (settings, warning) = Settings::load(&path);
+            assert!(warning.is_none(), "{text}");
+            assert_eq!(settings.key_set_on(true), on_mac, "{text}");
+            assert_eq!(settings.key_set_on(false), KeySet::Ctrl, "{text}");
         }
     }
 }

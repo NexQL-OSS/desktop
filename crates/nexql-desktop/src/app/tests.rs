@@ -21,6 +21,7 @@ use super::ddl_dialog::DialogKind;
 use super::object_menu::MenuCommand;
 use super::server_tree::ServerGroup;
 use super::{AppEnv, NexqlDesktopApp, RailSection, ResultTab, UiEvent};
+use crate::commands::KeySet;
 use crate::notebook::CellRunStatus;
 use crate::server_config::{ConfigScript, SettingsFilter, config_script};
 use crate::server_objects::ServerObjectScript;
@@ -3306,12 +3307,32 @@ fn a_new_notebook_keeps_a_copy_of_unsaved_changes(cx: &mut TestAppContext) {
     });
 }
 
+/// The default shortcuts of the machine the tests run on.
+fn key_set() -> KeySet {
+    Settings::default().key_set()
+}
+
+/// What this platform presses where Linux presses `keys`: the command's own
+/// default for a table shortcut, else (a key of the text input) `cmd` for
+/// `ctrl` on macOS.
+fn on_platform(keys: &str) -> String {
+    if !cfg!(target_os = "macos") {
+        return keys.to_string();
+    }
+    match crate::commands::COMMANDS.iter().find(|c| c.keys == keys) {
+        Some(command) => crate::commands::default_keys(command, key_set()),
+        None => keys.replace("ctrl-", "cmd-"),
+    }
+}
+
 /// Opens the app with its shortcuts bound, as `run` does.
 fn open_bound_app(cx: &mut TestAppContext, dir: &Path) -> (App, VisualTestContext) {
     let (app, mut cx) = open_app(cx, dir, "", true, store());
     cx.update(|window, cx| {
         let keymap = app.read(cx).keymap.clone();
-        assert!(crate::commands::apply_keymap(&keymap, cx).is_empty());
+        let problems =
+            crate::commands::apply_keymap(&keymap, key_set(), cfg!(target_os = "macos"), cx);
+        assert!(problems.is_empty(), "{problems:?}");
         app.update(cx, |app, cx| {
             app.active_rail = RailSection::Sql;
             app.editor.update(cx, |editor, cx| {
@@ -3334,10 +3355,10 @@ fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppCo
         let stack = window.context_stack();
         assert!(stack.len() > 1, "the editor has focus");
         for command in crate::commands::COMMANDS {
-            let strokes: Vec<_> = command
-                .keys
+            let keys = crate::commands::default_keys(command, key_set());
+            let strokes: Vec<_> = keys
                 .split_whitespace()
-                .map(|k| gpui_kit::Keystroke::parse(k).unwrap())
+                .map(|k| gpui_kit::Keystroke::parse(Box::leak(k.into())).unwrap())
                 .collect();
             // No prefix may run something on its own either.
             for n in 1..=strokes.len() {
@@ -3345,9 +3366,15 @@ fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppCo
                     .key_bindings()
                     .borrow()
                     .bindings_for_input(&strokes[..n], &stack);
-                // The editor hears these two first and passes them on; the
-                // tests around this one press them.
-                let passed_on = ["close_overlay", "run", "find", "replace"].contains(&command.id);
+                // The editor hears these first and passes them on; the
+                // tests around this one press them. Its own Replace is
+                // Ctrl+H, or Cmd+Shift+F on macOS.
+                let replaces = if cfg!(target_os = "macos") {
+                    "format_sql"
+                } else {
+                    "replace"
+                };
+                let passed_on = ["close_overlay", "run", "find", replaces].contains(&command.id);
                 let found = &found[usize::from(passed_on)..];
                 let ok = if n < strokes.len() {
                     pending
@@ -3361,7 +3388,7 @@ fn every_default_shortcut_reaches_its_command_from_the_editor(cx: &mut TestAppCo
                 };
                 if !ok {
                     let by: Vec<_> = found.iter().map(|b| b.action().name()).collect();
-                    shadowed.push(format!("{} ({}): {by:?}", command.id, command.keys));
+                    shadowed.push(format!("{} ({keys}): {by:?}", command.id));
                 }
             }
         }
@@ -3398,7 +3425,7 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
     };
 
     // Ctrl+F opens find; typing finds every match, case ignored.
-    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-f"));
     draw(&mut cx);
     cx.simulate_input("select");
     draw(&mut cx);
@@ -3458,11 +3485,11 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
     app.update_in(&mut cx, |app, window, cx| {
         app.editor.update(cx, |e, cx| e.focus(window, cx))
     });
-    cx.simulate_keystrokes("ctrl-z");
+    cx.simulate_keystrokes(&on_platform("ctrl-z"));
     assert_eq!(value(&mut cx), "select 1;\npick 2;\nSELECT 3;");
 
     // Escape closes the bar and gives the keys back to the editor.
-    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-f"));
     draw(&mut cx);
     cx.simulate_keystrokes("escape");
     assert!(!bar(&mut cx).0);
@@ -3477,7 +3504,7 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
         app.editor
             .update(cx, |e, cx| e.set_selected_range(0..4, cx))
     });
-    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_keystrokes(&on_platform("ctrl-h"));
     draw(&mut cx);
     let (open, replace, ..) = bar(&mut cx);
     assert!(open && replace);
@@ -3498,7 +3525,7 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
         app.notebook_cell_key(CellKey::Edit, window, cx);
     });
     draw(&mut cx);
-    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-f"));
     draw(&mut cx);
     assert_eq!(target(&mut cx), FindTarget::NotebookSql);
     cx.simulate_keystrokes("escape");
@@ -3508,7 +3535,7 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
         app.notebook_cell_key(CellKey::Edit, window, cx);
     });
     draw(&mut cx);
-    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-f"));
     draw(&mut cx);
     assert_eq!(target(&mut cx), FindTarget::NotebookNote);
     cx.simulate_keystrokes("escape");
@@ -3517,7 +3544,7 @@ fn find_and_replace_open_in_the_sql_and_notebook_editors(cx: &mut TestAppContext
         app.toggle_notebook_view(window, cx)
     });
     draw(&mut cx);
-    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-f"));
     draw(&mut cx);
     assert_eq!(target(&mut cx), FindTarget::NotebookText);
     assert!(app.read_with(&cx, |app, _| app.find.as_ref().unwrap().open));
@@ -3538,7 +3565,7 @@ fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
         });
         draw(&mut cx);
         let tabs = app.read_with(&cx, |app, _| app.tabs.len());
-        cx.simulate_keystrokes("ctrl-t");
+        cx.simulate_keystrokes(&on_platform("ctrl-t"));
         draw(&mut cx);
         app.read_with(&cx, |app, _| {
             assert_eq!(app.tabs.len(), tabs + 1, "{preset}")
@@ -3557,7 +3584,7 @@ fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
             assert_eq!(sql(app, cx), before, "{preset}: the chord typed something");
         });
         app.update(&mut cx, |app, _| app.messages.clear());
-        cx.simulate_keystrokes("ctrl-enter");
+        cx.simulate_keystrokes(&on_platform("ctrl-enter"));
         draw(&mut cx);
         app.read_with(&cx, |app, cx| {
             assert!(
@@ -3572,7 +3599,7 @@ fn shortcuts_and_chords_work_in_both_editor_modes(cx: &mut TestAppContext) {
             assert_eq!(app.panel_align, super::PanelAlign::Center, "{preset}");
             assert_eq!(app.active_result_tab, ResultTab::History, "{preset}");
         });
-        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes(&on_platform("ctrl-k"));
         draw(&mut cx);
         app.read_with(&cx, |app, _| assert!(app.palette_open, "{preset}"));
         cx.simulate_keystrokes("escape");
@@ -3596,7 +3623,7 @@ fn shortcuts_work_with_nothing_open(cx: &mut TestAppContext) {
     draw(&mut cx);
     // Twice: closing the palette focuses the editor, which is not on screen.
     for _ in 0..2 {
-        cx.simulate_keystrokes("ctrl-k");
+        cx.simulate_keystrokes(&on_platform("ctrl-k"));
         draw(&mut cx);
         app.read_with(&cx, |app, _| assert!(app.palette_open));
         cx.simulate_keystrokes("escape");
@@ -3604,7 +3631,7 @@ fn shortcuts_work_with_nothing_open(cx: &mut TestAppContext) {
         app.read_with(&cx, |app, _| assert!(!app.palette_open));
     }
     // What the palette opened keeps its own focus.
-    cx.simulate_keystrokes("ctrl-k");
+    cx.simulate_keystrokes(&on_platform("ctrl-k"));
     draw(&mut cx);
     cx.simulate_input("theme");
     app.read_with(&cx, |app, cx| {
@@ -3617,7 +3644,7 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_bound_app(cx, dir.path());
     let path = dir.path().join("config/keymap.json");
-    let saved = || crate::settings::load_keymap(&path, |_| true).0;
+    let saved = || crate::settings::load_keymap(&path, key_set(), |_| true).0;
 
     // Find the sidebar command by name, and give it F9.
     cx.simulate_keystrokes("f1");
@@ -3638,7 +3665,7 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     draw(&mut cx);
     app.read_with(&cx, |app, _| assert!(!app.shortcuts.open));
-    cx.simulate_keystrokes("ctrl-b");
+    cx.simulate_keystrokes(&on_platform("ctrl-b"));
     draw(&mut cx);
     app.read_with(&cx, |app, _| {
         assert_eq!(app.sidebar_open, sidebar, "the old key is free")
@@ -3657,8 +3684,9 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
 
     // A typing key is refused; a taken one moves; everything can go back.
     app.update(&mut cx, |app, cx| {
-        app.set_shortcut("run", "ctrl-s", cx);
-        assert_eq!(app.keymap["run"], "ctrl-s");
+        let taken = on_platform("ctrl-s");
+        app.set_shortcut("run", &taken, cx);
+        assert_eq!(app.keymap["run"], taken);
         assert_eq!(app.keymap["save_query"], "");
         assert_eq!(app.keys_for("save_query"), None);
     });
@@ -3670,9 +3698,9 @@ fn a_recorded_shortcut_works_at_once_and_is_kept(cx: &mut TestAppContext) {
     app.update(&mut cx, |app, cx| {
         assert!(!app.keymap.values().any(|keys| keys == "a"));
         app.reset_all_shortcuts(cx);
-        assert_eq!(app.keymap, crate::commands::default_keymap());
+        assert_eq!(app.keymap, crate::commands::default_keymap(key_set()));
     });
-    assert_eq!(saved(), crate::commands::default_keymap());
+    assert_eq!(saved(), crate::commands::default_keymap(key_set()));
 }
 
 #[gpui_kit::test]
@@ -4660,17 +4688,17 @@ fn zoom_keys_apply_at_once_and_are_remembered(cx: &mut TestAppContext) {
     draw(&mut cx);
     let rem = |cx: &mut VisualTestContext| cx.update(|window, _| f32::from(window.rem_size()));
     assert_eq!(rem(&mut cx), 14.);
-    cx.simulate_keystrokes("ctrl-=");
+    cx.simulate_keystrokes(&on_platform("ctrl-="));
     draw(&mut cx);
     assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 110);
     assert!((rem(&mut cx) - 15.4).abs() < 0.01);
     assert_eq!(crate::kit::zpx(10.), gpui_kit::px(11.));
     let path = dir.path().join("config").join("settings.json");
     assert_eq!(Settings::load(&path).0.zoom, 110);
-    cx.simulate_keystrokes("ctrl--");
-    cx.simulate_keystrokes("ctrl--");
+    cx.simulate_keystrokes(&on_platform("ctrl--"));
+    cx.simulate_keystrokes(&on_platform("ctrl--"));
     assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 90);
-    cx.simulate_keystrokes("ctrl-0");
+    cx.simulate_keystrokes(&on_platform("ctrl-0"));
     draw(&mut cx);
     assert_eq!(app.read_with(&cx, |app, _| app.env.settings.zoom), 100);
     assert_eq!(rem(&mut cx), 14.);
@@ -4750,7 +4778,7 @@ fn format_sql_lays_out_the_selection_or_the_tab_and_on_save(cx: &mut TestAppCont
         });
     });
     draw(&mut cx);
-    cx.simulate_keystrokes("ctrl-shift-f");
+    cx.simulate_keystrokes(&on_platform("ctrl-shift-f"));
     draw(&mut cx);
     assert_eq!(editor_text(&cx, &app), "select 1;\nSELECT a\nFROM t");
     app.read_with(&cx, |app, _| {
@@ -5984,14 +6012,14 @@ fn ctrl_slash_comments_the_line_in_the_editor(cx: &mut TestAppContext) {
     let (app, mut cx) = open_bound_app(cx, dir.path());
     draw(&mut cx);
     cx.simulate_input("select 1");
-    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_keystrokes(&on_platform("ctrl-/"));
     draw(&mut cx);
     app.read_with(&cx, |app, cx| {
         assert!(!app.shortcuts.open);
         assert_eq!(app.editor.read(cx).value().as_str(), "-- select 1");
         assert_eq!(app.tabs[app.active_tab].sql, "-- select 1");
     });
-    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_keystrokes(&on_platform("ctrl-/"));
     draw(&mut cx);
     app.read_with(&cx, |app, cx| {
         assert_eq!(app.editor.read(cx).value().as_str(), "select 1")
@@ -6985,3 +7013,209 @@ mod cov_query;
 mod cov_settings;
 mod cov_tools;
 mod cov_tree;
+
+/// The text input's own bindings on macOS (gpui-base `input/base/state.rs`),
+/// which a build elsewhere does not have.
+fn mac_input_bindings() -> Vec<gpui_kit::KeyBinding> {
+    use gpui_kit::KeyBinding;
+    use gpui_kit::component::input::*;
+    const INPUT: Option<&str> = Some("Input");
+    vec![
+        KeyBinding::new("ctrl-h", Backspace, INPUT),
+        KeyBinding::new("ctrl-backspace", Backspace, INPUT),
+        KeyBinding::new("cmd-backspace", DeleteToBeginningOfLine, INPUT),
+        KeyBinding::new("ctrl-k", DeleteToEndOfLine, INPUT),
+        KeyBinding::new("cmd-delete", DeleteToEndOfLine, INPUT),
+        KeyBinding::new(
+            "cmd-enter",
+            Enter {
+                secondary: true,
+                shift: false,
+            },
+            INPUT,
+        ),
+        KeyBinding::new("ctrl-b", MoveLeft, INPUT),
+        KeyBinding::new("ctrl-f", MoveRight, INPUT),
+        KeyBinding::new("cmd-]", Indent, INPUT),
+        KeyBinding::new("cmd-[", Outdent, INPUT),
+        KeyBinding::new("ctrl-shift-a", SelectToStartOfLine, INPUT),
+        KeyBinding::new("ctrl-shift-e", SelectToEndOfLine, INPUT),
+        KeyBinding::new("cmd-a", SelectAll, INPUT),
+        KeyBinding::new("cmd-c", Copy, INPUT),
+        KeyBinding::new("cmd-x", Cut, INPUT),
+        KeyBinding::new("cmd-v", Paste, INPUT),
+        KeyBinding::new("ctrl-a", MoveHome, INPUT),
+        KeyBinding::new("ctrl-e", MoveEnd, INPUT),
+        KeyBinding::new("cmd-z", Undo, INPUT),
+        KeyBinding::new("cmd-shift-z", Redo, INPUT),
+        KeyBinding::new("cmd-.", ToggleCodeActions, INPUT),
+        KeyBinding::new("cmd-f", Search, INPUT),
+        KeyBinding::new("cmd-shift-f", Replace, INPUT),
+    ]
+}
+
+#[gpui_kit::test]
+fn on_a_mac_every_command_is_reached_past_the_inputs_own_keys(cx: &mut TestAppContext) {
+    use crate::commands::{COMMANDS, RunCommand, apply_keymap, default_keymap, extra_keys};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    cx.update(|_, cx| cx.bind_keys(mac_input_bindings()));
+    // Actions the input passes on when it has no use for them.
+    let passes_on = ["Search", "Replace", "Enter", "Escape"];
+    for preset in ["standard", "vim"] {
+        for set in [KeySet::Cmd, KeySet::Ctrl] {
+            app.update_in(&mut cx, |app, window, cx| {
+                app.env.settings.keymap_preset = preset.into();
+                app.vim.reset();
+                app.editor.update(cx, |editor, cx| editor.focus(window, cx));
+                cx.notify();
+            });
+            draw(&mut cx);
+            let mut shadowed = Vec::new();
+            cx.update(|window, cx| {
+                let keymap = default_keymap(set);
+                assert!(apply_keymap(&keymap, set, true, cx).is_empty());
+                let stack = window.context_stack();
+                assert!(stack.iter().any(|c| c.contains("Input")), "{stack:?}");
+                let wanted = COMMANDS.iter().map(|c| (c.id, keymap[c.id].clone())).chain(
+                    extra_keys(&keymap, set)
+                        .into_iter()
+                        .map(|(id, keys)| (id, keys.to_string())),
+                );
+                for (id, keys) in wanted {
+                    let strokes: Vec<_> = keys
+                        .split_whitespace()
+                        .map(|k| gpui_kit::Keystroke::parse(Box::leak(k.into())).unwrap())
+                        .collect();
+                    for n in 1..=strokes.len() {
+                        let (found, pending) = cx
+                            .key_bindings()
+                            .borrow()
+                            .bindings_for_input(&strokes[..n], &stack);
+                        let ok = if n < strokes.len() {
+                            pending
+                        } else {
+                            found
+                                .iter()
+                                .find(|b| {
+                                    let name = b.action().name();
+                                    !passes_on.iter().any(|a| name.ends_with(&format!("::{a}")))
+                                })
+                                .and_then(|b| b.action().as_any().downcast_ref::<RunCommand>())
+                                .is_some_and(|run| run.id == id)
+                        };
+                        if !ok {
+                            let by: Vec<_> = found.iter().map(|b| b.action().name()).collect();
+                            shadowed.push(format!("{id} ({keys}): {by:?}"));
+                        }
+                    }
+                }
+            });
+            assert!(shadowed.is_empty(), "{preset} {set:?}: {shadowed:#?}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn a_terminal_gets_ctrl_keys_but_not_cmd_keys_on_a_mac(cx: &mut TestAppContext) {
+    use crate::commands::{apply_keymap, default_keymap};
+    let dir = tempfile::tempdir().unwrap();
+    let (_app, mut cx) = open_bound_app(cx, dir.path());
+    cx.update(|_, cx| {
+        let stack = [
+            gpui_kit::KeyContext::parse("NexqlWorkspace").unwrap(),
+            gpui_kit::KeyContext::parse("PsqlTerminal").unwrap(),
+        ];
+        let runs = |cx: &gpui_kit::App, key: &'static str| {
+            let stroke = gpui_kit::Keystroke::parse(key).unwrap();
+            let map = cx.key_bindings();
+            let (found, _) = map.borrow().bindings_for_input(&[stroke], &stack);
+            !found.is_empty()
+        };
+        assert!(apply_keymap(&default_keymap(KeySet::Cmd), KeySet::Cmd, true, cx).is_empty());
+        assert!(runs(cx, "cmd-k"), "Cmd+K opens the palette");
+        assert!(!runs(cx, "ctrl-tab"), "psql's");
+        assert!(apply_keymap(&default_keymap(KeySet::Ctrl), KeySet::Ctrl, true, cx).is_empty());
+        assert!(!runs(cx, "ctrl-k"), "psql's");
+    });
+}
+
+#[gpui_kit::test]
+fn a_mac_user_from_before_is_offered_the_ctrl_keys_once(cx: &mut TestAppContext) {
+    use super::toast::ToastAction;
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let path = dir.path().join("config/settings.json");
+    std::fs::write(&path, "{\n  // mine\n  \"onboarding_done\": true\n}\n").unwrap();
+    // Act as the Mac: the defaults are the Cmd set.
+    app.update(&mut cx, |app, cx| {
+        app.mac = true;
+        app.rebind_keys(cx);
+        assert_eq!(app.keymap["run"], "super-enter");
+        app.offer_ctrl_keys_once(cx);
+        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.toasts[0].actions, [ToastAction::UseCtrlKeys]);
+        // Offers about connections come and go; this stays.
+        app.clear_mode_offer();
+        assert_eq!(app.toasts.len(), 1);
+    });
+    draw(&mut cx);
+    cx.simulate_keystrokes("alt-1");
+    draw(&mut cx);
+    app.update(&mut cx, |app, cx| {
+        assert!(app.toasts.is_empty());
+        assert_eq!(app.env.settings.mac_modifier, "ctrl");
+        assert_eq!(app.keymap["run"], "ctrl-enter");
+        app.offer_ctrl_keys_once(cx);
+        assert!(app.toasts.is_empty(), "once");
+    });
+    assert_eq!(Settings::load(&path).0.mac_modifier, "ctrl");
+    cx.simulate_keystrokes("ctrl-b");
+    assert!(
+        app.read_with(&cx, |app, _| !app.sidebar_open),
+        "bound at once"
+    );
+}
+
+#[gpui_kit::test]
+fn the_shortcut_keys_row_is_for_macs_and_rebinds_at_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    let show =
+        |app: &mut NexqlDesktopApp, mac: bool, cx: &mut gpui_kit::Context<NexqlDesktopApp>| {
+            app.mac = mac;
+            app.rebind_keys(cx);
+            app.active_rail = RailSection::Settings;
+            app.settings_page = super::settings_view::SettingsPage::Editor;
+            cx.notify();
+        };
+    app.update(&mut cx, |app, cx| show(app, false, cx));
+    draw(&mut cx);
+    assert!(cx.debug_bounds("mac-modifier-btn-1").is_none());
+
+    app.update(&mut cx, |app, cx| show(app, true, cx));
+    app.update_in(&mut cx, |app, window, cx| app.open_new_window(window, cx));
+    cx.run_until_parked();
+    let other = cx.update(|_, cx| super::windows::others(u64::MAX, cx))[1]
+        .1
+        .clone();
+    cx.update(|_, cx| {
+        other.update(cx, |other, cx| {
+            other.mac = true;
+            other.rebind_keys(cx);
+            assert_eq!(other.keymap["palette"], "super-k");
+        })
+    });
+    draw(&mut cx);
+    for (button, run) in [
+        ("mac-modifier-btn-1", "ctrl-enter"),
+        ("mac-modifier-btn-0", "super-enter"),
+    ] {
+        let at = cx.debug_bounds(button).expect(button).center();
+        cx.simulate_click(at, Default::default());
+        cx.run_until_parked();
+        draw(&mut cx);
+        app.read_with(&cx, |app, _| assert_eq!(app.keymap["run"], run));
+        cx.update(|_, cx| assert_eq!(other.read(cx).keymap["run"], run));
+    }
+}

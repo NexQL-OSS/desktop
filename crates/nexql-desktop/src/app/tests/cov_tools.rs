@@ -371,7 +371,7 @@ fn maintenance_builds_runs_and_shows_vacuum_progress(cx: &mut TestAppContext) {
         cx.notify();
     });
     draw(&mut cx);
-    cx.simulate_keystrokes("ctrl-enter");
+    cx.simulate_keystrokes(&on_platform("ctrl-enter"));
     wait_until(&mut cx, &app, "analyze", |app, _| app.ws.running.is_none());
     app.read_with(&cx, |app, _| {
         assert!(logged(app, "zz_cov_tools_maint"), "{:?}", app.ws.dba.log);

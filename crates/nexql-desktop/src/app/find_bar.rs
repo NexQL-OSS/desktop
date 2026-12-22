@@ -444,7 +444,7 @@ impl NexqlDesktopApp {
                     } else {
                         LucideIcon::ChevronRight
                     },
-                    "Toggle replace (Ctrl H)",
+                    self.tip("Toggle replace", "replace"),
                     bar.replace_open,
                     24.,
                     14.,

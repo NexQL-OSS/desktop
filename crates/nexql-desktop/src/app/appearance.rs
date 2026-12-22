@@ -496,6 +496,19 @@ impl NexqlDesktopApp {
         )
     }
 
+    /// How to zoom from the keyboard, with the keys bound now.
+    fn zoom_hint(&self) -> String {
+        let keys: Vec<String> = ["zoom_in", "zoom_out", "zoom_reset"]
+            .into_iter()
+            .filter_map(|id| self.keys_for(id))
+            .collect();
+        if keys.is_empty() {
+            "Applied at once.".into()
+        } else {
+            format!("Applied at once. {} zoom from anywhere.", keys.join(", "))
+        }
+    }
+
     pub(super) fn render_fonts_section(&self, cx: &mut Context<Self>) -> AnyElement {
         let settings = &self.env.settings;
         let zoom = settings.zoom;
@@ -521,57 +534,54 @@ impl NexqlDesktopApp {
             );
         let picker = self.settings_form.font_picker;
         let size_label = |v: f32| format!("{v} px");
-        self.section(
-            "Fonts and zoom",
-            "Applied at once. Ctrl+= , Ctrl+- and Ctrl+0 zoom from anywhere.",
-        )
-        .child(self.setting_row("Zoom", "Scales the whole window.", zoom_control))
-        .child(self.divider())
-        .child(self.setting_row(
-            "Interface font",
-            "Menus, trees, tabs and buttons.",
-            self.font_button(false, cx),
-        ))
-        .when(picker == Some(false), |el| {
-            el.child(self.font_list(false, cx))
-        })
-        .child(self.setting_row(
-            "Interface size",
-            "Size of body text.",
-            self.stepper(
-                "ui-size",
-                size_label(settings.ui_font_size),
-                settings.ui_font_size,
-                UI_FONT_SIZES,
-                1.,
-                cx,
-                |s, v| s.ui_font_size = v,
-            ),
-        ))
-        .child(self.divider())
-        .child(self.setting_row(
-            "Editor font",
-            "SQL editors, notebooks and other code. A monospace font lines up best.",
-            self.font_button(true, cx),
-        ))
-        .when(picker == Some(true), |el| {
-            el.child(self.font_list(true, cx))
-        })
-        .child(self.setting_row(
-            "Editor size",
-            "Size of the text in SQL editors and notebooks.",
-            self.stepper(
-                "editor-size",
-                size_label(settings.editor_font_size),
-                settings.editor_font_size,
-                EDITOR_FONT_SIZES,
-                0.5,
-                cx,
-                |s, v| s.editor_font_size = v,
-            ),
-        ))
-        .child(self.reset_button("reset-appearance", cx, Self::reset_appearance))
-        .into_any_element()
+        self.section("Fonts and zoom", self.zoom_hint())
+            .child(self.setting_row("Zoom", "Scales the whole window.", zoom_control))
+            .child(self.divider())
+            .child(self.setting_row(
+                "Interface font",
+                "Menus, trees, tabs and buttons.",
+                self.font_button(false, cx),
+            ))
+            .when(picker == Some(false), |el| {
+                el.child(self.font_list(false, cx))
+            })
+            .child(self.setting_row(
+                "Interface size",
+                "Size of body text.",
+                self.stepper(
+                    "ui-size",
+                    size_label(settings.ui_font_size),
+                    settings.ui_font_size,
+                    UI_FONT_SIZES,
+                    1.,
+                    cx,
+                    |s, v| s.ui_font_size = v,
+                ),
+            ))
+            .child(self.divider())
+            .child(self.setting_row(
+                "Editor font",
+                "SQL editors, notebooks and other code. A monospace font lines up best.",
+                self.font_button(true, cx),
+            ))
+            .when(picker == Some(true), |el| {
+                el.child(self.font_list(true, cx))
+            })
+            .child(self.setting_row(
+                "Editor size",
+                "Size of the text in SQL editors and notebooks.",
+                self.stepper(
+                    "editor-size",
+                    size_label(settings.editor_font_size),
+                    settings.editor_font_size,
+                    EDITOR_FONT_SIZES,
+                    0.5,
+                    cx,
+                    |s, v| s.editor_font_size = v,
+                ),
+            ))
+            .child(self.reset_button("reset-appearance", cx, Self::reset_appearance))
+            .into_any_element()
     }
 
     pub(super) fn render_formatting_section(&self, cx: &mut Context<Self>) -> AnyElement {

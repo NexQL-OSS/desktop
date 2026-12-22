@@ -206,7 +206,11 @@ impl NexqlDesktopApp {
     /// A settings card in the extension's Settings Hub style: a header band
     /// with the title and a one-line description, then a padded body that
     /// the caller's children fill.
-    pub(super) fn section(&self, title: &'static str, description: &'static str) -> gpui_kit::Div {
+    pub(super) fn section(
+        &self,
+        title: &'static str,
+        description: impl Into<gpui_kit::SharedString>,
+    ) -> gpui_kit::Div {
         self.kit().card(title, Some(description.into()))
     }
 
@@ -274,12 +278,14 @@ impl NexqlDesktopApp {
         for (idx, (value, label)) in options.iter().enumerate() {
             let value = *value;
             let on_pick = on_pick.clone();
-            tray = tray.child(kit.segment((id, idx), *label, value == current).on_click(
-                cx.listener(move |this, _, window, cx| {
-                    on_pick(this, value, window, cx);
-                    cx.notify();
-                }),
-            ));
+            tray = tray.child(
+                kit.segment((id, idx), *label, value == current)
+                    .debug_selector(move || format!("{id}-{idx}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        on_pick(this, value, window, cx);
+                        cx.notify();
+                    })),
+            );
         }
         tray
     }

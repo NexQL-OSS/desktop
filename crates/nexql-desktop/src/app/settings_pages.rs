@@ -22,6 +22,7 @@ use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
 use super::NexqlDesktopApp;
 use super::ui::Btn;
 use super::ui::TextScale as _;
+use crate::commands::KeySet;
 use crate::settings::Settings;
 
 /// A page of the Settings screen.
@@ -550,6 +551,14 @@ impl NexqlDesktopApp {
         self.log(format!("Keymap preset set to {preset}"));
     }
 
+    /// The macOS choice between the `Cmd` and `Ctrl` shortcuts; binds them at
+    /// once.
+    pub(super) fn set_mac_modifier(&mut self, value: &str, cx: &mut Context<Self>) {
+        self.env.settings.mac_modifier = value.to_string();
+        self.save_settings();
+        self.rebind_keys(cx);
+    }
+
     pub(super) fn render_editor_page(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let settings = &self.env.settings;
         let vim = settings.keymap_preset == "vim";
@@ -566,6 +575,22 @@ impl NexqlDesktopApp {
                     |this, vim, _, _| this.set_keymap_preset(if vim { "vim" } else { "standard" }),
                 ),
             ))
+            .when(self.mac, |el| {
+                let cmd = self.key_set() == KeySet::Cmd;
+                el.child(self.divider()).child(self.setting_row(
+                    "Shortcut keys",
+                    "The modifier of the default shortcuts. Shortcuts you changed stay as they are.",
+                    self.choice(
+                        "mac-modifier-btn",
+                        &[(true, "Cmd"), (false, "Ctrl")],
+                        cmd,
+                        cx,
+                        |this, cmd, _, cx| {
+                            this.set_mac_modifier(if cmd { "cmd" } else { "ctrl" }, cx)
+                        },
+                    ),
+                ))
+            })
             .child(self.divider())
             .child(self.setting_row(
                 "Autocomplete",

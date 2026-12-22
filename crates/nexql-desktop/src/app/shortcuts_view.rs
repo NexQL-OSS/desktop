@@ -13,9 +13,10 @@ use gpui_kit::{
 use super::NexqlDesktopApp;
 use super::ui::{Btn, CARD_RADIUS, RADIUS, TextScale as _};
 use crate::commands::{
-    self, COMMANDS, Command, apply_keymap, clash, conflicts, is_stroke, pretty_keys, stroke_text,
+    self, COMMANDS, Command, KeySet, apply_keymap, clash, conflicts, default_keys, extra_keys,
+    is_stroke, mod_name, pretty_keys, primary_held, stroke_text,
 };
-use crate::settings::set_keymap_entries;
+use crate::settings::{load_keymap, set_keymap_entries};
 
 /// A chord is two strokes; a third starts over.
 const MAX_STROKES: usize = 2;
@@ -44,7 +45,7 @@ impl ShortcutsUi {
 
 /// Why `keys` should not be a shortcut, if so. Plain characters are refused:
 /// binding one would make it impossible to type.
-fn unusable(keys: &[String]) -> Option<String> {
+fn unusable(keys: &[String], mac: bool) -> Option<String> {
     let first = keys.first()?;
     let has_modifier = ["ctrl-", "alt-", "super-"]
         .iter()
@@ -52,8 +53,10 @@ fn unusable(keys: &[String]) -> Option<String> {
     let key = first.trim_start_matches("shift-");
     let is_function =
         key.len() > 1 && key.starts_with('f') && key[1..].bytes().all(|b| b.is_ascii_digit());
-    (!has_modifier && !is_function)
-        .then(|| "Start with Ctrl, Alt or a function key, so typing still works.".to_string())
+    (!has_modifier && !is_function).then(|| {
+        let name = mod_name(mac);
+        format!("Start with {name}, Alt or a function key, so typing still works.")
+    })
 }
 
 impl NexqlDesktopApp {
@@ -62,7 +65,40 @@ impl NexqlDesktopApp {
         self.keymap
             .get(id)
             .filter(|keys| !keys.is_empty())
-            .map(|keys| pretty_keys(keys))
+            .map(|keys| self.pretty(keys))
+    }
+
+    /// `keys` as this machine names them.
+    pub(super) fn pretty(&self, keys: &str) -> String {
+        pretty_keys(keys, self.mac)
+    }
+
+    /// The default shortcuts in force.
+    pub(super) fn key_set(&self) -> KeySet {
+        self.env.settings.key_set_on(self.mac)
+    }
+
+    /// What the main modifier of this machine is called.
+    pub(super) fn mod_name(&self) -> &'static str {
+        mod_name(self.mac)
+    }
+
+    /// Reads the keymap again, for a changed key set, and binds it.
+    pub(super) fn rebind_keys(&mut self, cx: &mut Context<Self>) {
+        let problems = self.reload_keymap(cx);
+        let more = apply_keymap(&self.keymap, self.key_set(), self.mac, cx);
+        for problem in problems.into_iter().chain(more) {
+            self.log(problem);
+        }
+        cx.notify();
+    }
+
+    /// Takes `keymap.json` over the defaults in force, without binding.
+    pub(super) fn reload_keymap(&mut self, cx: &gpui_kit::App) -> Vec<String> {
+        let path = self.env.config_dir.join("keymap.json");
+        let (keymap, problems) = load_keymap(&path, self.key_set(), |k| is_stroke(k, cx));
+        self.keymap = keymap;
+        problems
     }
 
     /// A tooltip with the command's current shortcut after it.
@@ -102,12 +138,17 @@ impl NexqlDesktopApp {
             .value()
             .trim()
             .to_ascii_lowercase();
+        let extra = extra_keys(&self.keymap, self.key_set());
         COMMANDS
             .iter()
             .filter(|c| {
                 let keys = self.keymap.get(c.id).map_or("", String::as_str);
                 if self.shortcuts.by_keys {
-                    return pressed.is_empty() || clash(keys, &pressed);
+                    return pressed.is_empty()
+                        || clash(keys, &pressed)
+                        || extra
+                            .iter()
+                            .any(|(id, more)| *id == c.id && clash(more, &pressed));
                 }
                 // Every word somewhere: "panel ctrl" finds what you expect.
                 let hay = format!(
@@ -115,7 +156,7 @@ impl NexqlDesktopApp {
                     c.label,
                     c.about,
                     c.group.label(),
-                    pretty_keys(keys)
+                    self.pretty(keys)
                 )
                 .to_ascii_lowercase();
                 text.split_whitespace().all(|word| hay.contains(word))
@@ -171,10 +212,16 @@ impl NexqlDesktopApp {
             // Text goes to the search box. A shortcut would act on the
             // window behind this one, so it does nothing here.
             let m = &key.modifiers;
-            let editing = m.control && matches!(name, "a" | "c" | "v" | "x" | "z" | "y");
+            let editing =
+                primary_held(m, self.mac) && matches!(name, "a" | "c" | "v" | "x" | "z" | "y");
             let is_ours = {
                 let stroke = stroke_text(key);
-                self.keymap.values().any(|keys| clash(keys, &stroke))
+                let extra = extra_keys(&self.keymap, self.key_set());
+                self.keymap
+                    .values()
+                    .map(String::as_str)
+                    .chain(extra.into_iter().map(|(_, keys)| keys))
+                    .any(|keys| clash(keys, &stroke))
             };
             return is_ours && !editing;
         }
@@ -227,7 +274,7 @@ impl NexqlDesktopApp {
             self.stop_recording();
             return;
         }
-        if let Some(why) = unusable(&self.shortcuts.strokes) {
+        if let Some(why) = unusable(&self.shortcuts.strokes, self.mac) {
             self.shortcuts.strokes.clear();
             self.shortcuts.note = Some((why, true));
             return;
@@ -252,7 +299,7 @@ impl NexqlDesktopApp {
         let mut note = if keys.is_empty() {
             format!("{label} has no shortcut now.")
         } else {
-            format!("{label} is now {}.", pretty_keys(keys))
+            format!("{label} is now {}.", self.pretty(keys))
         };
         if !lost.is_empty() {
             note.push_str(&format!(" Removed from: {}.", lost.join(", ")));
@@ -261,10 +308,11 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        let set = self.key_set();
         let changes = COMMANDS
             .iter()
-            .filter(|c| self.keymap.get(c.id).map(String::as_str) != Some(c.keys))
-            .map(|c| (c.id, c.keys.to_string()))
+            .map(|c| (c.id, default_keys(c, set)))
+            .filter(|(id, keys)| self.keymap.get(id) != Some(keys))
             .collect();
         self.save_shortcuts(changes, "Every shortcut is back to its default.".into(), cx);
     }
@@ -281,7 +329,7 @@ impl NexqlDesktopApp {
         match set_keymap_entries(&path, &changes) {
             Ok(()) => {
                 self.keymap.extend(changes);
-                let problems = apply_keymap(&self.keymap, cx);
+                let problems = apply_keymap(&self.keymap, self.key_set(), self.mac, cx);
                 self.publish(super::windows::Change::Keymap(self.keymap.clone()));
                 self.shortcuts.note = Some(match problems.first() {
                     None => (note, false),
@@ -304,7 +352,8 @@ impl NexqlDesktopApp {
         let id = command.id;
         let recording = self.shortcuts.recording == Some(id);
         let current = self.keymap.get(id).map_or("", String::as_str);
-        let custom = current != command.keys;
+        let default = default_keys(command, self.key_set());
+        let custom = current != default;
         let selected = idx == self.shortcuts.selected;
         let pressed = self.shortcuts.strokes.join(" ");
         let taken = if recording && !pressed.is_empty() {
@@ -343,7 +392,7 @@ impl NexqlDesktopApp {
                 .child(if pressed.is_empty() {
                     "Press keys…".to_string()
                 } else {
-                    pretty_keys(&pressed)
+                    self.pretty(&pressed)
                 })
                 .into_any_element()
         } else if current.is_empty() {
@@ -351,7 +400,7 @@ impl NexqlDesktopApp {
         } else {
             let mut chips = h_flex().gap_1().items_center();
             for stroke in current.split_whitespace() {
-                chips = chips.child(self.kbd(pretty_keys(stroke)));
+                chips = chips.child(self.kbd(self.pretty(stroke)));
             }
             chips.into_any_element()
         };
@@ -375,11 +424,11 @@ impl NexqlDesktopApp {
                 );
         } else {
             if custom {
-                let tip = format!("Reset to {}", pretty_keys(command.keys));
+                let tip = format!("Reset to {}", self.pretty(&default));
                 actions = actions.child(
                     self.icon_button(("sc-reset", idx), LucideIcon::RotateCcw, tip, false)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.set_shortcut(id, command.keys, cx);
+                            this.set_shortcut(id, &default, cx);
                             cx.notify();
                         })),
                 );
@@ -442,9 +491,10 @@ impl NexqlDesktopApp {
         let border = self.c(self.palette.border);
         let matches = self.shortcut_matches(cx);
         let ui = &self.shortcuts;
+        let set = self.key_set();
         let changed = COMMANDS
             .iter()
-            .any(|c| self.keymap.get(c.id).map(String::as_str) != Some(c.keys));
+            .any(|c| self.keymap.get(c.id) != Some(&default_keys(c, set)));
 
         // One child per row, so the scroll handle can find a row by index.
         let mut list = v_flex()
@@ -496,7 +546,7 @@ impl NexqlDesktopApp {
                 .child(if ui.strokes.is_empty() {
                     self.muted("Press a shortcut to see what it does…")
                 } else {
-                    self.kbd(pretty_keys(&ui.strokes.join(" ")))
+                    self.kbd(self.pretty(&ui.strokes.join(" ")))
                 })
                 .into_any_element()
         } else {
@@ -627,7 +677,7 @@ mod tests {
     fn typing_keys_cannot_become_shortcuts() {
         let bad = |keys: &str| {
             let keys: Vec<String> = keys.split(' ').map(str::to_string).collect();
-            unusable(&keys).is_some()
+            unusable(&keys, false).is_some()
         };
         assert!(bad("a"));
         assert!(bad("shift-a"));

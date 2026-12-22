@@ -53,6 +53,8 @@ pub(super) enum ToastAction {
     Switch(AccessMode),
     /// The profile itself caps the mode; only its settings can change that.
     EditConnection,
+    /// Goes back to the `Ctrl` shortcuts on macOS.
+    UseCtrlKeys,
 }
 
 impl ToastAction {
@@ -62,6 +64,7 @@ impl ToastAction {
             Self::SwitchAndRun(mode) => format!("Switch to {} and run", mode_label(mode)),
             Self::Switch(mode) => format!("Switch to {}", mode_label(mode)),
             Self::EditConnection => "Edit connection".into(),
+            Self::UseCtrlKeys => "Use Ctrl".into(),
         }
     }
 }
@@ -71,6 +74,13 @@ pub(super) struct Toast {
     title: String,
     detail: String,
     pub actions: Vec<ToastAction>,
+}
+
+impl Toast {
+    /// Said once, so it stays until the person closes or answers it.
+    fn is_notice(&self) -> bool {
+        self.actions.contains(&ToastAction::UseCtrlKeys)
+    }
 }
 
 /// `sql` on one line, shortened, so the person sees what would run. Line
@@ -120,7 +130,7 @@ impl NexqlDesktopApp {
             return;
         }
         // Only the latest offer means anything.
-        self.toasts.clear();
+        self.clear_offers();
         self.push_toast(
             format!("Blocked by {} mode", mode_label(self.ws.access_mode)),
             detail,
@@ -147,11 +157,13 @@ impl NexqlDesktopApp {
         if self.toasts.len() > MAX_TOASTS {
             self.toasts.remove(0);
         }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TOAST_FOR).await;
-            let _ = this.update(cx, |app, cx| app.close_toast(id, cx));
-        })
-        .detach();
+        if !self.toasts.last().is_some_and(Toast::is_notice) {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(TOAST_FOR).await;
+                let _ = this.update(cx, |app, cx| app.close_toast(id, cx));
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -170,7 +182,40 @@ impl NexqlDesktopApp {
     pub(super) fn clear_mode_offer(&mut self) {
         self.ws.blocked_run = None;
         if !self.background {
-            self.toasts.clear();
+            self.clear_offers();
+        }
+    }
+
+    /// Closes every toast but a notice.
+    pub(super) fn clear_offers(&mut self) {
+        self.toasts.retain(Toast::is_notice);
+    }
+
+    /// Tells a Mac user from before, once, that shortcuts now use `Cmd`.
+    pub(super) fn offer_ctrl_keys_once(&mut self, cx: &mut Context<Self>) {
+        let store = &self.env.state_store;
+        let file = std::fs::read_to_string(self.env.config_dir.join("settings.json")).ok();
+        let noticed = crate::first_run::mac_keys_noticed(store);
+        if !crate::first_run::mac_keys_notice_due(self.mac, file.as_deref(), noticed) {
+            return;
+        }
+        let mut said = Vec::new();
+        if let Some(keys) = self.keys_for("run") {
+            said.push(format!("{keys} runs"));
+        }
+        if let Some(keys) = self.keys_for("palette") {
+            said.push(format!("{keys} opens the palette"));
+        }
+        let detail = format!("{}. Use Ctrl instead?", said.join(", "));
+        let title = "Shortcuts now use Cmd".to_string();
+        self.log(format!(
+            "{title}. Settings > Editor & keys can switch back to Ctrl."
+        ));
+        self.push_toast(title, detail, vec![ToastAction::UseCtrlKeys], cx);
+        if let Err(why) = crate::first_run::mark_mac_keys_noticed(&self.env.state_store) {
+            self.log(format!(
+                "Could not save that the shortcut notice was shown: {why}"
+            ));
         }
     }
 
@@ -198,8 +243,13 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if action == ToastAction::UseCtrlKeys {
+            self.toasts.retain(|t| !t.is_notice());
+            self.set_mac_modifier("ctrl", cx);
+            return;
+        }
         let blocked = self.ws.blocked_run.take();
-        self.toasts.clear();
+        self.clear_offers();
         match action {
             ToastAction::RunOnce(mode) => {
                 self.log(format!(
@@ -219,6 +269,8 @@ impl NexqlDesktopApp {
                     self.open_connection_editor_for(&name, window, cx);
                 }
             }
+            // Answered above.
+            ToastAction::UseCtrlKeys => {}
         }
         cx.notify();
     }

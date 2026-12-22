@@ -373,6 +373,11 @@ impl NexqlDesktopApp {
         if old.keymap_preset != new.keymap_preset {
             self.vim.reset();
         }
+        // The window that changed it has bound the keys; this one only lists
+        // them.
+        if old.mac_modifier != new.mac_modifier {
+            self.reload_keymap(cx);
+        }
         if old.privacy != new.privacy {
             self.ai.tools = None;
         }
