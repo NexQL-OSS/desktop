@@ -19,9 +19,20 @@ Needs a paid Apple Developer account.
 
 Signing needs both the certificate and the notary key. The app and the bare
 binary in the .tar.gz get the hardened runtime (entitlements in
-`packaging/macos/entitlements.plist`, none beyond the runtime); the .dmg is
-signed, notarized and stapled. The .tar.gz binary is signed but not notarized.
+`packaging/macos/entitlements.plist`, none beyond the runtime). The app is
+notarized and stapled first, then packed twice: as `.app.zip`, which in-app
+updates use to replace the whole app, and in the .dmg, which is signed,
+notarized and stapled as well. The build stops unless `spctl` calls the app
+"Notarized Developer ID". The .tar.gz binary is signed but not notarized.
 The temporary keychain is deleted at the end, even on failure.
+
+When the first signed release is out, add the repository **variable** (not a
+secret) `MACOS_SIGNING_REQUIRED` with the value `true`. From then on a tag
+build without the signing secrets fails instead of shipping an unsigned app.
+
+In-app updates check the new app with `codesign --verify --deep --strict`, and
+refuse one signed by another team than the installed app. Changing the Apple
+team therefore needs one manual install of the .dmg.
 
 ## Windows (Azure Trusted Signing)
 

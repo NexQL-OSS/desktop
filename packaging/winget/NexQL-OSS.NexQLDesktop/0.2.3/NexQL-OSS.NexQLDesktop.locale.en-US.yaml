@@ -1,0 +1,22 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: NexQL-OSS.NexQLDesktop
+PackageVersion: 0.2.3
+PackageLocale: en-US
+Publisher: NexQL-OSS # TODO confirm; matches Manufacturer in the MSI
+PublisherUrl: https://github.com/NexQL-OSS
+PublisherSupportUrl: https://github.com/NexQL-OSS/desktop/issues
+PackageName: NexQL Desktop
+PackageUrl: https://nexql.astrx.dev/desktop
+License: Apache-2.0 OR GPL-3.0-only # no LICENSE file in the repo root yet; add LicenseUrl once there is one
+ShortDescription: Native PostgreSQL workbench, read-only by default.
+Description: NexQL Desktop is a native PostgreSQL workbench written in Rust. It opens every connection in READ mode, keeps query history encrypted, and shares one config with NexQL for VS Code and NexQL MCP.
+Moniker: nexql
+Tags:
+  - database
+  - postgres
+  - postgresql
+  - sql
+  - developer-tools
+ReleaseNotesUrl: https://github.com/NexQL-OSS/desktop/blob/main/CHANGELOG.md
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

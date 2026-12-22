@@ -319,4 +319,4 @@ NEXQL_TEST_PG_URL='postgres://postgres@127.0.0.1:55439/postgres?sslmode=disable'
 
 ## Design and license
 
-Architecture decision records are in [`docs/adr/`](docs/adr/). The crates are licensed `Apache-2.0 OR GPL-3.0-only`.
+Architecture decision records are in [`docs/adr/`](docs/adr/). The crates in this repository are licensed `Apache-2.0 OR GPL-3.0-only` ([Apache](LICENSE-APACHE), [GPL](LICENSE-GPL)). The shared `nexql-*` crates from [`nexql-oss/mcp`](https://github.com/NexQL-OSS/mcp), which every build includes, are `GPL-3.0-only`.

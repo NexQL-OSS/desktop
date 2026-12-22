@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# Builds NexQL Desktop.app and a drag-to-Applications .dmg around it.
+# Builds NexQL Desktop.app, a drag-to-Applications .dmg around it, and the
+# zipped app (nexql-desktop-macos-<LABEL>.app.zip) that in-app updates use.
 #   BIN_PATH   the release binary (required)
 #   LABEL      arm64 or x86_64, for the file name (required)
-#   OUT_DIR    where the .dmg goes (default: dist)
+#   OUT_DIR    where both files go (default: dist)
 # Unsigned by default: the app is ad-hoc signed, not notarized, and Gatekeeper
 # asks once on first open. Set SIGN_IDENTITY (a Developer ID Application
 # identity already in a keychain) to sign with the hardened runtime and sign
 # the dmg. Also set NOTARY_KEY_PATH, NOTARY_KEY_ID and NOTARY_ISSUER (an App
-# Store Connect API key) to notarize and staple it. See docs/code-signing.md.
+# Store Connect API key) to notarize and staple the app and the .dmg. See docs/code-signing.md.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -44,8 +45,34 @@ else
   codesign --force --deep --sign - "$APP"
 fi
 
-ln -s /Applications "${STAGE}/Applications"
+# notarize <file to send>: waits for Apple's verdict.
+notarize() {
+  : "${NOTARY_KEY_ID:?set NOTARY_KEY_ID}" "${NOTARY_ISSUER:?set NOTARY_ISSUER}"
+  local log
+  log="$(mktemp)"
+  xcrun notarytool submit "$1" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" \
+    --issuer "$NOTARY_ISSUER" --wait --timeout 30m | tee "$log"
+  # notarytool exits 0 for a rejected upload, so read the verdict.
+  grep -q 'status: Accepted' "$log" || { echo "Notarization was not accepted" >&2; exit 1; }
+}
+
 mkdir -p "$OUT_DIR"
+ZIP="${OUT_DIR}/nexql-desktop-macos-${LABEL}.app.zip"
+zip_app() {
+  rm -f "$ZIP"
+  ditto -c -k --keepParent "$APP" "$ZIP"
+}
+zip_app
+if [ -n "${SIGN_IDENTITY:-}" ] && [ -n "${NOTARY_KEY_PATH:-}" ]; then
+  # The app gets its own ticket, so that it opens offline however it arrived.
+  notarize "$ZIP"
+  xcrun stapler staple "$APP"
+  xcrun stapler validate "$APP"
+  spctl --assess --type execute -vv "$APP" 2>&1 | tee /dev/stderr | grep -q 'Notarized Developer ID'
+  zip_app
+fi
+
+ln -s /Applications "${STAGE}/Applications"
 OUT="${OUT_DIR}/nexql-desktop-macos-${LABEL}.dmg"
 rm -f "$OUT"
 hdiutil create -volname "NexQL Desktop" -srcfolder "$STAGE" -ov -format UDZO "$OUT"
@@ -53,14 +80,9 @@ hdiutil create -volname "NexQL Desktop" -srcfolder "$STAGE" -ov -format UDZO "$O
 if [ -n "${SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$SIGN_IDENTITY" "$OUT"
   if [ -n "${NOTARY_KEY_PATH:-}" ]; then
-    : "${NOTARY_KEY_ID:?set NOTARY_KEY_ID}" "${NOTARY_ISSUER:?set NOTARY_ISSUER}"
-    LOG="$(mktemp)"
-    xcrun notarytool submit "$OUT" --key "$NOTARY_KEY_PATH" --key-id "$NOTARY_KEY_ID" \
-      --issuer "$NOTARY_ISSUER" --wait --timeout 30m | tee "$LOG"
-    # notarytool exits 0 for a rejected upload, so read the verdict.
-    grep -q 'status: Accepted' "$LOG" || { echo "Notarization was not accepted" >&2; exit 1; }
+    notarize "$OUT"
     xcrun stapler staple "$OUT"
     xcrun stapler validate "$OUT"
   fi
 fi
-echo "Built ${OUT}"
+echo "Built ${OUT} and ${ZIP}"

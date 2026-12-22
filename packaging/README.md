@@ -36,7 +36,9 @@ folder to the new version. Set `RELEASE_DATE=YYYY-MM-DD` to override the date
 - **Signing.** The beta is not signed (`docs/code-signing.md`). Homebrew has said
   it will stop accepting casks that fail Gatekeeper (TODO: check its current
   policy), and winget users see SmartScreen. Ship signed builds first.
-- **No LICENSE file** in the repo root. winget and Flathub both want one.
+- **Licence files** are `LICENSE-APACHE` and `LICENSE-GPL` in the repo root. The
+  built program contains GPL-3.0-only crates (`nexql-*` from nexql-oss/mcp), so
+  confirm the `license` fields of the manifests before the first submission.
 - **Release tag.** `v0.2.1` is not among the local tags. The manifests assume the
   tag exists and the release is public.
 

@@ -18,6 +18,7 @@ install -Dm644 "${ROOT_DIR}/packaging/linux/nexql-desktop.desktop" "${PKG}/usr/s
 install -Dm644 "${ROOT_DIR}/packaging/linux/nexql-mime.xml" "${PKG}/usr/share/mime/packages/nexql-desktop.xml"
 install -Dm644 "${ROOT_DIR}/packaging/icons/nexql-desktop.png" "${PKG}/usr/share/icons/hicolor/512x512/apps/nexql-desktop.png"
 install -Dm644 "${ROOT_DIR}/README.md" "${PKG}/usr/share/doc/nexql-desktop/README.md"
+install -m644 "${ROOT_DIR}/LICENSE-APACHE" "${ROOT_DIR}/LICENSE-GPL" "${PKG}/usr/share/doc/nexql-desktop/"
 
 mkdir -p "${PKG}/DEBIAN"
 cat >"${PKG}/DEBIAN/control" <<EOF

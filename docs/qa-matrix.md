@@ -4,8 +4,10 @@ What has to pass on each platform before a release is published, which part a
 workflow checks and which part a person checks, and where the evidence goes.
 
 - Automated runs: `.github/workflows/ci.yml` (Linux, every pull request) and
-  `.github/workflows/qa-matrix.yml` (macOS and Windows, on every `v*` tag and by
-  hand under Actions > QA matrix > Run workflow).
+  `.github/workflows/qa-matrix.yml` (macOS and Windows, by hand under Actions >
+  QA matrix > Run workflow). `release.yml` runs both on every `v*` tag, and makes
+  no draft release unless both pass. After a runner or network failure, re-run
+  the failed job; there is no switch to skip them.
 - Manual runs: the steps below, on real hardware, with the installer built by
   `.github/workflows/release.yml` for the tag (not a `cargo run` build).
 
@@ -40,10 +42,10 @@ that platform; `qa:ssh`, `qa:smoke`, `qa:shots` = its non-gating steps;
 | CONN-PW | Password connect, keyring storage | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
 | CONN-SSL | `sslmode` verify-full with a CA | M | M | M | M |
 | CONN-CERT | Client certificate and key | M | M | M | M |
-| CONN-PGPASS | `.pgpass` password lookup and import | A+M `qa` | A+M `qa` | A+M `qa` (see gaps) | A+M `check` |
+| CONN-PGPASS | `.pgpass` password lookup and import | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
 | CONN-SERVICE | `pg_service.conf` import | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
-| CONN-SSH | SSH tunnel, host key check, ssh-agent | A\* `qa:ssh` + M | A\* `qa:ssh` + M | M | A `check` |
-| CONN-JUMP | SSH through a jump host | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
+| CONN-SSH | SSH tunnel, host key check, ssh-agent | A `qa`, A\* `qa:ssh` | A `qa`, A\* `qa:ssh` | A `qa` + M (agent) | A `check` |
+| CONN-JUMP | SSH through a jump host | A `qa` | A `qa` | A `qa` | A `check` |
 | CONN-PROXY | SOCKS5 and HTTP CONNECT proxy | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
 | CONN-CLOUD | AWS RDS IAM / Azure Entra / Google IAM sign-in | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
 | BACKUP | Backup, restore, roles and tablespaces | A+M `qa` | A+M `qa` | A+M `qa` | A+M `check` |
@@ -177,8 +179,9 @@ pg_dump; the message is shown, not swallowed.
 
 Expected: step 2 connects with the password from the file; step 3 lists the
 entries without copying any password into `config.toml`
-(`imports_pgpass_without_copying_passwords`). On Windows, record which of the
-two file locations worked (see gaps).
+(`imports_pgpass_without_copying_passwords`). On Windows `%HOME%\.pgpass` is
+used when it exists, otherwise `%APPDATA%\postgresql\pgpass.conf`
+(`a_password_comes_from_the_windows_pgpass_file`).
 
 ### CONN-SERVICE: `pg_service.conf`
 
@@ -207,8 +210,11 @@ prompt; the passphrase key asks for the passphrase. psql and backup go through
 the same tunnel. Windows: the agent is reached over
 `\\.\pipe\openssh-ssh-agent` (Pageant is not supported).
 
-Automated part: `scripts/test-ssh.sh` (throwaway sshd + ssh-agent, host key
-verification, query through the tunnel).
+Automated part: `crates/nexql-desktop-engine/tests/ssh_server.rs` on every
+platform (password, Ed25519, RSA and encrypted keys, jump host, unknown and
+changed host keys, old servers), and `scripts/test-ssh.sh` on Linux and macOS (a
+throwaway OpenSSH `sshd` and `ssh-agent`, a query through the tunnel). By hand
+only the agent on Windows is left.
 
 ### CONN-JUMP: jump host
 
@@ -383,19 +389,9 @@ Check these first on the platforms named; each is a likely failure, not a
 confirmed one.
 
 - **Windows, AGENT**: the MCP hub does not listen on Windows
-  (`crates/nexql-hub/src/ipc.rs`: "the MCP hub is not available on Windows
-  yet"), so `nexql-desktop attach` from an outside client cannot work. Agents
+  (`crates/nexql-hub/src/ipc.rs`; Settings › Integrations says so), so `nexql-desktop attach` from an outside client cannot work. Agents
   the app starts itself use a named pipe (`pipe.rs`) and do work.
   `crates/nexql-desktop/tests/attach.rs` only runs on Linux.
-- **Windows, CONN-PGPASS**: password lookup reads `$HOME/.pgpass` only
-  (`nexql-conn` `resolve.rs`); `HOME` is usually unset on Windows and libpq's
-  `%APPDATA%\postgresql\pgpass.conf` is not read.
-- **All, PSQL / FIRST-TOOLS**: the psql terminal starts `psql` from `PATH`
-  (`PsqlTerminal::spawn` in `psql.rs`), while Backup, Check tools and
-  `--doctor` use `resolve_tool`, which also looks in the folder from Settings
-  and the downloaded tools cache. A tools folder set in Settings may make
-  Backup work and psql fail. (Client-tools download work in progress may change
-  this.)
 - **Windows, PSQL**: the pseudo-terminal tests are `#[cfg(unix)]`; ConPTY is
   never exercised by a test.
 - **Windows, screenshots**: no headless renderer, so no automated screenshots.
@@ -409,34 +405,12 @@ confirmed one.
 
 ## Sign-off
 
-Copy this table into the release's tracking issue or the draft release notes.
-A row is done when every automated cell for it is green (link the run) and
-every manual cell has its screenshot under `docs/qa/<version>/<platform>/`.
+`release.yml` puts the table from [`qa-signoff.md`](qa-signoff.md) at the end of
+the draft release notes. It has only the rows that no test covers. Fill it in
+from the installers of that draft, with a screenshot per cell under
+`docs/qa/<version>/<platform>/`, and **publish the release only when no cell is
+empty**. Then remove the table from the notes or leave it, as you like.
 
-**Release:** `v<version>`  **QA matrix run:** `<link>`  **CI run on the tag commit:** `<link>`
-
-| ID | macos-arm64 | macos-x86_64 | windows-x64 | linux-x11 | linux-wayland | Notes |
-|---|---|---|---|---|---|---|
-| CONN-PW | | | | | | |
-| CONN-SSL | | | | | | |
-| CONN-CERT | | | | | | |
-| CONN-PGPASS | | | | | | |
-| CONN-SERVICE | | | | | | |
-| CONN-SSH | | | | | | |
-| CONN-JUMP | | | | | | |
-| CONN-PROXY | | | | | | |
-| CONN-CLOUD | | | | | | |
-| BACKUP | | | | | | |
-| PSQL | | | | | | |
-| NOTEBOOK | | | | | | |
-| BOT | | | | | | |
-| AGENT | | | | | | |
-| INSTALL | | | | | | |
-| FIRST-GPU | | | | | | |
-| FIRST-TOOLS | | | | | | |
-| DIAG | | | | | | |
-| **Tester / date** | | | | | | |
-
-Cell values: `pass`, `fail #<issue>`, `skip (<reason>)`, `known gap`. A
-`fail` on a scenario the release notes advertise blocks the release; a known
-gap listed above needs either a fix or a line in the release notes.
+Cell values: `pass`, `fail #<issue>`, `skip (<reason>)`, `known gap`. A `fail` on
+a scenario the release notes advertise blocks the release; a known gap listed
+above needs either a fix or a line in the release notes.

@@ -37,11 +37,7 @@ jobs:
         run: |
           printf '#!/bin/sh\necho stand-in\n' > nexql-desktop && chmod +x nexql-desktop
           export BIN_PATH="$PWD/nexql-desktop"
-          curl -fsSL -o /tmp/appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
-          chmod +x /tmp/appimagetool
-          printf '#!/bin/sh\nAPPIMAGE_EXTRACT_AND_RUN=1 exec /tmp/appimagetool "$@"\n' | sudo tee /usr/local/bin/appimagetool >/dev/null
-          sudo chmod +x /usr/local/bin/appimagetool
+          packaging/linux/install-appimagetool.sh
           packaging/linux/build-appimage.sh
           packaging/linux/build-deb.sh
           dpkg-deb --info out/*.deb

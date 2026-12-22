@@ -96,6 +96,17 @@ jobs:
         working-directory: desktop
         run: cargo build --release --locked -p nexql-desktop --target ${{ matrix.target }}
 
+      # Once signing works, set the repository variable MACOS_SIGNING_REQUIRED
+      # to true: an expired or missing secret then stops a release instead of
+      # quietly shipping an unsigned app (docs/code-signing.md).
+      - name: Refuse an unsigned macOS release
+        if: >-
+          runner.os == 'macOS' && env.MAC_SIGN != 'true'
+          && startsWith(github.ref, 'refs/tags/v') && vars.MACOS_SIGNING_REQUIRED == 'true'
+        run: |
+          echo "Signing is required, but the signing secrets are missing" >&2
+          exit 1
+
       # Signing comes before every package, so the archive, the installer and
       # the checksums made later in `publish` all see the signed file.
       - name: Import macOS signing certificate
@@ -181,12 +192,7 @@ jobs:
             aarch64-*) export ARCH=aarch64 DEB_ARCH=arm64 ;;
           esac
           BIN_PATH="$PWD/$BIN_PATH"
-          curl -fsSL -o /tmp/appimagetool \
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${ARCH}.AppImage"
-          chmod +x /tmp/appimagetool
-          # Runners have no FUSE: run the tool extracted.
-          printf '#!/bin/sh\nAPPIMAGE_EXTRACT_AND_RUN=1 exec /tmp/appimagetool "$@"\n' | sudo tee /usr/local/bin/appimagetool >/dev/null
-          sudo chmod +x /usr/local/bin/appimagetool
+          packaging/linux/install-appimagetool.sh
           packaging/linux/build-appimage.sh
           packaging/linux/build-deb.sh
 
@@ -287,7 +293,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: source
-          sparse-checkout: CHANGELOG.md
+          sparse-checkout: |
+            CHANGELOG.md
+            docs/qa-signoff.md
           sparse-checkout-cone-mode: false
       # The CHANGELOG.md section for the tag, e.g. "## [0.2.0] - ..." for
       # v0.2.0. Empty when there is none: the generated notes still apply.
@@ -296,6 +304,9 @@ jobs:
           awk -v head="## [${GITHUB_REF_NAME#v}]" \
             '/^## / { on = index($0, head) == 1; next } on' \
             source/CHANGELOG.md > release-notes.md
+          # The checks a person still has to do on this draft.
+          printf '\n' >> release-notes.md
+          cat source/docs/qa-signoff.md >> release-notes.md
       - uses: actions/download-artifact@v4
         with:
           path: artifacts

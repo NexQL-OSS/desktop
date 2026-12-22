@@ -150,6 +150,29 @@ jobs:
         run: cargo test --locked --workspace --release -- --skip app::tests
         working-directory: desktop
 
+  # The last 0.2 version and this one use each other's state database, so
+  # going back a version loses nothing (ADR-007).
+  downgrade:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+          fetch-depth: 0
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang libclang-dev pkg-config libssl-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: downgrade
+      - name: Use one database with both versions
+        run: scripts/test-downgrade.sh
+        working-directory: desktop
+
   # Line coverage of the whole workspace, live PostgreSQL included. Two gates:
   # production-code coverage may not fall below COVERAGE_FLOOR (test code is
   # left out, see scripts/coverage-floor.py),
