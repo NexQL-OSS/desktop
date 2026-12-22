@@ -1,0 +1,175 @@
+tool,scenario,run,n,ok,error,time_s,cpu_s,peak_mb
+NexQL Desktop,connect,1,,true,,2.632,0.005,184.3
+NexQL Desktop,connect,2,,true,,2.412,0.005,156.1
+NexQL Desktop,connect,3,,true,,2.454,0.006,155.1
+NexQL Desktop,shipped_1m,1,,true,,5.013,8.457,548.1
+NexQL Desktop,shipped_1m,2,,true,,4.147,7.342,547.0
+NexQL Desktop,shipped_1m,3,,true,,3.372,5.057,785.6
+NexQL Desktop,ladder,1,10000,true,,0.798,0.243,184.6
+NexQL Desktop,ladder,1,50000,true,,0.724,0.243,214.2
+NexQL Desktop,ladder,1,100000,true,,0.978,0.535,252.5
+NexQL Desktop,ladder,1,250000,true,,1.057,1.029,391.5
+NexQL Desktop,ladder,1,500000,true,,1.684,2.224,649.6
+NexQL Desktop,ladder,1,1000000,true,,3.550,5.850,725.6
+NexQL Desktop,ladder,2,10000,true,,0.566,0.268,210.0
+NexQL Desktop,ladder,2,50000,true,,0.747,0.227,243.9
+NexQL Desktop,ladder,2,100000,true,,0.585,0.417,316.8
+NexQL Desktop,ladder,2,250000,true,,1.295,0.994,436.4
+NexQL Desktop,ladder,2,500000,true,,1.710,2.217,590.7
+NexQL Desktop,ladder,2,1000000,true,,4.198,6.623,659.1
+NexQL Desktop,ladder,3,10000,true,,0.730,0.270,229.2
+NexQL Desktop,ladder,3,50000,true,,0.725,0.218,242.0
+NexQL Desktop,ladder,3,100000,true,,0.764,0.458,279.1
+NexQL Desktop,ladder,3,250000,true,,1.150,1.294,406.4
+NexQL Desktop,ladder,3,500000,true,,2.358,2.741,590.6
+NexQL Desktop,ladder,3,1000000,true,,5.249,8.816,735.2
+NexQL Desktop,scroll,1,,true,,10.290,1.969,282.1
+NexQL Desktop,scroll,2,,true,,10.020,1.753,280.5
+NexQL Desktop,scroll,3,,true,,10.300,1.793,282.4
+NexQL Desktop,burst,1,,true,,7.860,0.886,199.6
+NexQL Desktop,burst,2,,true,,8.367,0.876,201.5
+NexQL Desktop,burst,3,,true,,9.479,0.900,198.7
+pgAdmin 4 Desktop,connect,1,,true,,14.578,0.840,692.0
+pgAdmin 4 Desktop,connect,2,,true,,10.726,0.745,619.1
+pgAdmin 4 Desktop,connect,3,,true,,12.019,0.714,619.2
+pgAdmin 4 Desktop,shipped_1m,1,,true,,3.682,6.705,1490.2
+pgAdmin 4 Desktop,shipped_1m,2,,true,,3.217,5.672,1477.4
+pgAdmin 4 Desktop,shipped_1m,3,,true,,3.263,5.395,1510.4
+pgAdmin 4 Desktop,ladder,1,10000,true,,2.183,3.187,1099.0
+pgAdmin 4 Desktop,ladder,1,50000,true,,8.454,12.382,1837.8
+pgAdmin 4 Desktop,ladder,1,100000,true,,16.351,26.959,2734.2
+pgAdmin 4 Desktop,ladder,1,250000,true,,39.111,65.197,4147.7
+pgAdmin 4 Desktop,ladder,1,500000,false,unresponsive UI (>120 s),,,
+pgAdmin 4 Desktop,ladder,2,10000,true,,2.172,3.326,1056.0
+pgAdmin 4 Desktop,ladder,2,50000,true,,8.597,13.421,1857.1
+pgAdmin 4 Desktop,ladder,2,100000,true,,18.514,29.209,2663.0
+pgAdmin 4 Desktop,ladder,2,250000,true,,42.017,67.303,4292.8
+pgAdmin 4 Desktop,ladder,2,500000,false,websocket closed,,,
+pgAdmin 4 Desktop,ladder,3,10000,true,,2.984,3.632,1047.4
+pgAdmin 4 Desktop,ladder,3,50000,true,,8.397,13.521,1746.9
+pgAdmin 4 Desktop,ladder,3,100000,true,,16.274,26.404,2620.4
+pgAdmin 4 Desktop,ladder,3,250000,true,,41.390,67.607,4059.0
+pgAdmin 4 Desktop,ladder,3,500000,false,websocket closed,,,
+pgAdmin 4 Desktop,scroll,1,,true,,10.150,14.262,2257.7
+pgAdmin 4 Desktop,scroll,2,,true,,10.140,13.911,2161.5
+pgAdmin 4 Desktop,scroll,3,,true,,10.200,13.068,2196.7
+pgAdmin 4 Desktop,burst,1,,true,,17.096,13.558,1177.5
+pgAdmin 4 Desktop,burst,2,,true,,19.431,14.358,1174.0
+pgAdmin 4 Desktop,burst,3,,true,,19.013,14.318,1165.0
+DBeaver CE,connect,1,,true,,8.897,1.282,671.7
+DBeaver CE,connect,2,,true,,9.312,0.953,682.4
+DBeaver CE,connect,3,,true,,8.055,1.121,636.6
+DBeaver CE,shipped_1m,1,,true,,2.522,2.250,742.6
+DBeaver CE,shipped_1m,2,,true,,2.075,2.180,738.1
+DBeaver CE,shipped_1m,3,,true,,2.481,2.127,715.3
+DBeaver CE,ladder,1,10000,true,,7.697,11.622,760.6
+DBeaver CE,ladder,1,50000,true,,19.940,21.811,915.3
+DBeaver CE,ladder,1,100000,true,,48.383,51.019,1039.0
+DBeaver CE,ladder,1,250000,true,,113.607,121.311,1437.7
+DBeaver CE,ladder,1,500000,false,timeout (>120 s),120.092,263.528,1668.0
+DBeaver CE,ladder,2,10000,true,,7.512,11.609,764.8
+DBeaver CE,ladder,2,50000,true,,19.044,20.693,988.1
+DBeaver CE,ladder,2,100000,true,,46.845,48.766,1086.0
+DBeaver CE,ladder,2,250000,true,,109.921,115.120,1514.6
+DBeaver CE,ladder,2,500000,false,timeout (>120 s),120.000,290.895,1697.6
+DBeaver CE,ladder,3,10000,true,,7.897,12.910,741.3
+DBeaver CE,ladder,3,50000,true,,19.766,21.547,969.5
+DBeaver CE,ladder,3,100000,true,,48.351,50.260,1123.9
+DBeaver CE,ladder,3,250000,true,,113.544,120.082,1596.3
+DBeaver CE,ladder,3,500000,false,timeout (>120 s),120.067,239.228,1669.1
+DBeaver CE,scroll,1,,true,,10.160,3.095,1014.3
+DBeaver CE,scroll,2,,true,,10.310,3.668,976.3
+DBeaver CE,scroll,3,,true,,10.280,3.325,976.9
+DBeaver CE,burst,1,,true,,25.631,33.273,754.5
+DBeaver CE,burst,2,,true,,25.395,32.633,735.7
+DBeaver CE,burst,3,,true,,26.610,34.192,740.5
+Beekeeper Studio CE,connect,1,,true,,20.786,0.844,989.5
+Beekeeper Studio CE,connect,2,,true,,6.617,0.704,934.2
+Beekeeper Studio CE,connect,3,,true,,13.037,1.117,928.1
+Beekeeper Studio CE,shipped_1m,1,,true,,10.461,16.678,2500.2
+Beekeeper Studio CE,shipped_1m,2,,true,,9.637,16.011,2517.4
+Beekeeper Studio CE,shipped_1m,3,,true,,9.822,15.948,2447.4
+Beekeeper Studio CE,ladder,1,10000,true,,1.682,2.791,1126.9
+Beekeeper Studio CE,ladder,1,50000,true,,5.346,9.599,1490.6
+Beekeeper Studio CE,ladder,1,100000,true,,9.582,18.945,1867.4
+Beekeeper Studio CE,ladder,1,250000,true,,21.327,46.412,2605.4
+Beekeeper Studio CE,ladder,1,500000,true,,37.914,75.599,4580.3
+Beekeeper Studio CE,ladder,1,1000000,false,prepare failed: timed out,,,
+Beekeeper Studio CE,ladder,2,10000,true,,2.492,3.818,1174.9
+Beekeeper Studio CE,ladder,2,50000,true,,5.431,9.879,1536.4
+Beekeeper Studio CE,ladder,2,100000,true,,8.022,17.497,1823.3
+Beekeeper Studio CE,ladder,2,250000,true,,21.547,47.883,2662.1
+Beekeeper Studio CE,ladder,2,500000,true,,46.479,109.306,4553.2
+Beekeeper Studio CE,ladder,2,1000000,false,prepare failed: timed out,,,
+Beekeeper Studio CE,ladder,3,10000,true,,2.751,4.138,1188.6
+Beekeeper Studio CE,ladder,3,50000,true,,4.834,9.046,1492.7
+Beekeeper Studio CE,ladder,3,100000,true,,9.122,18.789,1863.4
+Beekeeper Studio CE,ladder,3,250000,true,,20.277,45.497,2639.5
+Beekeeper Studio CE,ladder,3,500000,true,,42.898,104.430,4565.4
+Beekeeper Studio CE,ladder,3,1000000,false,prepare failed: timed out,,,
+Beekeeper Studio CE,scroll,1,,true,,10.020,13.507,2906.9
+Beekeeper Studio CE,scroll,2,,true,,10.230,12.770,2675.2
+Beekeeper Studio CE,scroll,3,,true,,10.070,10.988,3091.0
+Beekeeper Studio CE,burst,1,,true,,5.189,6.700,1372.1
+Beekeeper Studio CE,burst,2,,true,,5.732,6.653,1270.5
+Beekeeper Studio CE,burst,3,,true,,3.536,5.014,1255.4
+DbGate CE,connect,1,,true,,5.149,1.599,666.5
+DbGate CE,connect,2,,true,,4.171,1.733,591.3
+DbGate CE,connect,3,,true,,4.902,1.544,593.5
+DbGate CE,shipped_1m,1,,true,,12.752,19.370,903.2
+DbGate CE,shipped_1m,2,,true,,12.766,17.764,903.1
+DbGate CE,shipped_1m,3,,true,,13.167,18.231,873.1
+DbGate CE,ladder,1,10000,true,,0.945,1.248,758.4
+DbGate CE,ladder,1,50000,true,,1.709,1.596,792.7
+DbGate CE,ladder,1,100000,true,,1.544,2.574,725.5
+DbGate CE,ladder,1,250000,true,,3.322,4.954,812.7
+DbGate CE,ladder,1,500000,true,,6.411,8.391,806.5
+DbGate CE,ladder,1,1000000,true,,12.941,17.649,815.1
+DbGate CE,ladder,2,10000,true,,1.173,1.171,760.7
+DbGate CE,ladder,2,50000,true,,1.672,1.505,817.0
+DbGate CE,ladder,2,100000,true,,2.258,2.365,737.0
+DbGate CE,ladder,2,250000,true,,3.885,4.795,798.6
+DbGate CE,ladder,2,500000,true,,6.805,8.760,791.8
+DbGate CE,ladder,2,1000000,true,,12.404,16.840,811.6
+DbGate CE,ladder,3,10000,true,,1.193,1.186,760.5
+DbGate CE,ladder,3,50000,true,,0.716,1.029,793.6
+DbGate CE,ladder,3,100000,true,,2.199,2.486,754.0
+DbGate CE,ladder,3,250000,true,,3.492,4.877,828.4
+DbGate CE,ladder,3,500000,true,,7.075,9.116,815.6
+DbGate CE,ladder,3,1000000,true,,12.930,17.090,822.5
+DbGate CE,scroll,1,,true,,10.170,4.408,1019.8
+DbGate CE,scroll,2,,true,,10.090,4.416,1028.8
+DbGate CE,scroll,3,,true,,10.350,4.534,1024.4
+DbGate CE,burst,1,,true,,12.137,8.914,949.4
+DbGate CE,burst,2,,true,,10.666,8.793,925.7
+DbGate CE,burst,3,,true,,15.258,13.274,1004.7
+Antares SQL,connect,1,,true,,11.482,0.515,528.5
+Antares SQL,connect,2,,true,,8.927,0.426,450.1
+Antares SQL,connect,3,,true,,8.371,0.457,449.5
+Antares SQL,shipped_1m,1,,true,,9.344,7.405,869.4
+Antares SQL,shipped_1m,2,,true,,4.658,5.853,868.1
+Antares SQL,shipped_1m,3,,true,,3.707,4.631,866.7
+Antares SQL,ladder,1,10000,true,,0.793,1.128,616.5
+Antares SQL,ladder,1,50000,true,,1.677,2.353,763.4
+Antares SQL,ladder,1,100000,true,,2.893,3.775,916.3
+Antares SQL,ladder,1,250000,true,,7.870,9.585,1364.6
+Antares SQL,ladder,1,500000,true,,12.262,16.810,2098.2
+Antares SQL,ladder,1,1000000,true,,25.952,35.350,3459.2
+Antares SQL,ladder,2,10000,true,,1.061,1.257,610.6
+Antares SQL,ladder,2,50000,true,,1.377,2.079,761.9
+Antares SQL,ladder,2,100000,true,,0.667,1.193,799.1
+Antares SQL,ladder,2,250000,true,,7.091,9.720,1366.2
+Antares SQL,ladder,2,500000,true,,12.789,16.607,2071.7
+Antares SQL,ladder,2,1000000,true,,27.497,37.896,3445.8
+Antares SQL,ladder,3,10000,true,,2.157,1.730,609.2
+Antares SQL,ladder,3,50000,true,,1.797,2.421,777.5
+Antares SQL,ladder,3,100000,true,,2.903,3.616,936.9
+Antares SQL,ladder,3,250000,true,,6.652,8.758,1346.5
+Antares SQL,ladder,3,500000,true,,12.951,17.459,2060.2
+Antares SQL,ladder,3,1000000,true,,28.144,36.215,3267.0
+Antares SQL,scroll,1,,true,,10.280,3.624,916.5
+Antares SQL,scroll,2,,true,,10.160,3.463,919.1
+Antares SQL,scroll,3,,true,,10.240,3.555,908.7
+Antares SQL,burst,1,,true,,11.665,12.801,891.9
+Antares SQL,burst,2,,true,,12.314,12.955,786.0
+Antares SQL,burst,3,,true,,9.565,7.917,836.3

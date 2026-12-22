@@ -1,0 +1,81 @@
+# NexQL Desktop performance benchmark
+
+Runs: 2026-12-21 (startup), 2026-12-22 (stress). NexQL Desktop 0.2.3 (see [NexQL version](#nexql-version)). Machine: Intel Core i5-9300H (8 threads, 15.4 GB RAM), CachyOS Linux (kernel 7.3.9-1-cachyos), NVIDIA GTX 1660 Ti (not used by the headless displays).
+
+## Summary
+
+| Tool | Ready (s) | First window (ms) | Idle RAM (MB) | Idle CPU (%) | Install (MB) | Max rows loaded | Peak RAM at 100k rows (MB) | Time at 100k rows (s) | 1M-row query, default settings: time (s) / rows received | Scroll CPU (s) | 30-query burst CPU (s) | Feature score |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| NexQL Desktop 0.2.3 | **0.53** | 281 | **180.9** | **0.23** | **76.1** | **1,000,000** | **279.1** | **0.76** | 4.15 / 1,000,000 | **1.79** | **0.89** | **43.5** |
+| [DbGate CE 7.4.0](https://dbgate.org) | 1.53 | **277** | 396.4 | 0.73 | 551.4 | **1,000,000** | 737.0 | 2.20 | 12.77 / 1,000,000 | 4.42 | 8.91 | 24.5 |
+| [Antares SQL 1.0.0](https://antares-sql.app) | 1.77 | 770 | 445.4 | 0.97 | 360.2 | **1,000,000** | 916.3 | 2.89 | 4.66 / 102,000 | 3.56 | 12.80 | 29.0 |
+| [Beekeeper Studio CE 6.3.5](https://www.beekeeperstudio.io) | 3.47 | 2,471 | 877.7 | 1.80 | 1,131.5 | 500,000 | 1,863.4 | 9.12 | 9.82 / 1,000,000 | 12.77 | 6.65 | 23.0 |
+| [pgAdmin 4 9.20](https://www.pgadmin.org) | 5.16 | 334 | 608.8 | 1.40 | 711.4 | 250,000 | 2,663.0 | 16.35 | 3.26 / 1,000,000 | 13.91 | 14.32 | 40.0 |
+| [DBeaver CE 26.3.1](https://dbeaver.io) | 6.07 | 3,316 | 623.6 | 0.97 | 222.2 | 250,000 | 1,086.0 | 48.35 | 2.48 / 200 | 3.33 | 33.27 | 38.5 |
+
+Medians: 5 warm runs (startup) / 3 runs (stress). Bold = lowest in each column (highest for max rows and feature score); the 1M-row column is not ranked because DBeaver fetches 200 rows by default and pgAdmin shows 1,000 per page. Feature score: 57 features taken from the rivals' own feature lists (yes = 1, partial = 0.5). Full data in `data/`.
+
+## Charts
+
+![Horizontal bars of startup ready time: NexQL Desktop reaches a usable screen in 0.53 s, 2.9× faster than DbGate CE at 1.53 s.](charts/startup-ready.svg)
+
+![Horizontal bars of idle memory: NexQL Desktop idles at 180.9 MB, 2.2× less than DbGate CE at 396.4 MB.](charts/startup-idle.svg)
+
+![Line chart of peak memory vs rows loaded on a log scale: at 100,000 rows NexQL Desktop peaks at 279.1 MB, 2.6× lower than DbGate CE at 737.0 MB.](charts/ladder-peak.svg)
+
+![Line chart of time to show rows vs rows loaded on a log scale: at 100,000 rows NexQL Desktop shows the rows in 0.76 s, 2.9× faster than DbGate CE at 2.20 s.](charts/ladder-time.svg)
+
+![Scatter plot of feature score vs idle memory: NexQL Desktop scores 43.5 at 180.9 MB idle; pgAdmin 4 scores 40.0 (up to 45.0) at 608.8 MB.](charts/features-vs-idle.svg)
+
+## Where NexQL does not lead
+
+- DbGate draws its first window about as fast as NexQL (277 ms vs 281 ms); NexQL leads only on a usable screen.
+- DbGate's memory stays flat as rows grow (760.5 MB at 10k rows, 815.1 MB at 1M rows); NexQL grows with the result and is close to DbGate at 1M rows (725.6 MB).
+- Feature score is a near tie with pgAdmin 4 (43.5 vs 40.0–45.0).
+- NexQL lacks 8 features that at least one rival has:
+
+| Feature | Category | Rivals with it | Rivals |
+| --- | --- | ---: | --- |
+| Localization / translated UI | platform | 5 | Antares SQL, Beekeeper Studio CE, DBeaver CE, DbGate CE, pgAdmin 4 Desktop |
+| Multiple database engines (beyond PostgreSQL) | platform | 4 | Antares SQL, Beekeeper Studio CE, DBeaver CE, DbGate CE |
+| Import from other tools (connections/settings) | data | 3 | Antares SQL, DBeaver CE, DbGate CE |
+| PostGIS geometry / spatial viewer | data | 3 | Beekeeper Studio CE, DBeaver CE, pgAdmin 4 Desktop |
+| Mock / fake data generation | data | 2 | Antares SQL, Beekeeper Studio CE |
+| Web / server deployment mode | platform | 2 | DbGate CE, pgAdmin 4 Desktop |
+| Grouping rows in result grid | query | 1 | DBeaver CE |
+| PL/pgSQL procedural debugger | schema | 1 | pgAdmin 4 Desktop |
+
+## How to read the stress numbers
+
+- The load test removes row limits in DBeaver (default 200 rows) and pgAdmin 4 (default 1,000 rows per page); the "1M rows, default settings" column shows defaults.
+- DBeaver measures every cell to size columns, freezing at large results.
+- Antares draws a blank grid while Page Down is held, so its scroll CPU understates the work.
+- Burst time includes the harness's clicking, so compare CPU.
+- Connect is not compared: the work differs. NexQL runs no schema queries when connecting, while the others load the schema.
+- A background app used about 7% CPU during the stress runs.
+- One machine, Linux only.
+
+## Method
+
+- Each app ran headless in its own gamescope display.
+- Memory is the summed PSS of the app's processes; CPU comes from its cgroup.
+- A hard 6 GB memory limit applied per app.
+- PostgreSQL 17 ran on localhost with a 1M-row table.
+- Rows were confirmed on the server with pg_stat_statements.
+- A run counts only if the result is on screen.
+- No app connects at startup.
+- "Max rows loaded" is the largest of 10k/50k/100k/250k/500k/1M that passed in most runs; a step fails on crash, the memory limit, >120 s, or >5 s of unresponsiveness.
+
+## Reproduce
+
+```bash
+python3 bench/fetch_apps.py          # download the pinned app versions
+python3 bench/bench.py pg seed       # start PostgreSQL 17 in podman and load the data
+python3 bench/bench.py run
+python3 bench/bench.py stress --runs 3
+python3 bench/dashboard.py publish --stress <raw.json files>
+```
+
+## NexQL version
+
+Tested build: 0.2.3 plus the "Connect at startup" setting (default off), which is not yet released.
