@@ -1,6 +1,6 @@
 //! Self-update: finds a newer GitHub release, downloads the build for this
 //! platform, checks it against the release's `SHA256SUMS.txt`, swaps the
-//! running binary (on macOS the whole app, see [`crate::mac_bundle`]) and
+//! running binary (on macOS the whole app, see `mac_bundle`) and
 //! restarts.
 //!
 //! Installs owned by a package manager (apt, pacman, Homebrew, Flatpak, MSI
