@@ -67,7 +67,7 @@ nexql-planner = { path = "crates/nexql-planner" }
 nexql-account = { path = "crates/nexql-account" }
 nexql-viz = { path = "crates/nexql-viz" }
 base64 = "0.22"
-ed25519-dalek = "2.2"
+ed25519-dalek = "3"
 hkdf = "0.12"
 bytes = "1"
 http = "1"

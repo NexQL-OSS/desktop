@@ -57,6 +57,12 @@ allow = ["GPL-3.0-only"]
 crate = "nexql-tools"
 allow = ["GPL-3.0-only"]
 
+# The bundled SQLCipher: SQLite's own public-domain "blessing", and WTFPL for
+# LibTomCrypt. Both put no condition on us.
+[[licenses.exceptions]]
+crate = "sqlcipher-src"
+allow = ["blessing", "WTFPL"]
+
 [bans]
 # GPUI and its platform crates pull several versions of the same crate; that is
 # reported, not failed.
