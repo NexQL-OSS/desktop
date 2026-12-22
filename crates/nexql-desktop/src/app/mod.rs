@@ -988,6 +988,7 @@ impl NexqlDesktopApp {
         let saved_queries = env.state_store.list_saved_queries().unwrap_or_default();
         let onboarding = !env.settings.onboarding_done;
         let smoke_mode = env.smoke_mode;
+        let startup_connect = !primary || env.settings.connect_at_startup;
         if !primary {
             messages.push(
                 "This window is not restored after a restart. Its unsaved text is kept in Saved queries."
@@ -1000,6 +1001,11 @@ impl NexqlDesktopApp {
         ));
         let mut exports = exports_view::ExportsUi::default();
         exports.refresh(&env.data_dir);
+        let active_rail = if onboarding {
+            RailSection::Settings
+        } else {
+            last_rail
+        };
 
         let mut app = Self {
             env,
@@ -1017,8 +1023,13 @@ impl NexqlDesktopApp {
             background: false,
             notebook_conn,
             tab_seq: 0,
-            // A restored notebook page brings its connection on first draw.
-            shown_rail: RailSection::Sql,
+            // A restored notebook page brings its connection on first draw,
+            // unless a launch waits for the person to connect.
+            shown_rail: if startup_connect {
+                RailSection::Sql
+            } else {
+                active_rail
+            },
             agent_target: Default::default(),
             panel_targets: Default::default(),
             profile_envs,
@@ -1039,11 +1050,7 @@ impl NexqlDesktopApp {
             palette_input,
             syntax: None,
             statement_count: 0,
-            active_rail: if onboarding {
-                RailSection::Settings
-            } else {
-                last_rail
-            },
+            active_rail,
             active_result_tab: last_result_tab,
             sidebar_open,
             panel_open: ui.panel_open,
@@ -1168,7 +1175,9 @@ impl NexqlDesktopApp {
             windows::start_update_checks(cx);
             app.scan_ai_keys(cx);
             app.start_dashboard_ticker(cx);
-            app.connect_current(false, cx);
+            if startup_connect {
+                app.connect_current(false, cx);
+            }
         }
         app
     }

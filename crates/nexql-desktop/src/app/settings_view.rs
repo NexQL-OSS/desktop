@@ -862,6 +862,22 @@ impl NexqlDesktopApp {
             )
             .child(imports);
 
+        let startup = self
+            .section("Startup", "What NexQL does when the window opens.")
+            .child(self.setting_row(
+                "Connect at startup",
+                "Opens your last connection when NexQL starts. Off: NexQL waits until you connect.",
+                self.toggle(
+                    "connect-at-startup-btn",
+                    self.env.settings.connect_at_startup,
+                    cx,
+                    |this, on, _, _| {
+                        this.env.settings.connect_at_startup = on;
+                        this.save_settings();
+                    },
+                ),
+            ));
+
         let mut list = self
             .section(
                 "Your connections",
@@ -1047,7 +1063,11 @@ impl NexqlDesktopApp {
                     }),
             );
         }
-        vec![list.into_any_element(), import.into_any_element()]
+        vec![
+            startup.into_any_element(),
+            list.into_any_element(),
+            import.into_any_element(),
+        ]
     }
 
     fn render_mcp_section(&self, cx: &mut Context<Self>) -> impl IntoElement {

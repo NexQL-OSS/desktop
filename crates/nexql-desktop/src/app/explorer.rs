@@ -1167,7 +1167,34 @@ impl NexqlDesktopApp {
         let bg0 = self.c(self.palette.bg0);
         let err = self.c(self.palette.err);
         let warn = self.c(self.palette.warn);
+        let muted = self.c(self.palette.fg_muted);
         let mut list = v_flex();
+        if matches!(self.ws.conn, ConnState::Offline) && self.ws.profile.is_some() {
+            list = list.child(
+                h_flex()
+                    .mx_2()
+                    .mt_1()
+                    .p_2()
+                    .gap_2()
+                    .items_center()
+                    .rounded(zpx(RADIUS))
+                    .bg(bg0)
+                    .child(Icon::new(LucideIcon::Plug).size(zpx(14.)).text_color(muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_small()
+                            .text_color(muted)
+                            .child("Not connected"),
+                    )
+                    .child(
+                        self.button("explorer-connect-btn", "Connect", Btn::Primary)
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.connect_current(false, cx)),
+                            ),
+                    ),
+            );
+        }
         if let ConnState::Disconnected(why) = &self.ws.conn {
             list = list.child(
                 v_flex()

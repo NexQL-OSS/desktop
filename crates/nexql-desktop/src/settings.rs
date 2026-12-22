@@ -81,6 +81,9 @@ pub struct Settings {
     pub notify_long_queries: bool,
     /// How long it has to run to count as long.
     pub notify_after_secs: u32,
+    /// Opens the last connection when NexQL starts. Off waits until the
+    /// person connects.
+    pub connect_at_startup: bool,
 }
 
 fn default_keymap_preset() -> String {
@@ -116,6 +119,7 @@ impl Default for Settings {
             ask_parameters: true,
             notify_long_queries: true,
             notify_after_secs: 10,
+            connect_at_startup: false,
         }
     }
 }

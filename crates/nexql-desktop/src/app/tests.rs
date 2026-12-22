@@ -42,6 +42,26 @@ fn open_app(
     onboarding_done: bool,
     state_store: Arc<StateStore>,
 ) -> (App, VisualTestContext) {
+    open_app_with_settings(
+        cx,
+        dir,
+        config,
+        state_store,
+        Settings {
+            onboarding_done,
+            connect_at_startup: true,
+            ..Default::default()
+        },
+    )
+}
+
+fn open_app_with_settings(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    config: &str,
+    state_store: Arc<StateStore>,
+    settings: Settings,
+) -> (App, VisualTestContext) {
     // Database work happens on real threads.
     cx.executor().allow_parking();
     let config_dir = dir.join("config");
@@ -66,10 +86,7 @@ fn open_app(
         hub: None,
         hub_note: "MCP is off in tests.".into(),
         allowlist: ClientAllowlist::new(),
-        settings: Settings {
-            onboarding_done,
-            ..Default::default()
-        },
+        settings,
         startup_messages: Vec::new(),
         smoke_mode: false,
         startup_at: Instant::now(),
@@ -188,6 +205,135 @@ fn first_run_starts_offline_in_read_mode_with_the_welcome_page(cx: &mut TestAppC
     app.read_with(&cx, |app, _| {
         assert!(app.messages.last().unwrap().contains("Not connected"));
     });
+}
+
+#[gpui_kit::test]
+fn launch_without_connect_at_startup_stays_offline_and_makes_no_attempt(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        onboarding_done: true,
+        ..Default::default()
+    };
+    assert!(!settings.connect_at_startup);
+    let (app, mut cx) = open_app_with_settings(cx, dir.path(), TWO_PROFILES, store(), settings);
+    draw(&mut cx);
+    cx.run_until_parked();
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.ws.profile.as_deref(), Some("a"));
+        assert!(matches!(app.ws.conn, ConnState::Offline));
+        assert!(app.ws.settings.is_none(), "a connect attempt would set it");
+        assert!(app.messages.iter().all(|m| !m.contains("Connect error")));
+    });
+}
+
+#[gpui_kit::test]
+fn launch_with_connect_at_startup_on_connects(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        onboarding_done: true,
+        connect_at_startup: true,
+        ..Default::default()
+    };
+    let (app, cx) = open_app_with_settings(cx, dir.path(), TWO_PROFILES, store(), settings);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.ws.profile.as_deref(), Some("a"));
+        assert!(app.ws.settings.is_some(), "the connection was attempted");
+        assert!(!matches!(app.ws.conn, ConnState::Offline));
+    });
+}
+
+#[gpui_kit::test]
+fn a_new_window_connects_even_with_connect_at_startup_off(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        onboarding_done: true,
+        ..Default::default()
+    };
+    let (first, mut cx1) = open_app_with_settings(cx, dir.path(), TWO_PROFILES, store(), settings);
+    first.read_with(&cx1, |app, _| {
+        assert!(matches!(app.ws.conn, ConnState::Offline));
+    });
+    let (second, cx2) = open_second(&mut cx1, &first);
+    second.read_with(&cx2, |app, _| {
+        assert!(!app.env.settings.connect_at_startup);
+        assert_eq!(app.ws.profile.as_deref(), Some("a"));
+        assert!(app.ws.settings.is_some(), "the new window connected");
+        assert!(!matches!(app.ws.conn, ConnState::Offline));
+    });
+}
+
+#[gpui_kit::test]
+fn old_settings_file_loads_connect_at_startup_off(_cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("settings.json");
+    std::fs::write(
+        &path,
+        "{\n  // From before the setting existed.\n  \"theme\": \"dracula\",\n  \"notify_long_queries\": false,\n}\n",
+    )
+    .unwrap();
+    let (settings, warning) = Settings::load(&path);
+    assert_eq!(warning, None);
+    assert_eq!(settings.theme, "dracula");
+    assert!(!settings.connect_at_startup);
+    assert!(!Settings::default().connect_at_startup);
+}
+
+#[gpui_kit::test]
+fn running_while_offline_connects_first_and_runs_the_statement(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        onboarding_done: true,
+        ..Default::default()
+    };
+    let (app, mut cx) = open_app_with_settings(cx, dir.path(), TWO_PROFILES, store(), settings);
+    write_tab(&mut cx, &app, "SELECT 1");
+    let (connecting, pending) = app.update(&mut cx, |app, cx| {
+        assert!(matches!(app.ws.conn, ConnState::Offline));
+        app.run_active_sql(cx);
+        (
+            matches!(app.ws.conn, ConnState::Connecting),
+            app.ws.pending_run.as_ref().map(|r| r.sql.clone()),
+        )
+    });
+    assert!(connecting, "Run connects an offline connection first");
+    assert_eq!(pending.as_deref(), Some("SELECT 1"));
+    app.read_with(&cx, |app, _| {
+        assert!(
+            app.messages.iter().all(|m| !m.contains("Not connected")),
+            "Run must not refuse the statement: {:?}",
+            app.messages
+        );
+    });
+    wait_until(&mut cx, &app, "the failed connect", |app, _| {
+        matches!(app.ws.conn, ConnState::Failed(_))
+    });
+}
+
+#[gpui_kit::test]
+fn offline_picker_and_explorer_paths_connect(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let settings = Settings {
+        onboarding_done: true,
+        ..Default::default()
+    };
+    let (app, mut cx) = open_app_with_settings(cx, dir.path(), TWO_PROFILES, store(), settings);
+    let picker = app.update_in(&mut cx, |app, window, cx| {
+        app.move_to_connection(false, key("a", None), window, cx);
+        matches!(app.ws.conn, ConnState::Connecting)
+    });
+    assert!(
+        picker,
+        "picking the selected offline connection connects it"
+    );
+    wait_until(&mut cx, &app, "the failed picker connect", |app, _| {
+        matches!(app.ws.conn, ConnState::Failed(_))
+    });
+    let explorer = app.update_in(&mut cx, |app, window, cx| {
+        app.drop_connection(false, cx);
+        app.open_profile("a", window, cx);
+        matches!(app.ws.conn, ConnState::Connecting)
+    });
+    assert!(explorer, "clicking the connection in the explorer connects");
 }
 
 #[gpui_kit::test]

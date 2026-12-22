@@ -227,7 +227,11 @@ impl NexqlDesktopApp {
 
     /// Pre-checks connection/busy/staging before opening a parameter prompt.
     fn can_start_run(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
-        if self.live().is_none() && !matches!(self.ws.conn, ConnState::Disconnected(_)) {
+        let can_connect = matches!(self.ws.conn, ConnState::Offline) && self.ws.profile.is_some();
+        if self.live().is_none()
+            && !matches!(self.ws.conn, ConnState::Disconnected(_))
+            && !can_connect
+        {
             self.warn("Not connected. Choose a connection in the sidebar.", cx);
             return false;
         }
@@ -410,6 +414,20 @@ impl NexqlDesktopApp {
     ) -> bool {
         if sql.trim().is_empty() {
             return false;
+        }
+        // A saved connection chosen at launch is offline: connect it first and
+        // run the statement once it is up, like the reconnect below.
+        if matches!(self.ws.conn, ConnState::Offline) && self.ws.profile.is_some() {
+            self.log("Connecting before running…");
+            self.ws.reconnect_mode = Some(self.ws.reconnect_mode.unwrap_or(self.ws.access_mode));
+            self.ws.pending_run = Some(PendingRun {
+                sql,
+                mode,
+                origin,
+                sent,
+            });
+            self.reconnect(cx);
+            return true;
         }
         if matches!(self.ws.conn, ConnState::Disconnected(_))
             || self.live().is_some_and(|l| l.session.is_closed())
