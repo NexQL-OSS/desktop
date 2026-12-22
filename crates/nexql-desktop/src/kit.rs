@@ -98,16 +98,20 @@ pub enum Btn {
 /// How long view and page transitions take.
 pub const TRANSITION_MS: u64 = 220;
 
-static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+thread_local! {
+    /// Of the thread that draws, like the scale above. Tests draw on many
+    /// threads, and one must not turn the transitions of another back on.
+    static REDUCE_MOTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 /// Turns transitions off (or back on) for the whole window.
 pub fn set_reduce_motion(reduce: bool) {
-    REDUCE_MOTION.store(reduce, std::sync::atomic::Ordering::Relaxed);
+    REDUCE_MOTION.set(reduce);
 }
 
 /// Whether transitions are off.
 pub fn reduce_motion() -> bool {
-    REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+    REDUCE_MOTION.get()
 }
 
 /// Fades an element in and lifts it a few pixels into place. `index`
