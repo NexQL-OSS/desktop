@@ -3,8 +3,8 @@
 
 llvm-cov counts test code too, and tests cover themselves almost completely,
 which hides real drops. This drops test files and everything from a file's
-first `#[cfg(test)]` line to its end (where this codebase keeps test modules),
-plus the screenshot helper and the spike prototype.
+first test module (`#[cfg(test)]`, then `mod name {`) to its end, plus the
+screenshot helper and the spike prototype.
 
     scripts/coverage-floor.py lcov.info [--floor 88] [--top 20]
 """
@@ -43,10 +43,16 @@ for path, lines in lines_by_file.items():
     cut = None
     try:
         with open(os.path.join(args.root, "crates", rel)) as src:
+            marked = None
             for number, text in enumerate(src, 1):
-                if text.strip() == "#[cfg(test)]":
-                    cut = number
+                text = text.strip()
+                if marked and re.match(r"(pub(\(\w+\))? )?mod \w+ \{", text):
+                    cut = marked
                     break
+                if text == "#[cfg(test)]":
+                    marked = number
+                elif not text.startswith(("#[", "//")):
+                    marked = None
     except FileNotFoundError:
         pass
     kept = [count for number, count in lines.items() if cut is None or number < cut]
