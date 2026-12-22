@@ -125,6 +125,13 @@ fn with_end(path: &Path, end: &str) -> std::path::PathBuf {
 mod tests {
     use super::*;
 
+    /// The key is stored under one name for the whole computer, so a test
+    /// that makes one must not run beside a test that reads one.
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static KEY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        KEY.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn keys_are_256_bits_and_differ() {
         let (a, b) = (random_key(), random_key());
@@ -134,6 +141,7 @@ mod tests {
 
     #[test]
     fn the_same_key_opens_the_database_again_and_it_is_not_plaintext() {
+        let _key = one_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         let (store, warning) = open(dir.path(), PrivacyMode::Standard).unwrap();
         assert_eq!(warning, None);
@@ -148,6 +156,7 @@ mod tests {
 
     #[test]
     fn a_damaged_key_reference_never_destroys_the_database() {
+        let _key = one_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("state.db"), b"precious").unwrap();
         std::fs::write(dir.path().join("state-key.json"), b"not json").unwrap();
@@ -161,6 +170,7 @@ mod tests {
 
     #[test]
     fn a_database_for_a_newer_app_is_left_alone_and_the_copy_is_named() {
+        let _key = one_at_a_time();
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         let (store, _) = open(dir.path(), PrivacyMode::Standard).unwrap();
@@ -195,6 +205,7 @@ mod tests {
     /// log, and then the key file was replaced.
     #[test]
     fn a_database_moved_aside_keeps_its_newest_entries() {
+        let _key = one_at_a_time();
         let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let (store, _) = open(dir.path(), PrivacyMode::Standard).unwrap();
         store
