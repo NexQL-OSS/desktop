@@ -155,6 +155,16 @@ pub struct ResultGridDelegate {
     muted_color: Hsla,
 }
 
+impl Drop for ResultGridDelegate {
+    /// Closing a result tab frees its pages; give that memory back to the OS.
+    fn drop(&mut self) {
+        if !self.results.is_empty() {
+            self.results.clear();
+            crate::heap::trim();
+        }
+    }
+}
+
 impl ResultGridDelegate {
     /// Memory kept per result set before rows spill to disk. Applies to the
     /// next result set; open ones keep the budget they started with.
@@ -196,6 +206,7 @@ impl ResultGridDelegate {
 
     pub fn clear(&mut self) {
         self.results.clear();
+        crate::heap::trim();
         self.active = 0;
         self.sort = None;
         self.reset_column_filters();

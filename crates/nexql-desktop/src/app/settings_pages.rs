@@ -218,7 +218,7 @@ impl SettingsForm {
             theme_filter: input("Filter themes...", String::new()),
             font_filter: input("Filter fonts...", String::new()),
             font_picker: None,
-            results_mb: input("256", settings.results_memory_mb.to_string()),
+            results_mb: input("128", settings.results_memory_mb.to_string()),
             pg_tools_dir: input(
                 "Folder holding psql, pg_dump and pg_restore",
                 settings.pg_tools_dir.clone().unwrap_or_default(),

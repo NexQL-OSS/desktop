@@ -26,6 +26,7 @@ pub mod ext;
 mod file_import;
 mod first_run;
 mod grid;
+mod heap;
 pub mod kit;
 mod local_discovery;
 mod local_state;
