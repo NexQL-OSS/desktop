@@ -51,6 +51,7 @@ fn env_for(dir: &Path, config: &str) -> AppEnv {
         allowlist: ClientAllowlist::new(),
         settings: Settings {
             onboarding_done: true,
+            connect_at_startup: true,
             ..Default::default()
         },
         startup_messages: Vec::new(),

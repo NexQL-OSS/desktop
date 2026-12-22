@@ -718,7 +718,9 @@ impl NexqlDesktopApp {
         } else if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.conn = Some(key.clone());
         }
-        self.activate_connection(key, window, cx);
+        // Choosing a connection, even the one already selected while offline,
+        // connects it.
+        self.open_connection(key, window, cx);
         self.workspace_dirty = true;
         cx.notify();
     }

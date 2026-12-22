@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Connect at startup** (Settings › Connections), off by default: NexQL opens with your last connection selected but not connected until you start it; turn it on to connect when NexQL launches, as before.
+
 ## [0.2.3] - 2026-12-21
 
 ### Changed

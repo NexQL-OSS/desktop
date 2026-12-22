@@ -665,6 +665,7 @@ impl NexqlDesktopApp {
         let in_tx = self.live().is_some_and(|l| l.session.in_transaction());
         let tx_aborted = self.live().is_some_and(|l| l.session.tx_aborted());
         let disconnected = matches!(self.ws.conn, ConnState::Disconnected(_));
+        let offline = matches!(self.ws.conn, ConnState::Offline) && self.ws.profile.is_some();
         let mode_color = match self.ws.access_mode {
             AccessMode::Read => None,
             AccessMode::Write => Some(self.palette.warn),
@@ -706,9 +707,22 @@ impl NexqlDesktopApp {
                         (ConnState::Failed(_), _) => {
                             format!("{} · failed", self.short_connection())
                         }
+                        (ConnState::Offline, _) if self.ws.profile.is_some() => {
+                            format!("{} · not connected", self.short_connection())
+                        }
                         _ => self.short_connection(),
                     }),
             )
+            .when(offline, |el| {
+                el.child(
+                    self.status_item("status-connect")
+                        .bg(self.c(self.palette.bg2))
+                        .text_color(self.c(self.palette.fg0))
+                        .on_click(cx.listener(|this, _, _, cx| this.connect_current(false, cx)))
+                        .child(Icon::new(LucideIcon::Plug).size(zpx(12.)))
+                        .child("Connect"),
+                )
+            })
             .when(disconnected, |el| {
                 el.child(
                     self.status_item("status-reconnect")
