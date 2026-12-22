@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.2.4] - Unreleased
+
+### Security
+
+- **READ mode uses the SQL safety check fix from NexQL MCP 0.7.7.** It covers the editor, NexQL Bot and AI tools that attach to the app. Outside agents that start the MCP server through `npx` get 0.7.7 too. Updating is recommended for everyone.
+- HIPAA strict mode uses the same check to tell catalog look-ups from queries that read your data.
+
+### Changed
+
+- Some functions that run SQL given to them as text, such as `crosstab` and `ts_stat`, are now refused in READ mode. The message names WRITE as the way on, and the notice offers to run the statement there.
+
+### Fixed
+
+- A very long expression in a query no longer closes the app.
+- The table menu no longer lists "Export data…" twice.
+- Opening the Dashboard from the explorer's menu switches the sidebar to it.
+- Checking for an agent CLI no longer waits for a program that reads input.
+
 ## [0.2.3] - 2026-12-21
 
 ### Changed
