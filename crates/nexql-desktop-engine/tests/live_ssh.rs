@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use nexql_conn::ConnectionParams;
 use nexql_desktop_engine::{
     ActiveQueryRegistry, EngineError, PinnedSession, PoolerMode, SshAuthMethod, SshHop,
-    SshTunnelConfig, open_ssh_tunnel,
+    SshPassphrase, SshTunnelConfig, open_ssh_tunnel,
 };
 
 #[tokio::test]
@@ -85,7 +85,31 @@ async fn tunnel_verifies_the_host_key_and_carries_postgres() {
             .expect("agent authentication");
     }
 
-    // 5. A different key on record means refusal, even if the user "confirms".
+    // 5. RSA with a SHA-2 signature, and a key with a passphrase. They are
+    // next to the first key, and the agent does not hold them.
+    let beside = |name: &str| PathBuf::from(&key).with_file_name(name);
+    let passphrase = |text: &str| Some(SshPassphrase::new(text.into()));
+    let locked = |text: Option<&str>| SshAuthMethod::PrivateKey {
+        path: beside("locked_key"),
+        passphrase: text.and_then(passphrase),
+    };
+    let rsa = SshAuthMethod::PrivateKey {
+        path: beside("rsa_key"),
+        passphrase: None,
+    };
+    open_ssh_tunnel(config(rsa, Vec::new())).await.expect("RSA");
+    open_ssh_tunnel(config(locked(Some("correct horse")), Vec::new()))
+        .await
+        .expect("a key with a passphrase");
+    for (text, wrong) in [(None, false), (Some("battery staple"), true)] {
+        match open_ssh_tunnel(config(locked(text), Vec::new())).await {
+            Err(EngineError::SshKeyPassphrase { wrong: w, .. }) => assert_eq!(w, wrong),
+            Err(e) => panic!("expected to be asked for the passphrase, got {e}"),
+            Ok(_) => panic!("a locked key was used without its passphrase"),
+        }
+    }
+
+    // 6. A different key on record means refusal, even if the user "confirms".
     let other = std::fs::read_to_string(format!("{key}.pub")).expect("public key");
     std::fs::write(&known_hosts, format!("[127.0.0.1]:{port} {other}")).expect("write");
     match open_ssh_tunnel(config(key_auth, Vec::new())).await {

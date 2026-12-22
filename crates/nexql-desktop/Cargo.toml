@@ -14,7 +14,7 @@ bytes = { workspace = true }
 http = { workspace = true }
 chrono = { workspace = true }
 # Excel files: calamine reads them, rust_xlsxwriter writes them row by row.
-calamine = { version = "=0.38.0", features = ["chrono"] }
+calamine = { version = "0.40", features = ["chrono"] }
 rust_xlsxwriter = { version = "=0.106.0", features = ["chrono", "constant_memory"] }
 fs2 = "0.4"
 # Downloaded PostgreSQL client tools are .tar.gz (see pg_tools_fetch.rs).

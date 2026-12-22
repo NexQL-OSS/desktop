@@ -18,7 +18,9 @@ trap cleanup EXIT
 
 ssh-keygen -q -t ed25519 -N '' -f "$DIR/host_key"
 ssh-keygen -q -t ed25519 -N '' -f "$DIR/user_key"
-cp "$DIR/user_key.pub" "$DIR/authorized_keys"
+ssh-keygen -q -t rsa -b 3072 -N '' -f "$DIR/rsa_key"
+ssh-keygen -q -t ed25519 -N 'correct horse' -f "$DIR/locked_key"
+cat "$DIR"/{user,rsa,locked}_key.pub >"$DIR/authorized_keys"
 
 cat >"$DIR/sshd_config" <<EOF
 Port $PORT
@@ -43,6 +45,7 @@ ssh-add -q "$DIR/user_key"
 
 cd "$(dirname "$0")/.."
 NEXQL_TEST_SSH_PORT="$PORT" NEXQL_TEST_SSH_KEY="$DIR/user_key" \
+  USER="${USER:-$(id -un)}" \
   cargo test -p nexql-desktop-engine --test live_ssh -- --nocapture || {
   echo "--- sshd log ---"
   tail -40 "$DIR/sshd.log"

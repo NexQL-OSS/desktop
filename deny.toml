@@ -11,17 +11,7 @@ yanked = "deny"
 # Known on 2026-12-22. Each needs a dependency upgrade; remove the entry when
 # it is fixed. A new advisory still fails CI.
 ignore = [
-    { id = "RUSTSEC-2026-0153", reason = "russh-cryptovec 0.48 (SSH tunnel); fixed by a russh upgrade" },
-    { id = "RUSTSEC-2026-0154", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
-    { id = "RUSTSEC-2026-0492", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
-    { id = "RUSTSEC-2026-0493", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
-    { id = "RUSTSEC-2026-0494", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
-    { id = "RUSTSEC-2026-0496", reason = "russh 0.49 server-side keyboard-interactive; we only run the client" },
-    { id = "RUSTSEC-2023-0071", reason = "rsa via russh key handling; no fixed rsa release exists" },
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rsa/russh; needs russh upgrade" },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519 AVX-512 backend; needs dependency upgrade" },
-    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in libsqlite3-sys 0.30; needs upgrade" },
-    { id = "RUSTSEC-2026-0628", reason = "calamine pinned =0.38.0 (spreadsheet import); needs upgrade" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa timing side channel (RSA keys for SSH tunnels, via russh); no fixed release exists. The signature is made on this machine and only its result is sent" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no drop-in replacement yet (jiff/time)" },
 ]
 

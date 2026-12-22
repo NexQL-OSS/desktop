@@ -4,10 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hmac::{Hmac, Mac};
-use russh::client;
+use russh::AlgorithmKind;
+use russh::client::{self, AuthResult};
+use russh::keys::PublicKeyOrCertificate;
+use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::key::PrivateKeyWithHashAlg;
-use russh::keys::{HashAlg, PrivateKey, PublicKey, decode_secret_key};
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey, decode_secret_key};
 use sha1::Sha1;
 use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream};
@@ -289,14 +292,22 @@ struct TunnelSshHandler {
     rejected: Arc<Mutex<Option<HostKeyCheck>>>,
 }
 
-#[async_trait::async_trait]
 impl client::Handler for TunnelSshHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &PublicKey,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
+        // Host certificates are not asked for (`@cert-authority` lines are
+        // not supported), so one that comes anyway is refused.
+        let PublicKeyOrCertificate::PublicKey {
+            key: server_public_key,
+            ..
+        } = server_public_key
+        else {
+            return Ok(false);
+        };
         let fp = server_public_key.fingerprint(HashAlg::Sha256).to_string();
         let content = std::fs::read_to_string(&self.known_hosts_path).unwrap_or_default();
         let verdict = verify_known_host_entry(&content, &self.host, self.port, &fp);
@@ -373,12 +384,54 @@ where
                     "the key offered by {} is marked @revoked ({fingerprint})",
                     hop.host
                 )),
-                _ => EngineError::Ssh(format!("connect to {}: {e}", hop.host)),
+                _ => EngineError::Ssh(match e {
+                    russh::Error::NoCommonAlgo { kind, theirs, .. } => {
+                        no_common_algorithm(&hop.host, &kind, &theirs)
+                    }
+                    e => format!("connect to {}: {e}", hop.host),
+                }),
             });
         }
     };
     authenticate(&mut session, hop).await?;
     Ok(session)
+}
+
+/// Names what an old server is missing, so its administrator can turn it on.
+fn no_common_algorithm(host: &str, kind: &AlgorithmKind, theirs: &[String]) -> String {
+    let what = match kind {
+        AlgorithmKind::Kex => "key exchange",
+        AlgorithmKind::Key => "host key type",
+        AlgorithmKind::Cipher => "cipher",
+        AlgorithmKind::Mac => "MAC (message check)",
+        AlgorithmKind::Compression => "compression",
+    };
+    format!(
+        "{host} has no {what} that NexQL supports. It offers only: {}. \
+         A newer one has to be turned on in the SSH server's settings",
+        theirs.join(", ")
+    )
+}
+
+/// The hash to sign with: RSA keys need one, and SHA-1 is never used.
+async fn signature_hash(
+    session: &Session,
+    host: &str,
+    algorithm: &Algorithm,
+) -> Result<Option<HashAlg>, EngineError> {
+    if !matches!(algorithm, Algorithm::Rsa { .. }) {
+        return Ok(None);
+    }
+    match session.best_supported_rsa_hash().await {
+        Ok(Some(Some(hash))) => Ok(Some(hash)),
+        Ok(Some(None)) => Err(EngineError::Ssh(format!(
+            "{host} accepts RSA keys only with ssh-rsa (SHA-1) signatures, which NexQL does not \
+             make. Use an Ed25519 key, or turn on rsa-sha2-512 in the SSH server's settings"
+        ))),
+        // The server did not say; every OpenSSH since 7.2 takes this one.
+        Ok(None) => Ok(Some(HashAlg::Sha512)),
+        Err(e) => Err(EngineError::Ssh(e.to_string())),
+    }
 }
 
 /// Why a private key file could not be turned into a usable key.
@@ -450,26 +503,23 @@ async fn try_agent_key(session: &mut Session, user: &str, public: &PublicKey) ->
     let Ok(identities) = agent.request_identities().await else {
         return false;
     };
-    let Some(key) = identities
-        .into_iter()
-        .find(|k| k.key_data() == public.key_data())
-    else {
+    let Some(key) = identities.into_iter().find_map(|identity| match identity {
+        AgentIdentity::PublicKey { key, .. } if key.key_data() == public.key_data() => Some(key),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let Ok(hash) = signature_hash(session, "", &key.algorithm()).await else {
         return false;
     };
     session
-        .authenticate_publickey_with(user, key, &mut agent)
+        .authenticate_publickey_with(user, key, hash, &mut agent)
         .await
-        .unwrap_or(false)
+        .is_ok_and(|result| result.success())
 }
 
 async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineError> {
-    let rejected = || {
-        EngineError::Ssh(format!(
-            "{} rejected the login for user {}",
-            hop.host, hop.user
-        ))
-    };
-    let accepted = match &hop.auth {
+    let result = match &hop.auth {
         SshAuthMethod::Password(pw) => session
             .authenticate_password(&hop.user, pw)
             .await
@@ -496,9 +546,8 @@ async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineE
                     EngineError::Ssh(format!("load private key {}: {e}", path.display()))
                 }
             })?;
-            let hash = key.algorithm().is_rsa().then_some(HashAlg::Sha512);
-            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash)
-                .map_err(|e| EngineError::Ssh(format!("key hash algorithm: {e}")))?;
+            let hash = signature_hash(session, &hop.host, &key.algorithm()).await?;
+            let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
             session
                 .authenticate_publickey(&hop.user, key)
                 .await
@@ -517,20 +566,63 @@ async fn authenticate(session: &mut Session, hop: &SshHop) -> Result<(), EngineE
                     "ssh-agent holds no keys (run ssh-add, or set identity_file)".into(),
                 ));
             }
-            let mut accepted = false;
-            for key in identities {
-                accepted = session
-                    .authenticate_publickey_with(&hop.user, key, &mut agent)
+            let mut last = None;
+            // An RSA key the server cannot use does not stop the others.
+            let mut unusable = None;
+            for identity in identities {
+                // A certificate also comes as a plain key.
+                let AgentIdentity::PublicKey { key, .. } = identity else {
+                    continue;
+                };
+                let hash = match signature_hash(session, &hop.host, &key.algorithm()).await {
+                    Ok(hash) => hash,
+                    Err(e) => {
+                        unusable = Some(e);
+                        continue;
+                    }
+                };
+                let result = session
+                    .authenticate_publickey_with(&hop.user, key, hash, &mut agent)
                     .await
                     .map_err(|e| EngineError::Ssh(format!("ssh-agent: {e}")))?;
-                if accepted {
+                let done = result.success();
+                last = Some(result);
+                if done {
                     break;
                 }
             }
-            accepted
+            match (last, unusable) {
+                (Some(result), _) => result,
+                (None, Some(e)) => return Err(e),
+                (None, None) => {
+                    return Err(EngineError::Ssh(
+                        "ssh-agent holds no plain keys, only certificates".into(),
+                    ));
+                }
+            }
         }
     };
-    if accepted { Ok(()) } else { Err(rejected()) }
+    match result {
+        AuthResult::Success => Ok(()),
+        AuthResult::Failure {
+            partial_success: true,
+            remaining_methods,
+        } => Err(EngineError::Ssh(format!(
+            "{} accepted the first step for user {} and asks for another one ({}), which NexQL \
+             does not support",
+            hop.host,
+            hop.user,
+            remaining_methods
+                .iter()
+                .map(<&str>::from)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))),
+        AuthResult::Failure { .. } => Err(EngineError::Ssh(format!(
+            "{} rejected the login for user {}",
+            hop.host, hop.user
+        ))),
+    }
 }
 
 /// Active local loopback forwarder backed by a `russh` SSH session, or by a
@@ -877,37 +969,6 @@ gamma.corp.example,delta.corp.example SHA256:good
         );
     }
 
-    /// Deterministic stand-in RNG: key encryption only needs a salt and IV here.
-    struct TestRng(u8);
-
-    impl russh::keys::ssh_key::rand_core::RngCore for TestRng {
-        fn next_u32(&mut self) -> u32 {
-            u32::from(self.next_byte())
-        }
-        fn next_u64(&mut self) -> u64 {
-            u64::from(self.next_byte())
-        }
-        fn fill_bytes(&mut self, dest: &mut [u8]) {
-            dest.iter_mut().for_each(|b| *b = self.next_byte());
-        }
-        fn try_fill_bytes(
-            &mut self,
-            dest: &mut [u8],
-        ) -> Result<(), russh::keys::ssh_key::rand_core::Error> {
-            self.fill_bytes(dest);
-            Ok(())
-        }
-    }
-
-    impl russh::keys::ssh_key::rand_core::CryptoRng for TestRng {}
-
-    impl TestRng {
-        fn next_byte(&mut self) -> u8 {
-            self.0 = self.0.wrapping_mul(31).wrapping_add(7);
-            self.0
-        }
-    }
-
     fn test_key() -> PrivateKey {
         let pair = russh::keys::ssh_key::private::Ed25519Keypair::from_seed(&[9u8; 32]);
         PrivateKey::from(pair)
@@ -922,7 +983,9 @@ gamma.corp.example,delta.corp.example SHA256:good
     #[test]
     fn encrypted_keys_ask_for_a_passphrase_and_reject_a_wrong_one() {
         let plain = test_key();
-        let encrypted = plain.encrypt(&mut TestRng(1), "correct horse").unwrap();
+        let encrypted = plain
+            .encrypt(&mut russh::keys::key::safe_rng(), "correct horse")
+            .unwrap();
         let text = openssh_text(&encrypted);
 
         assert!(key_is_encrypted(&text));
@@ -1079,16 +1142,11 @@ db.example.com {line}
         assert!(!key_is_encrypted("-----BEGIN PRIVATE KEY-----"));
     }
 
-    #[test]
-    fn the_test_rng_fills_buffers() {
-        use russh::keys::ssh_key::rand_core::RngCore;
-        let mut rng = TestRng(3);
-        let first = rng.next_u64();
-        assert_ne!(first, 0);
-        let mut buf = [0u8; 8];
-        rng.try_fill_bytes(&mut buf).unwrap();
-        assert!(buf.iter().any(|b| *b != 0));
-        assert_ne!(rng.next_u32(), 0);
+    fn offered(key: &PrivateKey) -> PublicKeyOrCertificate {
+        PublicKeyOrCertificate::PublicKey {
+            key: key.public_key().clone(),
+            hash_alg: None,
+        }
     }
 
     fn err_of<T>(result: Result<T, EngineError>) -> EngineError {
@@ -1123,11 +1181,11 @@ db.example.com {line}
         };
 
         let mut trusted = handler("db.example.com", Vec::new());
-        assert!(trusted.check_server_key(key.public_key()).await.unwrap());
+        assert!(trusted.check_server_key(&offered(&key)).await.unwrap());
 
         // An unknown host is refused unless the person approved its key.
         let mut refused = handler("new.example.com", Vec::new());
-        assert!(!refused.check_server_key(key.public_key()).await.unwrap());
+        assert!(!refused.check_server_key(&offered(&key)).await.unwrap());
         let verdict = refused.rejected.lock().unwrap().take();
         assert_eq!(
             verdict,
@@ -1137,16 +1195,16 @@ db.example.com {line}
         );
 
         let mut approved = handler("new.example.com", vec![fp.clone()]);
-        assert!(approved.check_server_key(key.public_key()).await.unwrap());
+        assert!(approved.check_server_key(&offered(&key)).await.unwrap());
         let mut again = handler("new.example.com", Vec::new());
-        assert!(again.check_server_key(key.public_key()).await.unwrap());
+        assert!(again.check_server_key(&offered(&key)).await.unwrap());
 
         // A different key for a known host is a mismatch and is refused.
         let other = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
             &[4u8; 32],
         ));
         let mut mitm = handler("db.example.com", vec![fp.clone()]);
-        assert!(!mitm.check_server_key(other.public_key()).await.unwrap());
+        assert!(!mitm.check_server_key(&offered(&other)).await.unwrap());
         assert!(matches!(
             mitm.rejected.lock().unwrap().take(),
             Some(HostKeyCheck::Mismatch { .. })
