@@ -1,0 +1,1838 @@
+{
+  "schema": 1,
+  "generated": "2026-12-21",
+  "tools": [
+    "nexql",
+    "pgadmin4",
+    "dbeaver",
+    "beekeeper",
+    "dbgate",
+    "antares"
+  ],
+  "features": [
+    {
+      "id": "sql-editor",
+      "name": "Multi-tab SQL editor with syntax highlighting",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/query.rs:1; workspace_view.rs:218"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Powerful query tool with colour syntax highlighting)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (SQL Editor)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (SQL editor; unlimited tabs)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Execute SQL Queries, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (query editor, tabs)"
+        }
+      }
+    },
+    {
+      "id": "autocomplete",
+      "name": "Schema-aware SQL autocomplete",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/mod.rs:1160 (install_completion); crates/nexql-desktop/src/completion.rs:1"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (autocomplete popup)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (SQL Editor autocomplete)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (SQL editor with autocomplete)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/sql-and-queries/sql-editor (code completion)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (CodeMirror 6 autocomplete)"
+        }
+      }
+    },
+    {
+      "id": "explain-visual",
+      "name": "Graphical EXPLAIN / execution plan viewer",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/explain_view.rs:1; workspace_view.rs:594"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Graphical query plan display)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://dbeaver.com/docs/dbeaver/Query-Execution-Plan/"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/plugins/explain-visualizer/ (community plugin; not built in)"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "query-history",
+      "name": "Searchable query history",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/history_view.rs:1; mod.rs:488"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (Query History panel)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Query Manager)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://docs.beekeeperstudio.io/user_guide/sql_editor/editor/ (query history)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/sql-and-queries/sql-editor (query history)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (query history, last 1000)"
+        }
+      }
+    },
+    {
+      "id": "saved-snippets",
+      "name": "Saved snippets / SQL templates",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/explorer.rs:652 (saved queries); docs/migrating-from-dbeaver.md (snippets/templates planned)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (Macros)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (SQL templates)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/features (saved queries; no snippet templates)"
+        },
+        "dbgate": {
+          "value": "partial",
+          "source": "https://www.dbgate.io/features/query/ (saved queries; no snippet templates)"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares (scratchpad named queries)"
+        }
+      }
+    },
+    {
+      "id": "visual-query-builder",
+      "name": "Visual query builder / query designer",
+      "category": "query",
+      "from": "dbeaver, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: README.md (no visual query builder)"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Visual Query Builder in paid editions)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Query designer: Premium)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "result-grouping",
+      "name": "Grouping rows in result grid",
+      "category": "query",
+      "from": "dbgate",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "crates/nexql-desktop/src/app/result_view.rs (no grouping mode; evidence of absence in result_view/result_analysis)"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ui.editors.data jar: resultset/panel/grouping"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Grouping in grid view: Premium)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "scripting-macros",
+      "name": "Scripting / macros (recorded macros or script automation)",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/scripts.rs:1 (generated ready-to-edit scripts); no macro recorder in crates/"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (Macros)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (SQL scripts, variables)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Save export/import jobs as JavaScript, Community)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "sql-format",
+      "name": "SQL formatter",
+      "category": "query",
+      "from": "dbeaver, dbgate, antares, pgadmin4",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/shell.rs:182 (FormatSql); crates/nexql-desktop/src/sql_format.rs"
+        },
+        "pgadmin4": {
+          "value": "partial",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (auto-indent and comment toggle only)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (formatting)"
+        },
+        "beekeeper": {
+          "value": "unknown",
+          "source": "https://www.beekeeperstudio.io/features (formatting not documented in app)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/sql-and-queries/sql-editor (SQL code formatter)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (Format query)"
+        }
+      }
+    },
+    {
+      "id": "sql-file-open-save",
+      "name": "Open/save .sql files and restore tabs",
+      "category": "query",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/open_files.rs:1; workspace_view.rs:89; shell.rs:125"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (open/save file)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (save SQL files)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (saves tabs between sessions)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/sql-and-queries/sql-editor (SQL scripts/files)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (open and save .sql files, restore session)"
+        }
+      }
+    },
+    {
+      "id": "sql-notebooks",
+      "name": "SQL notebooks (cell-based, .pgsql)",
+      "category": "query",
+      "from": "nexql",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/notebook_view.rs:1; workspace_view.rs:89; open_files.rs:1"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "ai-assistant",
+      "name": "AI assistant / chat",
+      "category": "ai",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/ai_view.rs:1; ai_chat.rs:834; mod.rs:9"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/ai_tools.html (AI Assistant; off by default)"
+        },
+        "dbeaver": {
+          "value": "partial",
+          "source": "https://www.lumasoft.org/en/blog/ai-in-dbeaver-community-built-in-vs-plugins (CE chat free; Explain/Fix paid per https://dbeaver.com/docs/dbeaver/SQL-Editor/)"
+        },
+        "beekeeper": {
+          "value": "paid",
+          "source": "https://www.beekeeperstudio.io/pricing/ (AI Shell: Professional+)"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (AI powered features: Premium)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (AI agents: Claude, Copilot, Ollama)"
+        }
+      }
+    },
+    {
+      "id": "data-grid-edit",
+      "name": "Inline table data editing",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/row_edit.rs:1; query.rs:1145"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Fast datagrid for display/entry of data)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (edit values inline)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Editable spreadsheet for table data, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (View & edit data, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (browse and edit table data)"
+        }
+      }
+    },
+    {
+      "id": "query-result-edit",
+      "name": "Directly edit query results",
+      "category": "data",
+      "from": "pgadmin4, beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/row_edit.rs:25 (RowRef::Result staged edit); query.rs:1171"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (editable result columns)"
+        },
+        "dbeaver": {
+          "value": "unknown",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (table/view editing only documented)"
+        },
+        "beekeeper": {
+          "value": "paid",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Directly edit SQL query results: Indie+)"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Edit query results & views: Premium)"
+        },
+        "antares": {
+          "value": "unknown",
+          "source": "https://github.com/antares-sql/antares (result editing not documented)"
+        }
+      }
+    },
+    {
+      "id": "import-data",
+      "name": "Import data from files (CSV/JSON/SQL)",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/object_menu.rs:477 (Import data); transfer_view.rs:1; file_import.rs"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/import_export_data.html"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Data import)"
+        },
+        "beekeeper": {
+          "value": "paid",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Import/Export & Backup/Restore: Indie+)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Export & import multiple tables, Community)"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares (SQL dumps only; no CSV/JSON import)"
+        }
+      }
+    },
+    {
+      "id": "export-results",
+      "name": "Export results (CSV/JSON and more)",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/shell.rs:253 (export_results_as); crates/nexql-desktop/src/row_export.rs"
+        },
+        "pgadmin4": {
+          "value": "partial",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/export_data_using_query.html (binary/csv/text; no JSON)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Data export)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://docs.beekeeperstudio.io/user_guide/data-export/ (result download); full import/export paid per pricing"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Export results, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (JSON, CSV, PHP array, SQL INSERT)"
+        }
+      }
+    },
+    {
+      "id": "backup-restore-ui",
+      "name": "Native backup/restore UI (pg_dump/pg_restore)",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/backup_view.rs:1; dba_view.rs:27"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Backup, restore on demand)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Backup and restore: PostgreSQL, MySQL, H2)"
+        },
+        "beekeeper": {
+          "value": "paid",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Import/Export & Backup/Restore: Indie+)"
+        },
+        "dbgate": {
+          "value": "partial",
+          "source": "https://www.dbgate.io/compare/ (Table backup and restore Community; native backup Premium)"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares (SQL dump import/export; no pg_dump binary UI)"
+        }
+      }
+    },
+    {
+      "id": "data-compare",
+      "name": "Table data comparison",
+      "category": "data",
+      "from": "dbeaver, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/data_compare_view.rs:1; agent_ui.rs:178"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (data comparison in Enterprise and Ultimate)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/pricing/"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Compare & deploy database model: Premium)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "mock-data",
+      "name": "Mock / fake data generation",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: crates/ (no mock/fake generator)"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://dbeaver.com/docs/dbeaver/Mock-Data-Generation (Enterprise/Ultimate; not in CE wiki)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/plugins/ (DB Manager Pro plugin: mock data generator)"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (Generate large amounts of fake data)"
+        }
+      }
+    },
+    {
+      "id": "geometry-viewer",
+      "name": "PostGIS geometry / spatial viewer",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: crates/ (no geometry viewer)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Geometry support)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (spatial data when the required plugin is available)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/plugins/ (Map Visualization plugin)"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "grid-filter-sort",
+      "name": "Filter and sort data grid",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/grid_filter_bar.rs:1; result_view.rs:424; result_analysis.rs:1"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (filter/sort dialog)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Result-set filtering and sorting)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (sortable; >2 filters paid)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Filter & sort, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (filter popover, chips)"
+        }
+      }
+    },
+    {
+      "id": "transaction-control",
+      "name": "Manual commit / transaction control",
+      "category": "data",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/query.rs:903 (Auto/Manual commit); workspace_view.rs:559"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (commit/rollback, transaction options)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Transaction management)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Fine-grained transaction management, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Transaction control, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (manual commit mode)"
+        }
+      }
+    },
+    {
+      "id": "master-detail",
+      "name": "Foreign-key / master-detail navigation",
+      "category": "data",
+      "from": "dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/object_menu.rs:143; key_nav.rs:1"
+        },
+        "pgadmin4": {
+          "value": "unknown",
+          "source": "https://www.pgadmin.org/features/ (FK row navigation not documented)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (lookup values, navigate related records)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (clickable foreign keys)"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Master/detail views: Premium)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (jump to the row a foreign key points to)"
+        }
+      }
+    },
+    {
+      "id": "import-from-other-tools",
+      "name": "Import from other tools (connections/settings)",
+      "category": "data",
+      "from": "dbeaver, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: README.md"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/docs/pgadmin4/latest/connecting.html"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://dbeaver.com/docs/dbeaver/How-to-import-Connections-from-External-Tools"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "partial",
+          "source": "https://www.dbgate.io/compare/ (Export & import connections, Community; own format only)"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares (export/import connections as encrypted file)"
+        }
+      }
+    },
+    {
+      "id": "object-explorer",
+      "name": "Database object browser / tree",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/explorer.rs:1; server_tree.rs"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (objects displayed with SQL definition and properties)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Connections and objects)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (table browser, schema explorer)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Create, drop & modify DB objects, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (database structure browser)"
+        }
+      }
+    },
+    {
+      "id": "er-diagram",
+      "name": "ER diagram viewer",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/erd_view.rs:86"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (ERD Tool)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Database diagrams)"
+        },
+        "beekeeper": {
+          "value": "paid",
+          "source": "https://docs.beekeeperstudio.io/user_guide/entity-relationship-diagrams-erd/ (paid versions)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (ER Diagrams, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (schema diagram)"
+        }
+      }
+    },
+    {
+      "id": "erd-design-ddl",
+      "name": "ERD design with DDL generation",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/erd_view.rs:2 (guided DDL editing: New table, Edit table, Add relationship); erd_view.rs:130-136"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/erd_tool.html (Design and visualize; Generate SQL)"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://dbeaver.com/docs/dbeaver/ER-Diagrams/ (edit mode in Enterprise edition)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "https://docs.beekeeperstudio.io/user_guide/entity-relationship-diagrams-erd/ (auto-generated explorer only)"
+        },
+        "dbgate": {
+          "value": "unknown",
+          "source": "https://www.dbgate.io/compare/ (ER Diagrams Community; DDL generation not documented)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (view-only schema diagram)"
+        }
+      }
+    },
+    {
+      "id": "schema-diff",
+      "name": "Schema diff / compare",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/schema_diff_view.rs:1; agent_ui.rs:172"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Schema diff tool)"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://dbeaver.com/docs/dbeaver/Schema-compare/ (Enterprise/Ultimate)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/plugins/ (DB Manager Pro plugin: schema diff)"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Compare & deploy database model: Premium)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "table-designer",
+      "name": "No-code table creator / editor",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/object_menu.rs:616 (CreateTable), :306 (AlterTable); ddl_dialog.rs"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Create, view and edit all common PostgreSQL objects)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Database object editing)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Create and modify table schemas, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Create & edit tables, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (create, edit and delete tables)"
+        }
+      }
+    },
+    {
+      "id": "index-management",
+      "name": "Create/edit indexes, foreign keys and constraints",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/object_menu.rs:312 (CreateIndex); ddl_dialog.rs:40"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Indexes, Foreign Keys, Constraints objects)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Database object editing)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Create and modify ... indexes, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Manage indexes & relations, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (indexes, foreign keys, check constraints)"
+        }
+      }
+    },
+    {
+      "id": "partition-management",
+      "name": "Partition management",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/scripts.rs:223 (Create/Attach partition scripts); no partition manager dialog"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Partitions object)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgrePartitionManager"
+        },
+        "beekeeper": {
+          "value": "unknown",
+          "source": "https://www.beekeeperstudio.io/features (partition editor listed; free/paid not verified)"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "tablespace-management",
+      "name": "Tablespace management",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/ddl_dialog.rs:385/607 (tablespace field for views); backup_view.rs:238 (global backup); no create/alter tablespace dialog"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Tablespaces object)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgreTablespaceManager; ui jar PostgreCreateTablespaceDialog"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "foreign-tables",
+      "name": "Foreign data wrappers / foreign tables UI",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/ddl_dialog.rs:104; ddl_more_dialog.rs:77"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Foreign Data Wrappers, Foreign Servers, Foreign Tables, User Mappings)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgreForeignTableManager"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "event-triggers",
+      "name": "Event trigger management",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/ddl_dialog.rs:98; ddl_more_dialog.rs:66"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Event Triggers object)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgreEventTriggerManager; ui jar PostgreEventTriggerConfigurator"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "extensions-ui",
+      "name": "Extensions management UI",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/ddl_more_dialog.rs:264 (Create/Update/Drop Extension)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Extensions object)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgreExtensionManager; ui jar PostgreCreateExtensionDialog"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "maintenance-dialogs",
+      "name": "Maintenance dialogs (VACUUM/ANALYZE/REINDEX)",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/maint_view.rs:17 (VACUUM, VACUUM ANALYZE, VACUUM FULL, ANALYZE, REINDEX)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Backup, restore, vacuum and analyze on demand)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "installed DBeaver CE 26.3.1, plugins/org.jkiss.dbeaver.ext.postgresql_2.1.266 jar: PostgreToolBaseVacuum/Analyze; ui jar PostgreToolVacuum"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "ddl-script-generation",
+      "name": "View/generate DDL scripts for objects",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/scripts.rs:1; object_menu.rs:2 (Scripts menu)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Objects displayed with their SQL definition)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (view and edit properties, structure and DDL)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/features (Copy changes to SQL)"
+        },
+        "dbgate": {
+          "value": "unknown",
+          "source": "https://www.dbgate.io/compare/ (Export database model Premium; DDL view not documented)"
+        },
+        "antares": {
+          "value": "unknown",
+          "source": "https://github.com/antares-sql/antares (DDL script generation not documented)"
+        }
+      }
+    },
+    {
+      "id": "roles-grants",
+      "name": "Role/user and permission management",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/ddl_access.rs:1 (role, privilege, row security dialogs); ddl_dialog.rs:2012"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Login/Group Roles, Grant Wizard, RLS Policies)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (Database object editing)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/pricing/"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "https://www.dbgate.io/compare/ (only DbGate app users/roles in Team Premium, not database roles)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (Users management)"
+        }
+      }
+    },
+    {
+      "id": "grant-wizard",
+      "name": "Bulk grant wizard",
+      "category": "schema",
+      "from": "pgadmin4",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/ddl_dialog.rs:2012 (single-object Grant dialog; no bulk wizard in crates/)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Grant Wizard for rapid updates to ACLs)"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "plpgsql-debugger",
+      "name": "PL/pgSQL procedural debugger",
+      "category": "schema",
+      "from": "pgadmin4, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: crates/nexql-desktop/src/app/ddl_dialog.rs:390 (function body template only; no debugger)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Procedural language debugger)"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (paid editions offer development tools)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "activity-monitor",
+      "name": "Server activity / session monitor with kill",
+      "category": "admin",
+      "from": "pgadmin4, dbeaver, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/sessions_view.rs:1 (Activity and Locks tabs); dba_view.rs:37"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Monitoring dashboard, activity monitoring)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://dbeaver.com/docs/dbeaver/Session-Manager-Guide/"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://github.com/dbgate/dbgate/blob/master/CHANGELOG.md (process list, kill process #1178)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (view running processes and kill them)"
+        }
+      }
+    },
+    {
+      "id": "dashboard-charts",
+      "name": "Monitoring dashboard and result charts",
+      "category": "admin",
+      "from": "pgadmin4, dbeaver, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/dashboard_view.rs:1; result_analysis.rs:302 (ChartKind); result_view.rs:23; viz_view.rs:1"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Monitoring dashboard); https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (Graph Visualiser)"
+        },
+        "dbeaver": {
+          "value": "partial",
+          "source": "https://dbeaver.com/docs/dbeaver/Dashboards/ (Community); analytical charts paid per https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "paid",
+          "source": "https://www.dbgate.io/compare/ (Charts: Premium)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares/releases/tag/v1.0.0"
+        }
+      }
+    },
+    {
+      "id": "job-scheduling",
+      "name": "Job scheduling (pgAgent / pg_cron)",
+      "category": "admin",
+      "from": "pgadmin4, dbeaver, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/cron_view.rs:1 (pg_cron jobs, pgAgent read-only)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (SQL/shell/batch job scheduling agent; pg_timetable)"
+        },
+        "dbeaver": {
+          "value": "paid",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (task scheduling in Enterprise and Ultimate)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares (scheduled events for MySQL/MariaDB only)"
+        }
+      }
+    },
+    {
+      "id": "ssh-tunnel",
+      "name": "SSH tunnel connections",
+      "category": "connection",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/connection_form.rs:162 (ssh_enabled, host, key, jump); connect.rs"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/server_dialog.html (SSH Tunnel)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://dbeaver.com/docs/dbeaver/SSH-Configuration/"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (SSH Tunnels, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (SSH tunnel, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (SSH tunnel for MySQL/MariaDB and PostgreSQL)"
+        }
+      }
+    },
+    {
+      "id": "ssl-tls",
+      "name": "SSL/TLS connections",
+      "category": "connection",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/connection_form.rs:105 (SSL_MODES: disable..verify-full); connection_form.rs:158"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/server_dialog.html (SSL mode, certificates)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (SSL)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (Easily connect with SSL)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/getting-started/connection (Use SSL)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (SSL connections)"
+        }
+      }
+    },
+    {
+      "id": "connection-folders",
+      "name": "Organize connections in folders",
+      "category": "connection",
+      "from": "pgadmin4, dbeaver, beekeeper, antares",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/explorer.rs:1061-1073 (indent by config profile_groups); connection_editor.rs:50; no folder/color UI"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/connecting.html (server groups)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (organize work in projects)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Query & Connection folders, Community)"
+        },
+        "dbgate": {
+          "value": "unknown",
+          "source": "https://www.dbgate.io/compare/ (connection folders not documented)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (folders with colors and icons)"
+        }
+      }
+    },
+    {
+      "id": "read-only-mode",
+      "name": "Read-only connection mode",
+      "category": "connection",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/connect.rs:682 (cycle_access_mode, READ default); crates/nexql-desktop-engine/src/session.rs:137 (ensure_read_only)"
+        },
+        "pgadmin4": {
+          "value": "unknown",
+          "source": "https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html (read-only connection mode not documented)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (set connections to read-only mode)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/blog/release-6.1-free-folders-readonly"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://docs.dbgate.io/dbgate/getting-started/connection (Is read only)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (Read-only mode)"
+        }
+      }
+    },
+    {
+      "id": "phi-redaction",
+      "name": "PHI redaction and encrypted audit log",
+      "category": "connection",
+      "from": "nexql",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/settings_pages.rs:742 (HIPAA strict UI); ai_chat.rs:834; crates/nexql-ai/src/agent/mentions.rs:114; crates/nexql-desktop/src/app/query.rs:169 (audit)"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/docs/pgadmin4/latest/ai_tools.html"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "multi-engine",
+      "name": "Multiple database engines (beyond PostgreSQL)",
+      "category": "platform",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: README.md (PostgreSQL only by design)"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "https://www.pgadmin.org/features/ (PostgreSQL and EDB Postgres Advanced Server only)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (100+ JDBC drivers)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/pricing/ (Database engines, Community)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Database Support, Community)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (MySQL/MariaDB, PostgreSQL, SQLite, Firebird, SQL Server)"
+        }
+      }
+    },
+    {
+      "id": "web-server-mode",
+      "name": "Web / server deployment mode",
+      "category": "platform",
+      "from": "pgadmin4, dbgate, dbeaver",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: README.md (desktop only)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Server mode, multiple users over the web)"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (CE is desktop; web is separate CloudBeaver product)"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "https://www.beekeeperstudio.io/pricing/ (desktop app; cloud workspaces are paid sync, not server mode)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (Web interface, Community)"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares (desktop only)"
+        }
+      }
+    },
+    {
+      "id": "plugins",
+      "name": "Plugin / extension system",
+      "category": "platform",
+      "from": "pgadmin4, dbeaver, beekeeper",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/ext.rs (compile-time extension API); README.md:286; no plugin manager UI"
+        },
+        "pgadmin4": {
+          "value": "unknown",
+          "source": "https://www.pgadmin.org/features/ (plugin mechanism not documented)"
+        },
+        "dbeaver": {
+          "value": "partial",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (required plugins referenced; no marketplace UI documented)"
+        },
+        "beekeeper": {
+          "value": "partial",
+          "source": "https://www.beekeeperstudio.io/features (Plugins); https://www.beekeeperstudio.io/pricing/ (Unlimited Plugins and Themes: Indie+)"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    },
+    {
+      "id": "multi-window",
+      "name": "Multi-window / split workspace",
+      "category": "platform",
+      "from": "beekeeper, pgadmin4, dbeaver, antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/windows.rs:1; mod.rs:86"
+        },
+        "pgadmin4": {
+          "value": "unknown",
+          "source": "https://www.pgadmin.org/features/ (multi-window not documented)"
+        },
+        "dbeaver": {
+          "value": "unknown",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (multi-window not documented)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (Multi-window)"
+        },
+        "dbgate": {
+          "value": "unknown",
+          "source": "https://www.dbgate.io/compare/ (multi-window not documented)"
+        },
+        "antares": {
+          "value": "partial",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (split tab groups, not separate windows)"
+        }
+      }
+    },
+    {
+      "id": "i18n",
+      "name": "Localization / translated UI",
+      "category": "platform",
+      "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
+      "tools": {
+        "nexql": {
+          "value": "no",
+          "source": "not in the official feature list or docs: crates/nexql-desktop/src (English strings only; no locale files)"
+        },
+        "pgadmin4": {
+          "value": "yes",
+          "source": "https://www.pgadmin.org/features/ (Translations)"
+        },
+        "dbeaver": {
+          "value": "yes",
+          "source": "https://github.com/dbeaver/dbeaver (bundled language packs)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://www.beekeeperstudio.io/features (language menu: 11 languages)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://www.dbgate.io/compare/ (language selector: 11 languages)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares (available in 21 languages)"
+        }
+      }
+    },
+    {
+      "id": "accessibility",
+      "name": "Keyboard and screen-reader accessibility",
+      "category": "platform",
+      "from": "antares, beekeeper",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/shortcuts_view.rs:1 (rebindable shortcuts); shell.rs:23 (command palette); no screen-reader support documented"
+        },
+        "pgadmin4": {
+          "value": "unknown",
+          "source": "https://www.pgadmin.org/features/ (accessibility not documented)"
+        },
+        "dbeaver": {
+          "value": "unknown",
+          "source": "https://github.com/dbeaver/dbeaver/wiki/Community-Edition (accessibility not documented)"
+        },
+        "beekeeper": {
+          "value": "unknown",
+          "source": "https://www.beekeeperstudio.io/pricing/ (alt keymaps only; accessibility not documented)"
+        },
+        "dbgate": {
+          "value": "unknown",
+          "source": "https://www.dbgate.io/compare/ (accessibility not documented)"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (keyboard alone, screen readers, reduce motion, RTL)"
+        }
+      }
+    },
+    {
+      "id": "vim-mode",
+      "name": "Vim keybindings mode",
+      "category": "platform",
+      "from": "beekeeper, dbgate",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/vim_view.rs:1; mod.rs:509"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/docs/pgadmin4/latest/query_tool.html"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition (external Eclipse plugin only)"
+        },
+        "beekeeper": {
+          "value": "yes",
+          "source": "https://docs.beekeeperstudio.io/user_guide/sql_editor/editor/ (Vim mode)"
+        },
+        "dbgate": {
+          "value": "yes",
+          "source": "https://github.com/dbgate/dbgate/blob/master/CHANGELOG.md (Vim keyboard bindings); https://github.com/dbgate/dbgate/blob/master/packages/web/src/settings/SQLEditorSettings.svelte"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares/releases/tag/v1.0.0"
+        }
+      }
+    },
+    {
+      "id": "command-palette",
+      "name": "Command palette",
+      "category": "platform",
+      "from": "antares",
+      "tools": {
+        "nexql": {
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/shell.rs:23; crates/nexql-desktop/src/palette.rs"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "yes",
+          "source": "https://github.com/antares-sql/antares/releases/tag/v1.0.0 (Command palette Ctrl/Cmd+P)"
+        }
+      }
+    },
+    {
+      "id": "offline-schema-index",
+      "name": "Persisted/offline schema index",
+      "category": "schema",
+      "from": "nexql",
+      "tools": {
+        "nexql": {
+          "value": "partial",
+          "source": "crates/nexql-desktop/src/app/ai_chat.rs:2148 (ensure_index builds IndexStore); settings_view.rs:791 (dbindex path shown); crates/nexql-hub/src/index_cache.rs:48 (loads shards from disk); editor/explorer still use in-memory SchemaIndex"
+        },
+        "pgadmin4": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.pgadmin.org/features/"
+        },
+        "dbeaver": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/dbeaver/dbeaver/wiki/Community-Edition"
+        },
+        "beekeeper": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.beekeeperstudio.io/features"
+        },
+        "dbgate": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://www.dbgate.io/compare/"
+        },
+        "antares": {
+          "value": "no",
+          "source": "not in the official feature list or docs: https://github.com/antares-sql/antares"
+        }
+      }
+    }
+  ]
+}
