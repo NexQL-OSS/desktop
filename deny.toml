@@ -1,0 +1,81 @@
+# cargo-deny: licences, security advisories, banned/duplicate crates and
+# allowed sources. Run in CI (`cargo deny check`).
+
+[graph]
+all-features = false
+
+[advisories]
+# Fail on vulnerabilities and unmaintained crates; each exception below needs a
+# reason and should be revisited when the dependency is updated.
+yanked = "deny"
+# Known on 2026-12-22. Each needs a dependency upgrade; remove the entry when
+# it is fixed. A new advisory still fails CI.
+ignore = [
+    { id = "RUSTSEC-2026-0153", reason = "russh-cryptovec 0.48 (SSH tunnel); fixed by a russh upgrade" },
+    { id = "RUSTSEC-2026-0154", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
+    { id = "RUSTSEC-2026-0492", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
+    { id = "RUSTSEC-2026-0493", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
+    { id = "RUSTSEC-2026-0494", reason = "russh 0.49 (SSH tunnel); needs russh upgrade" },
+    { id = "RUSTSEC-2026-0496", reason = "russh 0.49 server-side keyboard-interactive; we only run the client" },
+    { id = "RUSTSEC-2023-0071", reason = "rsa via russh key handling; no fixed rsa release exists" },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 via rsa/russh; needs russh upgrade" },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519 AVX-512 backend; needs dependency upgrade" },
+    { id = "RUSTSEC-2026-0459", reason = "bundled SQLite in libsqlite3-sys 0.30; needs upgrade" },
+    { id = "RUSTSEC-2026-0628", reason = "calamine pinned =0.38.0 (spreadsheet import); needs upgrade" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no drop-in replacement yet (jiff/time)" },
+]
+
+[licenses]
+# NexQL is "Apache-2.0 OR GPL-3.0-only". Dependencies must offer one of these;
+# copyleft-only crates are not allowed (GPL/LGPL appear only as alternatives).
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "0BSD",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unlicense",
+    "MPL-2.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# Workspace crates and the sibling mcp crates are ours.
+ignore = true
+
+# The sibling mcp crates are ours and GPL-3.0-only.
+[[licenses.exceptions]]
+crate = "nexql-conn"
+allow = ["GPL-3.0-only"]
+[[licenses.exceptions]]
+crate = "nexql-index"
+allow = ["GPL-3.0-only"]
+[[licenses.exceptions]]
+crate = "nexql-policy"
+allow = ["GPL-3.0-only"]
+[[licenses.exceptions]]
+crate = "nexql-proto"
+allow = ["GPL-3.0-only"]
+[[licenses.exceptions]]
+crate = "nexql-tools"
+allow = ["GPL-3.0-only"]
+
+[bans]
+# GPUI and its platform crates pull several versions of the same crate; that is
+# reported, not failed.
+multiple-versions = "warn"
+# Workspace crates depend on each other by path (no version), which
+# cargo-deny counts as wildcards.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

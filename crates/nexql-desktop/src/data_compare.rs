@@ -709,4 +709,357 @@ mod tests {
         assert!(matches!(&cmp.rows[1], DiffRow::OnlyLeft { .. }));
         assert!(matches!(&cmp.rows[2], DiffRow::OnlyRight { .. }));
     }
+
+    fn side(label: &str) -> CompareSide {
+        CompareSide {
+            label: label.into(),
+            target_table: None,
+        }
+    }
+
+    fn int_cols() -> Vec<TableColumn> {
+        vec![col("id", "int8"), col("name", "text")]
+    }
+
+    fn stream(data: &'static [u8]) -> (mpsc::Sender<CopyChunk>, mpsc::Receiver<CopyChunk>) {
+        let (tx, rx) = mpsc::channel(8);
+        // Filled by the caller before the merge runs, so the channel never blocks.
+        let _ = tx.try_send(CopyChunk::Data(Bytes::from_static(data)));
+        let _ = tx.try_send(CopyChunk::End);
+        (tx, rx)
+    }
+
+    #[test]
+    fn diff_kinds_and_counts_describe_the_comparison() {
+        assert_eq!(DiffKind::OnlyLeft.label(), "Only in source");
+        assert_eq!(DiffKind::OnlyRight.label(), "Only in target");
+        assert_eq!(DiffKind::Changed.label(), "Changed");
+        assert_eq!(DiffKind::ALL.len(), 3);
+
+        let key = vec![Some("1".to_string())];
+        let only_left = DiffRow::OnlyLeft {
+            key: key.clone(),
+            values: key.clone(),
+        };
+        let only_right = DiffRow::OnlyRight {
+            key: key.clone(),
+            values: key.clone(),
+        };
+        let changed = DiffRow::Changed {
+            key: key.clone(),
+            left: key.clone(),
+            right: key.clone(),
+            changed_cols: vec![0],
+        };
+        assert_eq!(only_left.kind(), DiffKind::OnlyLeft);
+        assert_eq!(only_right.kind(), DiffKind::OnlyRight);
+        assert_eq!(changed.kind(), DiffKind::Changed);
+        assert_eq!(changed.key(), key.as_slice());
+
+        let cmp = DataComparison {
+            source: side("a"),
+            target: side("b"),
+            columns: int_cols(),
+            key_indices: vec![0],
+            left_total: 3,
+            right_total: 3,
+            identical: 0,
+            only_left: 1,
+            only_right: 2,
+            changed: 4,
+            rows: vec![],
+            capped: false,
+        };
+        assert_eq!(cmp.count(DiffKind::OnlyLeft), 1);
+        assert_eq!(cmp.count(DiffKind::OnlyRight), 2);
+        assert_eq!(cmp.count(DiffKind::Changed), 4);
+        assert_eq!(cmp.total_diffs(), 7);
+    }
+
+    #[test]
+    fn copy_sql_refuses_empty_inputs_and_keyless_tables() {
+        assert!(build_order_by(&[]).unwrap_err().contains("primary key"));
+        assert!(
+            build_table_copy_sql("public.t", &[], &[col("id", "int4")])
+                .unwrap_err()
+                .contains("No shared columns")
+        );
+        assert!(
+            build_query_copy_sql("   ;  ", &int_cols(), &[col("id", "int4")])
+                .unwrap_err()
+                .contains("Enter a SELECT")
+        );
+        let sql =
+            build_query_copy_sql("SELECT id, name FROM t;", &int_cols(), &[col("id", "int8")])
+                .unwrap();
+        assert!(sql.contains("FROM (SELECT id, name FROM t) AS _nexql_cmp"));
+        assert!(sql.ends_with("TO STDOUT WITH (FORMAT text)"));
+    }
+
+    #[test]
+    fn copy_text_escapes_decode_to_their_characters() {
+        let row = parse_copy_text_line("a\\bb\\fc\\rd\\ve\\x41\\101\\q\\\n");
+        assert_eq!(row.len(), 1);
+        let text = row[0].as_deref().unwrap();
+        assert_eq!(text, "a\u{8}b\u{c}c\rd\u{b}eAAq\\");
+        // A bad hex escape is kept as a letter x; a trailing backslash is kept.
+        assert_eq!(unescape_copy_text("\\xZZ"), "xZZ");
+        assert_eq!(unescape_copy_text("end\\"), "end\\");
+        // Octal escapes take at most three digits and wrap to a byte.
+        assert_eq!(unescape_copy_text("\\0101"), "\u{8}1");
+        assert_eq!(parse_copy_text_line("x\r\n"), vec![Some("x".to_string())]);
+    }
+
+    #[test]
+    fn numeric_keys_compare_by_value_and_text_keys_bytewise() {
+        // Signs, leading zeros and trailing fraction zeros.
+        assert_eq!(cmp_decimal_str("-0", "0"), Ordering::Equal);
+        assert_eq!(cmp_decimal_str("-5", "3"), Ordering::Less);
+        assert_eq!(cmp_decimal_str("3", "-5"), Ordering::Greater);
+        assert_eq!(cmp_decimal_str("-9", "-10"), Ordering::Greater);
+        assert_eq!(cmp_decimal_str("+007.5", "7.50"), Ordering::Equal);
+        assert_eq!(cmp_decimal_str("0.5", "0.25"), Ordering::Greater);
+        // Scientific notation and NaN use the float fallback.
+        assert_eq!(cmp_decimal_str("1e3", "999"), Ordering::Greater);
+        assert_eq!(cmp_decimal_str("abc", "abd"), Ordering::Less);
+
+        let cols = [col("n", "numeric"), col("t", "text")];
+        let nums = |n: &str, t: &str| vec![Some(n.to_string()), Some(t.to_string())];
+        // A numeric key sorts 9 before 10; a text key sorts "10" before "9".
+        assert_eq!(
+            cmp_keys(&nums("9", "x"), &nums("10", "x"), &cols, &[0]),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_keys(&nums("9", "10"), &nums("9", "9"), &cols, &[1]),
+            Ordering::Less
+        );
+        // NULLS LAST on both sides of a key.
+        let with_null = vec![None, Some("x".to_string())];
+        assert_eq!(
+            cmp_keys(&with_null, &nums("1", "x"), &cols, &[0]),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_keys(&nums("1", "x"), &with_null, &cols, &[0]),
+            Ordering::Less
+        );
+        assert_eq!(
+            cmp_keys(&with_null, &with_null, &cols, &[0]),
+            Ordering::Equal
+        );
+        // An index past the row is treated as NULL.
+        assert_eq!(
+            cmp_keys(&nums("1", "x"), &nums("1", "x"), &cols, &[7]),
+            Ordering::Equal
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_handles_rows_that_only_exist_on_one_side_first() {
+        let (_ltx, lrx) = stream_empty();
+        let (_rtx, rrx) = stream(b"1\tonly-right\n2\tmore\n");
+        let cmp = merge_copy_streams(
+            side("src"),
+            side("tgt"),
+            int_cols(),
+            vec![0],
+            lrx,
+            rrx,
+            None,
+            &CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((cmp.left_total, cmp.right_total), (0, 2));
+        assert_eq!(cmp.only_right, 2);
+        assert!(
+            matches!(&cmp.rows[0], DiffRow::OnlyRight { key, .. } if key == &[Some("1".to_string())])
+        );
+    }
+
+    #[tokio::test]
+    async fn merge_reports_right_only_rows_in_the_middle_and_counts_progress() {
+        let (_ltx, lrx) = stream(b"2\tb\n");
+        let (_rtx, rrx) = stream(b"1\ta\n2\tb\n3\tc\n");
+        let progress = Arc::new(AtomicU64::new(0));
+        let cmp = merge_copy_streams(
+            side("src"),
+            side("tgt"),
+            int_cols(),
+            vec![0],
+            lrx,
+            rrx,
+            Some(progress.clone()),
+            &CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp.identical, 1);
+        assert_eq!(cmp.only_right, 2);
+        assert_eq!(cmp.only_left, 0);
+        assert_eq!(progress.load(AtomicOrdering::Relaxed), 4);
+    }
+
+    #[tokio::test]
+    async fn merge_stops_when_cancelled() {
+        let (_ltx, lrx) = stream(b"1\ta\n");
+        let (_rtx, rrx) = stream(b"1\ta\n");
+        let cancel = CancelHandle::new();
+        cancel.request_cancel();
+        let err = merge_copy_streams(
+            side("src"),
+            side("tgt"),
+            int_cols(),
+            vec![0],
+            lrx,
+            rrx,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Data comparison cancelled.");
+    }
+
+    #[tokio::test]
+    async fn differences_beyond_the_cap_are_counted_but_not_stored() {
+        let (ltx, lrx) = mpsc::channel(4);
+        let (_rtx, rrx) = stream(b"");
+        let mut body = String::new();
+        for i in 0..(MAX_DIFF_ROWS + 5) {
+            body.push_str(&format!("{i}\tx\n"));
+        }
+        ltx.send(CopyChunk::Data(Bytes::from(body))).await.unwrap();
+        ltx.send(CopyChunk::End).await.unwrap();
+        let cmp = merge_copy_streams(
+            side("src"),
+            side("tgt"),
+            int_cols(),
+            vec![0],
+            lrx,
+            rrx,
+            None,
+            &CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp.only_left, (MAX_DIFF_ROWS + 5) as u64);
+        assert_eq!(cmp.rows.len(), MAX_DIFF_ROWS);
+        assert!(cmp.capped);
+    }
+
+    fn stream_empty() -> (mpsc::Sender<CopyChunk>, mpsc::Receiver<CopyChunk>) {
+        let (tx, rx) = mpsc::channel(2);
+        let _ = tx.try_send(CopyChunk::End);
+        (tx, rx)
+    }
+
+    fn live_url() -> Option<String> {
+        std::env::var("NEXQL_TEST_PG_URL").ok()
+    }
+
+    async fn open_live(url: &str) -> Arc<nexql_desktop_engine::PinnedSession> {
+        let request = crate::profiles::ConnectRequest {
+            name: "compare-test".into(),
+            profile: nexql_conn::ProfileConfig {
+                url: Some(url.into()),
+                ..Default::default()
+            },
+            desktop: Default::default(),
+            confirmed_fingerprints: Vec::new(),
+            ssh_passphrase: None,
+            database: None,
+        };
+        Arc::new(
+            crate::profiles::open_single(
+                request,
+                nexql_desktop_engine::ActiveQueryRegistry::default(),
+            )
+            .await
+            .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn compares_two_live_tables_end_to_end() {
+        let Some(url) = live_url() else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return;
+        };
+        // Each side gets its own connection, as the window does.
+        let session = open_live(&url).await;
+        let other = open_live(&url).await;
+        let setup = "DROP SCHEMA IF EXISTS cov_cmp_a CASCADE; \
+             DROP SCHEMA IF EXISTS cov_cmp_b CASCADE; \
+             CREATE SCHEMA cov_cmp_a; CREATE SCHEMA cov_cmp_b; \
+             CREATE TABLE cov_cmp_a.t (id int8 PRIMARY KEY, label text); \
+             CREATE TABLE cov_cmp_b.t (id int8 PRIMARY KEY, label text); \
+             INSERT INTO cov_cmp_a.t VALUES (1,'same'),(2,'left-only'),(3,'changed-a'),(4,NULL); \
+             INSERT INTO cov_cmp_b.t VALUES (1,'same'),(3,'changed-b'),(4,NULL),(5,'right-only');";
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        session
+            .execute_script(Uuid::new_v4(), setup, nexql_policy::AccessMode::Admin, tx)
+            .await
+            .unwrap();
+        drain.await.unwrap();
+
+        let columns = vec![col("id", "int8"), col("label", "text")];
+        let keys = vec![col("id", "int8")];
+        let left_sql = build_table_copy_sql("cov_cmp_a.t", &columns, &keys).unwrap();
+        let right_sql = build_table_copy_sql("cov_cmp_b.t", &columns, &keys).unwrap();
+        let progress = Arc::new(AtomicU64::new(0));
+        let cmp = run_streaming_compare(
+            session.clone(),
+            other.clone(),
+            side("a"),
+            side("b"),
+            columns.clone(),
+            vec![0],
+            left_sql,
+            right_sql,
+            Some(progress.clone()),
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cmp.left_total, 4);
+        assert_eq!(cmp.right_total, 4);
+        assert_eq!(cmp.identical, 2, "NULL matches NULL");
+        assert_eq!(cmp.only_left, 1);
+        assert_eq!(cmp.only_right, 1);
+        assert_eq!(cmp.changed, 1);
+        assert_eq!(progress.load(AtomicOrdering::Relaxed), 8);
+
+        // A broken side reports which side failed.
+        let err = run_streaming_compare(
+            session.clone(),
+            other.clone(),
+            side("a"),
+            side("b"),
+            columns.clone(),
+            vec![0],
+            "COPY (SELECT 1 FROM cov_cmp_missing) TO STDOUT WITH (FORMAT text)".into(),
+            build_table_copy_sql("cov_cmp_b.t", &columns, &keys).unwrap(),
+            None,
+            CancelHandle::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.starts_with("Source:"), "{err}");
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        session
+            .execute_script(
+                Uuid::new_v4(),
+                "DROP SCHEMA IF EXISTS cov_cmp_a CASCADE; DROP SCHEMA IF EXISTS cov_cmp_b CASCADE;",
+                nexql_policy::AccessMode::Admin,
+                tx,
+            )
+            .await
+            .unwrap();
+        drain.await.unwrap();
+    }
 }

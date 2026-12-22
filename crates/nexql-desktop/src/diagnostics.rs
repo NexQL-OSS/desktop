@@ -293,4 +293,116 @@ mod tests {
         assert!(!md.contains("postgres://"));
         assert!(!md.contains("password"));
     }
+
+    #[test]
+    fn issue_prefill_reflects_the_chosen_settings() {
+        let settings = Settings {
+            telemetry_opt_in: true,
+            keymap_preset: "emacs".to_string(),
+            ..Default::default()
+        };
+        let md = issue_prefill_markdown(&settings);
+        assert!(md.contains("`true`"));
+        assert!(md.contains("`emacs`"));
+        assert!(md.contains("### Steps to Reproduce"));
+        assert!(md.contains(env!("CARGO_PKG_VERSION")));
+    }
+
+    #[test]
+    fn socket_path_lives_in_the_runtime_dir_or_temp_dir() {
+        let path = nexql_hub_socket_path();
+        let runtime = std::env::var("XDG_RUNTIME_DIR");
+        match runtime {
+            Ok(dir) => assert_eq!(path, PathBuf::from(dir).join("nexql/mcp.sock")),
+            Err(_) => assert_eq!(path, std::env::temp_dir().join("nexql-mcp.sock")),
+        }
+    }
+
+    #[test]
+    fn resident_memory_is_reported_on_linux() {
+        if Path::new("/proc/self/status").exists() {
+            let mb = read_vm_rss_mb().expect("VmRSS present");
+            assert!(mb > 0.0);
+        }
+    }
+
+    #[test]
+    fn gpu_report_runs_without_a_display() {
+        // Prints the session and device summary; must not panic when tools are absent.
+        print_gpu_info();
+    }
+
+    #[test]
+    fn bundle_reports_user_tools_and_settings_problems_without_paths_or_secrets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools_dir = tmp.path().join("tools");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        for tool in ["psql", "pg_dump", "pg_restore", "pg_dumpall"] {
+            let script = tools_dir.join(tool);
+            std::fs::write(
+                &script,
+                format!("#!/bin/sh\necho \"{tool} (PostgreSQL) 18.1\"\n"),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let cfg_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(
+            cfg_dir.join("settings.json"),
+            format!(
+                "{{\"pg_tools_dir\": \"{}\", \"telemetry_opt_in\": true, \"keymap_preset\": \"vim\"}}",
+                tools_dir.display()
+            ),
+        )
+        .unwrap();
+        let data_dir = tmp.path().join("data");
+        let out = tmp.path().join("report").join("diag.json");
+        write_diagnostics_bundle(&out, &cfg_dir, &data_dir).unwrap();
+
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(report["telemetry_opt_in"], json!(true));
+        assert_eq!(report["keymap_preset"], "vim");
+        assert!(report["settings_warning"].is_null());
+        assert_eq!(report["pg_tools"]["psql"]["found"], true);
+        assert_eq!(report["pg_tools"]["psql"]["major"], 18);
+        assert!(
+            report["pg_tools"]["psql"]["version"]
+                .as_str()
+                .unwrap()
+                .contains("18.1")
+        );
+        assert_eq!(report["os"], std::env::consts::OS);
+        assert!(report["session"].is_object());
+    }
+
+    #[test]
+    fn a_broken_settings_file_is_reported_as_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_dir = tmp.path().join("cfg");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::write(cfg_dir.join("settings.json"), "{ not json").unwrap();
+        let out = tmp.path().join("diag.json");
+        write_diagnostics_bundle(&out, &cfg_dir, &tmp.path().join("data")).unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert!(report["settings_warning"].is_string());
+        // Defaults apply when settings are unreadable.
+        assert_eq!(report["telemetry_opt_in"], false);
+    }
+
+    #[test]
+    fn a_bundle_cannot_be_written_under_a_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocker = tmp.path().join("blocker");
+        std::fs::write(&blocker, b"file, not folder").unwrap();
+        let out = blocker.join("diag.json");
+        let err = write_diagnostics_bundle(&out, tmp.path(), tmp.path()).unwrap_err();
+        assert!(!err.is_empty());
+    }
 }

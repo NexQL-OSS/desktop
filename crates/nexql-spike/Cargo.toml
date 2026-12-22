@@ -11,7 +11,6 @@ description = "Phase 0 GPUI + gpui-kit + pg_query + nexql-conn compatibility and
 gpui-kit = { workspace = true }
 nexql-conn = { workspace = true }
 pg_query = { workspace = true }
-serde = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]

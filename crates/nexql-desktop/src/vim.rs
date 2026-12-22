@@ -3777,4 +3777,242 @@ mod tests {
         h.keys("0P");
         assert_eq!(h.text, "barfoo foo");
     }
+
+    #[test]
+    fn visual_operators_act_on_whole_lines_with_upper_case_keys() {
+        let text = "one\ntwo\nthree";
+        // Y yanks the lines and leaves the text alone.
+        let mut h = Harness::new(text, 0);
+        h.keys("vjY");
+        assert_eq!(h.text, text);
+        assert_eq!(h.mode(), Mode::Normal);
+
+        let mut h = Harness::new(text, 0);
+        h.keys("vjD");
+        assert_eq!(h.text, "three");
+
+        let mut h = Harness::new(text, 0);
+        h.keys("vjX");
+        assert_eq!(h.text, "three");
+
+        let mut h = Harness::new(text, 0);
+        h.keys("vjC");
+        assert_eq!(h.mode(), Mode::Insert);
+        assert!(h.text.ends_with("three"), "{:?}", h.text);
+        assert!(!h.text.contains("two"));
+
+        // S and R change lines too.
+        let mut h = Harness::new(text, 0);
+        h.keys("vjS");
+        assert_eq!(h.mode(), Mode::Insert);
+        assert!(!h.text.contains("one"));
+    }
+
+    #[test]
+    fn visual_change_and_substitute_work_on_characters() {
+        let mut h = Harness::new("abcdef", 1);
+        h.keys("vls");
+        assert_eq!(h.text, "adef");
+        assert_eq!(h.mode(), Mode::Insert);
+
+        let mut h = Harness::new("abcdef", 1);
+        h.keys("vlc");
+        assert_eq!(h.text, "adef");
+        assert_eq!(h.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn visual_o_swaps_the_ends_and_gg_reaches_the_first_line() {
+        assert_eq!(run("abcdef", 0, "vllod").0, "def");
+
+        // From the middle line, gg extends the selection to the top.
+        assert_eq!(run("a\nb\nc", 2, "vggd").0, "\nc");
+    }
+
+    #[test]
+    fn visual_counts_and_find_extend_the_selection() {
+        assert_eq!(run("a\nb\nc\nd", 0, "v2jd").0, "\nd");
+        assert_eq!(run("a,b,c", 0, "vf,d").0, "b,c");
+        assert_eq!(run("a,b,c", 0, "v2f,d").0, "c");
+    }
+
+    #[test]
+    fn visual_escape_delete_and_unknown_keys() {
+        let mut h = Harness::new("abc", 0);
+        h.keys("vz");
+        assert_eq!(h.mode(), Mode::Visual, "an unknown key is swallowed");
+
+        let mut h = Harness::new("abc", 0);
+        h.keys("v");
+        h.key(Key::Delete);
+        assert_eq!(h.text, "bc");
+        assert_eq!(h.mode(), Mode::Normal);
+
+        let mut h = Harness::new("abc", 1);
+        h.keys("v<c-c>");
+        assert_eq!(h.mode(), Mode::Normal);
+        assert_eq!(h.cursor(), 1);
+
+        let mut h = Harness::new("abc", 0);
+        h.keys("v<c-enter>");
+        assert_eq!(h.mode(), Mode::Visual, "terminal keys pass through");
+        assert!(h.passed.contains(&Key::Passthrough));
+    }
+
+    #[test]
+    fn v_and_capital_v_switch_or_leave_visual_modes() {
+        let mut h = Harness::new("abc\ndef", 0);
+        h.keys("V");
+        assert_eq!(h.mode(), Mode::VisualLine);
+        h.keys("v");
+        assert_eq!(h.mode(), Mode::Visual);
+        h.keys("V");
+        assert_eq!(h.mode(), Mode::VisualLine);
+        h.keys("V");
+        assert_eq!(h.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn visual_line_paste_replaces_the_line_with_the_register() {
+        let mut h = Harness::new("one\ntwo", 0);
+        h.keys("yyj");
+        h.keys("Vp");
+        assert_eq!(h.text, "one\none");
+        assert_eq!(h.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn visual_colon_opens_the_command_line_and_names_modes() {
+        let mut h = Harness::new("abc", 0);
+        h.keys("v:");
+        assert_eq!(h.mode(), Mode::Command);
+        assert_eq!(h.vim.status(), ":");
+        h.key(Key::Escape);
+        assert_eq!(h.mode(), Mode::Normal);
+
+        let labels: Vec<&str> = [
+            Mode::Normal,
+            Mode::Insert,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::Command,
+        ]
+        .iter()
+        .map(|m| m.label())
+        .collect();
+        assert_eq!(labels, ["NORMAL", "INSERT", "VISUAL", "V-LINE", "COMMAND"]);
+    }
+
+    #[test]
+    fn pending_prefixes_show_in_the_status_line() {
+        let mut h = Harness::new("abc", 0);
+        for (keys, shown) in [
+            ("g", "g"),
+            ("r", "r"),
+            ("f", "f"),
+            ("F", "F"),
+            ("t", "t"),
+            ("T", "T"),
+            ("m", "m"),
+            ("`", "`"),
+            ("'", "'"),
+            ("\"", "\""),
+        ] {
+            h.keys("<esc>");
+            h.keys(keys);
+            assert!(h.vim.status().contains(shown), "{keys}: {}", h.vim.status());
+        }
+        h.keys("<esc>");
+        h.keys("di");
+        assert!(h.vim.status().ends_with("di"), "{}", h.vim.status());
+        h.keys("<esc>");
+        h.keys("da");
+        assert!(h.vim.status().ends_with("da"), "{}", h.vim.status());
+    }
+
+    #[test]
+    fn keystrokes_map_modifiers_names_and_printable_text() {
+        let k = Key::from_keystroke;
+        // Alt and the platform key belong to the workbench.
+        assert_eq!(k("a", None, false, true, false, false), Key::Passthrough);
+        assert_eq!(k("a", None, false, false, false, true), Key::Passthrough);
+        // Ctrl keys are case-insensitive; Ctrl+Shift is the workbench's.
+        assert_eq!(k("K", None, true, false, false, false), Key::Ctrl('k'));
+        assert_eq!(k("k", None, true, false, true, false), Key::Passthrough);
+        assert_eq!(
+            k("shift", None, true, false, false, false),
+            Key::Passthrough
+        );
+
+        for (name, key) in [
+            ("escape", Key::Escape),
+            ("enter", Key::Enter),
+            ("backspace", Key::Backspace),
+            ("delete", Key::Delete),
+            ("left", Key::Left),
+            ("right", Key::Right),
+            ("up", Key::Up),
+            ("down", Key::Down),
+            ("home", Key::Home),
+            ("end", Key::End),
+            ("space", Key::Char(' ')),
+        ] {
+            assert_eq!(k(name, None, false, false, false, false), key, "{name}");
+        }
+        for name in ["pageup", "shift", "capslock", "f12"] {
+            assert_eq!(
+                k(name, None, false, false, false, false),
+                Key::Passthrough,
+                "{name}"
+            );
+        }
+        // Typed text wins over the key name; shift upper-cases a plain key.
+        assert_eq!(
+            k("x", Some("é"), false, false, false, false),
+            Key::Char('é')
+        );
+        assert_eq!(
+            k("q", Some("\n"), false, false, false, false),
+            Key::Char('q')
+        );
+        assert_eq!(k("a", None, false, false, true, false), Key::Char('A'));
+        assert_eq!(k("Dead", None, false, false, false, false), Key::Other);
+    }
+
+    #[test]
+    fn navigation_keys_and_motion_letters_are_motions() {
+        assert!(matches!(
+            Motion::from_key(Key::Enter),
+            Some(Motion::NextLineStart)
+        ));
+        assert!(matches!(
+            Motion::from_key(Key::Home),
+            Some(Motion::LineStart)
+        ));
+        assert!(matches!(Motion::from_key(Key::End), Some(Motion::LineEnd)));
+        assert!(matches!(
+            Motion::from_key(Key::Backspace),
+            Some(Motion::Left)
+        ));
+        assert!(Motion::from_key(Key::Other).is_none());
+        for c in ['+', 'W', 'B', 'E', '^', '$', 'G', ' '] {
+            assert!(Motion::from_char(c).is_some(), "{c}");
+        }
+        assert!(Motion::from_char('z').is_none());
+
+        // The same motions work from the keyboard.
+        assert_eq!(run("one two\nthree", 0, "W").1, 4);
+        assert_eq!(run("one two\nthree", 6, "B").1, 4);
+        assert_eq!(run("one two", 0, "E").1, 2);
+        assert_eq!(run("  one", 4, "^").1, 2);
+        assert_eq!(run("ab\ncd", 0, "+").1, 3);
+        assert_eq!(run("ab\ncd", 0, "G").1, 3);
+        assert_eq!(run("ab cd", 0, "<right>").1, 1);
+        let mut h = Harness::new("ab cd", 2);
+        h.key(Key::Home);
+        assert_eq!(h.cursor(), 0);
+        let mut h = Harness::new("ab cd", 0);
+        h.key(Key::End);
+        assert_eq!(h.cursor(), 4);
+    }
 }

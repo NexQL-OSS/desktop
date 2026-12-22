@@ -975,4 +975,259 @@ gamma.corp.example,delta.corp.example SHA256:good
         };
         assert!(err.to_string().contains("/k"));
     }
+
+    #[test]
+    fn auth_methods_and_hops_never_print_secrets() {
+        assert_eq!(format!("{:?}", SshAuthMethod::Agent), "Agent");
+        let pw = SshAuthMethod::Password("hunter2".into());
+        assert_eq!(format!("{pw:?}"), "Password(<redacted>)");
+        let key = SshAuthMethod::PrivateKey {
+            path: PathBuf::from("/keys/id_ed25519"),
+            passphrase: Some(SshPassphrase::new("pp-secret".into())),
+        };
+        let shown = format!("{key:?}");
+        assert!(shown.contains("/keys/id_ed25519") && !shown.contains("pp-secret"));
+        let hop = SshHop {
+            host: "bastion".into(),
+            port: 22,
+            user: "jump".into(),
+            auth: pw,
+        };
+        assert!(!format!("{hop:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn hashed_known_hosts_fields_that_are_malformed_never_match() {
+        for field in [
+            "|2|c2FsdA==|aGFzaA==",
+            "|1|c2FsdA==",
+            "|1|!!|aGFzaA==",
+            "|1|c2FsdA==|!!",
+        ] {
+            assert!(!hashed_host_matches(field, "db.example.com"), "{field}");
+            let kh = format!("{field} SHA256:any\n");
+            assert!(matches!(
+                verify_known_host_entry(&kh, "db.example.com", 22, "SHA256:any"),
+                HostKeyCheck::Unknown { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn full_key_lines_are_checked_and_junk_lines_are_skipped() {
+        let key = test_key();
+        let public = key.public_key().clone();
+        let fp = public.fingerprint(HashAlg::Sha256).to_string();
+        let line = public.to_openssh().unwrap();
+        let (kind, blob) = line.split_once(' ').unwrap();
+        let kh = format!(
+            "\
+@cert-authority *.example.com {line}
+lonely-host-field
+db.example.com {kind}
+db.example.com {kind} not-base64!!
+db.example.com {line}
+@revoked old.example.com {line}
+[bracketed.example.com]:22 {line}
+"
+        );
+        // `blob` is the base64 part; the full line is what known_hosts stores.
+        assert!(!blob.is_empty());
+        assert_eq!(
+            verify_known_host_entry(&kh, "db.example.com", 22, &fp),
+            HostKeyCheck::Trusted
+        );
+        assert_eq!(
+            verify_known_host_entry(&kh, "bracketed.example.com", 22, &fp),
+            HostKeyCheck::Trusted,
+            "a literal [host]:22 entry is accepted"
+        );
+        assert_eq!(
+            verify_known_host_entry(&kh, "old.example.com", 22, &fp),
+            HostKeyCheck::Revoked {
+                fingerprint: fp.clone()
+            }
+        );
+        assert_eq!(
+            verify_known_host_entry(&kh, "nobody.example.com", 22, &fp),
+            HostKeyCheck::Unknown { fingerprint: fp }
+        );
+    }
+
+    #[test]
+    fn public_halves_come_from_the_key_or_its_pub_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = test_key();
+        let pubkey = key.public_key().clone();
+
+        // OpenSSH private keys carry their public half in clear.
+        let from_text = public_key_of(&openssh_text(&key), &dir.path().join("id")).unwrap();
+        assert_eq!(from_text, pubkey);
+
+        // Other formats use the `.pub` file next to them.
+        let id = dir.path().join("id_pem");
+        std::fs::write(&id, "-----BEGIN PRIVATE KEY-----\nnot used\n").unwrap();
+        assert!(public_key_of(&std::fs::read_to_string(&id).unwrap(), &id).is_none());
+        std::fs::write(dir.path().join("id_pem.pub"), pubkey.to_openssh().unwrap()).unwrap();
+        assert_eq!(
+            public_key_of(&std::fs::read_to_string(&id).unwrap(), &id).unwrap(),
+            pubkey
+        );
+
+        assert!(key_is_encrypted("-----BEGIN ENCRYPTED PRIVATE KEY-----\nx"));
+        assert!(key_is_encrypted("Proc-Type: 4,ENCRYPTED\nDEK-Info: x"));
+        assert!(!key_is_encrypted("-----BEGIN PRIVATE KEY-----"));
+    }
+
+    #[test]
+    fn the_test_rng_fills_buffers() {
+        use russh::keys::ssh_key::rand_core::RngCore;
+        let mut rng = TestRng(3);
+        let first = rng.next_u64();
+        assert_ne!(first, 0);
+        let mut buf = [0u8; 8];
+        rng.try_fill_bytes(&mut buf).unwrap();
+        assert!(buf.iter().any(|b| *b != 0));
+        assert_ne!(rng.next_u32(), 0);
+    }
+
+    fn err_of<T>(result: Result<T, EngineError>) -> EngineError {
+        match result {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e,
+        }
+    }
+
+    #[tokio::test]
+    async fn host_key_checks_trust_learn_or_refuse() {
+        use russh::client::Handler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let known = dir.path().join("known_hosts");
+        let key = test_key();
+        let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
+        std::fs::write(
+            &known,
+            format!(
+                "db.example.com {}\n",
+                key.public_key().to_openssh().unwrap()
+            ),
+        )
+        .unwrap();
+        let handler = |host: &str, confirmed: Vec<String>| TunnelSshHandler {
+            host: host.into(),
+            port: 22,
+            known_hosts_path: known.clone(),
+            confirmed_fingerprints: confirmed,
+            rejected: Arc::new(Mutex::new(None)),
+        };
+
+        let mut trusted = handler("db.example.com", Vec::new());
+        assert!(trusted.check_server_key(key.public_key()).await.unwrap());
+
+        // An unknown host is refused unless the person approved its key.
+        let mut refused = handler("new.example.com", Vec::new());
+        assert!(!refused.check_server_key(key.public_key()).await.unwrap());
+        let verdict = refused.rejected.lock().unwrap().take();
+        assert_eq!(
+            verdict,
+            Some(HostKeyCheck::Unknown {
+                fingerprint: fp.clone()
+            })
+        );
+
+        let mut approved = handler("new.example.com", vec![fp.clone()]);
+        assert!(approved.check_server_key(key.public_key()).await.unwrap());
+        let mut again = handler("new.example.com", Vec::new());
+        assert!(again.check_server_key(key.public_key()).await.unwrap());
+
+        // A different key for a known host is a mismatch and is refused.
+        let other = PrivateKey::from(russh::keys::ssh_key::private::Ed25519Keypair::from_seed(
+            &[4u8; 32],
+        ));
+        let mut mitm = handler("db.example.com", vec![fp.clone()]);
+        assert!(!mitm.check_server_key(other.public_key()).await.unwrap());
+        assert!(matches!(
+            mitm.rejected.lock().unwrap().take(),
+            Some(HostKeyCheck::Mismatch { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn tunnels_fail_clearly_when_nothing_listens() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let live = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_port = live.local_addr().unwrap().port();
+        let stream = tcp_connect("127.0.0.1", live_port, None).await;
+        assert!(stream.is_ok());
+        let err = err_of(tcp_connect("127.0.0.1", closed, None).await);
+        assert!(
+            err.to_string().contains(&format!("127.0.0.1:{closed}")),
+            "{err}"
+        );
+
+        let proxy = ProxyConfig {
+            kind: crate::proxy::ProxyKind::Socks5,
+            host: "127.0.0.1".into(),
+            port: closed,
+            user: None,
+            password: None,
+        };
+        let err = err_of(tcp_connect("db.internal", 5432, Some(&proxy)).await);
+        assert!(err.to_string().contains("proxy"), "{err}");
+
+        let hop = |port: u16| SshHop {
+            host: "127.0.0.1".into(),
+            port,
+            user: "ops".into(),
+            auth: SshAuthMethod::Agent,
+        };
+        let cfg = |jump: Option<SshHop>| SshTunnelConfig {
+            server: hop(closed),
+            jump,
+            target_pg_host: "db.internal".into(),
+            target_pg_port: 5432,
+            known_hosts_path: PathBuf::from("/nonexistent/known_hosts"),
+            confirmed_fingerprints: Vec::new(),
+        };
+        let err = err_of(open_ssh_tunnel(cfg(None)).await);
+        assert!(err.to_string().contains("connect to 127.0.0.1"), "{err}");
+        let err = err_of(open_ssh_tunnel(cfg(Some(hop(closed)))).await);
+        assert!(err.to_string().contains("connect to 127.0.0.1"), "{err}");
+        let err = err_of(open_ssh_tunnel_via(cfg(None), Some(&proxy)).await);
+        assert!(err.to_string().contains("proxy"), "{err}");
+        drop(live);
+    }
+
+    #[tokio::test]
+    async fn proxied_tunnel_handles_report_their_transport() {
+        let addr: SocketAddr = "127.0.0.1:55432".parse().unwrap();
+        let task = tokio::spawn(async {});
+        let handle = TunnelHandle::for_proxy(addr, task);
+        assert_eq!(handle.local_addr(), addr);
+        assert_eq!(handle.label(), "proxy");
+        assert_eq!(
+            default_known_hosts_path(Path::new("/home/x")),
+            PathBuf::from("/home/x/.ssh/known_hosts")
+        );
+    }
+
+    #[test]
+    fn hosts_match_by_name_port_and_wildcard_in_any_case() {
+        assert_eq!(
+            match_host_field("DB.Example.COM", "db.example.com"),
+            HostFieldMatch::Matched
+        );
+        assert_eq!(
+            match_host_field("!bad.example.com", "bad.example.com"),
+            HostFieldMatch::Negated
+        );
+        assert_eq!(
+            match_host_field("other.example.com", "db.example.com"),
+            HostFieldMatch::None
+        );
+    }
 }

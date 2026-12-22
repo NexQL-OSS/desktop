@@ -6774,3 +6774,13 @@ fn results_export_menu_exports_and_appears_in_exports_panel(cx: &mut TestAppCont
     });
     draw(&mut cx);
 }
+
+// Coverage suites, one file per area so they can be written in parallel.
+// Each file may use every helper above through `super::*`.
+mod cov_ai;
+mod cov_data;
+mod cov_ddl;
+mod cov_query;
+mod cov_settings;
+mod cov_tools;
+mod cov_tree;

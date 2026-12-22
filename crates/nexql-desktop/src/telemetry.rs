@@ -381,4 +381,256 @@ mod tests {
     fn track_before_init_is_a_noop() {
         track("app_started", &[]);
     }
+
+    fn block_rt() -> Arc<Runtime> {
+        Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+        )
+    }
+
+    /// Reads one HTTP request and returns (request head, body).
+    fn read_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(str::to_string)
+                    })
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let start = head_end + 4;
+                if buf.len() >= start + len {
+                    let body = String::from_utf8_lossy(&buf[start..start + len]).into_owned();
+                    return (head, body);
+                }
+            }
+        }
+        (String::from_utf8_lossy(&buf).into_owned(), String::new())
+    }
+
+    /// A local PostHog stand-in: answers one request with `status` and hands
+    /// back what it received.
+    fn one_shot_server(status: u16) -> (String, std::thread::JoinHandle<(String, String)>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let received = read_request(&mut stream);
+            use std::io::Write as _;
+            let reply =
+                format!("HTTP/1.1 {status} test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.write_all(reply.as_bytes());
+            received
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn telemetry_at(dir: &Path, host: String, enabled: bool, api_key: &str) -> Arc<Telemetry> {
+        Arc::new(Telemetry {
+            runtime: block_rt(),
+            enabled: AtomicBool::new(enabled),
+            queue: Mutex::new(Vec::new()),
+            id_path: dir.join("telemetry-id"),
+            install_id: OnceLock::new(),
+            version: "0.0.0-test".into(),
+            api_key: api_key.into(),
+            host,
+            started: Instant::now(),
+            last_active_day: Mutex::new(String::new()),
+        })
+    }
+
+    fn envelope(event: &str) -> Envelope {
+        Envelope {
+            event: event.into(),
+            timestamp: "2026-12-22T00:00:00Z".into(),
+            properties: BTreeMap::from([("platform".to_string(), json!("desktop"))]),
+        }
+    }
+
+    #[test]
+    fn opt_in_and_hipaa_strict_gate_everything() {
+        assert!(!allowed(false, false));
+        assert!(!allowed(true, true));
+        assert!(!allowed(false, true));
+        let dnt_clear = std::env::var_os("DO_NOT_TRACK").is_none_or(|v| v.is_empty() || v == "0");
+        assert_eq!(allowed(true, false), dnt_clear);
+    }
+
+    #[test]
+    fn every_allowlisted_event_is_known_and_others_are_not() {
+        for event in [
+            "app_started",
+            "app_closed",
+            "daily_active_user",
+            "connection_opened",
+            "connection_error",
+            "query_executed",
+            "feature_used",
+            "ai_request",
+            "error_captured",
+        ] {
+            assert!(allowed_props(event).is_some(), "{event}");
+        }
+        assert!(allowed_props("query_text").is_none());
+        // Props that name a connection are redacted even when allowlisted.
+        let out = sanitize(
+            "connection_opened",
+            &[("connectionKind", json!("postgres"))],
+        )
+        .unwrap();
+        assert_eq!(out["connectionKind"], json!(REDACTED));
+        // Bool and number values pass through untouched.
+        let out = sanitize(
+            "ai_request",
+            &[
+                ("success", json!(false)),
+                ("provider", json!(" anthropic ")),
+            ],
+        )
+        .unwrap();
+        assert_eq!(out["success"], json!(false));
+        assert_eq!(out["provider"], json!("anthropic"));
+    }
+
+    #[test]
+    fn bucket_edges_are_inclusive_at_the_lower_bound() {
+        assert_eq!(duration_bucket(100), "100_500ms");
+        assert_eq!(duration_bucket(499), "100_500ms");
+        assert_eq!(duration_bucket(500), "500ms_1s");
+        assert_eq!(duration_bucket(999), "500ms_1s");
+        assert_eq!(duration_bucket(1_000), "1_5s");
+        assert_eq!(duration_bucket(5_000), "5_30s");
+        assert_eq!(duration_bucket(29_999), "5_30s");
+        assert_eq!(row_bucket(1), "lt_100");
+        assert_eq!(row_bucket(99), "lt_100");
+        assert_eq!(row_bucket(100), "100_10k");
+        assert_eq!(row_bucket(999_999), "10k_1m");
+        assert_eq!(row_bucket(1_000_000), "gte_1m");
+    }
+
+    #[test]
+    fn install_id_is_read_back_or_created_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = telemetry_at(dir.path(), String::new(), false, "");
+        std::fs::write(&existing.id_path, "  kept-id \n").unwrap();
+        assert_eq!(existing.install_id(), "kept-id");
+
+        let nested = dir.path().join("fresh").join("data");
+        let fresh = telemetry_at(&nested, String::new(), false, "");
+        let id = fresh.install_id().to_string();
+        assert_eq!(id.len(), 36, "a v4 UUID: {id}");
+        assert_eq!(std::fs::read_to_string(&fresh.id_path).unwrap(), id);
+        // The same instance keeps its id.
+        assert_eq!(fresh.install_id(), id);
+
+        // An empty id file is replaced by a new id.
+        let blank_dir = tempfile::tempdir().unwrap();
+        let blank = telemetry_at(blank_dir.path(), String::new(), false, "");
+        std::fs::write(&blank.id_path, "   ").unwrap();
+        assert_eq!(blank.install_id().len(), 36);
+    }
+
+    #[test]
+    fn post_sends_the_batch_to_the_batch_endpoint() {
+        let rt = block_rt();
+        let (host, server) = one_shot_server(200);
+        let payload = batch_payload("key-1", "install-1", &[envelope("app_started")]);
+        rt.block_on(post(&host, &payload)).unwrap();
+        let (head, body) = server.join().unwrap();
+        assert!(head.starts_with("POST /batch/ "), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: application/json")
+        );
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent, payload);
+        assert!(!body.contains("sql"));
+    }
+
+    #[test]
+    fn post_reports_a_refused_status_and_an_unreachable_host() {
+        let rt = block_rt();
+        let (host, server) = one_shot_server(503);
+        let err = rt
+            .block_on(post(&host, &json!({"api_key": "k", "batch": []})))
+            .unwrap_err();
+        assert_eq!(err, "PostHog responded with 503 Service Unavailable");
+        server.join().unwrap();
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(
+            rt.block_on(post(&format!("http://127.0.0.1:{port}"), &json!({})))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn flush_sends_at_most_one_batch_and_keeps_the_rest_queued() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, server) = one_shot_server(200);
+        let t = telemetry_at(dir.path(), host, true, "  key-2  ");
+        {
+            let mut q = t.queue.lock().unwrap();
+            q.extend((0..MAX_BATCH + 5).map(|_| envelope("feature_used")));
+        }
+        block_rt().block_on(t.clone().flush());
+        let (_, body) = server.join().unwrap();
+        let sent: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(sent["api_key"], "key-2", "the key is trimmed");
+        assert_eq!(sent["batch"].as_array().unwrap().len(), MAX_BATCH);
+        assert_eq!(t.queue.lock().unwrap().len(), 5);
+        let install = std::fs::read_to_string(&t.id_path).unwrap();
+        assert_eq!(sent["batch"][0]["distinct_id"], install.as_str());
+    }
+
+    #[test]
+    fn a_failed_send_drops_the_batch_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+        let (host, server) = one_shot_server(500);
+        let t = telemetry_at(dir.path(), host, true, "key-3");
+        t.queue.lock().unwrap().push(envelope("app_started"));
+        block_rt().block_on(t.clone().flush());
+        server.join().unwrap();
+        assert!(t.queue.lock().unwrap().is_empty(), "best effort: no retry");
+    }
+
+    #[test]
+    fn flush_does_nothing_when_off_keyless_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        // The host is never contacted in these cases, so an unreachable one is fine.
+        let off = telemetry_at(dir.path(), "http://127.0.0.1:9".into(), false, "key");
+        off.queue.lock().unwrap().push(envelope("app_started"));
+        block_rt().block_on(off.clone().flush());
+        assert_eq!(off.queue.lock().unwrap().len(), 1);
+
+        let keyless = telemetry_at(dir.path(), "http://127.0.0.1:9".into(), true, "   ");
+        keyless.queue.lock().unwrap().push(envelope("app_started"));
+        block_rt().block_on(keyless.clone().flush());
+        assert_eq!(keyless.queue.lock().unwrap().len(), 1);
+
+        let empty = telemetry_at(dir.path(), "http://127.0.0.1:9".into(), true, "key");
+        block_rt().block_on(empty.clone().flush());
+        assert!(empty.queue.lock().unwrap().is_empty());
+    }
 }

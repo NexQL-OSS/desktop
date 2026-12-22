@@ -810,4 +810,119 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].sql_text, "SELECT 42");
     }
+
+    #[test]
+    fn cell_outputs_upsert_and_load_by_notebook_and_cell() {
+        let store = StateStore::open_in_memory(PrivacyMode::Standard).unwrap();
+        assert!(store.get_cell_output("nb", "c1").unwrap().is_none());
+
+        store
+            .put_cell_output(&CellOutputRecord {
+                notebook_id: "nb".into(),
+                cell_id: "c1".into(),
+                payload_json: "{\"rows\":1}".into(),
+                updated_at: 5,
+            })
+            .unwrap();
+        store
+            .put_cell_output(&CellOutputRecord {
+                notebook_id: "nb".into(),
+                cell_id: "c1".into(),
+                payload_json: "{\"rows\":2}".into(),
+                updated_at: 9,
+            })
+            .unwrap();
+        store
+            .put_cell_output(&CellOutputRecord {
+                notebook_id: "other".into(),
+                cell_id: "c1".into(),
+                payload_json: "{}".into(),
+                updated_at: 1,
+            })
+            .unwrap();
+
+        let loaded = store.get_cell_output("nb", "c1").unwrap().expect("stored");
+        assert_eq!(loaded.payload_json, "{\"rows\":2}");
+        assert_eq!(loaded.updated_at, 9);
+        assert_eq!(loaded.notebook_id, "nb");
+        assert!(store.get_cell_output("nb", "missing").unwrap().is_none());
+    }
+
+    #[test]
+    fn audit_entries_are_sanitized_by_privacy_mode_and_listed_newest_first() {
+        let entry = |sql: &str, at: i64| NewAuditEntry {
+            actor: "ric".into(),
+            profile_id: "prod".into(),
+            database_name: "claims".into(),
+            access_mode: "read_write".into(),
+            action: "execute".into(),
+            sql: sql.into(),
+            approved_by: Some("lead".into()),
+            created_at: at,
+        };
+
+        let standard = StateStore::open_in_memory(PrivacyMode::Standard).unwrap();
+        assert_eq!(standard.privacy(), PrivacyMode::Standard);
+        let kept = standard
+            .record_audit(&entry("UPDATE p SET x = 'secret'", 1))
+            .unwrap();
+        assert_eq!(kept.sql_text, "UPDATE p SET x = 'secret'");
+        assert_eq!(kept.approved_by.as_deref(), Some("lead"));
+        assert!(!kept.id.is_empty());
+
+        let strict = StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap();
+        assert_eq!(strict.privacy(), PrivacyMode::HipaaStrict);
+        let redacted = strict
+            .record_audit(&entry("UPDATE p SET x = 'secret'", 1))
+            .unwrap();
+        assert!(!redacted.sql_text.contains("secret"));
+        strict.record_audit(&entry("SELECT 1", 3)).unwrap();
+        strict.record_audit(&entry("SELECT 2", 2)).unwrap();
+
+        let listed = strict.list_audit(2).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].created_at, 3);
+        assert_eq!(listed[1].created_at, 2);
+        assert_eq!(strict.list_audit(10).unwrap().len(), 3);
+    }
+
+    #[test]
+    fn open_rejects_malformed_keys_and_the_wrong_key() {
+        let good = "11".repeat(32);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.db");
+        assert!(matches!(
+            StateStore::open(&path, PrivacyMode::Standard, "abcd"),
+            Err(StateError::BadKey)
+        ));
+        let non_hex = "zz".repeat(32);
+        assert!(matches!(
+            StateStore::open(&path, PrivacyMode::Standard, &non_hex),
+            Err(StateError::BadKey)
+        ));
+
+        {
+            let store = StateStore::open(&path, PrivacyMode::Standard, &good).unwrap();
+            store
+                .record_history(&NewHistoryEntry {
+                    profile_id: "p".into(),
+                    database_name: "db".into(),
+                    sql: "SELECT 7".into(),
+                    statement_count: 1,
+                    duration_ms: 1,
+                    row_count: None,
+                    succeeded: true,
+                    error_code: None,
+                    created_at: 1,
+                })
+                .unwrap();
+        }
+        let wrong = "22".repeat(32);
+        assert!(matches!(
+            StateStore::open(&path, PrivacyMode::Standard, &wrong),
+            Err(StateError::BadKey)
+        ));
+        let reopened = StateStore::open(&path, PrivacyMode::Standard, &good).unwrap();
+        assert_eq!(reopened.list_history(10).unwrap().len(), 1);
+    }
 }

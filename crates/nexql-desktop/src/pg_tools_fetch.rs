@@ -609,4 +609,203 @@ mod tests {
             extract_tools(flate2::read::GzDecoder::new(bytes.as_slice()), tmp.path()).unwrap_err();
         assert!(err.contains("unsafe link"), "{err}");
     }
+
+    fn tar_gz_with(
+        build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<Vec<u8>>>),
+    ) -> Vec<u8> {
+        let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = tar::Builder::new(gz);
+        build(&mut builder);
+        builder.into_inner().unwrap().finish().unwrap()
+    }
+
+    #[test]
+    fn broken_manifests_are_reported_not_panicked() {
+        let err = parse_manifest("[[archive]\nmajor = ").unwrap_err();
+        assert!(
+            err.starts_with("the pinned tools list is unreadable"),
+            "{err}"
+        );
+        let missing_field = parse_manifest("[[archive]]\nmajor = 18\n").unwrap_err();
+        assert!(missing_field.contains("unreadable"), "{missing_field}");
+        assert!(parse_manifest("archive = []").unwrap().is_empty());
+    }
+
+    #[test]
+    fn current_target_names_a_triple_for_supported_platforms() {
+        let target = current_target();
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("linux", "x86_64") => assert_eq!(target, Some("x86_64-unknown-linux-gnu")),
+            ("linux", "aarch64") => assert_eq!(target, Some("aarch64-unknown-linux-gnu")),
+            ("macos", "x86_64") => assert_eq!(target, Some("x86_64-apple-darwin")),
+            ("macos", "aarch64") => assert_eq!(target, Some("aarch64-apple-darwin")),
+            ("windows", "x86_64") => assert_eq!(target, Some("x86_64-pc-windows-msvc")),
+            _ => assert_eq!(target, None),
+        }
+    }
+
+    #[test]
+    fn archive_entries_map_to_bin_and_lib_only() {
+        assert_eq!(
+            wanted_path(Path::new("pg/bin/PSQL.EXE")),
+            Some(PathBuf::from("bin/PSQL.EXE"))
+        );
+        assert_eq!(
+            wanted_path(Path::new("pg/bin/pg_dump.dll")),
+            Some(PathBuf::from("bin/pg_dump.dll"))
+        );
+        assert_eq!(
+            wanted_path(Path::new("bin/pg_restore")),
+            Some(PathBuf::from("bin/pg_restore"))
+        );
+        assert_eq!(
+            wanted_path(Path::new("pg/lib/libpq.dylib")),
+            Some(PathBuf::from("lib/libpq.dylib"))
+        );
+        assert_eq!(
+            wanted_path(Path::new("lib/libpq.so.5")),
+            Some(PathBuf::from("lib/libpq.so.5"))
+        );
+        // Other tools, docs and folders are skipped.
+        assert_eq!(wanted_path(Path::new("pg/bin/createdb")), None);
+        assert_eq!(wanted_path(Path::new("pg/lib/readme.txt")), None);
+        assert_eq!(wanted_path(Path::new("pg/share/psql.msg")), None);
+        assert_eq!(wanted_path(Path::new("psql")), None);
+        assert_eq!(wanted_path(Path::new("")), None);
+        assert_eq!(wanted_path(Path::new("pg/bin/psql/deeper")), None);
+    }
+
+    #[test]
+    fn current_dir_parts_are_dropped_from_entry_paths() {
+        assert_eq!(
+            safe_entry_path(Path::new("./pg/./bin/psql")).unwrap(),
+            PathBuf::from("pg/bin/psql")
+        );
+        assert!(safe_entry_path(Path::new("/abs/psql")).is_err());
+    }
+
+    #[test]
+    fn checksum_refusal_covers_whitespace_and_zero_digests() {
+        assert!(checksum_is_usable("  PLACEHOLDER  ").is_err());
+        assert!(checksum_is_usable("   ").is_err());
+        let not_hex = format!("{}g", "a".repeat(63));
+        let err = checksum_is_usable(&not_hex).unwrap_err();
+        assert_eq!(err, "the pinned checksum is not a SHA-256 digest");
+    }
+
+    #[test]
+    fn non_https_and_unreachable_downloads_fail_before_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut plain = entry(18, "t");
+        plain.sha256 = "c".repeat(64);
+        plain.url = "http://example.invalid/tools.tar.gz".into();
+        let err = rt
+            .block_on(download_and_install(
+                plain.clone(),
+                tmp.path().into(),
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert_eq!(err, "the pinned download address is not https");
+
+        // A closed local port: the request fails, and the staging folder is removed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        plain.url = format!("https://127.0.0.1:{port}/tools.tar.gz");
+        let err = rt
+            .block_on(download_and_install(plain, tmp.path().into(), |_, _| {}))
+            .unwrap_err();
+        assert!(err.starts_with("could not reach 127.0.0.1"), "{err}");
+        let root = managed_tools_root(tmp.path());
+        assert!(root.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn install_reports_missing_local_files_and_missing_staging_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pinned = entry(18, "t");
+        let err =
+            install_archive(&tmp.path().join("absent.tar.gz"), &pinned, tmp.path()).unwrap_err();
+        assert!(err.starts_with("cannot read the download"), "{err}");
+
+        let (file, sha) = write_archive(tmp.path(), &tool_files("pg"));
+        let mut good = pinned;
+        good.sha256 = sha;
+        let no_root = tmp.path().join("no").join("such").join("root");
+        let err = install_archive(&file, &good, &no_root).unwrap_err();
+        assert!(err.starts_with("cannot create a staging folder"), "{err}");
+    }
+
+    #[test]
+    fn an_archive_missing_a_tool_is_refused_and_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let files: Vec<(String, Vec<u8>)> = tool_files("pg")
+            .into_iter()
+            .filter(|(p, _)| !p.ends_with("/psql") && !p.ends_with("/pg_restore"))
+            .collect();
+        let (file, sha) = write_archive(tmp.path(), &files);
+        let mut pinned = entry(18, "t");
+        pinned.sha256 = sha;
+        let err = install_archive(&file, &pinned, &root).unwrap_err();
+        assert_eq!(err, "the download does not contain psql, pg_restore");
+        assert!(!root.join("18").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn extraction_skips_directories_and_keeps_safe_library_links() {
+        let bytes = tar_gz_with(|builder| {
+            let mut dir = tar::Header::new_gnu();
+            dir.set_entry_type(tar::EntryType::Directory);
+            dir.set_size(0);
+            dir.set_mode(0o755);
+            builder.append_data(&mut dir, "pg/bin/", &b""[..]).unwrap();
+            let mut lib = tar::Header::new_gnu();
+            lib.set_entry_type(tar::EntryType::Regular);
+            lib.set_size(4);
+            lib.set_mode(0o644);
+            builder
+                .append_data(&mut lib, "pg/lib/libpq.so.5.17", &b"libp"[..])
+                .unwrap();
+            let mut link = tar::Header::new_gnu();
+            link.set_entry_type(tar::EntryType::Symlink);
+            link.set_size(0);
+            builder
+                .append_link(&mut link, "pg/lib/libpq.so.5", "libpq.so.5.17")
+                .unwrap();
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        extract_tools(flate2::read::GzDecoder::new(bytes.as_slice()), &out).unwrap();
+        assert!(
+            !out.join("bin").exists(),
+            "a directory entry is not unpacked"
+        );
+        let link = out.join("lib").join("libpq.so.5");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("libpq.so.5.17")
+        );
+        assert_eq!(fs::read(out.join("lib/libpq.so.5.17")).unwrap(), b"libp");
+    }
+
+    #[test]
+    fn a_damaged_or_non_archive_stream_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = extract_tools(&b"definitely not gzip"[..], tmp.path()).unwrap_err();
+        assert!(
+            err.starts_with("the download is damaged")
+                || err.starts_with("the download is not a valid archive"),
+            "{err}"
+        );
+    }
 }

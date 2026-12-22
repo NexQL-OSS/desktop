@@ -407,3 +407,52 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     telemetry::shutdown();
     ExitCode::SUCCESS
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spill_cleanup_removes_only_week_old_result_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("result-old");
+        let fresh = dir.path().join("result-fresh");
+        let other = dir.path().join("keep-old");
+        for path in [&old, &fresh, &other] {
+            std::fs::create_dir(path).unwrap();
+        }
+        let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
+        for path in [&old, &other] {
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(ten_days_ago)
+                .unwrap();
+        }
+
+        clean_old_spill(dir.path());
+        assert!(!old.exists(), "a week-old spill folder is removed");
+        assert!(fresh.exists(), "a recent spill folder is kept");
+        assert!(other.exists(), "folders that are not spills are kept");
+
+        // A missing folder is not an error.
+        clean_old_spill(&dir.path().join("missing"));
+    }
+
+    #[tokio::test]
+    async fn mcp_sessions_need_a_profile_that_resolves() {
+        let none = ConfigFile::parse_str("").unwrap();
+        assert!(build_tool_session(&none).await.is_none());
+
+        let broken = ConfigFile::parse_str("[profiles.bad]\nurl = \"not a url\"\n").unwrap();
+        assert!(build_tool_session(&broken).await.is_none());
+
+        if let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") {
+            let live = ConfigFile::parse_str(&format!(
+                "default_profile = \"local\"\n[profiles.local]\nurl = \"{url}\"\n"
+            ))
+            .unwrap();
+            let session = build_tool_session(&live).await.expect("session");
+            drop(session);
+        }
+    }
+}

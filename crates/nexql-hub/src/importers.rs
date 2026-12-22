@@ -590,4 +590,132 @@ ANALYTICS_DATABASE_URL='postgres://ro:pw@analytics.internal:6432/warehouse'
         assert_eq!(parsed[1].port, Some(6432));
         assert!(!format!("{parsed:?}").contains("s3cret"));
     }
+
+    #[test]
+    fn pgadmin_export_tolerates_loose_fields() {
+        assert!(import_pgadmin_servers_json(r#"{"Groups": {}}"#).is_err());
+        let raw = r#"{
+            "Servers": {
+                "7": "not an object",
+                "2": {"Host": "a.internal", "Port": "5433", "UseSSHTunnel": "true",
+                      "TunnelHost": "j1", "TunnelPort": "2222", "TunnelUsername": "u1"},
+                "3": {"Name": "  ", "Host": "b.internal", "Port": 70000,
+                      "UseSSHTunnel": "false", "TunnelHost": "j2"},
+                "4": {"Name": "Zed", "Host": "c.internal", "UseSSHTunnel": 0,
+                      "TunnelHost": "j3", "Port": 6432},
+                "5": {"Name": "Yes", "UseSSHTunnel": "1", "TunnelHost": "j4"},
+                "6": {"Name": "Flag", "UseSSHTunnel": true, "TunnelHost": "j5", "TunnelPort": 99999}
+            }
+        }"#;
+        let parsed = import_pgadmin_servers_json(raw).unwrap();
+        let by_name = |n: &str| parsed.iter().find(|c| c.name == n).unwrap().clone();
+        assert_eq!(parsed.len(), 5, "the non-object server is skipped");
+        assert_eq!(by_name("pgadmin-2").port, Some(5433));
+        assert_eq!(by_name("pgadmin-2").ssh_port, Some(2222));
+        assert_eq!(by_name("pgadmin-3").port, None, "out of range port");
+        assert_eq!(by_name("pgadmin-3").ssh_host, None, "tunnel off");
+        assert_eq!(by_name("Zed").ssh_host, None, "numeric 0 is off");
+        assert_eq!(by_name("Zed").port, Some(6432));
+        assert_eq!(by_name("Yes").ssh_host.as_deref(), Some("j4"));
+        assert_eq!(by_name("Flag").ssh_host.as_deref(), Some("j5"));
+        assert_eq!(by_name("Flag").ssh_port, None, "out of range tunnel port");
+    }
+
+    #[test]
+    fn pg_service_conf_skips_blank_values_and_unknown_keys() {
+        let raw = "orphan=1\n; note\n[]\n[one]\nhost=\nport=nope\napplication_name=x\nhost=db.one\n[two]\n";
+        let parsed = import_pg_service_conf(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "one");
+        assert_eq!(parsed[0].host.as_deref(), Some("db.one"));
+        assert_eq!(parsed[0].port, None);
+        assert_eq!(parsed[1].name, "two");
+        assert_eq!(parsed[1].host, None);
+        assert_eq!(parsed[1].source, ImportSource::PgServiceConf);
+    }
+
+    #[test]
+    fn dbeaver_names_fall_back_to_the_entry_id_and_bad_files_fail() {
+        assert!(import_dbeaver_data_sources_json("{}").is_err());
+        let raw = r#"{"connections": {
+            "abc-1": {"provider": "PostgreSQL", "configuration": {"host": "h", "port": 70000}},
+            "abc-2": "not an object"
+        }}"#;
+        let parsed = import_dbeaver_data_sources_json(raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "abc-1", "no name: the id is used");
+        assert_eq!(parsed[0].port, None);
+        assert_eq!(parsed[0].group, None);
+    }
+
+    #[test]
+    fn env_file_names_repeat_and_skip_what_is_not_a_url() {
+        let raw = "\
+NOT_A_PAIR
+REPORTING=postgres://u:p@rep.internal:5432/rep
+HOSTONLY=postgres://u@host.only:5432
+BROKEN=postgres://h:notaport/db
+DATABASE_URL=postgres://h1:5432/app
+DATABASE_URL=postgres://h2:5432/app
+";
+        let parsed = import_env_file(raw);
+        let names: Vec<&str> = parsed.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["rep", "host.only", "app", "app-2"]);
+        assert!(parsed.iter().all(|c| c.source == ImportSource::EnvFile));
+    }
+
+    #[test]
+    fn pgpass_rejects_short_lines_and_duplicates_and_bad_ports() {
+        let raw = "db:5432:app\nhost:abc:app:alice:pw\nhost:5432:app:alice:pw\nhost:5432:app:alice:again\n";
+        let parsed = import_pgpass(raw);
+        assert_eq!(parsed.len(), 1, "short line and duplicate are dropped");
+        assert_eq!(parsed[0].port, None, "a bad port is kept as unknown");
+        assert_eq!(parsed[0].source, ImportSource::PgPass);
+        assert_eq!(
+            pgpass_fields(r"a\:b:c\\d:e\"),
+            vec!["a:b".to_string(), r"c\d".to_string(), "e".to_string()]
+        );
+    }
+
+    #[test]
+    fn vscode_settings_without_connections_or_hosts() {
+        assert!(import_vscode_settings("{}").unwrap().is_empty());
+        let raw = r#"{"postgresExplorer.connections": [
+            {"name": "no host"},
+            {"host": "h", "ssh": {"enabled": false, "host": "nope"}, "port": 70000}
+        ]}"#;
+        let parsed = import_vscode_settings(raw).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "h", "name falls back to the host");
+        assert_eq!(parsed[0].ssh_host, None, "disabled tunnels are ignored");
+        assert_eq!(parsed[0].port, None);
+        assert!(!parsed[0].read_only);
+    }
+
+    #[test]
+    fn a_taken_profile_name_gets_a_numbered_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let other = ImportedConnection {
+            name: "Prod".into(),
+            host: Some("other.internal".into()),
+            database: Some("claims".into()),
+            username: Some("ro".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            save_imported_profile(&path, &other).unwrap(),
+            Some("Prod".into())
+        );
+        let same_name_new_server = ImportedConnection {
+            host: Some("db.internal".into()),
+            ..other.clone()
+        };
+        assert_eq!(
+            save_imported_profile(&path, &same_name_new_server).unwrap(),
+            Some("Prod (2)".into())
+        );
+        let (config, _) = nexql_conn::load_path_migrated(&path).unwrap();
+        assert!(config.profiles.contains_key("Prod (2)"));
+    }
 }

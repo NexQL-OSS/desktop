@@ -602,4 +602,140 @@ not json
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].port, port);
     }
+
+    fn found(source: Source, host: &str, port: u16) -> Found {
+        Found {
+            source,
+            host: host.into(),
+            port,
+            database: None,
+            user: None,
+            name: format!("local-{port}"),
+        }
+    }
+
+    #[test]
+    fn each_source_describes_itself_in_one_line() {
+        assert_eq!(
+            found(Source::Tcp, "localhost", 5433).detail(),
+            "localhost:5433 (TCP)"
+        );
+        assert_eq!(
+            found(Source::Socket, "/run/postgresql", 5432).detail(),
+            "Unix socket in /run/postgresql (port 5432)"
+        );
+        let container = found(
+            Source::Container {
+                runtime: "Podman".into(),
+                name: "pgpod".into(),
+            },
+            "localhost",
+            15432,
+        );
+        assert_eq!(
+            container.detail(),
+            "Podman container \"pgpod\" on localhost:15432"
+        );
+        let service = found(
+            Source::Service {
+                file: "/etc/pg_service.conf".into(),
+            },
+            "db.internal",
+            6432,
+        );
+        assert_eq!(
+            service.detail(),
+            "service in /etc/pg_service.conf: db.internal:6432"
+        );
+    }
+
+    #[test]
+    fn form_args_leave_out_what_is_unknown() {
+        let bare = found(Source::Service { file: "f".into() }, "", 5432);
+        let args = bare.form_args();
+        assert!(args.get("host").is_none());
+        assert!(args.get("database").is_none());
+        assert!(args.get("user").is_none());
+        assert_eq!(args["name"], "local-5432");
+        assert_eq!(args["port"], "5432");
+    }
+
+    #[test]
+    fn a_socket_seen_in_two_directories_is_listed_once() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::write(first.path().join(".s.PGSQL.5440"), "").unwrap();
+        std::fs::write(second.path().join(".s.PGSQL.5440"), "").unwrap();
+        std::fs::write(second.path().join(".s.PGSQL.5441"), "").unwrap();
+        let a = first.path().display().to_string();
+        let b = second.path().display().to_string();
+        if cfg!(unix) {
+            let found = scan_sockets(&[a.as_str(), b.as_str()]);
+            let ports: Vec<u16> = found.iter().map(|f| f.port).collect();
+            assert_eq!(ports, [5440, 5441]);
+            // The first directory wins for the host field.
+            assert_eq!(found[0].host, a);
+        }
+    }
+
+    #[test]
+    fn program_lookup_finds_only_real_files_on_path() {
+        if cfg!(unix) {
+            let sh = on_path("sh").expect("a POSIX shell is on PATH");
+            assert!(sh.is_file());
+        }
+        assert!(on_path("nexql-no-such-program-anywhere").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_command_keeps_its_stdout_on_success_and_is_killed_on_timeout() {
+        let sh = Path::new("/bin/sh");
+        if !sh.is_file() {
+            return;
+        }
+        let out = run_with_timeout(sh, &["-c", "echo hello"], Duration::from_secs(2));
+        assert_eq!(out.as_deref(), Some("hello\n"));
+        assert!(run_with_timeout(sh, &["-c", "exit 3"], Duration::from_secs(2)).is_none());
+
+        let started = Instant::now();
+        let slow = run_with_timeout(sh, &["-c", "sleep 30"], Duration::from_millis(150));
+        assert!(slow.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "child was not killed"
+        );
+        assert!(
+            run_with_timeout(Path::new("/no/such/binary"), &[], Duration::from_secs(1)).is_none()
+        );
+    }
+
+    #[test]
+    fn passive_discovery_only_reads_local_files() {
+        // Sockets and service files only: no TCP probes and no container CLI.
+        let found = discover(Scope::Passive);
+        assert!(
+            found
+                .iter()
+                .all(|f| matches!(f.source, Source::Socket | Source::Service { .. }))
+        );
+        // The result is already merged, so merging again changes nothing.
+        assert_eq!(merge(found.clone()), found);
+    }
+
+    #[test]
+    fn services_are_read_from_disk_without_a_password_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("pg_service.conf");
+        std::fs::write(&file, "[svc]\nhost=h\nport=6000\npassword=hunter2\n").unwrap();
+        let found = services_from(
+            &file.display().to_string(),
+            &std::fs::read_to_string(&file).unwrap(),
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].port, 6000);
+        assert!(!format!("{:?}", found[0]).contains("hunter2"));
+        // The whole-machine scan is read-only and always returns a list.
+        let _ = scan_services();
+    }
 }

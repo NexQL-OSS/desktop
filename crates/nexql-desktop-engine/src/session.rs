@@ -1451,4 +1451,295 @@ mod tests {
         assert!(!disabled.get_keepalives());
         assert_eq!(disabled.get_keepalives_interval(), None);
     }
+
+    #[test]
+    fn tablespace_ddl_cannot_run_in_a_transaction() {
+        let check = |sql: &str| cannot_run_in_transaction(parsed_root(sql).as_ref());
+        assert_eq!(
+            check("CREATE TABLESPACE fast LOCATION '/ssd'"),
+            Some("CREATE TABLESPACE")
+        );
+        assert_eq!(check("DROP TABLESPACE fast"), Some("DROP TABLESPACE"));
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_unknown_query_does_nothing() {
+        let registry = ActiveQueryRegistry::default();
+        assert!(!registry.cancel(Uuid::new_v4()).await.unwrap());
+    }
+
+    /// A session on `NEXQL_TEST_PG_URL`, or `None` (the test is skipped).
+    async fn live(mode: PoolerMode) -> Option<PinnedSession> {
+        let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return None;
+        };
+        let params = nexql_conn::params_from_url(&url).expect("valid test url");
+        let params = ConnectionParams {
+            url: Some(url),
+            ..params
+        };
+        Some(
+            PinnedSession::connect(params, mode, ActiveQueryRegistry::default())
+                .await
+                .expect("connect to test database"),
+        )
+    }
+
+    /// Runs a script and drops its events.
+    async fn exec_with(
+        s: &PinnedSession,
+        sql: &str,
+        mode: AccessMode,
+        options: ScriptOptions,
+    ) -> Result<(), EngineError> {
+        let (tx, mut rx) = mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = s
+            .execute_script_with_options(Uuid::new_v4(), sql, mode, options, tx)
+            .await;
+        let _ = drain.await;
+        result
+    }
+
+    async fn exec(s: &PinnedSession, sql: &str, mode: AccessMode) -> Result<(), EngineError> {
+        exec_with(s, sql, mode, ScriptOptions::default()).await
+    }
+
+    #[tokio::test]
+    async fn copy_moves_rows_in_and_out_and_respects_transactions() {
+        let Some(s) = live(PoolerMode::Session).await else {
+            return;
+        };
+        let t = format!("cov_sess_copy_{}", Uuid::new_v4().simple());
+        exec(
+            &s,
+            &format!("CREATE TABLE {t} (id int, name text)"),
+            AccessMode::Write,
+        )
+        .await
+        .unwrap();
+
+        let mut input: &[u8] = b"1\talpha\n2\tbeta\n";
+        let loaded = s
+            .copy_in_bytes(&format!("COPY {t} FROM STDIN"), &mut input)
+            .await
+            .unwrap();
+        assert_eq!(loaded, 2);
+
+        let mut out = Vec::new();
+        let bytes = s
+            .copy_out_bytes(&format!("COPY {t} TO STDOUT"), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(out, b"1\talpha\n2\tbeta\n");
+        assert_eq!(bytes, out.len() as u64);
+
+        // Read-only copy-out streams the same bytes and leaves no transaction open.
+        let (tx, mut rx) = mpsc::channel(16);
+        s.copy_out_read_only(
+            Uuid::new_v4(),
+            "SET LOCAL work_mem = '4MB'",
+            &format!("COPY {t} TO STDOUT"),
+            &tx,
+        )
+        .await
+        .unwrap();
+        drop(tx);
+        let mut streamed = Vec::new();
+        while let Some(chunk) = rx.recv().await {
+            if let CopyChunk::Data(b) = chunk {
+                streamed.extend_from_slice(&b);
+            }
+        }
+        assert_eq!(streamed, out);
+        assert!(!s.in_transaction());
+
+        // A consumer that stops listening ends the copy with an error.
+        let (gone_tx, gone_rx) = mpsc::channel(1);
+        drop(gone_rx);
+        let err = s
+            .copy_out_read_only(
+                Uuid::new_v4(),
+                "SET LOCAL work_mem = '4MB'",
+                &format!("COPY {t} TO STDOUT"),
+                &gone_tx,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+
+        // COPY in its own transaction, after a statement that is part of it.
+        let committing = AtomicBool::new(false);
+        let mut more: &[u8] = b"3\tgamma\n";
+        let rows = s
+            .copy_in_transaction(
+                Uuid::new_v4(),
+                &[format!("DELETE FROM {t} WHERE id = 1")],
+                &format!("COPY {t} FROM STDIN"),
+                &mut more,
+                &committing,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows, 1);
+        assert!(committing.load(Ordering::SeqCst));
+        assert!(!s.in_transaction());
+        let count = s
+            .query_rows(&format!("SELECT count(*)::text FROM {t}"))
+            .await
+            .unwrap();
+        assert_eq!(count[0][0].as_deref(), Some("2"));
+
+        // A COPY that fails is rolled back, so nothing from it lands.
+        let committing = AtomicBool::new(false);
+        let mut bad: &[u8] = b"not-a-number\tdelta\n";
+        let failed = s
+            .copy_in_transaction(
+                Uuid::new_v4(),
+                &[],
+                &format!("COPY {t} FROM STDIN"),
+                &mut bad,
+                &committing,
+            )
+            .await;
+        assert!(failed.is_err());
+        assert!(!committing.load(Ordering::SeqCst));
+        assert!(!s.in_transaction());
+        let count = s
+            .query_rows(&format!("SELECT count(*)::text FROM {t}"))
+            .await
+            .unwrap();
+        assert_eq!(count[0][0].as_deref(), Some("2"));
+
+        exec(&s, &format!("DROP TABLE {t}"), AccessMode::Write)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn open_transactions_block_side_channels_and_failures_abort_them() {
+        let Some(s) = live(PoolerMode::Session).await else {
+            return;
+        };
+        // A script that opens a transaction and then fails is rolled back, so
+        // open the transaction first and fail inside it in a later run.
+        exec(&s, "BEGIN; SELECT 1/0", AccessMode::Write)
+            .await
+            .unwrap_err();
+        assert!(!s.in_transaction(), "a failed script undoes its own BEGIN");
+        exec(&s, "BEGIN", AccessMode::Write).await.unwrap();
+        exec(&s, "SELECT 1/0", AccessMode::Write).await.unwrap_err();
+        assert!(s.in_transaction());
+        assert!(s.tx_aborted(), "an error inside a transaction aborts it");
+
+        assert!(matches!(
+            s.query_rows("SELECT 1").await,
+            Err(EngineError::TransactionOpen)
+        ));
+        assert!(matches!(
+            s.apply_edits(&["SELECT 1".to_string()]).await,
+            Err(EngineError::TransactionOpen)
+        ));
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(matches!(
+            s.copy_out_read_only(Uuid::new_v4(), "", "COPY (SELECT 1) TO STDOUT", &tx)
+                .await,
+            Err(EngineError::TransactionOpen)
+        ));
+
+        exec(&s, "ROLLBACK", AccessMode::Write).await.unwrap();
+        assert!(!s.in_transaction());
+        assert!(!s.tx_aborted());
+
+        // Manual commit keeps writes in a transaction until the user decides.
+        let manual = ScriptOptions {
+            commit_mode: CommitMode::Manual,
+            ..Default::default()
+        };
+        exec_with(&s, "SELECT 1 AS manual_probe", AccessMode::Write, manual)
+            .await
+            .unwrap();
+        // Like psql with AUTOCOMMIT off: every statement opens the
+        // transaction, reads included.
+        assert!(s.in_transaction(), "manual commit opens a transaction");
+        exec(&s, "ROLLBACK", AccessMode::Write).await.unwrap();
+        assert!(!s.in_transaction());
+        exec_with(
+            &s,
+            "CREATE TEMP TABLE cov_sess_manual (a int)",
+            AccessMode::Write,
+            manual,
+        )
+        .await
+        .unwrap();
+        assert!(s.in_transaction());
+        exec(&s, "ROLLBACK", AccessMode::Write).await.unwrap();
+        assert!(!s.in_transaction());
+    }
+
+    #[tokio::test]
+    async fn maintenance_skips_the_timeout_and_pooled_sessions_set_it_locally() {
+        let Some(s) = live(PoolerMode::Session).await else {
+            return;
+        };
+        s.apply_statement_timeout(60_000).await.unwrap();
+        let bypass = ScriptOptions {
+            bypass_timeout: true,
+            ..Default::default()
+        };
+        exec_with(&s, "VACUUM", AccessMode::Write, bypass)
+            .await
+            .unwrap();
+        assert_eq!(s.statement_timeout_ms(), 60_000);
+        let shown = s.query_rows("SHOW statement_timeout").await.unwrap();
+        assert_eq!(shown[0][0].as_deref(), Some("1min"), "timeout restored");
+
+        let Some(pooled) = live(PoolerMode::Transaction).await else {
+            return;
+        };
+        pooled.apply_statement_timeout(30_000).await.unwrap();
+        let rows = pooled.query_rows("SELECT 7::text").await.unwrap();
+        assert_eq!(rows[0][0].as_deref(), Some("7"));
+    }
+
+    #[tokio::test]
+    async fn transaction_pooler_refuses_listen_and_sessions_receive_notifications() {
+        let Some(pooled) = live(PoolerMode::Transaction).await else {
+            return;
+        };
+        let err = exec(&pooled, "LISTEN cov_sess_pooled", AccessMode::Write)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("LISTEN"), "{err}");
+
+        let Some(s) = live(PoolerMode::Session).await else {
+            return;
+        };
+        let channel = format!("cov_sess_{}", Uuid::new_v4().simple());
+        let mut events = s.subscribe_events();
+        exec(&s, &format!("LISTEN {channel}"), AccessMode::Write)
+            .await
+            .unwrap();
+        exec(&s, &format!("NOTIFY {channel}, 'hello'"), AccessMode::Write)
+            .await
+            .unwrap();
+        let received = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(ServerEvent::Notification {
+                    channel,
+                    payload,
+                    process_id,
+                }) = events.recv().await
+                {
+                    return (channel, payload, process_id);
+                }
+            }
+        })
+        .await
+        .expect("notification arrives");
+        assert_eq!(received.0, channel);
+        assert_eq!(received.1, "hello");
+        assert!(received.2 > 0);
+    }
 }

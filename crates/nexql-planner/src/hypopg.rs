@@ -150,3 +150,62 @@ async fn fetch_explain_json(
         .ok_or_else(|| PlannerError::InvalidPlan("EXPLAIN returned zero rows".into()))?;
     Ok(raw.to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_must_be_exactly_one_create_index() {
+        assert_eq!(
+            validate_candidate_index_ddl("  CREATE INDEX ON orders (total);  ").unwrap(),
+            "CREATE INDEX ON orders (total)"
+        );
+        for bad in [
+            "",
+            "   ;",
+            "CREATE INDEX a ON t(x); DROP TABLE t",
+            "not sql at all (",
+            "SELECT 1",
+            "CREATE TABLE t (a int)",
+        ] {
+            let err = validate_candidate_index_ddl(bad).unwrap_err();
+            assert!(matches!(err, PlannerError::UnsafeSql(_)), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn migrations_are_built_concurrently_and_idempotently() {
+        assert_eq!(
+            to_concurrent_migration("CREATE INDEX idx ON t (a);"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a);"
+        );
+        assert_eq!(
+            to_concurrent_migration("create unique index u on t (a)"),
+            "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS u on t (a);"
+        );
+        // Already concurrent statements are kept as they are.
+        assert_eq!(
+            to_concurrent_migration("CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a)"),
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a);"
+        );
+        assert_eq!(
+            to_concurrent_migration("create unique index concurrently if not exists i on t (a);"),
+            "create unique index concurrently if not exists i on t (a);"
+        );
+        // Anything else is passed through with a terminating semicolon.
+        assert_eq!(to_concurrent_migration("SELECT 1"), "SELECT 1;");
+    }
+
+    #[test]
+    fn hypothetical_index_arguments_drop_concurrency_clauses() {
+        assert_eq!(
+            to_hypopg_create_arg("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx ON t (a);"),
+            "CREATE INDEX idx ON t (a)"
+        );
+        assert_eq!(
+            to_hypopg_create_arg("create index concurrently on t (a)"),
+            "create index on t (a)"
+        );
+    }
+}
