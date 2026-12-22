@@ -1,0 +1,97 @@
+{
+  "nexql": {
+    "version": "0.2.3",
+    "url": "file://target/release/nexql-desktop",
+    "sha256": "390e3f3d524455fe4fa7d5194ca016f9ab7ae663da57f0e1b42850cb94988150",
+    "size_bytes": 79752112,
+    "kind": "local-binary"
+  },
+  "pgadmin4": {
+    "version": "9.20",
+    "url": "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/noble/dists/pgadmin4/main/binary-amd64/pgadmin4-desktop_9.20-1.noble_amd64.deb",
+    "sha256": "c09e53ed027220f0105411caa07634ce140c1d6c0e226db0eb193618cec92d90",
+    "size_bytes": 98752190,
+    "kind": "debs",
+    "extra_artifacts": [
+      {
+        "name": "pgadmin4-server_9.20-1.noble_amd64.deb",
+        "url": "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/noble/dists/pgadmin4/main/binary-amd64/pgadmin4-server_9.20-1.noble_amd64.deb",
+        "sha256": "468fead6288efdb07debee81c2d1686a6ac2827cebe694eade75f0469fda2ea8",
+        "size_bytes": 123478496
+      },
+      {
+        "name": "libpq5_18.6-1.pgdg24.04+2_amd64.deb",
+        "url": "https://ftp.postgresql.org/pub/pgadmin/pgadmin4/apt/noble/dists/pgadmin4/main/binary-amd64/libpq5_18.6-1.pgdg24.04+2_amd64.deb",
+        "sha256": "b487c5ed2ceb9244c6a9d6ae65818ed6707c3c44a2e14488394ae4194c52c53b",
+        "size_bytes": 264072
+      }
+    ]
+  },
+  "dbeaver": {
+    "version": "26.3.1",
+    "url": "https://github.com/dbeaver/dbeaver/releases/download/26.3.1/dbeaver-ce-26.3.1-linux-x86_64.tar.gz",
+    "sha256": "3de6a4d26b847809701ba2c78bffb2691716b4ae73e8b59d9ad401462e465899",
+    "size_bytes": 136645610,
+    "kind": "tar.gz",
+    "extra_artifacts": {
+      "com.google.errorprone/error_prone_annotations-2.21.1.jar": {"url": "https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.21.1/error_prone_annotations-2.21.1.jar", "sha256": "d1f3c66aa91ac52549e00ae3b208ba4b9af7d72d68f230643553beb38e6118ac", "size_bytes": 16830},
+      "com.google.errorprone/error_prone_annotations-2.21.1.pom": {"url": "https://repo1.maven.org/maven2/com/google/errorprone/error_prone_annotations/2.21.1/error_prone_annotations-2.21.1.pom", "sha256": "f598880feefaea9d674dc41db13ab37004bf03776b5bb21c04dede8e920c1f12", "size_bytes": 1832},
+      "com.google.errorprone/error_prone_parent-2.21.1.pom": {"url": "https://repo1.maven.org/maven2/com/google/errorprone/error_prone_parent/2.21.1/error_prone_parent-2.21.1.pom", "sha256": "32bb0b5ff241fd6ba1feea448aebb9cedef1699be73cb6f319365387b82bf92c", "size_bytes": 12812},
+      "net.bytebuddy/byte-buddy-1.15.11.jar": {"url": "https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy/1.15.11/byte-buddy-1.15.11.jar", "sha256": "fa08998aae1e7bdae83bde0712c50e8444d71c0e0c196bb2247ade8d4ad0eb90", "size_bytes": 8469021},
+      "net.bytebuddy/byte-buddy-1.15.11.pom": {"url": "https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy/1.15.11/byte-buddy-1.15.11.pom", "sha256": "205b8b254196717e81dad672bb869a719afc96df297f97d811effe1f43653dae", "size_bytes": 17335},
+      "net.bytebuddy/byte-buddy-agent-1.15.11.jar": {"url": "https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy-agent/1.15.11/byte-buddy-agent-1.15.11.jar", "sha256": "316d2c0795c2a4d4c4756f2e6f9349837c7430ac34e0477ead874d05f5cc19e5", "size_bytes": 365425},
+      "net.bytebuddy/byte-buddy-agent-1.15.11.pom": {"url": "https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy-agent/1.15.11/byte-buddy-agent-1.15.11.pom", "sha256": "b5fa1396f14797b8d808827e7743ba8a5f203b4889be32e4963d44bd5ed759a8", "size_bytes": 11693},
+      "net.bytebuddy/byte-buddy-parent-1.15.11.pom": {"url": "https://repo1.maven.org/maven2/net/bytebuddy/byte-buddy-parent/1.15.11/byte-buddy-parent-1.15.11.pom", "sha256": "8dc519d7a3e792112a7cd841eafbec4f00dbc633d085add20c45f0ab476ca496", "size_bytes": 63397},
+      "com.github.ben-manes.caffeine/caffeine-3.1.8.jar": {"url": "https://repo1.maven.org/maven2/com/github/ben-manes/caffeine/caffeine/3.1.8/caffeine-3.1.8.jar", "sha256": "7dd15f9df1be238ffaa367ce6f556737a88031de4294dad18eef57c474ddf1d3", "size_bytes": 889211},
+      "com.github.ben-manes.caffeine/caffeine-3.1.8.pom": {"url": "https://repo1.maven.org/maven2/com/github/ben-manes/caffeine/caffeine/3.1.8/caffeine-3.1.8.pom", "sha256": "463f4f89638aae82c654b3f2842e8d03f7a0d48194c426046dd9c95ce06326ee", "size_bytes": 2072},
+      "org.slf4j/jcl-over-slf4j-2.0.16.jar": {"url": "https://repo1.maven.org/maven2/org/slf4j/jcl-over-slf4j/2.0.16/jcl-over-slf4j-2.0.16.jar", "sha256": "5744d62c5af556e839ab922c9fa3f737f0a5971e478ba68b2eb5256b2842ec78", "size_bytes": 18429},
+      "org.slf4j/jcl-over-slf4j-2.0.16.pom": {"url": "https://repo1.maven.org/maven2/org/slf4j/jcl-over-slf4j/2.0.16/jcl-over-slf4j-2.0.16.pom", "sha256": "804e82885a3bf8a19ada375b08b7ecbdfbb674b46c972dcb9970ea68339d13f3", "size_bytes": 1731},
+      "org.slf4j/slf4j-api-2.0.16.jar": {"url": "https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.jar", "sha256": "a12578dde1ba00bd9b816d388a0b879928d00bab3c83c240f7013bf4196c579a", "size_bytes": 69435},
+      "org.slf4j/slf4j-api-2.0.16.pom": {"url": "https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.16/slf4j-api-2.0.16.pom", "sha256": "b1a00f5b1c4dbe62b805d65d23911a6f77063889d7cb1e86fe8389d6190473f7", "size_bytes": 2826},
+      "org.slf4j/slf4j-bom-2.0.16.pom": {"url": "https://repo1.maven.org/maven2/org/slf4j/slf4j-bom/2.0.16/slf4j-bom-2.0.16.pom", "sha256": "0566048ec825cdf28758620af64d9e14ae38a9cd8748dd6fafa6df4a4194c279", "size_bytes": 7332},
+      "org.slf4j/slf4j-parent-2.0.16.pom": {"url": "https://repo1.maven.org/maven2/org/slf4j/slf4j-parent/2.0.16/slf4j-parent-2.0.16.pom", "sha256": "09a0b4cc814d7274616c9b16d4c0fd9aaf1ecc813334de5131e547271b1982e5", "size_bytes": 13366},
+      "net.java.dev.jna/jna-5.16.0.jar": {"url": "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.16.0/jna-5.16.0.jar", "sha256": "3f5233589a799eb66dc2969afa3433fb56859d3d787c58b9bc7dd9e86f0a250c", "size_bytes": 2003058},
+      "net.java.dev.jna/jna-5.16.0.pom": {"url": "https://repo1.maven.org/maven2/net/java/dev/jna/jna/5.16.0/jna-5.16.0.pom", "sha256": "f61fd2c44aa583f2a2cbc5fc67b0f19a9203ca87d5f0e18d3d5030cbe3908083", "size_bytes": 2030},
+      "net.java.dev.jna/jna-platform-5.16.0.jar": {"url": "https://repo1.maven.org/maven2/net/java/dev/jna/jna-platform/5.16.0/jna-platform-5.16.0.jar", "sha256": "e5a79523964509757555782bb60283e4902611013f107e4600dc93298f73f382", "size_bytes": 1375665},
+      "net.java.dev.jna/jna-platform-5.16.0.pom": {"url": "https://repo1.maven.org/maven2/net/java/dev/jna/jna-platform/5.16.0/jna-platform-5.16.0.pom", "sha256": "477793df02c6827dfe01bdb08f006a55775e6fa052dc4acdeda34c993628a496", "size_bytes": 2251},
+      "com.github.waffle/waffle-3.5.1.pom": {"url": "https://repo1.maven.org/maven2/com/github/waffle/waffle/3.5.1/waffle-3.5.1.pom", "sha256": "ff83b24142e2dcbc22ca9d9acdf65af03f251207b02862076fb021b7edbf7df9", "size_bytes": 75184},
+      "com.github.waffle/waffle-jna-3.5.1.jar": {"url": "https://repo1.maven.org/maven2/com/github/waffle/waffle-jna/3.5.1/waffle-jna-3.5.1.jar", "sha256": "38ebb57398270ec4f9b4d31dd3851bbfc5687694ac099d686b39ed706b046590", "size_bytes": 72886},
+      "com.github.waffle/waffle-jna-3.5.1.pom": {"url": "https://repo1.maven.org/maven2/com/github/waffle/waffle-jna/3.5.1/waffle-jna-3.5.1.pom", "sha256": "1d9b8635e57c40eb50f91b1773477a78ed06791b8c4e30b6cfd203efe25eb023", "size_bytes": 5640},
+      "org.testcontainers/testcontainers-bom-1.13.0.pom": {"url": "https://repo1.maven.org/maven2/org/testcontainers/testcontainers-bom/1.13.0/testcontainers-bom-1.13.0.pom", "sha256": "55db1bcca4cb9204c98a6c495ab9a7ea44dd65f2b7ef269c31d56ad72be5c0df", "size_bytes": 6273},
+      "net.postgis/postgis-geometry-2.5.0.jar": {"url": "https://repo1.maven.org/maven2/net/postgis/postgis-geometry/2.5.0/postgis-geometry-2.5.0.jar", "sha256": "ba7f7bcfbed7b9b113bd9b76a289d3c1a521ca7277fc028678a43fecd7a356e5", "size_bytes": 40904},
+      "net.postgis/postgis-geometry-2.5.0.pom": {"url": "https://repo1.maven.org/maven2/net/postgis/postgis-geometry/2.5.0/postgis-geometry-2.5.0.pom", "sha256": "31e1b2a632918d58e6e8ad5af88242b4ca9e43fab5028cdd47846be982b80c04", "size_bytes": 2147},
+      "net.postgis/postgis-java-aggregator-2.5.0.pom": {"url": "https://repo1.maven.org/maven2/net/postgis/postgis-java-aggregator/2.5.0/postgis-java-aggregator-2.5.0.pom", "sha256": "b414ccc0f462cc233c7f5fb7054124debe31d766f9c485373074db005a791528", "size_bytes": 27352},
+      "net.postgis/postgis-jdbc-2.5.0.jar": {"url": "https://repo1.maven.org/maven2/net/postgis/postgis-jdbc/2.5.0/postgis-jdbc-2.5.0.jar", "sha256": "ce0fff7d54854db3d0b126eed8081c6bc6c727bd1374fd542e1fbe2ad9500b46", "size_bytes": 22893},
+      "net.postgis/postgis-jdbc-2.5.0.pom": {"url": "https://repo1.maven.org/maven2/net/postgis/postgis-jdbc/2.5.0/postgis-jdbc-2.5.0.pom", "sha256": "d5f679a08874e000064b1c032493680e9aa0059fa8c652d68e29cfc566c9bbf9", "size_bytes": 3613},
+      "org.checkerframework/checker-qual-3.37.0.jar": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.37.0/checker-qual-3.37.0.jar", "sha256": "e4ce1376cc2735e1dde220b62ad0913f51297704daad155a33f386bc5db0d9f7", "size_bytes": 224460},
+      "org.checkerframework/checker-qual-3.37.0.pom": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.37.0/checker-qual-3.37.0.pom", "sha256": "02392fbd4ce21901f945615472b1d4d4d3591b3aabdf013105f5c92ec32cb4f0", "size_bytes": 2096},
+      "org.checkerframework/checker-qual-3.48.3.jar": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.48.3/checker-qual-3.48.3.jar", "sha256": "443685b1b232803baaf803c15d6f5a425473c6f7b81c5f276dfcf93288e389a5", "size_bytes": 238620},
+      "org.checkerframework/checker-qual-3.48.3.pom": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.48.3/checker-qual-3.48.3.pom", "sha256": "b5ef91390223cda7d029e96b2b0c1c64f555bb401df657ea2cb9bb7c496ba9b1", "size_bytes": 2094},
+      "org.checkerframework/checker-qual-3.55.1.jar": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.55.1/checker-qual-3.55.1.jar", "sha256": "857658c8bdcbff794949a8d9922f88d63ee3751c203c7cd7d21ea97f9e745288", "size_bytes": 241885},
+      "org.checkerframework/checker-qual-3.55.1.pom": {"url": "https://repo1.maven.org/maven2/org/checkerframework/checker-qual/3.55.1/checker-qual-3.55.1.pom", "sha256": "627d92aa92fd4d6bb8c2b56bcbb38543417f49d38b5a62fbdb4aeff551e7b760", "size_bytes": 2095},
+      "org.postgresql/postgresql-42.7.15.jar": {"url": "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.jar", "sha256": "9776fca62dfc84f312d5c1aff9791f6f3cf56d518a8eca4a3a8dca7a95ef8881", "size_bytes": 1223422},
+      "org.postgresql/postgresql-42.7.15.pom": {"url": "https://repo1.maven.org/maven2/org/postgresql/postgresql/42.7.15/postgresql-42.7.15.pom", "sha256": "51824eaf893473e6f28997874c816ebd7701b5affb156b33e98d9a8d1da0eabd", "size_bytes": 2802}
+    }
+  },
+  "beekeeper": {
+    "version": "6.3.5",
+    "url": "https://github.com/beekeeper-studio/beekeeper-studio/releases/download/v6.3.5/Beekeeper-Studio-6.3.5.AppImage",
+    "sha256": "89ddb6e274e04432a33341e7db0e5e81cecef4a387cffd9f32c4a44e6c3c4985",
+    "size_bytes": 364281356,
+    "kind": "appimage"
+  },
+  "dbgate": {
+    "version": "7.4.0",
+    "url": "https://github.com/dbgate/dbgate/releases/download/v7.4.0/dbgate-7.4.0-linux_x86_64.AppImage",
+    "sha256": "880daac1feb12d42cf5b149c5c66a5f3b2e26c876154c0b4ae5870c10d9947c4",
+    "size_bytes": 215478107,
+    "kind": "appimage"
+  },
+  "antares": {
+    "version": "1.0.0",
+    "url": "https://github.com/antares-sql/antares/releases/download/v1.0.0/Antares-1.0.0-linux_x86_64.AppImage",
+    "sha256": "b230d13ca5cc560150835d16ee7cf2e70dca992ff43286a87b8c53c33d29c917",
+    "size_bytes": 150547952,
+    "kind": "appimage"
+  }
+}

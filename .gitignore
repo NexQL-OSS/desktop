@@ -4,3 +4,10 @@ target/
 .env
 .env.*
 config.local.toml
+
+# benchmark harness (bench/)
+bench/apps/
+bench/results/*
+!bench/results/.gitkeep
+__pycache__/
+bench/.tmp/
