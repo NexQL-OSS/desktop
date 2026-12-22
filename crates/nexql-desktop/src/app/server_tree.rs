@@ -454,18 +454,6 @@ impl NexqlDesktopApp {
             return out.into_any_element();
         }
 
-        // Until the server's list arrives the connected database stands
-        // alone, so the tree has its shape from the first frame.
-        let mut rows: Vec<(String, Option<&DatabaseInfo>)> =
-            infos.iter().map(|d| (d.name.clone(), Some(*d))).collect();
-        if !loaded && !current.is_empty() {
-            rows.push((current.clone(), None));
-        }
-
-        // postgres, template0 and template1 are the server's own: they sit
-        // under System, below the databases people created. An open one never
-        // does: System is folded, so moving to another database would hide
-        // everything unfolded in it.
         let profile = self.ws.profile.clone().unwrap_or_default();
         let own = self.profile_database(&profile);
         let opened: HashSet<String> = self
@@ -474,6 +462,27 @@ impl NexqlDesktopApp {
             .filter(|ws| ws.profile.as_deref() == Some(profile.as_str()))
             .map(|ws| ws.database_override.clone().unwrap_or_else(|| own.clone()))
             .collect();
+        // Open databases are listed whatever the server's list says: it may
+        // still be on its way, or be older than a database just created.
+        let listed: HashSet<&str> = match &tree.databases {
+            Some(Ok(list)) => list.iter().map(|d| d.name.as_str()).collect(),
+            _ => HashSet::new(),
+        };
+        let mut rows: Vec<(String, Option<&DatabaseInfo>)> =
+            infos.iter().map(|d| (d.name.clone(), Some(*d))).collect();
+        let mut missing: Vec<&String> = opened
+            .iter()
+            .chain([&current])
+            .filter(|name| !name.is_empty() && !listed.contains(name.as_str()) && matches(name))
+            .collect();
+        missing.sort();
+        missing.dedup();
+        rows.extend(missing.into_iter().map(|name| (name.clone(), None)));
+
+        // postgres, template0 and template1 are the server's own: they sit
+        // under System, below the databases people created. An open one never
+        // does: System is folded, so moving to another database would hide
+        // everything unfolded in it.
         let is_system = |name: &str, info: Option<&DatabaseInfo>| {
             name != current
                 && !opened.contains(name)

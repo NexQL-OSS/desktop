@@ -761,7 +761,10 @@ mod tests {
                 "    \"model\": \"llama3\", // local\n",
                 "    \"model\": \"llama3\", // local\n    \"monthly_budget_usd\": 40.0,\n",
             )
-            .replace("  },\n}\n", "  },\n  \"schema_version\": 1,\n  \"onboarding_done\": true,\n}\n");
+            .replace(
+                "  },\n}\n",
+                "  },\n  \"schema_version\": 1,\n  \"onboarding_done\": true,\n}\n",
+            );
         assert_eq!(saved, expected);
         settings.schema_version = SETTINGS_VERSION;
 

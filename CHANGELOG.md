@@ -26,6 +26,7 @@ macOS gets its own shortcuts and complete updates, and a release is only made wh
 ### Fixed
 
 - macOS: Run, the command palette, Find and the sidebar shortcut work from the editor.
+- An open database no longer disappears from the explorer while the server's list of databases is older than it.
 - A local database that is only locked by another program is no longer treated as one with a wrong key and moved aside.
 
 ## [0.2.4] - Unreleased

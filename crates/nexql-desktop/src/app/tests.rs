@@ -5854,6 +5854,25 @@ fn expanding_a_schema_under_one_database_does_not_open_it_elsewhere(cx: &mut Tes
             .is_some_and(|(_, set)| set.iter().any(|s| s == "ui_probe"))
     };
 
+    // Open databases stay in the tree while the server's list is older than
+    // they are.
+    wait_until(
+        &mut cx,
+        &app,
+        "the list of databases",
+        |app, _| matches!(&app.ws.server_tree.databases, Some(Ok(l)) if l.iter().any(|d| d.name == OTHER)),
+    );
+    let list = app.update(&mut cx, |app, cx| {
+        cx.notify();
+        app.ws.server_tree.databases.replace(Ok(Vec::new()))
+    });
+    draw(&mut cx);
+    for db in [home.as_str(), OTHER] {
+        let sel: &'static str = Box::leak(format!("schema-{db}-ui_probe").into_boxed_str());
+        assert!(cx.debug_bounds(sel).is_some(), "{db} left the tree");
+    }
+    app.update(&mut cx, |app, _| app.ws.server_tree.databases = list);
+
     // Expanding it under the database on screen leaves the other one alone.
     click_schema(&mut cx, &home);
     assert!(opened(&cx, &first.label()), "{}", first.label());
