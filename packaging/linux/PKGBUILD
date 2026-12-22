@@ -8,8 +8,8 @@
 pkgname=nexql-desktop
 pkgver=0.2.1
 pkgrel=1
-_mcp_tag=v0.7.5 # keep equal to the nexql-* tag in Cargo.toml
-_themes_rev=main # TODO pin a vsc-themes tag or commit; "main" is not reproducible
+_mcp_tag=v0.7.7 # keep equal to the nexql-mcp version in Cargo.toml
+_themes_rev=1a3a980ca9a6fae75781bde268607f764158eaeb # same as `ref` in .github/workflows/release.yml
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NexQL-OSS/desktop"
@@ -20,7 +20,7 @@ optdepends=('postgresql: local psql, pg_dump, and pg_restore binaries')
 options=('!lto')
 source=("desktop::git+https://github.com/NexQL-OSS/desktop.git#tag=v${pkgver}"
         "mcp::git+https://github.com/NexQL-OSS/mcp.git#tag=${_mcp_tag}"
-        "vsc-themes::git+https://github.com/NexQL-OSS/vsc-themes.git#branch=${_themes_rev}")
+        "vsc-themes::git+https://github.com/NexQL-OSS/vsc-themes.git#commit=${_themes_rev}")
 sha256sums=('SKIP' 'SKIP' 'SKIP')
 
 prepare() {

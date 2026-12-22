@@ -167,7 +167,7 @@ pub fn build_table_copy_sql(
     let sql = format!(
         "COPY (SELECT {select} FROM {qualified_table} ORDER BY {order_by}) TO STDOUT WITH (FORMAT text)"
     );
-    pg_query::parse(&sql).map_err(|e| format!("Invalid compare query: {e}"))?;
+    nexql_policy::parse_statement(&sql).map_err(|e| format!("Invalid compare query: {e}"))?;
     Ok(sql)
 }
 
@@ -192,7 +192,7 @@ pub fn build_query_copy_sql(
     let sql = format!(
         "COPY (SELECT {select} FROM ({trimmed}) AS _nexql_cmp ORDER BY {order_by}) TO STDOUT WITH (FORMAT text)"
     );
-    pg_query::parse(&sql).map_err(|e| format!("Invalid compare query: {e}"))?;
+    nexql_policy::parse_statement(&sql).map_err(|e| format!("Invalid compare query: {e}"))?;
     Ok(sql)
 }
 

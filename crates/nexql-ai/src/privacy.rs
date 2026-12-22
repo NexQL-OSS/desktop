@@ -34,7 +34,12 @@ pub fn scrub_sql_literals(sql: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
-    let normalized = pg_query::normalize(trimmed).ok().filter(|n| !n.is_empty());
+    // `normalize` has no depth limit of its own. Text the checked parser turns
+    // down goes straight to the token pass, which masks every constant.
+    let normalized = nexql_policy::parse_statement(trimmed)
+        .ok()
+        .and_then(|_| pg_query::normalize(trimmed).ok())
+        .filter(|n| !n.is_empty());
     // Normalizing leaves comments, and constants in some statements.
     mask_tokens(normalized.as_deref().unwrap_or(trimmed))
         .unwrap_or_else(|| scrub_string_and_numeric_literals_fallback(trimmed))
@@ -614,6 +619,18 @@ impl PrivacyBoundary {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_very_long_expression_is_masked() {
+        let sql = format!("SELECT 'secret', 7{}", " + 7".repeat(20_000));
+        let out = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || scrub_sql_literals(&sql))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(!out.contains("secret") && !out.contains('7'));
+    }
+
     #[test]
     fn literals_and_comments_go_however_they_are_written() {
         for sql in [

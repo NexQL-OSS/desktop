@@ -60,8 +60,8 @@ pub fn filtered_sql(base: &str, condition: &str) -> Result<String, String> {
     if base.is_empty() {
         return Err("There is no query to filter. Run one first.".into());
     }
-    let parsed =
-        pg_query::parse(base).map_err(|e| format!("The result's query does not parse: {e}"))?;
+    let parsed = nexql_policy::parse_statement(base)
+        .map_err(|e| format!("The result's query does not parse: {e}"))?;
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return Err("WHERE filters one statement; the result's SQL holds several.".into());
     };
@@ -99,7 +99,7 @@ fn writes_in_with(select: &SelectStmt) -> bool {
 
 /// The condition as a parsed expression node.
 fn condition_node(condition: &str) -> Option<Node> {
-    let parsed = pg_query::parse(&format!("SELECT 1 WHERE ({condition})")).ok()?;
+    let parsed = nexql_policy::parse_statement(&format!("SELECT 1 WHERE ({condition})")).ok()?;
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return None;
     };

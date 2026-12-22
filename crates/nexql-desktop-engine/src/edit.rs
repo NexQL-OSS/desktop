@@ -90,7 +90,8 @@ pub struct SourceTable {
 /// Checks that `sql` is a plain single-table SELECT and returns its statement
 /// and table.
 fn single_table_select(sql: &str) -> Result<(SelectStmt, RangeVar), String> {
-    let parsed = pg_query::parse(sql).map_err(|_| "the query could not be parsed".to_string())?;
+    let parsed = nexql_policy::parse_statement(sql)
+        .map_err(|_| "the query could not be parsed".to_string())?;
     let stmts = &parsed.protobuf.stmts;
     let root = match stmts.as_slice() {
         [only] => only.stmt.as_ref().and_then(|s| s.node.as_ref()),

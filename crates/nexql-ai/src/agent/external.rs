@@ -25,7 +25,7 @@ use crate::provider::{AiMessage, AiProviderConfig, AiProviderKind, AiResponse};
 pub const MCP_NAME: &str = "nexql";
 
 /// The NexQL MCP release fetched through `npx` when no binary is installed.
-const MCP_PACKAGE: &str = "nexql-mcp@0.7.5";
+const MCP_PACKAGE: &str = "nexql-mcp@0.7.7";
 
 /// A tool call may sit behind a slow query or a first-time index build.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -908,7 +908,11 @@ pub async fn cli_models(kind: AiProviderKind, program: &str) -> Result<Vec<Strin
             .collect());
     }
     let path = find_program(program).ok_or_else(|| friendly(kind, "`opencode` was not found"))?;
-    let run = Command::new(path).arg("models").kill_on_drop(true).output();
+    let run = Command::new(path)
+        .arg("models")
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
     let output = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .map_err(|_| friendly(kind, "listing models took too long"))?
@@ -960,6 +964,7 @@ pub async fn probe_version(program: &str) -> Result<String, String> {
     let path = find_program(program).ok_or_else(|| format!("`{program}` was not found."))?;
     let run = Command::new(path)
         .arg("--version")
+        .stdin(Stdio::null())
         .kill_on_drop(true)
         .output();
     let output = tokio::time::timeout(Duration::from_secs(20), run)
@@ -976,6 +981,59 @@ pub async fn probe_version(program: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_mcp_package_is_the_version_this_build_uses() {
+        let lock = include_str!("../../../../Cargo.lock");
+        let (_, rest) = lock
+            .split_once("name = \"nexql-policy\"\nversion = \"")
+            .expect("nexql-policy is locked");
+        let version = rest.split('"').next().unwrap();
+        assert_eq!(MCP_PACKAGE, format!("nexql-mcp@{version}"));
+    }
+
+    /// Runs itself again with a stdin that stays open and silent, the way a
+    /// terminal does, and checks CLIs that read it.
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_cli_does_not_hand_it_our_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+        const INNER: &str = "NEXQL_TEST_OPEN_STDIN";
+        if std::env::var_os(INNER).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--nocapture"])
+                .arg("agent::external::tests::checking_a_cli_does_not_hand_it_our_stdin")
+                .env(INNER, "1")
+                .stdin(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let open = child.stdin.take();
+            let status = child.wait().unwrap();
+            drop(open);
+            assert!(status.success());
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cli = dir.path().join("cli");
+        std::fs::write(
+            &cli,
+            "#!/bin/sh\nread -r line\necho \"a/b $1\" | tr -d ' '\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = cli.to_str().unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let soon = Duration::from_secs(10);
+            let version = tokio::time::timeout(soon, probe_version(program)).await;
+            assert_eq!(version.expect("answers at once").unwrap(), "a/b--version");
+            let models =
+                tokio::time::timeout(soon, cli_models(AiProviderKind::OpenCode, program)).await;
+            assert_eq!(
+                models.expect("answers at once").unwrap(),
+                ["auto", "a/bmodels"]
+            );
+        });
+    }
 
     const CLIS: [AiProviderKind; 6] = [
         AiProviderKind::ClaudeCode,

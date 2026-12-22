@@ -27,7 +27,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.3"
+version = "0.2.4"
 edition = "2024"
 license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/NexQL-OSS/desktop"
@@ -49,16 +49,16 @@ panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
-# Shared crates from nexql-mcp, always the latest `main` (ADR-002, revised: no
-# tag pin). Cargo.lock records the commit; `cargo update -p nexql-conn -p
-# nexql-policy -p nexql-index -p nexql-tools -p nexql-proto` moves it to the
-# newest mcp. The `[patch]` below swaps them for a sibling `../mcp` checkout.
-# The workflows check out mcp `main` to match.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", branch = "main" }
+# Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change it here,
+# in every mcp `ref:` under .github/workflows and in packaging/linux/PKGBUILD,
+# then run `cargo update -p nexql-conn -p nexql-policy -p nexql-index -p
+# nexql-tools -p nexql-proto`. The `[patch]` below swaps them for a sibling
+# `../mcp` checkout, which has to be at the same commit.
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
@@ -101,9 +101,9 @@ zeroize = "1"
 keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 
 # Co-development override (ADR-002): build the shared crates from a sibling
-# `../mcp` checkout instead of the git `main` branch. CI checks out `mcp` `main`, and also
-# builds once with this section removed to prove the git dependency alone
-# resolves. Delete this section to build from git.
+# `../mcp` checkout instead of the pinned git commit. CI checks out the same
+# commit, and also builds once with this section removed to prove the git
+# dependency alone resolves. Delete this section to build from git.
 [patch."https://github.com/NexQL-OSS/mcp"]
 nexql-conn = { path = "../mcp/crates/nexql-conn" }
 nexql-policy = { path = "../mcp/crates/nexql-policy" }

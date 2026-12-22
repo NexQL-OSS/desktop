@@ -46,18 +46,19 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: "1"
     steps:
       # Same sibling layout as ci.yml (ADR-002). Keep `ref` equal to the mcp
-      # tag in Cargo.toml.
+      # `rev` in Cargo.toml.
       - uses: actions/checkout@v4
         with:
           path: desktop
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: main
+          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
           path: mcp
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/vsc-themes
+          ref: 1a3a980ca9a6fae75781bde268607f764158eaeb # the commit 0.2.3 was built with
           path: vsc-themes
 
       - uses: dtolnay/rust-toolchain@stable
@@ -102,6 +103,18 @@ jobs:
           & "$bin\pg_ctl.exe" -D $data -l qa-out/postgres.log -o '-p 5432' -w start
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & "$bin\psql.exe" $env:NEXQL_TEST_PG_URL -c 'SELECT version()'
+
+      # The steps below run in Git Bash, whose own Perl comes first on PATH and
+      # lacks modules that OpenSSL's Configure needs. The image also ships
+      # Strawberry Perl; openssl-src takes its path from this variable.
+      - name: Use Strawberry Perl for the OpenSSL build (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $perl = 'C:\Strawberry\perl\bin\perl.exe'
+          & $perl -MLocale::Maketext::Simple -MIPC::Cmd -e 'print $^V'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "OPENSSL_SRC_PERL=$perl"
 
       # Builds the debug binary as a side effect. `--doctor` lists the config
       # and data paths, the resolved psql / pg_dump / pg_restore / pg_dumpall

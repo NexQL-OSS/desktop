@@ -269,7 +269,7 @@ The workbench is free, including EXPLAIN, NexQL Bot, the DBA tools and MCP. Paid
 
 Check out `mcp/` and `vsc-themes/` next to this directory.
 
-The shared `nexql-*` crates are pinned to an `nexql-oss/mcp` release tag in `Cargo.toml` (ADR-002). A `[patch]` section at the end of `Cargo.toml` builds them from `../mcp/crates/*` instead, so changes there show up here without a release. To build from the pinned tag alone, delete that section. When you bump the tag, change it in `Cargo.toml` and the `ref:` of the `mcp` checkout in both workflows.
+The shared `nexql-*` crates are pinned to one `nexql-oss/mcp` commit in `Cargo.toml` (ADR-002). A `[patch]` section at the end of `Cargo.toml` builds them from `../mcp/crates/*` instead, so changes there show up here without a release. To build from the pinned commit alone, delete that section. When you move the pin, change it in `Cargo.toml`, in the `ref:` of every `mcp` checkout under `.github/workflows` and in `packaging/linux/PKGBUILD`, and set `MCP_PACKAGE` in `crates/nexql-ai/src/agent/external.rs` to the same version.
 
 Linux needs clang/libclang, OpenSSL headers (for SQLCipher) and the Vulkan, Wayland, xkbcommon, xcb and D-Bus development libraries. The psql terminal and backup/restore use `psql`, `pg_dump` and `pg_restore` from your `PATH`.
 
