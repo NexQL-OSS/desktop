@@ -1,0 +1,7 @@
+key,tool,max_rows,limit_reason
+nexql,NexQL Desktop,1000000,passed every step
+pgadmin4,pgAdmin 4 Desktop,250000,"At 500,000 rows: stopped responding for over 2 minutes (1 of 3 runs); hit the 6 GB memory limit (2 of 3 runs)"
+dbeaver,DBeaver CE,250000,"At 500,000 rows: took longer than 2 minutes (3 of 3 runs)"
+beekeeper,Beekeeper Studio CE,500000,"At 1,000,000 rows: stopped responding for over 2 minutes before the query could be typed (3 of 3 runs)"
+dbgate,DbGate CE,1000000,passed every step
+antares,Antares SQL,1000000,passed every step

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 356" role="img" aria-label="Horizontal bars of idle memory: NexQL Desktop idles at 180.9 MB, 2.2× less than DbGate CE at 396.4 MB." font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Idle memory</title>
+<rect x="0" y="0" width="900" height="356" fill="#ffffff"/>
+<text x="20.0" y="28.0" font-size="17" fill="#1f2328" text-anchor="start" font-weight="700">Idle memory</text>
+<line x1="165.4" y1="48.0" x2="165.4" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="165.4" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">0</text>
+<line x1="326.5" y1="48.0" x2="326.5" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="326.5" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">250</text>
+<line x1="487.7" y1="48.0" x2="487.7" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="487.7" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">500</text>
+<line x1="648.8" y1="48.0" x2="648.8" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="648.8" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">750</text>
+<line x1="810.0" y1="48.0" x2="810.0" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="810.0" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">1,000</text>
+<line x1="165.4" y1="318.0" x2="810.0" y2="318.0" stroke="#8c959f" stroke-width="1"/>
+<rect x="165.4" y="65.0" width="116.6" height="22" fill="#0b6bcb"/>
+<text x="155.4" y="76.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">NexQL Desktop</text>
+<text x="290.0" y="76.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">180.9 MB</text>
+<rect x="165.4" y="109.0" width="255.5" height="22" fill="#94a3b8"/>
+<text x="155.4" y="120.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">DbGate CE</text>
+<text x="428.9" y="120.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">396.4 MB</text>
+<rect x="165.4" y="153.0" width="287.1" height="22" fill="#94a3b8"/>
+<text x="155.4" y="164.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">Antares SQL</text>
+<text x="460.5" y="164.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">445.4 MB</text>
+<rect x="165.4" y="197.0" width="392.5" height="22" fill="#94a3b8"/>
+<text x="155.4" y="208.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">pgAdmin 4</text>
+<text x="565.8" y="208.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">608.8 MB</text>
+<rect x="165.4" y="241.0" width="402.0" height="22" fill="#94a3b8"/>
+<text x="155.4" y="252.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">DBeaver CE</text>
+<text x="575.4" y="252.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">623.6 MB</text>
+<rect x="165.4" y="285.0" width="565.8" height="22" fill="#94a3b8"/>
+<text x="155.4" y="296.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">Beekeeper Studio CE</text>
+<text x="739.2" y="296.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">877.7 MB</text>
+</svg>

@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" role="img" aria-label="Line chart of time to show rows vs rows loaded on a log scale: at 100,000 rows NexQL Desktop shows the rows in 0.76 s, 2.9× faster than DbGate CE at 2.20 s." font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title>Time to show the rows vs rows loaded (s)</title>
+<rect x="0" y="0" width="900" height="430" fill="#ffffff"/>
+<text x="20.0" y="28.0" font-size="17" fill="#1f2328" text-anchor="start" font-weight="700">Time to show the rows vs rows loaded (s)</text>
+<line x1="54.0" y1="372.0" x2="690.0" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="46.0" y="372.0" font-size="11" fill="#57606a" text-anchor="end" dominant-baseline="middle">0</text>
+<line x1="54.0" y1="267.3" x2="690.0" y2="267.3" stroke="#d8dee4" stroke-width="1"/>
+<text x="46.0" y="267.3" font-size="11" fill="#57606a" text-anchor="end" dominant-baseline="middle">50</text>
+<line x1="54.0" y1="162.7" x2="690.0" y2="162.7" stroke="#d8dee4" stroke-width="1"/>
+<text x="46.0" y="162.7" font-size="11" fill="#57606a" text-anchor="end" dominant-baseline="middle">100</text>
+<line x1="54.0" y1="58.0" x2="690.0" y2="58.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="46.0" y="58.0" font-size="11" fill="#57606a" text-anchor="end" dominant-baseline="middle">150</text>
+<line x1="54.0" y1="372.0" x2="690.0" y2="372.0" stroke="#8c959f" stroke-width="1"/>
+<line x1="54.0" y1="58.0" x2="54.0" y2="372.0" stroke="#8c959f" stroke-width="1"/>
+<line x1="54.0" y1="58.0" x2="54.0" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="54.0" y1="372.0" x2="54.0" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="54.0" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">10,000</text>
+<line x1="276.3" y1="58.0" x2="276.3" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="276.3" y1="372.0" x2="276.3" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="276.3" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">50,000</text>
+<line x1="372.0" y1="58.0" x2="372.0" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="372.0" y1="372.0" x2="372.0" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="372.0" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">100,000</text>
+<line x1="498.5" y1="58.0" x2="498.5" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="498.5" y1="372.0" x2="498.5" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="498.5" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">250,000</text>
+<line x1="594.3" y1="58.0" x2="594.3" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="594.3" y1="372.0" x2="594.3" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="594.3" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">500,000</text>
+<line x1="690.0" y1="58.0" x2="690.0" y2="372.0" stroke="#d8dee4" stroke-width="1"/>
+<line x1="690.0" y1="372.0" x2="690.0" y2="377.0" stroke="#8c959f" stroke-width="1"/>
+<text x="690.0" y="394.0" font-size="11" fill="#57606a" text-anchor="middle">1,000,000</text>
+<text x="372.0" y="418.0" font-size="11" fill="#57606a" text-anchor="middle">Rows loaded (log scale)</text>
+<polyline points="54.0,370.5 276.3,370.5 372.0,370.4 498.5,369.6 594.3,368.4 690.0,363.2" fill="none" stroke="#0b6bcb" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="370.5" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="370.5" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="370.4" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="369.6" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<circle cx="594.3" cy="368.4" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<circle cx="690.0" cy="363.2" r="3" fill="#0b6bcb" stroke="#ffffff" stroke-width="1"/>
+<polyline points="54.0,369.8 276.3,368.5 372.0,365.9 498.5,357.2 594.3,345.2 690.0,314.4" fill="none" stroke="#c2410c" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="369.8" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="368.5" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="365.9" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="357.2" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="594.3" cy="345.2" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="690.0" cy="314.4" r="3" fill="#c2410c" stroke="#ffffff" stroke-width="1"/>
+<polyline points="54.0,366.8 276.3,360.8 372.0,352.9 498.5,327.4 594.3,282.2" fill="none" stroke="#2b8a3e" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="366.8" r="3" fill="#2b8a3e" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="360.8" r="3" fill="#2b8a3e" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="352.9" r="3" fill="#2b8a3e" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="327.4" r="3" fill="#2b8a3e" stroke="#ffffff" stroke-width="1"/>
+<circle cx="594.3" cy="282.2" r="3" fill="#2b8a3e" stroke="#ffffff" stroke-width="1"/>
+<text x="690.0" y="282.2" font-size="16" font-weight="700" fill="#b42318" text-anchor="middle" dominant-baseline="middle">×</text>
+<polyline points="54.0,355.9 276.3,330.6 372.0,270.8 498.5,134.3" fill="none" stroke="#7c3aed" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="355.9" r="3" fill="#7c3aed" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="330.6" r="3" fill="#7c3aed" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="270.8" r="3" fill="#7c3aed" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="134.3" r="3" fill="#7c3aed" stroke="#ffffff" stroke-width="1"/>
+<text x="594.3" y="134.3" font-size="16" font-weight="700" fill="#b42318" text-anchor="middle" dominant-baseline="middle">×</text>
+<polyline points="54.0,369.5 276.3,368.5 372.0,367.4 498.5,364.7 594.3,357.8 690.0,344.9" fill="none" stroke="#be123c" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="369.5" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="368.5" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="367.4" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="364.7" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="594.3" cy="357.8" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<circle cx="690.0" cy="344.9" r="3" fill="#be123c" stroke="#ffffff" stroke-width="1"/>
+<polyline points="54.0,367.4 276.3,354.3 372.0,337.8 498.5,285.4" fill="none" stroke="#475569" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="54.0" cy="367.4" r="3" fill="#475569" stroke="#ffffff" stroke-width="1"/>
+<circle cx="276.3" cy="354.3" r="3" fill="#475569" stroke="#ffffff" stroke-width="1"/>
+<circle cx="372.0" cy="337.8" r="3" fill="#475569" stroke="#ffffff" stroke-width="1"/>
+<circle cx="498.5" cy="285.4" r="3" fill="#475569" stroke="#ffffff" stroke-width="1"/>
+<text x="594.3" y="285.4" font-size="16" font-weight="700" fill="#b42318" text-anchor="middle" dominant-baseline="middle">×</text>
+<text x="698.0" y="134.3" font-size="12" fill="#7c3aed" text-anchor="start" dominant-baseline="middle">DBeaver CE 113.54</text>
+<text x="698.0" y="282.2" font-size="12" fill="#2b8a3e" text-anchor="start" dominant-baseline="middle">Beekeeper Studio CE 42.90</text>
+<text x="698.0" y="297.2" font-size="12" fill="#475569" text-anchor="start" dominant-baseline="middle">pgAdmin 4 41.39</text>
+<text x="698.0" y="314.4" font-size="12" fill="#c2410c" text-anchor="start" dominant-baseline="middle">Antares SQL 27.50</text>
+<text x="698.0" y="344.9" font-size="12" fill="#be123c" text-anchor="start" dominant-baseline="middle">DbGate CE 12.93</text>
+<text x="698.0" y="363.2" font-size="12" fill="#0b6bcb" text-anchor="start" font-weight="600" dominant-baseline="middle">NexQL Desktop 4.20</text>
+</svg>

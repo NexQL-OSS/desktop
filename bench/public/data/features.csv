@@ -1,0 +1,7 @@
+key,tool,score,score_high,idle_mb_per_feature
+nexql,NexQL Desktop,43.5,43.5,4.2
+pgadmin4,pgAdmin 4 Desktop,40.0,45.0,15.2
+dbeaver,DBeaver CE,38.5,41.5,16.2
+beekeeper,Beekeeper Studio CE,23.0,26.0,38.2
+dbgate,DbGate CE,24.5,29.5,16.2
+antares,Antares SQL,29.0,31.0,15.4

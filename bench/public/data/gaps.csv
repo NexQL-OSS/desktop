@@ -1,0 +1,9 @@
+feature,category,rivals_with_it,rivals
+Localization / translated UI,platform,5,"Antares SQL, Beekeeper Studio CE, DBeaver CE, DbGate CE, pgAdmin 4 Desktop"
+Multiple database engines (beyond PostgreSQL),platform,4,"Antares SQL, Beekeeper Studio CE, DBeaver CE, DbGate CE"
+Import from other tools (connections/settings),data,3,"Antares SQL, DBeaver CE, DbGate CE"
+PostGIS geometry / spatial viewer,data,3,"Beekeeper Studio CE, DBeaver CE, pgAdmin 4 Desktop"
+Mock / fake data generation,data,2,"Antares SQL, Beekeeper Studio CE"
+Web / server deployment mode,platform,2,"DbGate CE, pgAdmin 4 Desktop"
+Grouping rows in result grid,query,1,DBeaver CE
+PL/pgSQL procedural debugger,schema,1,pgAdmin 4 Desktop
