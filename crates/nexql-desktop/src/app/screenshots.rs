@@ -287,6 +287,56 @@ fn screenshots() {
     });
 
     if pg.is_some() {
+        // The question before a whole table changes, with the row estimate.
+        s.update(|app, window, cx| {
+            app.set_access_mode(nexql_policy::AccessMode::Write, cx);
+            let sql = "UPDATE orders\nSET status = 'paid';\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("the row estimate", |app, _| {
+            app.ws
+                .whole_table
+                .as_ref()
+                .is_some_and(|p| p.estimates.iter().all(Option::is_some))
+        });
+        s.shoot("01-whole-table");
+        s.update(|app, _, cx| {
+            app.cancel_whole_table(cx);
+            app.toasts.clear();
+            app.dry_run_active_sql(cx);
+        });
+        s.shoot("01-dry-run");
+        s.update(|app, _, cx| app.start_dry_run(cx));
+        s.wait("the dry run", |app, _| {
+            app.ws.dry_run.as_ref().is_some_and(|d| !d.is_running())
+        });
+        s.shoot("01-dry-run-done");
+        s.update(|app, window, cx| app.close_dry_run(window, cx));
+
+        // One column hidden and one pinned.
+        s.update(|app, window, cx| {
+            let sql = "SELECT * FROM orders ORDER BY id LIMIT 50;\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("the orders", |app, cx| {
+            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() == 50
+        });
+        s.update(|app, _, cx| {
+            use super::columns_ui::ColumnCommand;
+            app.run_column_command(1, ColumnCommand::Hide, cx);
+            app.run_column_command(3, ColumnCommand::Pin, cx);
+        });
+        s.shoot("01-columns");
+        s.update(|app, _, cx| {
+            app.run_column_command(0, super::columns_ui::ColumnCommand::Reset, cx);
+        });
+    }
+
+    if pg.is_some() {
         // What READ mode says when it refuses a statement.
         s.update(|app, window, cx| {
             app.set_access_mode(nexql_policy::AccessMode::Read, cx);
