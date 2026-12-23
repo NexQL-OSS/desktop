@@ -12,3 +12,4 @@ dbe = "dbe"             # DBeaver footnote tags in bench/FEATURES.md
 ths = "ths"             # table header cells in bench/dashboard.py
 hel = "hel"             # partial word in a streamed-output test
 abd = "abd"             # decimal string comparison test
+inh = "inh"             # field name in the PostgreSQL parse tree
