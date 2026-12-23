@@ -153,9 +153,38 @@ pub fn ensure_read_only(sql: &str) -> Result<(), EngineError> {
     let first_line = sql.trim().lines().next().unwrap_or_default();
     let preview: String = first_line.chars().take(80).collect();
     Err(EngineError::ReadOnlyBlocked(format!(
-        "`{preview}` {why}. Only plain SELECT and EXPLAIN run in READ mode; switch to WRITE to \
-         run it"
+        "`{preview}` {why}. Only plain SELECT, EXPLAIN and SHOW run in READ mode; switch to \
+         WRITE to run it"
     )))
+}
+
+/// The newest PostgreSQL whose syntax the bundled parser knows.
+pub const PARSER_MAJOR: u32 = 18;
+
+/// The major version in a server version such as `17.2` or `19beta1 (Debian ...)`.
+pub fn major_version(version: &str) -> Option<u32> {
+    version
+        .split(|c: char| !c.is_ascii_digit())
+        .find(|digits| !digits.is_empty())?
+        .parse()
+        .ok()
+}
+
+/// [`ensure_read_only`] for a server of version `server_major`. A newer server
+/// may know syntax this parser does not, so SQL that does not parse is not
+/// called wrong there.
+fn ensure_read_only_on(sql: &str, server_major: Option<u32>) -> Result<(), EngineError> {
+    match ensure_read_only(sql) {
+        Err(EngineError::Policy(PolicyError::SqlParse(why)))
+            if server_major.is_some_and(|major| major > PARSER_MAJOR) =>
+        {
+            Err(EngineError::ReadOnlyBlocked(format!(
+                "This does not parse as PostgreSQL {PARSER_MAJOR} ({why}), the newest syntax \
+                 NexQL can check. If it is newer syntax, switch to WRITE to run it"
+            )))
+        }
+        checked => checked,
+    }
 }
 
 /// What a statement does to the session's transaction state.
@@ -339,14 +368,16 @@ fn described_type_names(messages: &[SimpleQueryMessage]) -> Vec<String> {
 
 /// Dedicated, non-pooled PostgreSQL session bound to one interactive SQL tab.
 pub struct PinnedSession {
-    params: ConnectionParams,
-    client: Client,
+    pub(crate) params: ConnectionParams,
+    pub(crate) client: Client,
     capabilities: PoolerCapabilities,
     events_tx: broadcast::Sender<ServerEvent>,
     driver_task: JoinHandle<()>,
-    registry: ActiveQueryRegistry,
+    /// `server_version` as the server reported it while connecting.
+    server_version: Option<String>,
+    pub(crate) registry: ActiveQueryRegistry,
     /// Serializes work so READ-mode wrapper transactions never interleave.
-    run_lock: tokio::sync::Mutex<()>,
+    pub(crate) run_lock: tokio::sync::Mutex<()>,
     in_transaction: AtomicBool,
     tx_aborted: AtomicBool,
     /// Profile's `statement_timeout_ms` (`0` = unlimited).
@@ -395,15 +426,31 @@ where
     })
 }
 
+/// A connected client, the task that drives it and the server's version.
+type OpenedClient = (Client, JoinHandle<()>, Option<String>);
+
+fn start<S, T>(
+    client: Client,
+    conn: Connection<S, T>,
+    events_tx: &broadcast::Sender<ServerEvent>,
+) -> OpenedClient
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let version = conn.parameter("server_version").map(str::to_string);
+    (client, spawn_driver(conn, events_tx.clone()), version)
+}
+
 async fn open_client(
     pg_cfg: Config,
     params: &ConnectionParams,
     events_tx: &broadcast::Sender<ServerEvent>,
-) -> Result<(Client, JoinHandle<()>), EngineError> {
+) -> Result<OpenedClient, EngineError> {
     if connection_needs_tls(params) {
         let tls = build_rustls_connector(params)?;
         let (client, conn) = pg_cfg.connect(tls).await?;
-        return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
+        return Ok(start::<Socket, _>(client, conn, events_tx));
     }
     if matches!(
         params
@@ -414,7 +461,7 @@ async fn open_client(
         Some("disable")
     ) {
         let (client, conn) = pg_cfg.connect(NoTls).await?;
-        return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
+        return Ok(start::<Socket, _>(client, conn, events_tx));
     }
 
     // `prefer` / `allow` / unset: attempt TLS first (matching libpq `prefer`)
@@ -424,14 +471,14 @@ async fn open_client(
     if let Ok(tls) = build_rustls_connector(&tls_params) {
         match pg_cfg.clone().connect(tls).await {
             Ok((client, conn)) => {
-                return Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())));
+                return Ok(start::<Socket, _>(client, conn, events_tx));
             }
             Err(err) if err.as_db_error().is_some() => return Err(err.into()),
             Err(_) => {}
         }
     }
     let (client, conn) = pg_cfg.connect(NoTls).await?;
-    Ok((client, spawn_driver::<Socket, _>(conn, events_tx.clone())))
+    Ok(start::<Socket, _>(client, conn, events_tx))
 }
 
 impl PinnedSession {
@@ -468,7 +515,8 @@ impl PinnedSession {
         apply_default_keepalives(&mut pg_cfg);
 
         let (events_tx, _) = broadcast::channel(128);
-        let (client, driver_task) = open_client(pg_cfg, &effective, &events_tx).await?;
+        let (client, driver_task, server_version) =
+            open_client(pg_cfg, &effective, &events_tx).await?;
 
         Ok(Self {
             params: effective,
@@ -476,6 +524,7 @@ impl PinnedSession {
             capabilities,
             events_tx,
             driver_task,
+            server_version,
             registry,
             run_lock: tokio::sync::Mutex::new(()),
             in_transaction: AtomicBool::new(false),
@@ -509,6 +558,11 @@ impl PinnedSession {
     /// The configured `statement_timeout` in milliseconds (`0` = unlimited).
     pub fn statement_timeout_ms(&self) -> u32 {
         self.statement_timeout_ms.load(Ordering::SeqCst)
+    }
+
+    /// The server's major version, or a pooler's idea of it.
+    pub fn server_major(&self) -> Option<u32> {
+        self.server_version.as_deref().and_then(major_version)
     }
 
     /// True once the underlying PostgreSQL client connection has closed.
@@ -583,7 +637,7 @@ impl PinnedSession {
         let statements = split_statements(script)?;
         if access_mode == AccessMode::Read {
             for stmt in &statements {
-                ensure_read_only(&stmt.sql)?;
+                ensure_read_only_on(&stmt.sql, self.server_major())?;
             }
         }
 
@@ -1417,7 +1471,7 @@ mod tests {
         assert!(sql.starts_with("PREPARE nexql_describe_abc AS\n"));
         assert!(sql.trim_end().ends_with("DEALLOCATE nexql_describe_abc"));
         // Prepare, read, deallocate: exactly three statements.
-        let parsed = pg_query::parse(&sql).expect("describe SQL parses");
+        let parsed = pg_query::parse(&sql, 0).expect("describe SQL parses");
         assert_eq!(parsed.protobuf.stmts.len(), 3);
         assert!(!sql.contains("EXECUTE"));
     }
@@ -1476,12 +1530,12 @@ mod tests {
     fn cursor_declare_handles_semicolons_and_comments() {
         let sql = cursor_declare_sql("nexql_lim_1", "SELECT 1 -- note");
         assert!(sql.starts_with("DECLARE nexql_lim_1 CURSOR FOR\nSELECT 1 -- note\n"));
-        assert!(pg_query::parse(&sql).is_ok());
+        assert!(pg_query::parse(&sql, 0).is_ok());
 
         let sql = cursor_declare_sql("nexql_lim_2", "SELECT * FROM t;");
         assert!(sql.contains("SELECT * FROM t\n"));
         assert!(!sql.contains(';'));
-        assert!(pg_query::parse(&sql).is_ok());
+        assert!(pg_query::parse(&sql, 0).is_ok());
     }
 
     #[test]
@@ -1520,6 +1574,51 @@ mod tests {
             Some("CREATE TABLESPACE")
         );
         assert_eq!(check("DROP TABLESPACE fast"), Some("DROP TABLESPACE"));
+    }
+
+    #[test]
+    fn a_newer_server_may_know_syntax_the_parser_does_not() {
+        assert_eq!(major_version("17.2"), Some(17));
+        assert_eq!(major_version("19beta1 (Debian 19~beta1-1)"), Some(19));
+        assert_eq!(major_version("devel"), None);
+
+        let sql = "SELECT * FROM t FROBNICATE x y";
+        for known in [None, Some(15), Some(PARSER_MAJOR)] {
+            assert!(
+                matches!(ensure_read_only_on(sql, known), Err(EngineError::Policy(_))),
+                "{known:?}"
+            );
+        }
+        let Err(EngineError::ReadOnlyBlocked(why)) =
+            ensure_read_only_on(sql, Some(PARSER_MAJOR + 1))
+        else {
+            panic!("a newer server is not told about");
+        };
+        assert!(
+            why.contains("newer syntax") && why.contains("syntax error"),
+            "{why}"
+        );
+        // What parses keeps its own reason, and reading keeps working.
+        let why = ensure_read_only_on("DELETE FROM t", Some(19)).unwrap_err();
+        assert!(why.to_string().contains("can change data"), "{why}");
+        ensure_read_only_on("SELECT 1", Some(19)).unwrap();
+    }
+
+    #[test]
+    fn show_and_postgres_18_syntax_run_in_read_mode() {
+        for sql in ["SHOW work_mem", "SHOW ALL", "SELECT 1", "EXPLAIN SELECT 1"] {
+            ensure_read_only(sql).unwrap();
+        }
+        for sql in [
+            "SET work_mem = '1MB'",
+            "RESET work_mem",
+            "UPDATE t SET a = 1 RETURNING WITH (OLD AS o) o.a",
+        ] {
+            assert!(
+                matches!(ensure_read_only(sql), Err(EngineError::ReadOnlyBlocked(_))),
+                "{sql}"
+            );
+        }
     }
 
     #[tokio::test]

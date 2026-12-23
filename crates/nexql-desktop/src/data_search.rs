@@ -474,7 +474,7 @@ mod tests {
             plan_sql(&parse_scope("a, b.c").unwrap(), true),
         ] {
             let select = sql.split_once('\n').unwrap().1;
-            assert!(pg_query::parse(select).is_ok(), "{select}");
+            assert!(pg_query::parse(select, 0).is_ok(), "{select}");
         }
     }
 

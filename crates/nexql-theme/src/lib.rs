@@ -34,7 +34,10 @@ impl ThemeKind {
 /// Static compile-time theme entry generated from `vsc-themes/themes/*.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeSpec {
+    /// From the file name, and what NexQL Desktop saves.
     pub id: &'static str,
+    /// What VS Code saves; today the same as the label.
+    pub vsc_id: &'static str,
     pub label: &'static str,
     pub kind: ThemeKind,
     pub bg0: u32,
@@ -109,12 +112,42 @@ pub fn builtin_themes() -> &'static [ThemeSpec] {
     BUILTIN_THEMES
 }
 
-/// Finds a built-in theme by id (e.g. `"nexql-sentinel-prod"`) or label.
-pub fn find_theme(id_or_label: &str) -> Option<&'static ThemeSpec> {
-    let q = id_or_label.trim();
-    BUILTIN_THEMES
-        .iter()
-        .find(|t| t.id.eq_ignore_ascii_case(q) || t.label.eq_ignore_ascii_case(q))
+/// Finds a built-in theme by id (e.g. `"nexql-sentinel-prod"`), VS Code id or
+/// label. A theme that has left the package gives the one that replaces it.
+pub fn find_theme(name: &str) -> Option<&'static ThemeSpec> {
+    find_in(BUILTIN_THEMES, RETIRED_THEMES, name)
+}
+
+fn find_in<'a>(
+    themes: &'a [ThemeSpec],
+    retired: &[(&str, &str)],
+    name: &str,
+) -> Option<&'a ThemeSpec> {
+    let name = name.trim();
+    let find = |q: &str| {
+        themes.iter().find(|t| {
+            [t.id, t.vsc_id, t.label]
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(q))
+        })
+    };
+    find(name).or_else(|| {
+        let (_, replacement) = retired.iter().find(|(old, _)| {
+            old.eq_ignore_ascii_case(name) || file_id(old).eq_ignore_ascii_case(name)
+        })?;
+        find(replacement)
+    })
+}
+
+/// The file-name id of a theme, from its label: `NexQL Ember Day` is
+/// `nexql-ember-day`.
+fn file_id(label: &str) -> String {
+    label
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Parses a single VS Code theme JSON string at runtime.
@@ -268,12 +301,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_39_vsc_themes_compile_and_have_valid_contrast() {
+    fn every_vsc_theme_compiles_and_has_valid_contrast() {
         let themes = builtin_themes();
+        assert!(!themes.is_empty());
         assert_eq!(
             themes.len(),
-            39,
-            "expected all 39 themes from vsc-themes/package.json"
+            THEMES_IN_PACKAGE,
+            "every theme of vsc-themes/package.json is built in"
         );
 
         assert!(find_theme("nexql-sentinel-prod").is_some());
@@ -294,6 +328,39 @@ mod tests {
             if t.kind.is_high_contrast() {
                 assert_eq!(t.bg0, t.bg1, "HC theme {} must stay flat", t.id);
                 assert_eq!(t.bg0, t.bg2, "HC theme {} must stay flat", t.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_theme_is_found_by_each_of_its_names() {
+        for t in builtin_themes() {
+            assert_eq!(t.id, file_id(t.label), "retired themes rely on this");
+            for name in [t.id, t.vsc_id, t.label, &t.label.to_uppercase()] {
+                assert_eq!(find_theme(name).map(|f| f.id), Some(t.id), "{name}");
+            }
+        }
+        assert!(find_theme("no such theme").is_none());
+    }
+
+    #[test]
+    fn a_theme_that_left_gives_its_replacement() {
+        assert!(!RETIRED_THEMES.is_empty(), "src/retired.mjs was not read");
+        let left = |t: &ThemeSpec| RETIRED_THEMES.iter().any(|(old, _)| *old == t.vsc_id);
+        // The package as it will be once they are gone.
+        let kept: Vec<ThemeSpec> = builtin_themes()
+            .iter()
+            .copied()
+            .filter(|t| !left(t))
+            .collect();
+        for (old, new) in RETIRED_THEMES {
+            for name in [old.to_string(), file_id(old)] {
+                let found = find_in(&kept, RETIRED_THEMES, &name).expect("a replacement");
+                assert_eq!(found.vsc_id, *new, "{name}");
+            }
+            // Until then the theme itself is used.
+            if let Some(still) = builtin_themes().iter().find(|t| t.vsc_id == *old) {
+                assert_eq!(find_theme(old).map(|t| t.id), Some(still.id));
             }
         }
     }

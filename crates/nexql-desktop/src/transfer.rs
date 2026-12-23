@@ -84,13 +84,15 @@ pub fn build_transfer_plan(
     let source_copy_sql =
         format!("COPY (SELECT {col_list} FROM {source_table}) TO STDOUT WITH (FORMAT text)");
     let target_copy_sql = format!("COPY {target_table} ({col_list}) FROM STDIN WITH (FORMAT text)");
-    pg_query::parse(&source_copy_sql).map_err(|e| format!("Invalid source COPY statement: {e}"))?;
-    pg_query::parse(&target_copy_sql).map_err(|e| format!("Invalid target COPY statement: {e}"))?;
+    pg_query::parse(&source_copy_sql, 0)
+        .map_err(|e| format!("Invalid source COPY statement: {e}"))?;
+    pg_query::parse(&target_copy_sql, 0)
+        .map_err(|e| format!("Invalid target COPY statement: {e}"))?;
 
     let mut before_sql = Vec::new();
     if truncate_first {
         let trunc = format!("TRUNCATE TABLE {target_table}");
-        pg_query::parse(&trunc).map_err(|e| format!("Invalid TRUNCATE statement: {e}"))?;
+        pg_query::parse(&trunc, 0).map_err(|e| format!("Invalid TRUNCATE statement: {e}"))?;
         before_sql.push(trunc);
     }
 

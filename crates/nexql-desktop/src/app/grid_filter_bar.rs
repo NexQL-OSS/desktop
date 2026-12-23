@@ -93,6 +93,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_grid_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let hidden_chip = self.hidden_columns_chip(cx);
         let p = &self.palette;
         let delegate = self.ws.table.read(cx).delegate();
         let total = delegate.total_rows();
@@ -162,7 +163,11 @@ impl NexqlDesktopApp {
                 .child(div().text_small().truncate().child(why))
         });
 
-        let mut chips = h_flex().gap_1().items_center().flex_shrink_0();
+        let mut chips = h_flex()
+            .gap_1()
+            .items_center()
+            .flex_shrink_0()
+            .children(hidden_chip);
         if !filters.is_empty() {
             chips = chips.child(
                 div()

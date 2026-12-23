@@ -41,16 +41,68 @@ pub(super) fn find_palette(id: &str, custom: &[ThemePalette]) -> Option<ThemePal
 }
 
 impl NexqlDesktopApp {
+    /// Picks a theme. While NexQL follows the system, a dark theme becomes the
+    /// one for dark and a light one the one for light.
     pub(super) fn switch_theme(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(palette) = find_palette(id, &self.custom_themes) else {
             return;
         };
+        let settings = &mut self.env.settings;
+        let dark = palette.kind.is_dark();
+        let slot = match (settings.follows_system_theme(), dark) {
+            (false, _) => &mut settings.theme,
+            (true, true) => &mut settings.theme_dark,
+            (true, false) => &mut settings.theme_light,
+        };
+        *slot = id.to_string();
+        if settings.follows_system_theme() && dark != self.system_dark {
+            self.settings_note = format!(
+                "{} is used while the system is {}.",
+                palette.label,
+                if dark { "dark" } else { "light" }
+            );
+        }
+        self.show_wanted_theme(cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Turns following the system's light or dark mode on or off. Turned off,
+    /// the theme on screen stays.
+    pub(super) fn set_follow_system_theme(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.env.settings.theme_mode = "system".into();
+        } else {
+            self.env.settings.theme = self.palette.id.clone();
+            self.env.settings.theme_mode = "fixed".into();
+        }
+        self.show_wanted_theme(cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// The system switched between light and dark.
+    pub(super) fn on_system_theme(&mut self, dark: bool, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.system_dark, dark) != dark {
+            self.show_wanted_theme(cx);
+            cx.notify();
+        }
+    }
+
+    /// Puts the theme the settings ask for on screen, if it is not there yet.
+    fn show_wanted_theme(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.env.settings.theme_for(self.system_dark);
+        let Some(palette) = find_palette(wanted, &self.custom_themes) else {
+            let why = format!("Theme \"{wanted}\" was not found; the current one stays.");
+            self.log(why);
+            return;
+        };
+        if palette == self.palette {
+            return;
+        }
         apply_palette_to_gpui(&palette, cx);
         self.apply_fonts(cx);
         self.use_palette(palette, cx);
-        self.env.settings.theme = id.to_string();
-        self.save_settings();
-        cx.notify();
     }
 
     /// Keys reach the workspace's shortcuts only from a focused element inside
@@ -138,10 +190,23 @@ impl NexqlDesktopApp {
             self.keep_working(cx);
             return;
         }
+        if self.ws.whole_table.is_some() {
+            self.cancel_whole_table(cx);
+            return;
+        }
+        if self.ws.dry_run.is_some() {
+            self.close_dry_run(window, cx);
+            return;
+        }
+        if self.word_prompt.is_some() {
+            self.close_word_prompt(window, cx);
+            return;
+        }
         if self.params_prompt.is_some() {
             self.cancel_params_prompt(window, cx);
             return;
         }
+        self.end_snippet();
         if self.escape_belongs_to_chat(window, cx) {
             return;
         }
@@ -170,6 +235,7 @@ impl NexqlDesktopApp {
             PaletteAction::RunQuery => self.run_active_sql(cx),
             PaletteAction::ExplainQuery => self.explain_active_sql(false, cx),
             PaletteAction::ExplainAnalyze => self.explain_active_sql(true, cx),
+            PaletteAction::DryRun => self.dry_run_active_sql(cx),
             PaletteAction::CancelQuery => self.cancel_running(cx),
             PaletteAction::NewTab => {
                 self.active_rail = RailSection::Sql;
@@ -645,8 +711,8 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let problems =
-            usize::from(self.syntax.is_some()) + usize::from(self.ws.last_error.is_some());
+        let problems = usize::from(self.syntax.as_ref().is_some_and(|p| !p.uncertain))
+            + usize::from(self.ws.last_error.is_some());
         let waiting = self.env.allowlist.pending().len();
         let mcp = match (&self.env.hub, waiting) {
             (None, _) => "MCP off".to_string(),

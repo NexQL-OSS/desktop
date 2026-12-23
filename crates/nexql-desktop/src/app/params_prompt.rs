@@ -28,6 +28,7 @@ use crate::sql_params::{self, Placeholder, Values};
 pub(super) enum ParamRunKind {
     Run,
     Explain { analyze: bool },
+    DryRun,
 }
 
 struct ParamField {
@@ -236,6 +237,7 @@ impl NexqlDesktopApp {
         });
         match prompt.kind {
             ParamRunKind::Run => self.execute_tab_sql(filled, Some(sent), cx),
+            ParamRunKind::DryRun => self.open_dry_run(filled, Some(sent), cx),
             ParamRunKind::Explain { analyze } => {
                 self.execute_explain_sql(filled, Some(sent), analyze, cx)
             }
@@ -249,6 +251,7 @@ impl NexqlDesktopApp {
         };
         let (title, action_label) = match prompt.kind {
             ParamRunKind::Run => ("Query parameters", "Run"),
+            ParamRunKind::DryRun => ("Dry run parameters", "Continue"),
             ParamRunKind::Explain { analyze: false } => ("Explain parameters", "Explain"),
             ParamRunKind::Explain { analyze: true } => {
                 ("Explain Analyze parameters", "Explain Analyze")
@@ -372,6 +375,7 @@ impl NexqlDesktopApp {
             .map(|mark| SyntaxProblem {
                 range: mark.range.clone(),
                 message: mark.message.clone(),
+                uncertain: false,
             })
             .or_else(|| self.syntax.clone());
         self.editor.update(cx, |editor, cx| {

@@ -54,6 +54,9 @@ pub(super) struct Onboarding {
     pub demo: DemoStep,
 }
 
+/// CI runs the tests on this version and every newer one.
+const OLDEST_TESTED_SERVER: u32 = 15;
+
 impl NexqlDesktopApp {
     /// Scans once when the welcome page first shows. HIPAA strict only does
     /// the passive part by itself (see [`crate::local_discovery`]). Tests and
@@ -257,6 +260,30 @@ impl NexqlDesktopApp {
             self.log(format!(
                 "Could not save that the READ mode tip was shown: {why}"
             ));
+        }
+    }
+
+    /// Says once per connection that its server is older than the versions
+    /// NexQL is tested on.
+    pub(super) fn mention_old_server_once(&mut self, cx: &mut Context<Self>) {
+        use crate::connection_marks::{Mark, has, set};
+        let Some(major) = self.live().and_then(|l| l.session.server_major()) else {
+            return;
+        };
+        let name = self.ws.profile.clone().unwrap_or_default();
+        if major >= OLDEST_TESTED_SERVER || has(&self.env.state_store, Mark::OldServerTold, &name) {
+            return;
+        }
+        let text = format!(
+            "This server runs PostgreSQL {major}. NexQL is tested on {OLDEST_TESTED_SERVER} and newer; most things work, but not everything was checked."
+        );
+        if self.background {
+            self.log(text);
+        } else {
+            self.push_toast("An older PostgreSQL".into(), text, Vec::new(), cx);
+        }
+        if let Err(why) = set(&self.env.state_store, Mark::OldServerTold, &name) {
+            self.log(format!("Could not save that this was said: {why}"));
         }
     }
 

@@ -12,6 +12,7 @@ mod backup_view;
 mod bot_marks;
 mod chat_links;
 mod chat_sql;
+mod columns_ui;
 mod config_view;
 mod conn_bar;
 mod conn_workspace;
@@ -28,6 +29,7 @@ mod dba_view;
 mod ddl_dialog;
 mod ddl_more_dialog;
 mod dep_trail;
+mod dry_run_view;
 mod erd_view;
 mod explain_view;
 mod explorer;
@@ -55,6 +57,7 @@ mod quit_guard;
 mod result_view;
 mod reveal;
 mod row_edit;
+mod run_guard;
 mod schema_diff_view;
 #[cfg(test)]
 mod screenshots;
@@ -66,6 +69,7 @@ mod settings_pages;
 mod settings_view;
 mod shell;
 mod shortcuts_view;
+mod snippets_ui;
 mod table_copy;
 mod table_tree;
 #[cfg(test)]
@@ -158,6 +162,8 @@ struct QueryTab {
     conn: Option<WorkspaceKey>,
     /// The file on disk it was opened from, which saving writes back to.
     file: Option<crate::open_files::SqlFile>,
+    /// Result columns hidden, pinned or moved here.
+    columns: Option<crate::column_layout::SavedColumns>,
     /// Higher for the tab chosen more recently.
     used: u64,
 }
@@ -239,6 +245,17 @@ enum UiEvent {
         workspace: WorkspaceId,
         id: Uuid,
         result: Result<(), QueryFailure>,
+    },
+    /// How many rows a statement without a condition would change.
+    RowEstimates {
+        workspace: WorkspaceId,
+        id: Uuid,
+        estimates: Vec<Option<i64>>,
+    },
+    DryRunDone {
+        workspace: WorkspaceId,
+        id: Uuid,
+        result: Result<nexql_desktop_engine::DryRun, String>,
     },
     EditTarget {
         workspace: WorkspaceId,
@@ -338,6 +355,8 @@ impl UiEvent {
             | Self::CatalogNames { workspace, .. }
             | Self::Query { workspace, .. }
             | Self::QueryDone { workspace, .. }
+            | Self::RowEstimates { workspace, .. }
+            | Self::DryRunDone { workspace, .. }
             | Self::EditTarget { workspace, .. }
             | Self::KeyLinks { workspace, .. }
             | Self::EditsApplied { workspace, .. }
@@ -371,6 +390,8 @@ type SnapshotKey = (u64, usize, usize, usize);
 pub struct NexqlDesktopApp {
     env: AppEnv,
     palette: ThemePalette,
+    /// The system asks for dark windows.
+    system_dark: bool,
     custom_themes: Vec<ThemePalette>,
     /// The fonts to choose from, and the theme's own.
     fonts: appearance::Fonts,
@@ -472,6 +493,10 @@ pub struct NexqlDesktopApp {
     table_filter: String,
 
     saved_queries: Vec<SavedQuery>,
+    snippets: std::rc::Rc<std::cell::RefCell<Vec<crate::snippets::Snippet>>>,
+    snippets_offered: crate::completion::OfferedSnippets,
+    snippet_session: Option<snippets_ui::SnippetSession>,
+    word_prompt: Option<snippets_ui::WordPrompt>,
 
     explain_raw_mode: bool,
     exports: exports_view::ExportsUi,
@@ -593,16 +618,16 @@ impl NexqlDesktopApp {
         let profile_groups = connect::load_profile_groups(&env.config_path, &profile_names);
 
         let custom_themes = load_custom_themes(&env.config_dir.join("themes"));
-        let palette =
-            shell::find_palette(&env.settings.theme, &custom_themes).unwrap_or_else(|| {
-                messages.push(format!(
-                    "Theme \"{}\" was not found; using the default.",
-                    env.settings.theme
-                ));
-                ThemePalette::from(
-                    find_theme(crate::settings::DEFAULT_THEME).expect("default theme is built in"),
-                )
-            });
+        let system_dark = is_dark(window.appearance());
+        let wanted = env.settings.theme_for(system_dark);
+        let palette = shell::find_palette(wanted, &custom_themes).unwrap_or_else(|| {
+            messages.push(format!(
+                "Theme \"{wanted}\" was not found; using the default."
+            ));
+            ThemePalette::from(
+                find_theme(crate::settings::DEFAULT_THEME).expect("default theme is built in"),
+            )
+        });
         // Before anything is measured or laid out.
         let fonts = windows::fonts(cx);
         let (seq, bus) = windows::register(window.window_handle(), cx.weak_entity(), &fonts, cx);
@@ -621,6 +646,7 @@ impl NexqlDesktopApp {
                 sql: String::new(),
                 conn: None,
                 file: None,
+                columns: None,
                 used: 0,
             }]
         };
@@ -771,6 +797,7 @@ impl NexqlDesktopApp {
                     // Completion needs it.
                     this.want_schema();
                     this.check_syntax(&sql, cx);
+                    this.follow_snippet(&editor, cx);
                     cx.notify();
                 }
             }),
@@ -783,6 +810,7 @@ impl NexqlDesktopApp {
                     this.notebook.update_cell_value(active, sql);
                     this.workspace_dirty = true;
                     this.want_schema();
+                    this.follow_snippet(&editor, cx);
                     cx.notify();
                 }
             }),
@@ -973,6 +1001,9 @@ impl NexqlDesktopApp {
             .unwrap_or(true)
         });
 
+        subs.push(cx.observe_window_appearance(window, |app, window, cx| {
+            app.on_system_theme(is_dark(window.appearance()), cx);
+        }));
         subs.push(cx.observe_window_activation(window, |app, window, cx| {
             if window.is_window_active() {
                 windows::focused(app.seq, cx);
@@ -1005,6 +1036,7 @@ impl NexqlDesktopApp {
         let mut app = Self {
             env,
             palette,
+            system_dark,
             custom_themes,
             fonts,
             events,
@@ -1077,6 +1109,10 @@ impl NexqlDesktopApp {
                 .collect(),
             table_filter: String::new(),
             saved_queries,
+            snippets: Default::default(),
+            snippets_offered: Default::default(),
+            snippet_session: None,
+            word_prompt: None,
             explain_raw_mode: false,
             exports,
             message_marks: vec![None; messages.len()],
@@ -1158,6 +1194,7 @@ impl NexqlDesktopApp {
         app.apply_fonts(cx);
         app.apply_editor_options(window, cx);
         app.install_completion(cx);
+        app.reload_snippets();
         app.check_syntax(&initial_sql, cx);
         app.load_slash_commands();
         if !smoke_mode {
@@ -1316,6 +1353,8 @@ impl NexqlDesktopApp {
                 target,
                 ..
             } => self.on_edit_target(result_index, &sql, target, cx),
+            UiEvent::RowEstimates { id, estimates, .. } => self.on_row_estimates(id, estimates),
+            UiEvent::DryRunDone { id, result, .. } => self.on_dry_run_done(id, result),
             UiEvent::KeyLinks { request, found, .. } => self.on_key_links(request, found, cx),
             UiEvent::EditsApplied {
                 statements, result, ..
@@ -1413,10 +1452,16 @@ impl NexqlDesktopApp {
         } else {
             std::borrow::Cow::Borrowed(sql)
         };
-        self.syntax = syntax_problem(&checked);
+        let server = self.live().and_then(|l| l.session.server_major());
+        self.syntax = syntax_problem(&checked).map(|problem| problem.on_server(server));
         self.statement_count = pg_query::split_with_scanner(&checked).map_or(0, |s| s.len());
         self.apply_editor_diagnostics(cx);
     }
+}
+
+fn is_dark(appearance: gpui_kit::WindowAppearance) -> bool {
+    use gpui_kit::WindowAppearance::{Dark, VibrantDark};
+    matches!(appearance, Dark | VibrantDark)
 }
 
 impl Render for NexqlDesktopApp {
@@ -1441,6 +1486,7 @@ impl Render for NexqlDesktopApp {
             self.want_schema();
         }
         self.prepare_params_prompt(window, cx);
+        self.prepare_whole_table_prompt(window, cx);
         self.prepare_value_panel(window, cx);
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {
@@ -1521,6 +1567,7 @@ impl Render for NexqlDesktopApp {
         v_flex()
             .id("nexql-workspace-root")
             .key_context("NexqlWorkspace")
+            .capture_action(cx.listener(Self::on_tab_in_snippet))
             .on_action(cx.listener(|this, command: &RunCommand, window, cx| {
                 this.run_command(command.id, window, cx);
             }))
@@ -1549,6 +1596,15 @@ impl Render for NexqlDesktopApp {
             })
             .when(self.params_prompt.is_some(), |el| {
                 el.child(self.render_params_prompt(cx))
+            })
+            .when(self.word_prompt.is_some(), |el| {
+                el.child(self.render_word_prompt(cx))
+            })
+            .when(self.ws.dry_run.is_some(), |el| {
+                el.child(self.render_dry_run(cx))
+            })
+            .when(self.ws.whole_table.is_some(), |el| {
+                el.child(self.render_whole_table_prompt(cx))
             })
             .when(self.quit_prompt.is_some(), |el| {
                 el.child(self.render_quit_prompt(cx))

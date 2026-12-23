@@ -11,13 +11,14 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{App, ClickEvent, Context, WeakEntity, Window};
 use nexql_desktop_engine::{DbObject, LinkDirection, ObjectKind, catalog};
 
+use super::columns_ui::ColumnCommand;
 use super::connect::DatabaseTool;
 use super::dba_view::DbaTab;
 use super::ddl_dialog::DialogKind;
 use super::server_tree::ServerGroup;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
 use crate::ddl_access::GrantObject;
-use crate::grid::RowRef;
+use crate::grid::{RowRef, select_source_cell};
 use crate::scripts::{
     ChildKind, ChildScript, DatabaseScript, ExtensionScript, RoleScript, SchemaScript, Script,
     ScriptColumn, ScriptTarget, ServerDatabaseScript, TypeScript, child_script, database_script,
@@ -140,6 +141,7 @@ pub(super) enum CellCommand {
     DuplicateRow,
     /// Leaves a cell of a new row to the server.
     UseDefault,
+    Column(ColumnCommand),
     /// Opens the other end of a foreign key, by its place in the result's links.
     FollowKey(usize),
 }
@@ -1031,6 +1033,7 @@ impl NexqlDesktopApp {
                 sql,
                 conn: Some(self.ws.key()),
                 file: None,
+                columns: None,
                 used: 0,
             });
         } else {
@@ -1211,6 +1214,20 @@ pub(super) fn cell_menu(
             ws.cell_links(row, col, cx),
         )
     };
+    let (shown, pinned, changed, hidden) = {
+        let delegate = app.read(cx).ws.table.read(cx).delegate();
+        let layout = delegate.layout();
+        let hidden: Vec<(usize, String)> = layout
+            .hidden()
+            .filter_map(|c| Some((c, delegate.schema().get(c)?.name.clone())))
+            .collect();
+        (
+            layout.shown().len(),
+            layout.is_pinned(col),
+            layout.is_changed(),
+            hidden,
+        )
+    };
     let cell = |label: &str, icon: Option<LucideIcon>, command: CellCommand| {
         entry(weak, label, icon, MenuCommand::Cell(row, col, command))
     };
@@ -1256,6 +1273,55 @@ pub(super) fn cell_menu(
             Some(LucideIcon::FunnelX),
             CellCommand::FilterOther,
         ));
+    let column = |label: &str, icon, command| cell(label, icon, CellCommand::Column(command));
+    menu = menu.separator();
+    if shown > 1 {
+        menu = menu.item(column(
+            "Hide column",
+            Some(LucideIcon::EyeOff),
+            ColumnCommand::Hide,
+        ));
+    }
+    menu = menu.item(if pinned {
+        column(
+            "Unpin column",
+            Some(LucideIcon::PinOff),
+            ColumnCommand::Unpin,
+        )
+    } else {
+        column(
+            "Pin column to the left",
+            Some(LucideIcon::Pin),
+            ColumnCommand::Pin,
+        )
+    });
+    if !hidden.is_empty() {
+        let weak = weak.clone();
+        menu = menu.submenu_with_icon(
+            Some(LucideIcon::Eye.into()),
+            "Show column",
+            window,
+            cx,
+            move |menu, _, _| {
+                let entry = |label: &str, command| {
+                    let command = CellCommand::Column(command);
+                    entry(&weak, label, None, MenuCommand::Cell(row, col, command))
+                };
+                let mut menu = menu
+                    .scrollable(true)
+                    .max_h(zpx(360.))
+                    .item(entry("All columns", ColumnCommand::ShowAll))
+                    .separator();
+                for (source, name) in &hidden {
+                    menu = menu.item(entry(name, ColumnCommand::Show(*source)));
+                }
+                menu
+            },
+        );
+    }
+    if changed {
+        menu = menu.item(column("Reset columns", None, ColumnCommand::Reset));
+    }
     let (referenced, referencing): (Vec<_>, Vec<_>) = links
         .into_iter()
         .partition(|link| link.direction == LinkDirection::Referenced);
@@ -1383,20 +1449,26 @@ impl NexqlDesktopApp {
         };
         match command {
             CellCommand::CopyValue => copy(self, value.unwrap_or_default(), "the value", cx),
-            CellCommand::CopyRow => copy(self, row_text::row_tsv(&values), "the row", cx),
-            CellCommand::CopyJson => copy(
-                self,
-                row_text::row_json(&columns, &values),
-                "the row as JSON",
-                cx,
-            ),
+            CellCommand::CopyRow | CellCommand::CopyJson => {
+                let wanted = self.columns_to_write(None, columns.len(), cx);
+                let values: Vec<_> = wanted.iter().map(|&c| values[c].clone()).collect();
+                if command == CellCommand::CopyRow {
+                    copy(self, row_text::row_tsv(&values), "the row", cx);
+                } else {
+                    let columns: Vec<_> = wanted.iter().map(|&c| columns[c].clone()).collect();
+                    let text = row_text::row_json(&columns, &values);
+                    copy(self, text, "the row as JSON", cx);
+                }
+            }
             CellCommand::CopyInsert => {
+                let wanted = self.columns_to_write(None, columns.len(), cx);
                 let Some(target) = &self.ws.edit_target else {
                     return;
                 };
                 let (cols, vals): (Vec<_>, Vec<_>) = target
                     .columns
                     .iter()
+                    .filter(|(i, _)| wanted.contains(i))
                     .filter_map(|(&i, table_col)| {
                         let ty = columns.get(i)?.1.clone();
                         Some(((table_col.clone(), ty), values.get(i).cloned().flatten()))
@@ -1409,7 +1481,7 @@ impl NexqlDesktopApp {
             CellCommand::ShowValue => {
                 self.ws
                     .table
-                    .update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                    .update(cx, |table, cx| select_source_cell(table, row, col, cx));
                 self.select_cell(row, col, false, window, cx);
                 self.show_value_panel(cx);
             }
@@ -1418,6 +1490,7 @@ impl NexqlDesktopApp {
                 let text = row_text::filter_sql(&sql, &name, &pg_type, value.as_deref(), keep);
                 self.open_script_tab(format!("{name}_filter.sql"), text, window, cx);
             }
+            CellCommand::Column(command) => self.run_column_command(col, command, cx),
             CellCommand::AddRow => self.add_new_row(cx),
             CellCommand::FollowKey(index) => self.follow_key_link(row, col, index, window, cx),
             CellCommand::DeleteRow if self.ws.new_row_index(row, cx).is_some() => {
@@ -1435,7 +1508,7 @@ impl NexqlDesktopApp {
             CellCommand::Edit | CellCommand::SetNull | CellCommand::DeleteRow => {
                 self.ws
                     .table
-                    .update(cx, |table, cx| table.set_selected_cell(row, col, cx));
+                    .update(cx, |table, cx| select_source_cell(table, row, col, cx));
                 self.select_cell(row, col, command == CellCommand::Edit, window, cx);
                 match command {
                     CellCommand::SetNull => self.stage_selected_cell(true, cx),

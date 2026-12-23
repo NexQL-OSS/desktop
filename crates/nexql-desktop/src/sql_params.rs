@@ -458,7 +458,7 @@ mod tests {
             sql,
             "SELECT * FROM t WHERE id = '42' AND day > '2024-01-31' AND note = NULL LIMIT '10'"
         );
-        pg_query::parse(&sql).expect("parses");
+        pg_query::parse(&sql, 0).expect("parses");
         assert_eq!(
             fill("SELECT :a::int", &[(":a", Some("1"))]),
             "SELECT '1'::int"
@@ -534,7 +534,7 @@ mod tests {
         let sql = "SELECT 'é', :naïve FROM t WHERE a = :b AND c = $1 LIMIT :n";
         let masked = masked(sql);
         assert_eq!(masked.len(), sql.len());
-        pg_query::parse(&masked).expect("parses");
+        pg_query::parse(&masked, 0).expect("parses");
         assert!(masked.contains("$1"));
     }
 }

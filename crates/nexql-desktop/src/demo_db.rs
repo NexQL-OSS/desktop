@@ -112,7 +112,7 @@ mod tests {
 
     #[test]
     fn the_seed_parses_and_has_the_shop() {
-        let parsed = pg_query::parse(SEED_SQL).expect("seed SQL parses");
+        let parsed = pg_query::parse(SEED_SQL, 0).expect("seed SQL parses");
         let tables = parsed.tables();
         for table in ["customers", "orders", "billing.invoices"] {
             assert!(

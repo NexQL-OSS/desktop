@@ -19,7 +19,7 @@ use nexql_ai::agent::{
     AppRequest, ReadOnlyLock, ToolDef, ToolResult, find_sensitive, scrub_output, tool_is_read_only,
 };
 use nexql_policy::AccessMode;
-use nexql_proto::{ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
+use nexql_proto::{CallHandle, ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
 use nexql_tools::ToolName;
 use serde_json::Value;
 use tokio::sync::oneshot;
@@ -215,6 +215,8 @@ impl ToolBackend for ControlBackend {
         if (self.client.allowed)() {
             out.extend(self.tools.iter().map(|t| ToolDescriptor {
                 name: exposed(&t.name),
+                title: String::new(),
+                output_schema: None,
                 description: t.description.clone(),
                 input_schema: t.input_schema.clone(),
                 annotations: Some(ToolAnnotations {
@@ -227,6 +229,23 @@ impl ToolBackend for ControlBackend {
         }
         out.retain(|t| self.mode_allows(&t.name));
         out
+    }
+
+    async fn call_tool_cancellable(
+        &self,
+        name: &str,
+        arguments: Value,
+        handle: CallHandle,
+    ) -> ToolCallResult {
+        let ours = self.tools.iter().any(|t| exposed(&t.name) == name);
+        match &self.database {
+            Some(database) if !ours && self.mode_allows(name) => {
+                database
+                    .call_tool_cancellable(name, arguments, handle)
+                    .await
+            }
+            _ => self.call_tool(name, arguments).await,
+        }
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> ToolCallResult {
@@ -699,6 +718,8 @@ mod tests {
             ["run_select", "execute_sql"]
                 .map(|name| ToolDescriptor {
                     name: name.into(),
+                    title: String::new(),
+                    output_schema: None,
                     description: String::new(),
                     input_schema: json!({"type": "object"}),
                     annotations: None,

@@ -59,8 +59,10 @@ git add Casks && git commit -m "nexql-desktop 0.2.1" && git push
 
 Users: `brew install --cask NexQL-OSS/tap/nexql-desktop`. The app does not replace a
 copy that Homebrew owns (`updater.rs`), so users upgrade with `brew upgrade`.
-The macOS `zap` paths are unverified: run the app once and check where it
-writes (`nexql-desktop --doctor` prints the folders).
+`brew uninstall --zap` removes only what belongs to the desktop app;
+`~/.config/nexql/config.toml` and the schema index are shared with `nexql-mcp`
+and the VS Code extension and stay. The paths under `~/Library` are unverified:
+run the app once and check what macOS made there.
 
 ## winget
 

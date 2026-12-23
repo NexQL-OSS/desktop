@@ -5,6 +5,7 @@
 //! NEXQL_SCREENSHOT_DIR=/tmp/shots NEXQL_TEST_PG_URL=postgres://... \
 //!     cargo test -p nexql-desktop screenshots -- --ignored --nocapture
 //! ```
+//! `NEXQL_SCREENSHOT_THEME` names another theme than the default.
 //! Without `NEXQL_TEST_PG_URL` the offline screens are captured.
 
 use std::path::{Path, PathBuf};
@@ -52,6 +53,8 @@ fn env_for(dir: &Path, config: &str) -> AppEnv {
         settings: Settings {
             onboarding_done: true,
             connect_at_startup: true,
+            theme: std::env::var("NEXQL_SCREENSHOT_THEME")
+                .unwrap_or_else(|_| crate::settings::DEFAULT_THEME.into()),
             ..Default::default()
         },
         startup_messages: Vec::new(),

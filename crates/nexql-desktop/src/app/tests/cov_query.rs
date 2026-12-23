@@ -135,7 +135,7 @@ fn idle(cx: &mut VisualTestContext, app: &App) {
 
 /// A window connected in WRITE mode to the test server, with the SQL in
 /// `setup` already run. `None` without `NEXQL_TEST_PG_URL`.
-fn connected(
+pub(super) fn connected(
     cx: &mut TestAppContext,
     setup: &str,
 ) -> Option<(tempfile::TempDir, App, VisualTestContext)> {

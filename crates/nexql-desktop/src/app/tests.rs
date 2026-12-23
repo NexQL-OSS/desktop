@@ -4997,6 +4997,8 @@ fn what_is_shared_changes_in_every_window(cx: &mut TestAppContext) {
             asset: None,
             notes: String::new(),
             sums_url: None,
+            signed_list: None,
+            channel: UpdateChannel::Stable,
         };
         app.on_update_event(
             super::update_ui::UpdateEvent::Checked {
@@ -7088,6 +7090,7 @@ mod cov_query;
 mod cov_settings;
 mod cov_tools;
 mod cov_tree;
+mod cov_write_checks;
 
 /// The text input's own bindings on macOS (gpui-base `input/base/state.rs`),
 /// which a build elsewhere does not have.

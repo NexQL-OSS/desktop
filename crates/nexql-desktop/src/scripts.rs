@@ -1577,7 +1577,7 @@ mod tests {
             for s in Script::ALL {
                 match script(s, t) {
                     Ok(sql) => {
-                        pg_query::parse(&sql)
+                        pg_query::parse(&sql, 0)
                             .unwrap_or_else(|e| panic!("{s:?} for {:?}: {e}\n{sql}", t.kind));
                         checked += 1;
                     }
@@ -1587,10 +1587,10 @@ mod tests {
         }
         assert!(checked > 150, "{checked}");
         for s in SchemaScript::ALL {
-            pg_query::parse(&schema_script(s, "Sales Data")).unwrap();
+            pg_query::parse(&schema_script(s, "Sales Data"), 0).unwrap();
         }
         for s in DatabaseScript::ALL {
-            pg_query::parse(&database_script(s)).unwrap();
+            pg_query::parse(&database_script(s), 0).unwrap();
         }
     }
 
@@ -1599,12 +1599,12 @@ mod tests {
         for name in ["app_reader", "Report Reader", "o'brien"] {
             for s in RoleScript::ALL {
                 let sql = role_script(s, name);
-                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
+                pg_query::parse(&sql, 0).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
                 assert_eq!(s.destructive(), sql.contains("cannot be undone"), "{s:?}");
             }
             for s in ExtensionScript::ALL {
                 let sql = extension_script(s, name);
-                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
+                pg_query::parse(&sql, 0).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
             }
         }
         assert!(ExtensionScript::Create.applies(false));
@@ -1621,7 +1621,7 @@ mod tests {
         for name in ["shop", "Sales EU", "o'brien"] {
             for s in ServerDatabaseScript::ALL {
                 let sql = server_database_script(s, name);
-                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
+                pg_query::parse(&sql, 0).unwrap_or_else(|e| panic!("{s:?}: {e}\n{sql}"));
                 assert_eq!(s.destructive(), sql.contains("cannot be undone"), "{s:?}");
             }
         }
@@ -1663,7 +1663,7 @@ mod tests {
             };
             for s in TypeScript::ALL.into_iter().filter(|s| s.applies(kind)) {
                 let sql = type_script(s, &info);
-                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{kind:?} {s:?}: {e}\n{sql}"));
+                pg_query::parse(&sql, 0).unwrap_or_else(|e| panic!("{kind:?} {s:?}: {e}\n{sql}"));
                 assert_eq!(s.destructive(), sql.contains("cannot be undone"), "{s:?}");
                 let domain = sql.contains("DOMAIN");
                 if matches!(s, TypeScript::Rename | TypeScript::Drop) {
@@ -1680,7 +1680,7 @@ mod tests {
             TypeKind::Composite,
             TypeKind::Range,
         ] {
-            pg_query::parse(&new_type_script(kind)).unwrap();
+            pg_query::parse(&new_type_script(kind), 0).unwrap();
         }
     }
 
@@ -1719,7 +1719,7 @@ mod tests {
         for (kind, name, def) in parts {
             for s in ChildScript::for_kind(kind) {
                 let sql = child_script(*s, kind, &t, name, def).unwrap();
-                pg_query::parse(&sql).unwrap_or_else(|e| panic!("{kind:?} {s:?}: {e}\n{sql}"));
+                pg_query::parse(&sql, 0).unwrap_or_else(|e| panic!("{kind:?} {s:?}: {e}\n{sql}"));
             }
         }
         assert!(child_script(ChildScript::Enable, ChildKind::Index, &t, "i", "").is_err());
@@ -1807,7 +1807,7 @@ mod tests {
         for s in SchemaScript::ALL {
             assert!(!s.label().is_empty(), "{s:?}");
             let _ = s.destructive();
-            pg_query::parse(&schema_script(s, "public")).unwrap();
+            pg_query::parse(&schema_script(s, "public"), 0).unwrap();
         }
         assert!(SchemaScript::Drop.destructive() && SchemaScript::DropCascade.destructive());
         assert!(!SchemaScript::TableSizes.destructive());

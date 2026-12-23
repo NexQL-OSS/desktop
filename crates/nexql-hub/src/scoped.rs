@@ -1,7 +1,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use nexql_proto::{ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
+use nexql_proto::{CallHandle, ToolAnnotations, ToolBackend, ToolCallResult, ToolDescriptor};
 use nexql_tools::{ToolName, ToolRouter, ToolSession};
 use serde_json::{Value, json};
 
@@ -156,6 +156,8 @@ impl ToolBackend for ScopedToolBackend {
                 let hints = spec.name.hints();
                 ToolDescriptor {
                     name: spec.name.as_str().to_string(),
+                    title: spec.title.to_string(),
+                    output_schema: spec.output_schema.clone(),
                     description: spec.description.to_string(),
                     input_schema: spec.input_schema.clone(),
                     annotations: Some(ToolAnnotations {
@@ -167,6 +169,28 @@ impl ToolBackend for ScopedToolBackend {
                 }
             })
             .collect()
+    }
+
+    /// Cancelling a request stops its query in PostgreSQL too.
+    async fn call_tool_cancellable(
+        &self,
+        name: &str,
+        arguments: Value,
+        handle: CallHandle,
+    ) -> ToolCallResult {
+        let cancel = handle.clone();
+        nexql_tools::cancel::run(
+            async move { cancel.cancelled().await },
+            move |message| handle.progress(message),
+            self.call_tool(name, arguments),
+        )
+        .await
+        // Never sent: a cancelled request gets no response.
+        .unwrap_or_else(|| ToolCallResult {
+            text: "The request was cancelled.".into(),
+            structured: None,
+            is_error: true,
+        })
     }
 
     async fn call_tool(&self, name: &str, arguments: Value) -> ToolCallResult {

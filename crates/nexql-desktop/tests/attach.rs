@@ -17,6 +17,8 @@ impl ToolBackend for Ping {
     async fn list_tools(&self) -> Vec<ToolDescriptor> {
         vec![ToolDescriptor {
             name: "app_ping".into(),
+            title: String::new(),
+            output_schema: None,
             description: String::new(),
             input_schema: json!({"type": "object"}),
             annotations: None,

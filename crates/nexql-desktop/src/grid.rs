@@ -19,6 +19,7 @@ use gpui_kit::{
 use nexql_desktop_engine::{ColumnSchema, EngineError, ResultPage, SpillStore};
 use nexql_theme::{ThemePalette, rgba_to_hsla};
 
+use crate::column_layout::{ColumnLayout, SavedColumns};
 use crate::staging::NewRow;
 
 /// Longest cell text drawn in the grid. Exports always contain the full value.
@@ -136,6 +137,10 @@ pub struct ResultGridDelegate {
     cell_menu: Option<CellMenu>,
     results: Vec<ResultSet>,
     active: usize,
+    /// Columns shown, moved and pinned in the active result.
+    layout: ColumnLayout,
+    /// The choices of the tab whose results these are.
+    saved_columns: Option<SavedColumns>,
     spill: SpillConfig,
     staged_overrides: HashMap<(usize, usize), Option<String>>,
     deleted_rows: HashSet<usize>,
@@ -177,6 +182,8 @@ impl ResultGridDelegate {
             cell_menu: None,
             results: Vec::new(),
             active: 0,
+            layout: ColumnLayout::default(),
+            saved_columns: None,
             spill,
             staged_overrides: HashMap::new(),
             deleted_rows: HashSet::new(),
@@ -208,6 +215,7 @@ impl ResultGridDelegate {
         self.results.clear();
         crate::heap::trim();
         self.active = 0;
+        self.layout = ColumnLayout::default();
         self.sort = None;
         self.reset_column_filters();
         self.clear_staging();
@@ -221,6 +229,9 @@ impl ResultGridDelegate {
     ) -> Result<(), EngineError> {
         let set = ResultSet::new(statement_index, sql, schema, &self.spill)?;
         self.results.push(set);
+        if self.results.len() - 1 == self.active {
+            self.lay_out_columns();
+        }
         Ok(())
     }
 
@@ -294,10 +305,38 @@ impl ResultGridDelegate {
     pub fn set_active(&mut self, index: usize) {
         if index < self.results.len() {
             self.active = index;
+            self.lay_out_columns();
             self.sort = None;
             self.reset_column_filters();
             self.clear_staging();
         }
+    }
+
+    fn lay_out_columns(&mut self) {
+        self.layout = ColumnLayout::new(self.schema(), self.saved_columns.as_ref());
+    }
+
+    /// Which columns are shown, and where.
+    pub fn layout(&self) -> &ColumnLayout {
+        &self.layout
+    }
+
+    /// Takes on the column choices of a tab, for its results.
+    pub fn set_saved_columns(&mut self, saved: Option<SavedColumns>) {
+        self.saved_columns = saved;
+        self.lay_out_columns();
+    }
+
+    /// The column choices of the tab, those made here included.
+    pub fn saved_columns(&self) -> Option<&SavedColumns> {
+        self.saved_columns.as_ref()
+    }
+
+    /// Changes the layout. Go through [`change_columns`] while the grid is on
+    /// screen, so that the selection stays on its column.
+    fn change_layout(&mut self, change: impl FnOnce(&mut ColumnLayout)) {
+        change(&mut self.layout);
+        self.saved_columns = self.layout.save(self.saved_columns.as_ref());
     }
 
     pub fn active(&self) -> Option<&ResultSet> {
@@ -513,17 +552,13 @@ impl ResultGridDelegate {
     }
 
     /// Text of a cell of a new row.
-    fn new_cell_text(row: &NewRow, col: usize) -> String {
+    fn new_cell_text(row: &NewRow, col: usize, first: bool) -> String {
         let text = match row.get(&col) {
             Some(Some(value)) => one_line(value),
             Some(None) => "NULL".into(),
             None => "default".into(),
         };
-        if col == 0 {
-            format!("[NEW] {text}")
-        } else {
-            text
-        }
+        if first { format!("[NEW] {text}") } else { text }
     }
 
     pub fn set_staged_override(&mut self, row: usize, col: usize, val: Option<Option<String>>) {
@@ -616,8 +651,10 @@ fn one_line(text: &str) -> String {
 }
 
 impl TableDelegate for ResultGridDelegate {
+    // The table counts columns as they are on screen; everything else in the
+    // app counts them as they are in the result.
     fn columns_count(&self, _: &App) -> usize {
-        self.schema().len()
+        self.layout.shown().len()
     }
 
     fn rows_count(&self, _: &App) -> usize {
@@ -625,14 +662,15 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
-        let key = format!("col-{col_ix}");
-        let Some(col) = self.schema().get(col_ix) else {
+        let source = self.layout.source(col_ix).unwrap_or(usize::MAX);
+        let key = format!("col-{source}");
+        let Some(col) = self.schema().get(source) else {
             return Column::new(key, "").width(zpx(140.));
         };
         let label = format!("{}  {}", col.name, col.pg_type);
         let sort = match self.sort {
-            Some((c, false)) if c == col_ix => ColumnSort::Ascending,
-            Some((c, true)) if c == col_ix => ColumnSort::Descending,
+            Some((c, false)) if c == source => ColumnSort::Ascending,
+            Some((c, true)) if c == source => ColumnSort::Descending,
             _ => ColumnSort::Default,
         };
         let mut c = Column::new(key, label).width(zpx(170.)).sort(sort);
@@ -642,7 +680,26 @@ impl TableDelegate for ResultGridDelegate {
         ) {
             c = c.text_right();
         }
+        if self.layout.is_pinned(source) {
+            c = c.fixed_left();
+        }
         c
+    }
+
+    fn move_column(
+        &mut self,
+        col_ix: usize,
+        to_ix: usize,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        // The table cannot be read here; the selection follows afterwards.
+        let before = self.layout.clone();
+        self.change_layout(|layout| layout.move_shown(col_ix, to_ix));
+        let table = cx.entity();
+        cx.defer(move |cx| {
+            table.update(cx, |table, cx| reselect_column(table, &before, cx));
+        });
     }
 
     fn perform_sort(
@@ -654,11 +711,14 @@ impl TableDelegate for ResultGridDelegate {
     ) {
         // The table cannot be read while it sorts, so the selected row is
         // looked up with the old order and found again afterwards.
+        let Some(source) = self.layout.source(col_ix) else {
+            return;
+        };
         let old_visible = self.visible_rows.clone();
         let old_count = self.visible_old_count();
         self.set_sort(match sort {
-            ColumnSort::Ascending => Some((col_ix, false)),
-            ColumnSort::Descending => Some((col_ix, true)),
+            ColumnSort::Ascending => Some((source, false)),
+            ColumnSort::Descending => Some((source, true)),
             ColumnSort::Default => None,
         });
         let table = cx.entity();
@@ -689,8 +749,9 @@ impl TableDelegate for ResultGridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let label = self.column(col_ix, cx).name;
-        let active = self.column_filter(col_ix).is_some();
-        let input = self.ensure_filter_input(col_ix, window, cx);
+        let source = self.layout.source(col_ix).unwrap_or(col_ix);
+        let active = self.column_filter(source).is_some();
+        let input = self.ensure_filter_input(source, window, cx);
         let highlight = active.then_some(self.accent_color);
         let mut label_el = div().text_size(tpx(13.)).truncate().child(label);
         if let Some(color) = highlight {
@@ -701,7 +762,7 @@ impl TableDelegate for ResultGridDelegate {
             .min_w_0()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .id(("col-filter", col_ix))
+            .id(("col-filter", source))
             .on_click(|_, _, cx| cx.stop_propagation())
             .child(Input::new(&input).xsmall().cleanable(true));
         if let Some(color) = highlight {
@@ -728,13 +789,14 @@ impl TableDelegate for ResultGridDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let col = self.layout.source(col_ix)?;
         if let Some(row) = self.new_row(row_ix) {
-            return Some(Self::new_cell_text(row, col_ix).into());
+            return Some(Self::new_cell_text(row, col, col_ix == 0).into());
         }
         let RowRef::Result(source) = self.row_ref(row_ix)? else {
             return None;
         };
-        self.cell_display(source, col_ix)
+        self.cell_display(source, col)
             .map(|(s, _)| one_line(&s).into())
     }
 
@@ -747,18 +809,21 @@ impl TableDelegate for ResultGridDelegate {
     ) -> impl IntoElement {
         // The table sets its own text size, which ignores zoom and the font
         // setting, so each cell sets the scaled one.
+        let Some(col) = self.layout.source(col_ix) else {
+            return div().into_any_element();
+        };
         let cell = div()
             .text_size(tpx(13.))
-            .child(self.cell(row_ix, col_ix))
+            .child(self.cell(row_ix, col, col_ix == 0))
             .into_any_element();
         match self.cell_menu.clone() {
             // The table claims right-clicks on selectable cells, so the menu
             // sits on the cell's content, which sees the click first.
             Some(menu) => div()
-                .id(SharedString::from(format!("cell-{row_ix}-{col_ix}")))
+                .id(SharedString::from(format!("cell-{row_ix}-{col}")))
                 .size_full()
                 .child(cell)
-                .context_menu(move |m, window, cx| menu(row_ix, col_ix, m, window, cx))
+                .context_menu(move |m, window, cx| menu(row_ix, col, m, window, cx))
                 .into_any_element(),
             None => cell,
         }
@@ -796,13 +861,14 @@ impl ResultGridDelegate {
         input
     }
 
-    fn cell(&self, row_ix: usize, col_ix: usize) -> gpui_kit::AnyElement {
+    /// `first` marks the leftmost cell, which says when a row is new.
+    fn cell(&self, row_ix: usize, col_ix: usize, first: bool) -> gpui_kit::AnyElement {
         if let Some(row) = self.new_row(row_ix) {
             let el = div()
                 .px_1()
                 .border_l_2()
                 .border_color(self.ok_color)
-                .child(Self::new_cell_text(row, col_ix));
+                .child(Self::new_cell_text(row, col_ix, first));
             return match row.get(&col_ix) {
                 Some(Some(_)) => el.text_color(self.ok_color),
                 _ => el.text_color(self.muted_color).italic(),
@@ -892,6 +958,53 @@ fn reselect(
     }
 }
 
+/// Changes which columns are shown, moved or pinned, and keeps the selected
+/// cell on the same column.
+pub(crate) fn change_columns(
+    table: &mut TableState<ResultGridDelegate>,
+    change: impl FnOnce(&mut ColumnLayout),
+    cx: &mut Context<TableState<ResultGridDelegate>>,
+) {
+    let before = table.delegate().layout.clone();
+    table.delegate_mut().change_layout(change);
+    table.refresh(cx);
+    reselect_column(table, &before, cx);
+    cx.notify();
+}
+
+fn reselect_column(
+    table: &mut TableState<ResultGridDelegate>,
+    before: &ColumnLayout,
+    cx: &mut Context<TableState<ResultGridDelegate>>,
+) {
+    let Some((row, col)) = table.selected_cell() else {
+        return;
+    };
+    match before
+        .source(col)
+        .and_then(|source| table.delegate().layout.place(source))
+    {
+        Some(place) if place == col => {}
+        Some(place) => table.set_selected_cell(row, place, cx),
+        None => table.clear_selection(cx),
+    }
+}
+
+/// Selects the cell of a source column, which is brought back when hidden.
+pub(crate) fn select_source_cell(
+    table: &mut TableState<ResultGridDelegate>,
+    row: usize,
+    source: usize,
+    cx: &mut Context<TableState<ResultGridDelegate>>,
+) {
+    if table.delegate().layout.is_hidden(source) {
+        change_columns(table, |layout| layout.show(source), cx);
+    }
+    if let Some(place) = table.delegate().layout.place(source) {
+        table.set_selected_cell(row, place, cx);
+    }
+}
+
 /// Exports hold query results, so only the owner may read them.
 fn create_private(path: &Path) -> std::io::Result<BufWriter<File>> {
     let mut options = OpenOptions::new();
@@ -903,10 +1016,19 @@ fn create_private(path: &Path) -> std::io::Result<BufWriter<File>> {
 }
 
 /// Writes a result set as CSV. `NULL` is an empty field and an empty string is
-/// `""`, matching PostgreSQL's `COPY ... CSV`.
-pub fn export_csv(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<usize> {
+/// `""`, matching PostgreSQL's `COPY ... CSV`. `columns` are the source columns
+/// to write, in order.
+pub fn export_csv(
+    path: impl AsRef<Path>,
+    set: &ResultSet,
+    columns: &[usize],
+) -> std::io::Result<usize> {
     let mut writer = create_private(path.as_ref())?;
-    for (i, col) in set.schema.iter().enumerate() {
+    for (i, col) in columns
+        .iter()
+        .filter_map(|&c| set.schema.get(c))
+        .enumerate()
+    {
         if i > 0 {
             writer.write_all(b",")?;
         }
@@ -914,7 +1036,7 @@ pub fn export_csv(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<us
     }
     writer.write_all(b"\n")?;
     let rows = set.for_each_row(|values| {
-        for (i, value) in values.iter().enumerate() {
+        for (i, value) in columns.iter().filter_map(|&c| values.get(c)).enumerate() {
             if i > 0 {
                 writer.write_all(b",")?;
             }
@@ -930,7 +1052,11 @@ pub fn export_csv(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<us
 
 /// Writes a result set as a JSON array. `numeric` stays a string so no digits
 /// are lost.
-pub fn export_json(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<usize> {
+pub fn export_json(
+    path: impl AsRef<Path>,
+    set: &ResultSet,
+    columns: &[usize],
+) -> std::io::Result<usize> {
     let mut writer = create_private(path.as_ref())?;
     // Duplicate column names (two "?column?") must not overwrite each other.
     let mut seen: HashMap<&str, usize> = HashMap::new();
@@ -955,11 +1081,10 @@ pub fn export_json(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<u
             writer.write_all(b",\n")?;
         }
         first = false;
-        let object: serde_json::Map<String, serde_json::Value> = keys
+        let object: serde_json::Map<String, serde_json::Value> = columns
             .iter()
-            .zip(values)
-            .zip(&set.schema)
-            .map(|((key, value), col)| (key.clone(), json_value(&col.pg_type, value.as_deref())))
+            .filter_map(|&c| Some((keys.get(c)?, values.get(c)?, set.schema.get(c)?)))
+            .map(|(key, value, col)| (key.clone(), json_value(&col.pg_type, value.as_deref())))
             .collect();
         serde_json::to_writer(&mut writer, &object)?;
         Ok(())
@@ -972,12 +1097,15 @@ pub fn export_json(path: impl AsRef<Path>, set: &ResultSet) -> std::io::Result<u
 /// Writes a result set as an `.xlsx` workbook, streaming one page at a time
 /// with bounded memory. Uses private file permissions (`0o600` on Unix) and
 /// respects Excel's row and cell length limits.
-pub fn export_xlsx(path: impl AsRef<Path>, set: &ResultSet) -> Result<u64, String> {
+pub fn export_xlsx(
+    path: impl AsRef<Path>,
+    set: &ResultSet,
+    columns: &[usize],
+) -> Result<u64, String> {
     use crate::xlsx_export::SheetItem;
 
     let store = set.store.borrow();
     let page_count = set.page_starts.len();
-    let col_count = set.schema.len();
     let mut stage = 0usize; // 0 = columns, 1..=page_count = pages, page_count+1 = end
     let mut page_err: Option<String> = None;
 
@@ -987,7 +1115,12 @@ pub fn export_xlsx(path: impl AsRef<Path>, set: &ResultSet) -> Result<u64, Strin
         }
         if stage == 0 {
             stage = 1;
-            return Some(SheetItem::Columns(set.schema.clone()));
+            return Some(SheetItem::Columns(
+                columns
+                    .iter()
+                    .filter_map(|&c| set.schema.get(c).cloned())
+                    .collect(),
+            ));
         }
         let page_ix = stage - 1;
         if page_ix < page_count {
@@ -996,8 +1129,9 @@ pub fn export_xlsx(path: impl AsRef<Path>, set: &ResultSet) -> Result<u64, Strin
                 Ok(Some(page)) => {
                     let mut rows = Vec::with_capacity(page.row_count);
                     for r in 0..page.row_count {
-                        let vals: Vec<Option<String>> = (0..col_count)
-                            .map(|c| page.text_at(r, c).flatten())
+                        let vals: Vec<Option<String>> = columns
+                            .iter()
+                            .map(|&c| page.text_at(r, c).flatten())
                             .collect();
                         rows.push(vals);
                     }
@@ -1135,8 +1269,11 @@ mod tests {
         assert_eq!(grid.total_rows(), 2);
         assert_eq!(grid.value(2, 1), None);
         let first = grid.new_row(2).unwrap();
-        assert_eq!(ResultGridDelegate::new_cell_text(first, 0), "[NEW] default");
-        assert_eq!(ResultGridDelegate::new_cell_text(first, 1), "NULL");
+        assert_eq!(
+            ResultGridDelegate::new_cell_text(first, 0, true),
+            "[NEW] default"
+        );
+        assert_eq!(ResultGridDelegate::new_cell_text(first, 1, false), "NULL");
         assert!(grid.new_row(3).is_some());
         assert!(grid.new_row(4).is_none());
         grid.clear_staging();
@@ -1171,14 +1308,14 @@ mod tests {
         let set = grid.active().unwrap();
 
         let csv = dir.path().join("out.csv");
-        assert_eq!(export_csv(&csv, set).unwrap(), 2);
+        assert_eq!(export_csv(&csv, set, &[0, 1, 2]).unwrap(), 2);
         assert_eq!(
             std::fs::read_to_string(&csv).unwrap(),
             "n,note,note\n12345678901234567890.5,\"hello, \"\"world\"\"\",\n,\"\",x\n"
         );
 
         let json = dir.path().join("out.json");
-        export_json(&json, set).unwrap();
+        export_json(&json, set, &[0, 1, 2]).unwrap();
         let parsed: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&json).unwrap()).unwrap();
         assert_eq!(parsed[0]["n"], "12345678901234567890.5");
@@ -1187,7 +1324,7 @@ mod tests {
         assert_eq!(parsed[1]["note_2"], "x");
 
         let xlsx = dir.path().join("out.xlsx");
-        assert_eq!(export_xlsx(&xlsx, set).unwrap(), 2);
+        assert_eq!(export_xlsx(&xlsx, set, &[0, 1, 2]).unwrap(), 2);
         let mut book: calamine::Xlsx<_> = calamine::open_workbook(&xlsx).unwrap();
         use calamine::{Data, Reader as _};
         let range = book.worksheet_range("Results").unwrap();
@@ -1549,14 +1686,17 @@ mod tests {
         let staged = grid
             .new_row(2)
             .expect("the staged row is drawn after the read rows");
-        assert_eq!(ResultGridDelegate::new_cell_text(staged, 0), "[NEW] 9");
-        assert_eq!(ResultGridDelegate::new_cell_text(staged, 1), "NULL");
         assert_eq!(
-            ResultGridDelegate::new_cell_text(&NewRow::from([(1, Some("x".into()))]), 1),
+            ResultGridDelegate::new_cell_text(staged, 0, true),
+            "[NEW] 9"
+        );
+        assert_eq!(ResultGridDelegate::new_cell_text(staged, 1, false), "NULL");
+        assert_eq!(
+            ResultGridDelegate::new_cell_text(&NewRow::from([(1, Some("x".into()))]), 1, false),
             "x"
         );
         assert_eq!(
-            ResultGridDelegate::new_cell_text(&NewRow::new(), 1),
+            ResultGridDelegate::new_cell_text(&NewRow::new(), 1, false),
             "default"
         );
 
@@ -1666,7 +1806,7 @@ mod tests {
         )
         .unwrap();
         let path = dir.path().join("out.xlsx");
-        let written = export_xlsx(&path, &grid.results()[0]).unwrap();
+        let written = export_xlsx(&path, &grid.results()[0], &[0, 1]).unwrap();
         assert_eq!(written, 2);
         assert!(std::fs::metadata(&path).unwrap().len() > 0);
     }

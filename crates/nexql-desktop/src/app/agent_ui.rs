@@ -1044,6 +1044,13 @@ impl NexqlDesktopApp {
             return Err("the query did not start; see the Messages tab.".into());
         }
         self.show_result_tab(ResultTab::Results);
+        if self.ws.whole_table.is_some() {
+            return Ok(Reply::Text(
+                "not run yet: it would change a whole table, so the person is asked first. \
+                 Do not send it again; the result shows in the app once they agree."
+                    .into(),
+            ));
+        }
         match self.ws.running.as_ref().map(|r| r.id) {
             Some(id) => Ok(Reply::Wait(id)),
             None => Ok(Reply::Text("started".into())),

@@ -112,7 +112,7 @@ pub(crate) fn single_fragment(field: &str, text: &str) -> Result<(), String> {
 }
 
 fn the_select(sql: &str) -> Option<SelectStmt> {
-    let parsed = pg_query::parse(sql).ok()?;
+    let parsed = pg_query::parse(sql, 0).ok()?;
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return None;
     };
@@ -196,7 +196,7 @@ pub(crate) fn optional(raw: &str) -> Option<&str> {
 /// builder meant to write.
 pub(crate) fn verified(sql: String, expected: &[&str]) -> Result<String, String> {
     let parsed =
-        pg_query::parse(&sql).map_err(|e| format!("The generated SQL does not parse: {e}"))?;
+        pg_query::parse(&sql, 0).map_err(|e| format!("The generated SQL does not parse: {e}"))?;
     let kinds: Vec<&str> = parsed
         .protobuf
         .stmts
@@ -1384,7 +1384,7 @@ fn dollar_tag(body: &str) -> String {
 
 /// The `AS` string of the single `CREATE FUNCTION` in `sql`.
 fn function_body(sql: &str) -> Option<String> {
-    let parsed = pg_query::parse(sql).ok()?;
+    let parsed = pg_query::parse(sql, 0).ok()?;
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return None;
     };
@@ -1464,7 +1464,7 @@ pub fn create_function(spec: &CreateFunction) -> Result<String, String> {
         return Err("Enter the function body.".into());
     }
     if spec.language == FunctionLanguage::Sql {
-        pg_query::parse(body).map_err(|e| format!("Body: {e}"))?;
+        pg_query::parse(body, 0).map_err(|e| format!("Body: {e}"))?;
     }
     let content = format!("\n{body}\n");
     let tag = dollar_tag(&content);
@@ -1522,7 +1522,7 @@ pub fn create_procedure(spec: &CreateProcedure) -> Result<String, String> {
         return Err("Enter the procedure body.".into());
     }
     if spec.language == FunctionLanguage::Sql {
-        pg_query::parse(body).map_err(|e| format!("Body: {e}"))?;
+        pg_query::parse(body, 0).map_err(|e| format!("Body: {e}"))?;
     }
     let content = format!("\n{body}\n");
     let tag = dollar_tag(&content);
@@ -1713,7 +1713,7 @@ mod tests {
     }
 
     fn statements(sql: &str) -> usize {
-        pg_query::parse(sql)
+        pg_query::parse(sql, 0)
             .expect("generated SQL parses")
             .protobuf
             .stmts

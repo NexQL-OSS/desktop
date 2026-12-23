@@ -15,11 +15,7 @@ pub use license::{
     require_feature, save_cached_license, sign_license_envelope, verify_license_envelope,
 };
 pub use sync::{SyncEnvelope, open_sync_envelope, seal_sync_envelope};
-pub use updater::{
-    ArtifactEntry, BootGuard, BootStatus, PackageManager, ReleaseManifest, SignedManifest,
-    UpdateChannel, UpdateDecision, detect_package_manager, evaluate_update, is_in_rollout_bucket,
-    sign_manifest, verify_manifest,
-};
+pub use updater::{BootGuard, BootStatus, PackageManager, UpdateChannel, detect_package_manager};
 
 #[cfg(test)]
 mod tests {

@@ -1275,7 +1275,12 @@ impl NexqlDesktopApp {
         is_sql: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let color = if looks_destructive(&sql) {
+        let whole_table = if is_sql {
+            nexql_desktop_engine::whole_table_changes(&sql)
+        } else {
+            Vec::new()
+        };
+        let color = if !whole_table.is_empty() || looks_destructive(&sql) {
             self.palette.err
         } else {
             self.palette.warn
@@ -1307,6 +1312,12 @@ impl NexqlDesktopApp {
                     ),
             )
             .child(self.muted(why))
+            .children(whole_table.iter().map(|change| {
+                div()
+                    .text_small()
+                    .text_color(self.c(color))
+                    .child(super::run_guard::describe(change, None))
+            }))
             .child(
                 div()
                     .px_2p5()

@@ -49,15 +49,15 @@ panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "1.1.0", features = ["tree-sitter-sql"] }
-# Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change the five
+# Shared crates from nexql-mcp 0.8.0 (ADR-002). To move the pin, change the five
 # lines here and set `MCP_PACKAGE` in crates/nexql-ai/src/agent/external.rs, then
 # run `cargo check` to update Cargo.lock and scripts/check-pins.sh to check it.
 # To build from a sibling ../mcp checkout, see dev/sibling-mcp.toml.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "772ef76e0829b6990f35c2f407b8f5adf741f30c" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "772ef76e0829b6990f35c2f407b8f5adf741f30c" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "772ef76e0829b6990f35c2f407b8f5adf741f30c" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "772ef76e0829b6990f35c2f407b8f5adf741f30c" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "772ef76e0829b6990f35c2f407b8f5adf741f30c" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }
@@ -75,7 +75,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1"] }
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "native-tokio", "tls12"] }
-pg_query = "6.1"
+pg_query = "18.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

@@ -118,7 +118,7 @@ pub struct DomainState {
 
 /// Reads the server's `CREATE DOMAIN` statement back into its parts.
 pub fn domain_state(definition: &str) -> Option<DomainState> {
-    let parsed = pg_query::parse(definition).ok()?;
+    let parsed = pg_query::parse(definition, 0).ok()?;
     let [raw] = parsed.protobuf.stmts.as_slice() else {
         return None;
     };
@@ -292,7 +292,7 @@ fn rule_action(raw: &str) -> Result<(String, usize), String> {
     if comment {
         return Err("Action cannot contain a comment.".into());
     }
-    let parsed = pg_query::parse(text).map_err(|e| format!("Action: {e}"))?;
+    let parsed = pg_query::parse(text, 0).map_err(|e| format!("Action: {e}"))?;
     let stmts = &parsed.protobuf.stmts;
     let allowed = stmts.iter().all(|raw| {
         matches!(
@@ -339,7 +339,7 @@ pub fn create_rule(spec: &CreateRule) -> Result<String, String> {
     ));
     let sql = verified(sql, &["CREATE RULE"])?;
     // The same commands must come out of the finished rule.
-    let parsed = pg_query::parse(&sql).map_err(|e| e.to_string())?;
+    let parsed = pg_query::parse(&sql, 0).map_err(|e| e.to_string())?;
     let actions = match parsed
         .protobuf
         .stmts
@@ -765,7 +765,7 @@ pub fn create_foreign_table(spec: &CreateForeignTable) -> Result<String, String>
 /// Whether running `sql` may have changed the schema, so the diagram and the
 /// tree should be read again. Reads, row changes and session commands do not.
 pub fn changes_schema(sql: &str) -> bool {
-    let Ok(parsed) = pg_query::parse(sql) else {
+    let Ok(parsed) = pg_query::parse(sql, 0) else {
         return false;
     };
     parsed.protobuf.stmts.iter().any(|raw| {

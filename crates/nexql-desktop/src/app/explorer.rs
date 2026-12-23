@@ -1379,6 +1379,8 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let open = query.id.clone();
         let delete = query.id.clone();
+        let name = query.id.clone();
+        let word = crate::snippets::word_of(query);
         let group: SharedString = format!("{kind}-{idx}").into();
         h_flex()
             .id((kind, idx))
@@ -1399,10 +1401,33 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.fg_muted)),
             )
             .child(row_name(query.title.clone()).text_ui())
+            .children(word.map(|word| self.kbd(word)))
             .child(
-                div()
+                h_flex()
                     .opacity(0.)
                     .group_hover(group, |s| s.opacity(1.))
+                    .child(
+                        self.icon_button_sized(
+                            (
+                                match kind {
+                                    "saved-query" => "saved-query-word",
+                                    _ => "db-saved-query-word",
+                                },
+                                idx,
+                            ),
+                            LucideIcon::Tag,
+                            "Snippet word",
+                            false,
+                            20.,
+                            13.,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.ask_snippet_word(&name, window, cx);
+                            },
+                        )),
+                    )
                     .child(
                         self.icon_button_sized(
                             (

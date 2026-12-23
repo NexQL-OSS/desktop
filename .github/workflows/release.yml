@@ -296,6 +296,7 @@ jobs:
           sparse-checkout: |
             CHANGELOG.md
             docs/qa-signoff.md
+            scripts/make-update-list.sh
           sparse-checkout-cone-mode: false
       # The CHANGELOG.md section for the tag, e.g. "## [0.2.0] - ..." for
       # v0.2.0. Empty when there is none: the generated notes still apply.
@@ -318,6 +319,10 @@ jobs:
       - name: Generate checksums
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
+      # Unsigned here on purpose: the maintainer signs it before publishing
+      # the draft (docs/code-signing.md), so no key is ever in CI.
+      - name: List the files for in-app updates
+        run: source/scripts/make-update-list.sh "$GITHUB_REF_NAME" artifacts
       - uses: softprops/action-gh-release@v2
         with:
           draft: true

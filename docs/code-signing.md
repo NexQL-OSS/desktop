@@ -50,6 +50,36 @@ The exe is signed right after the build, so the .zip and the .msi both carry the
 signed exe; then the .msi is signed. Timestamps are SHA-256 from
 `timestamp.acs.microsoft.com`. The signing script is `packaging/windows/sign.ps1`.
 
+## In-app updates (`update.json`)
+
+The `publish` job adds `update.json` to the draft: the version, the channel and
+the SHA-256 of every file. Its signature is made on the maintainer's own
+machine, never in CI, so a stolen GitHub account cannot ship an update that the
+app accepts as signed.
+
+Once, before the first signed release:
+
+1. `scripts/sign-update.sh new-key active-1 active-1.pem`, and the same for
+   `spare-1`. Each prints one line.
+2. Put both lines in `crates/nexql-desktop/src/update_keys.txt` and commit them.
+3. Keep the two private keys in different places, each with a tested backup.
+
+For every release that runs a version with the keys in it:
+
+1. Download every file of the draft into one folder:
+   `gh release download vX.Y.Z --dir release`.
+2. `scripts/sign-update.sh sign active-1 active-1.pem release`. It checks each
+   file against the list first.
+3. `gh release upload vX.Y.Z release/update.json.sig`, then publish the draft.
+
+What the app does (from 0.4): a signature that does not fit, or by a key it
+does not know, stops the update. A release without `update.json.sig` is still
+installed, checked with `SHA256SUMS.txt`, and logged. So do not sign a release
+before the version people update from has the key.
+
+If the active key is lost or leaked, sign with the spare and ship a version with
+a new spare. If both are lost, people have to install the next version by hand.
+
 ## Order
 
 Build, sign, package, sign the installer, upload. `SHA256SUMS.txt` is made in

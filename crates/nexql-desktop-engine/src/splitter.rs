@@ -24,7 +24,7 @@ pub fn split_statements(script: &str) -> Result<Vec<SqlStatement>, EngineError> 
     }
 
     let raw_slices = match pg_query::split_with_parser(script) {
-        Ok(slices) => slices,
+        Ok(slices) => with_leading_comments(script, slices),
         Err(_) => split_by_tokens(script),
     };
 
@@ -52,6 +52,36 @@ pub fn split_statements(script: &str) -> Result<Vec<SqlStatement>, EngineError> 
     }
 
     Ok(out)
+}
+
+/// Since version 18 the parser leaves the comments in front of a statement out
+/// of it. They belong to it: a hint in one has to reach the server, and what
+/// is run is what the person sees. Puts them back.
+fn with_leading_comments<'a>(script: &'a str, slices: Vec<&'a str>) -> Vec<&'a str> {
+    let base = script.as_ptr() as usize;
+    let mut previous_end = 0;
+    slices
+        .into_iter()
+        .map(|slice| {
+            let start = slice.as_ptr() as usize - base;
+            let end = start + slice.len();
+            // Between two statements are `;`, comments and space. The next one
+            // begins after the last `;` that is not in a comment.
+            let mut from = previous_end;
+            let mut at = previous_end;
+            while at < start {
+                at += leading_comments_len(&script[at..start]);
+                if script[at..start].starts_with(';') {
+                    at += 1;
+                    from = at;
+                } else {
+                    break;
+                }
+            }
+            previous_end = end;
+            &script[from.min(start)..end]
+        })
+        .collect()
 }
 
 /// Splits at every top-level `;` token, keeping every chunk, so a
@@ -196,6 +226,23 @@ SELECT 'semi;colon' AS val;
         assert!(stmts[1].sql.contains("CREATE FUNCTION fn_test()"));
         assert!(stmts[1].sql.contains("RETURN 42;"));
         assert_eq!(stmts[2].sql, "SELECT 'semi;colon' AS val");
+    }
+
+    #[test]
+    fn comments_stay_with_the_statement_below_them() {
+        let script = "/*+ SeqScan(t) */ SELECT 1; ;-- a;b\n;\n-- é;\n/* x; */ SELECT 2 -- end\n;";
+        let sql: Vec<String> = split_statements(script)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.sql)
+            .collect();
+        assert_eq!(
+            sql,
+            [
+                "/*+ SeqScan(t) */ SELECT 1",
+                "-- é;\n/* x; */ SELECT 2 -- end"
+            ]
+        );
     }
 
     #[test]

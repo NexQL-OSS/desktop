@@ -207,6 +207,8 @@ impl ToolScope {
         let config = nexql_conn::ConfigFile {
             default_profile: Some(self.profile.clone()),
             update_check: Some(false),
+            // The app keeps its own audit log.
+            audit_log: None,
             profiles: [(self.profile.clone(), profile)].into_iter().collect(),
         };
         let path = dir.join("config.toml");
@@ -244,19 +246,9 @@ fn agent_policy(profile: Option<&nexql_conn::ProfileConfig>) -> nexql_tools::Con
 }
 
 /// Opens a [`ToolSession`] for `scope`. Its connections are always read-only,
-/// whatever the window's mode, so agent tools can never write.
+/// whatever the window's mode, so a tool that runs without being approved can
+/// never write.
 pub async fn read_only_tool_session(scope: ToolScope) -> Result<Arc<ToolSession>, String> {
-    tool_session(scope, AccessMode::Read).await
-}
-
-/// Opens a [`ToolSession`] for `scope` that may do no more than `mode`: the
-/// window's own access mode, so the assistant never has more rights than the
-/// person at the keyboard.
-pub async fn tool_session(scope: ToolScope, mode: AccessMode) -> Result<Arc<ToolSession>, String> {
-    let mut policy =
-        policy_from_profile(scope.profile_config.as_ref(), mode, PolicyCaps::default());
-    // The profile may allow more than the window is using right now.
-    policy.access_mode = mode;
     // The login token the window connected with may have expired.
     let params =
         crate::profiles::refresh_login(&scope.profile, scope.profile_config.as_ref(), scope.params)
@@ -631,19 +623,11 @@ mod tests {
         };
         let scope = ToolScope::new("prod", "shop", params, None);
         let read = rt
-            .block_on(read_only_tool_session(scope.clone()))
+            .block_on(read_only_tool_session(scope))
             .expect("agent session opens without a live server");
         assert_eq!(read.access_mode(), AccessMode::Read);
         let policy = read.connection_policy("prod").expect("profile registered");
         assert_eq!(policy.access_mode, AccessMode::Read);
         assert!(policy.caps.statement_timeout_ms <= AGENT_STATEMENT_TIMEOUT_MS);
-
-        // Even when the window is in WRITE mode, the connection policy built by
-        // `agent_policy` stays READ, so the assistant's session cannot write.
-        // (The `tool_session` doc says "no more than mode"; this is stricter.)
-        let write = rt
-            .block_on(tool_session(scope, AccessMode::Write))
-            .expect("session opens");
-        assert_eq!(write.access_mode(), AccessMode::Read);
     }
 }

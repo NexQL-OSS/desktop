@@ -26,6 +26,7 @@ pub(super) use super::settings_pages::{SettingsForm, SettingsPage};
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
+use crate::connection_marks::{self, Mark};
 use crate::kit::enter;
 
 const IMPORTS: &[(ImportSource, &str)] = &[
@@ -850,6 +851,40 @@ impl NexqlDesktopApp {
                 ),
             ));
 
+        let quiet = connection_marks::count(&self.env.state_store, Mark::WholeTableQuiet);
+        let safety = self
+            .section("Safety", "Questions before a statement runs.")
+            .child(
+                self.setting_row(
+                    "Changes to a whole table",
+                    match quiet {
+                        0 => {
+                            "NexQL asks before UPDATE or DELETE without WHERE, and before TRUNCATE."
+                                .to_string()
+                        }
+                        1 => "Not asked on 1 connection. Production always asks.".to_string(),
+                        n => format!("Not asked on {n} connections. Production always asks."),
+                    },
+                    self.button(
+                        "ask-whole-table-again",
+                        "Ask everywhere again",
+                        if quiet == 0 {
+                            Btn::Disabled
+                        } else {
+                            Btn::Normal
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(why) =
+                            connection_marks::clear(&this.env.state_store, Mark::WholeTableQuiet)
+                        {
+                            this.settings_note = format!("Could not save it: {why}");
+                        }
+                        cx.notify();
+                    })),
+                ),
+            );
+
         let mut list = self
             .section(
                 "Your connections",
@@ -1037,6 +1072,7 @@ impl NexqlDesktopApp {
         }
         vec![
             startup.into_any_element(),
+            safety.into_any_element(),
             list.into_any_element(),
             import.into_any_element(),
         ]

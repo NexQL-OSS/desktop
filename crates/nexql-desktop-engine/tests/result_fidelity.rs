@@ -14,6 +14,14 @@ use nexql_policy::AccessMode;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+/// `scripts/test-pooler.sh` runs these tests through PgBouncer as well.
+fn mode() -> PoolerMode {
+    match std::env::var("NEXQL_TEST_POOLER").as_deref() {
+        Ok("transaction") => PoolerMode::Transaction,
+        _ => PoolerMode::Session,
+    }
+}
+
 async fn connect() -> Option<PinnedSession> {
     let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
         eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
@@ -25,7 +33,7 @@ async fn connect() -> Option<PinnedSession> {
         ..params
     };
     Some(
-        PinnedSession::connect(params, PoolerMode::Session, ActiveQueryRegistry::default())
+        PinnedSession::connect(params, mode(), ActiveQueryRegistry::default())
             .await
             .expect("connect to test database"),
     )

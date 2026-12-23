@@ -175,6 +175,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "dry_run",
+        "Dry run",
+        "Run a change, show what it did and roll it back",
+        Group::Query,
+        "ctrl-e d",
+        PaletteAction::DryRun,
+        true,
+    ),
+    c(
         "cancel_query",
         "Cancel running query",
         "Ask the server to stop it",
@@ -1228,6 +1237,7 @@ mod tests {
                 ("run", "super-enter"),
                 ("explain", "super-shift-enter"),
                 ("explain_analyze", "alt-super-enter"),
+                ("dry_run", "super-e d"),
                 ("cancel_query", "super-shift-x"),
                 ("save_query", "super-s"),
                 ("format_sql", "super-shift-f"),

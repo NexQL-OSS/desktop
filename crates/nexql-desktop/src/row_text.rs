@@ -150,18 +150,18 @@ mod tests {
             insert,
             "INSERT INTO \"public\".\"t\" (id, name, ok, doc)\nVALUES (7, 'O''Brien', NULL, '{\"a\":1}');"
         );
-        pg_query::parse(&insert).expect("the insert parses");
+        pg_query::parse(&insert, 0).expect("the insert parses");
     }
 
     #[test]
     fn filters_wrap_the_statement() {
         let sql = filter_sql("SELECT * FROM t;", "name", "text", Some("x"), true);
         assert!(sql.contains("WHERE q.name = 'x'"), "{sql}");
-        pg_query::parse(&sql).expect("parses");
+        pg_query::parse(&sql, 0).expect("parses");
         let sql = filter_sql("SELECT * FROM t", "Mixed", "text", None, false);
         assert!(sql.contains("q.\"Mixed\" IS NOT NULL"), "{sql}");
         let sql = filter_sql("SELECT 1 AS n", "n", "int4", Some("1"), false);
         assert!(sql.contains("IS DISTINCT FROM 1"), "{sql}");
-        pg_query::parse(&sql).expect("parses");
+        pg_query::parse(&sql, 0).expect("parses");
     }
 }

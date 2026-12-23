@@ -28,9 +28,23 @@ cask "nexql-desktop" do
 
   # The app refuses to replace a copy that Homebrew owns, so `brew upgrade`
   # is the update path (crates/nexql-desktop/src/updater.rs).
+  #
+  # config.toml, themes, snippets, notebooks, exports and the schema index stay:
+  # they are the person's own, or shared with nexql-mcp and the VS Code
+  # extension (docs/adr/006).
   zap trash: [
-    "~/.config/nexql",
-    "~/.local/share/nexql",
+    "~/.config/nexql/keymap.json",
+    "~/.config/nexql/mcp-clients.json",
+    "~/.config/nexql/settings.json",
+    "~/.local/share/nexql/diagnostics",
+    "~/.local/share/nexql/pg-tools",
+    "~/.local/share/nexql/search",
+    "~/.local/share/nexql/spill",
+    "~/.local/share/nexql/state-key.json",
+    "~/.local/share/nexql/state.db*",
+    "~/.local/share/nexql/telemetry-id",
+    "~/.local/share/nexql/told-about-app",
+    "~/.local/share/nexql/updates",
     "~/Library/Application Support/nexql",
     "~/Library/Application Support/dev.nexql.desktop",
     "~/Library/Caches/dev.nexql.desktop",

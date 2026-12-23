@@ -16,6 +16,7 @@ pub enum PaletteAction {
     RunQuery,
     ExplainQuery,
     ExplainAnalyze,
+    DryRun,
     CancelQuery,
     NewTab,
     NewWindow,

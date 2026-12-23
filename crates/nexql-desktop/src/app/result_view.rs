@@ -118,6 +118,8 @@ pub(super) struct ResultViewState {
     pub strip: Option<Strip>,
     /// How SQL INSERT, Markdown and HTML copies and saves are written.
     pub export: RowExportOptions,
+    /// Copies and exports write hidden columns too.
+    pub all_columns: bool,
 }
 
 impl Default for ResultViewState {
@@ -131,6 +133,7 @@ impl Default for ResultViewState {
             pivot: None,
             strip: None,
             export: RowExportOptions::default(),
+            all_columns: false,
         }
     }
 }
@@ -596,6 +599,25 @@ impl NexqlDesktopApp {
                 })),
             );
         }
+        let hidden = if target.is_none() {
+            self.hidden_columns(cx)
+        } else {
+            0
+        };
+        if hidden > 0 {
+            let all = self.result_view_state(target).all_columns;
+            row = row.child(
+                chip(
+                    self,
+                    ("rv-all-columns", 0),
+                    format!("All columns ({hidden} hidden)"),
+                    all,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.update_view(target, cx, |v| v.all_columns ^= true);
+                })),
+            );
+        }
         row = row.child(
             chip(
                 self,
@@ -641,6 +663,8 @@ impl NexqlDesktopApp {
         };
         let state = self.result_view_state(target);
         let order = visible_rows(&out.rows, &out.kinds, &state.filter, state.sort);
+        let wanted = self.columns_to_write(target, out.columns.len(), cx);
+        let out = out.with_columns(&wanted);
         let rows: Vec<&Row> = order.iter().map(|&i| &out.rows[i]).collect();
         let table = source_table(&out.sql).unwrap_or_else(|| DEFAULT_TABLE.into());
         let text = format_rows_with(
@@ -687,6 +711,8 @@ impl NexqlDesktopApp {
         };
         let state = self.result_view_state(target);
         let order = visible_rows(&out.rows, &out.kinds, &state.filter, state.sort);
+        let wanted = self.columns_to_write(target, out.columns.len(), cx);
+        let out = out.with_columns(&wanted);
         let schema: Vec<nexql_desktop_engine::ColumnSchema> = out
             .columns
             .iter()

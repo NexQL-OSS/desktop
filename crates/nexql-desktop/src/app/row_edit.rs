@@ -6,7 +6,7 @@ use gpui_kit::{App, Context};
 use super::NexqlDesktopApp;
 use super::conn_workspace::Workspace;
 use super::result_view::ResultMode;
-use crate::grid::RowRef;
+use crate::grid::{RowRef, select_source_cell};
 use crate::staging::{NewRow, duplicate_cells};
 
 impl Workspace {
@@ -101,7 +101,7 @@ impl NexqlDesktopApp {
         self.ws.selected_cell = Some((row, col));
         self.ws.table.update(cx, |table, cx| {
             // Its event loads the cell into the value box.
-            table.set_selected_cell(row, col, cx);
+            select_source_cell(table, row, col, cx);
             table.scroll_to_row(row, cx);
         });
     }

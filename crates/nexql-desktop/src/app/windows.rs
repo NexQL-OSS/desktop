@@ -360,8 +360,9 @@ impl NexqlDesktopApp {
     fn adopt_settings(&mut self, new: Settings, window: &mut Window, cx: &mut Context<Self>) {
         let old = std::mem::replace(&mut self.env.settings, new);
         let new = self.env.settings.clone();
-        if old.theme != new.theme
-            && let Some(palette) = super::shell::find_palette(&new.theme, &self.custom_themes)
+        let wanted = new.theme_for(self.system_dark);
+        if old.theme_for(self.system_dark) != wanted
+            && let Some(palette) = super::shell::find_palette(wanted, &self.custom_themes)
         {
             self.use_palette(palette, cx);
         }

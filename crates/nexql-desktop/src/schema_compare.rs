@@ -162,7 +162,7 @@ impl Comparison {
             return out;
         }
         let body = statements.join("\n\n");
-        if let Err(e) = pg_query::parse(&body) {
+        if let Err(e) = pg_query::parse(&body, 0) {
             out.push_str(&format!("-- Warning: this script does not parse: {e}\n"));
         }
         out.push('\n');

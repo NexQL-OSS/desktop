@@ -35,8 +35,16 @@ async fn connect_with(mode: PoolerMode, registry: ActiveQueryRegistry) -> Option
     )
 }
 
+/// `scripts/test-pooler.sh` runs these tests through PgBouncer as well.
+fn mode() -> PoolerMode {
+    match std::env::var("NEXQL_TEST_POOLER").as_deref() {
+        Ok("transaction") => PoolerMode::Transaction,
+        _ => PoolerMode::Session,
+    }
+}
+
 async fn connect() -> Option<PinnedSession> {
-    connect_with(PoolerMode::Session, ActiveQueryRegistry::default()).await
+    connect_with(mode(), ActiveQueryRegistry::default()).await
 }
 
 struct Outcome {
@@ -413,7 +421,7 @@ async fn catalog_lists_objects_columns_and_definitions() {
 #[tokio::test]
 async fn a_running_query_can_be_cancelled() {
     let registry = ActiveQueryRegistry::default();
-    let Some(s) = connect_with(PoolerMode::Session, registry.clone()).await else {
+    let Some(s) = connect_with(mode(), registry.clone()).await else {
         return;
     };
     let id = Uuid::new_v4();
@@ -1214,4 +1222,194 @@ async fn terminated_backend_is_detected_as_connection_lost() {
     );
     assert!(s.is_closed());
     assert!(!s.in_transaction());
+}
+
+/// What a dry run must leave as it was: every row of `table`.
+async fn contents(s: &PinnedSession, table: &str) -> Vec<Vec<Option<String>>> {
+    s.query_rows(&format!("SELECT * FROM {table} ORDER BY 1"))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_dry_run_changes_nothing() {
+    let registry = ActiveQueryRegistry::default();
+    let Some(s) = connect_with(mode(), registry.clone()).await else {
+        return;
+    };
+    let schema = fresh_schema(&s).await;
+    let table = format!("{schema}.t");
+    ok(
+        &s,
+        &format!(
+            "CREATE TABLE {table} (id serial PRIMARY KEY, n int, parent int \
+               REFERENCES {table} DEFERRABLE INITIALLY DEFERRED); \
+             INSERT INTO {table} (n) SELECT g FROM generate_series(1, 250) g; \
+             CREATE VIEW {schema}.v AS SELECT id, n FROM {table}; \
+             CREATE RULE r AS ON DELETE TO {schema}.v DO INSTEAD \
+               DELETE FROM {table} WHERE id = old.id"
+        ),
+        AccessMode::Write,
+    )
+    .await;
+    let before = contents(&s, &table).await;
+    let dry = |sql: String| {
+        let s = &s;
+        async move { s.dry_run(Uuid::new_v4(), &sql, AccessMode::Write).await }
+    };
+
+    let done = dry(format!("UPDATE {table} SET n = -n -- all"))
+        .await
+        .unwrap();
+    assert_eq!(
+        (done.affected, done.rows.len(), done.more_rows),
+        (250, 100, true)
+    );
+    assert_eq!(done.columns, ["id", "n", "parent"]);
+    assert!(
+        done.rows[0][1].as_deref().unwrap().starts_with('-'),
+        "new values"
+    );
+    let done = dry(format!("DELETE FROM {table} WHERE id = 7;"))
+        .await
+        .unwrap();
+    assert_eq!((done.affected, done.more_rows), (1, false));
+    assert_eq!(done.rows[0][0].as_deref(), Some("7"));
+    let done = dry(format!(
+        "DELETE FROM {table} WHERE id = 7 RETURNING n AS gone"
+    ))
+    .await
+    .unwrap();
+    assert_eq!(done.columns, ["gone"]);
+    dry(format!("DROP TABLE {table} CASCADE")).await.unwrap();
+    // The rule returns no rows, so the statement runs as it was written.
+    let done = dry(format!("DELETE FROM {schema}.v WHERE id < 3"))
+        .await
+        .unwrap();
+    assert!(done.rows.is_empty());
+    assert_eq!(contents(&s, &table).await, before);
+
+    // Errors, also the ones PostgreSQL would only find at COMMIT.
+    let code = |r: Result<_, EngineError>| match r {
+        Err(EngineError::Database(info)) => info.code,
+        other => panic!("{other:?}"),
+    };
+    let insert = |values: &str| format!("INSERT INTO {table} VALUES ({values})");
+    assert_eq!(code(dry(insert("1, 1")).await), "23505");
+    assert_eq!(code(dry(insert("900, 1, 901")).await), "23503");
+    assert!(!s.in_transaction());
+    assert_eq!(
+        contents(&s, &table).await,
+        before,
+        "and the session still works"
+    );
+
+    // READ mode, and what a rollback cannot undo.
+    for (sql, mode) in [
+        (insert("901, 1"), AccessMode::Read),
+        ("VACUUM".to_string(), AccessMode::Write),
+        (format!("{}; COMMIT", insert("902, 1")), AccessMode::Write),
+    ] {
+        assert!(
+            s.dry_run(Uuid::new_v4(), &sql, mode).await.is_err(),
+            "{sql}"
+        );
+    }
+
+    // Inside a transaction only the dry run is undone, timeouts included.
+    s.apply_statement_timeout(12_345).await.unwrap();
+    ok(
+        &s,
+        &format!("BEGIN; UPDATE {table} SET n = 0 WHERE id = 1"),
+        AccessMode::Write,
+    )
+    .await;
+    let done = dry(format!("DELETE FROM {table}")).await.unwrap();
+    assert_eq!(done.affected, 250);
+    assert_eq!(code(dry(insert("1, 1")).await), "23505");
+    assert!(s.in_transaction() && !s.tx_aborted());
+    let settings = ok(
+        &s,
+        "SHOW statement_timeout; SHOW lock_timeout",
+        AccessMode::Write,
+    )
+    .await;
+    assert_eq!(settings.cell(0, 0, 0).as_deref(), Some("12345ms"));
+    assert_eq!(settings.cell(1, 0, 0).as_deref(), Some("0"));
+    let own = ok(
+        &s,
+        &format!("SELECT n FROM {table} WHERE id = 1"),
+        AccessMode::Write,
+    )
+    .await;
+    assert_eq!(own.cell(0, 0, 0).as_deref(), Some("0"));
+    ok(&s, "ROLLBACK", AccessMode::Write).await;
+    s.apply_statement_timeout(0).await.unwrap();
+
+    // Cancelled halfway: rolled back, and the connection is free again.
+    let id = Uuid::new_v4();
+    let slow = format!("UPDATE {table} SET n = 5 WHERE pg_sleep(0.2) IS NOT NULL");
+    let cancel = async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(registry.cancel(id).await.unwrap());
+    };
+    let (result, ()) = tokio::join!(s.dry_run(id, &slow, AccessMode::Write), cancel);
+    assert_eq!(code(result), "57014");
+    assert_eq!(contents(&s, &table).await, before);
+
+    // A row that another session holds is not waited for long.
+    let other = connect().await.unwrap();
+    ok(
+        &other,
+        &format!("BEGIN; DELETE FROM {table} WHERE id = 1"),
+        AccessMode::Write,
+    )
+    .await;
+    assert_eq!(code(dry(format!("DELETE FROM {table}")).await), "55P03");
+    ok(&other, "ROLLBACK", AccessMode::Write).await;
+    ok(
+        &s,
+        &format!("DROP SCHEMA {schema} CASCADE"),
+        AccessMode::Write,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn show_and_new_syntax_run_where_the_server_knows_them() {
+    let Some(s) = connect().await else { return };
+    let major = s.server_major().expect("the server says its version");
+    let shown = ok(&s, "SHOW server_version_num", AccessMode::Read).await;
+    let number: u32 = shown.cell(0, 0, 0).unwrap().parse().unwrap();
+    assert_eq!(number / 10_000, major);
+    let refused = run(&s, "SET work_mem = '1MB'", AccessMode::Read).await;
+    assert!(matches!(
+        refused.result,
+        Err(EngineError::ReadOnlyBlocked(_))
+    ));
+
+    if major >= 18 {
+        // A window of PostgreSQL 18: reading with it, and writing with it.
+        let schema = fresh_schema(&s).await;
+        ok(
+            &s,
+            &format!("CREATE TABLE {schema}.t (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)"),
+            AccessMode::Write,
+        )
+        .await;
+        let sql = format!("INSERT INTO {schema}.t VALUES (4) RETURNING old.a, new.b");
+        let out = ok(&s, &sql, AccessMode::Write).await;
+        assert_eq!(
+            (out.cell(0, 0, 0), out.cell(0, 0, 1)),
+            (None, Some("8".into()))
+        );
+        let sql = format!("EXPLAIN UPDATE {schema}.t SET a = 1 RETURNING WITH (OLD AS o) o.a");
+        ok(&s, &sql, AccessMode::Read).await;
+        ok(
+            &s,
+            &format!("DROP SCHEMA {schema} CASCADE"),
+            AccessMode::Write,
+        )
+        .await;
+    }
 }

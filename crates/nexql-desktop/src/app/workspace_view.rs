@@ -47,10 +47,13 @@ pub(super) fn show_problem(
         if let Some(problem) = problem {
             let start = text.offset_to_position(problem.range.start.min(text.len()));
             let end = text.offset_to_position(problem.range.end.min(text.len()));
-            diagnostics.push(
-                Diagnostic::new(start..end, problem.message)
-                    .with_severity(DiagnosticSeverity::Error),
-            );
+            diagnostics.push(Diagnostic::new(start..end, problem.message).with_severity(
+                if problem.uncertain {
+                    DiagnosticSeverity::Hint
+                } else {
+                    DiagnosticSeverity::Error
+                },
+            ));
         }
         cx.notify();
     }
@@ -76,6 +79,7 @@ impl NexqlDesktopApp {
             sql,
             conn: self.ws.profile.is_some().then(|| self.ws.key()),
             file: None,
+            columns: None,
             used: 0,
         });
         self.select_tab(self.tabs.len() - 1, window, cx);
@@ -245,6 +249,7 @@ impl NexqlDesktopApp {
                         sql: tab.sql,
                         conn: tab.conn,
                         file: None,
+                        columns: None,
                         used: 0,
                     },
                 );
@@ -504,7 +509,11 @@ impl NexqlDesktopApp {
                         .ml_3()
                         .gap_1()
                         .items_center()
-                        .text_color(self.c(self.palette.err))
+                        .text_color(self.c(if problem.uncertain {
+                            self.palette.fg_muted
+                        } else {
+                            self.palette.err
+                        }))
                         .child(Icon::new(LucideIcon::CircleAlert).size(zpx(13.)))
                         .child(problem.message.clone()),
                 )

@@ -6,13 +6,16 @@ use std::collections::BTreeSet;
 use std::ops::Range;
 use std::rc::Rc;
 
+use crate::snippets::{Expanded, Snippet, expand, in_text};
 use gpui_kit::component::input::{CompletionProvider, Rope, RopeExt as _};
 use gpui_kit::{App, Task, Window};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit,
     TextEdit,
 };
-use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind, split_statements};
+use nexql_desktop_engine::{
+    CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind, PARSER_MAJOR, split_statements,
+};
 
 const MAX_SUGGESTIONS: usize = 60;
 
@@ -299,6 +302,34 @@ pub fn complete(index: &SchemaIndex, text: &str, offset: usize) -> (Range<usize>
 /// connecting.
 pub struct SqlCompletion {
     pub index: Rc<RefCell<SchemaIndex>>,
+    pub snippets: Rc<RefCell<Vec<Snippet>>>,
+    /// What the last list offered, and where it would go. The app compares it
+    /// with the next change to see that a snippet was chosen.
+    pub offered: OfferedSnippets,
+}
+
+pub type OfferedSnippets = Rc<RefCell<Vec<(usize, Expanded)>>>;
+
+/// The snippets whose word starts with the one at `offset`, as `(title, word,
+/// expanded)`. None inside a string or a comment.
+fn matching_snippets<'a>(
+    snippets: &'a [Snippet],
+    text: &str,
+    offset: usize,
+) -> Vec<(&'a Snippet, Expanded)> {
+    let range = word_before(text, offset);
+    let typed = text[range.clone()].to_lowercase();
+    if typed.is_empty() || text[..range.start].ends_with('.') || in_text(text, range.start) {
+        return Vec::new();
+    }
+    let mut found: Vec<_> = snippets
+        .iter()
+        .filter(|s| s.word.to_lowercase().starts_with(&typed))
+        .map(|s| (s, expand(&s.body)))
+        .collect();
+    // The word itself before longer ones.
+    found.sort_by_key(|(s, _)| (s.word.len(), s.word.clone()));
+    found
 }
 
 impl CompletionProvider for SqlCompletion {
@@ -316,9 +347,24 @@ impl CompletionProvider for SqlCompletion {
             start: text.offset_to_position(range.start),
             end: text.offset_to_position(range.end),
         };
-        let items = candidates
-            .into_iter()
-            .map(|c| CompletionItem {
+        let snippets = self.snippets.borrow();
+        let found = matching_snippets(&snippets, &source, offset);
+        *self.offered.borrow_mut() = found
+            .iter()
+            .map(|(_, expanded)| (range.start, expanded.clone()))
+            .collect();
+        let snippet_items = found.into_iter().map(|(snippet, expanded)| CompletionItem {
+            label: snippet.word.clone(),
+            detail: Some(format!("snippet · {}", snippet.title)),
+            kind: Some(CompletionItemKind::SNIPPET),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                range: replace,
+                new_text: expanded.text,
+            })),
+            ..Default::default()
+        });
+        let items = snippet_items
+            .chain(candidates.into_iter().map(|c| CompletionItem {
                 label: c.text.clone(),
                 detail: (!c.detail.is_empty()).then_some(c.detail),
                 kind: Some(match c.kind {
@@ -333,7 +379,7 @@ impl CompletionProvider for SqlCompletion {
                     new_text: c.text,
                 })),
                 ..Default::default()
-            })
+            }))
             .collect();
         Task::ready(Ok(CompletionResponse::Array(items)))
     }
@@ -351,6 +397,23 @@ impl CompletionProvider for SqlCompletion {
 pub struct SyntaxProblem {
     pub range: Range<usize>,
     pub message: String,
+    /// The server is newer than the parser and may accept it.
+    pub uncertain: bool,
+}
+
+impl SyntaxProblem {
+    /// The same problem for a server of version `major`: past what the parser
+    /// knows, it may be new syntax instead of a mistake.
+    pub fn on_server(mut self, major: Option<u32>) -> Self {
+        if major.is_some_and(|major| major > PARSER_MAJOR) {
+            self.uncertain = true;
+            self.message = format!(
+                "Newer than this parser? NexQL checks PostgreSQL {PARSER_MAJOR} syntax: {}",
+                self.message
+            );
+        }
+        self
+    }
 }
 
 /// Parses each statement and reports the first one PostgreSQL rejects.
@@ -358,7 +421,7 @@ pub fn syntax_problem(sql: &str) -> Option<SyntaxProblem> {
     if sql.trim().is_empty() {
         return None;
     }
-    let error = pg_query::parse(sql).err()?;
+    let error = pg_query::parse(sql, 0).err()?;
     let message = error.to_string();
     let message = message
         .strip_prefix("Invalid statement: ")
@@ -368,7 +431,7 @@ pub fn syntax_problem(sql: &str) -> Option<SyntaxProblem> {
     let failing = split_statements(sql).ok().and_then(|statements| {
         statements
             .into_iter()
-            .find(|s| pg_query::parse(&s.sql).is_err())
+            .find(|s| pg_query::parse(&s.sql, 0).is_err())
             .map(|s| s.start_byte..s.end_byte)
     });
     let scope = failing.unwrap_or(0..sql.len());
@@ -389,7 +452,11 @@ pub fn syntax_problem(sql: &str) -> Option<SyntaxProblem> {
             let start = sql[..end].char_indices().last().map_or(0, |(i, _)| i);
             start..end
         });
-    Some(SyntaxProblem { range, message })
+    Some(SyntaxProblem {
+        range,
+        message,
+        uncertain: false,
+    })
 }
 
 #[cfg(test)]
@@ -435,6 +502,32 @@ mod tests {
             .into_iter()
             .map(|c| c.text)
             .collect()
+    }
+
+    #[test]
+    fn snippets_are_offered_for_their_word_but_not_in_text() {
+        let snippet = |word: &str, body: &str| Snippet {
+            word: word.into(),
+            title: "t".into(),
+            body: body.into(),
+        };
+        let all = [
+            snippet("topten", "SELECT 10"),
+            snippet("top", "SELECT * FROM $1"),
+        ];
+        let words = |text: &str| -> Vec<String> {
+            matching_snippets(&all, text, text.len())
+                .iter()
+                .map(|(s, _)| s.word.clone())
+                .collect()
+        };
+        assert_eq!(words("top"), ["top", "topten"]);
+        assert_eq!(words("SELECT 1; TOPT"), ["topten"]);
+        assert_eq!(words("SELECT 'top"), Vec::<String>::new());
+        assert_eq!(words("-- top"), Vec::<String>::new());
+        assert_eq!(words("o.top"), Vec::<String>::new());
+        assert_eq!(words("SELECT "), Vec::<String>::new());
+        assert_eq!(matching_snippets(&all, "top", 3)[0].1.stops, [14..14]);
     }
 
     #[test]

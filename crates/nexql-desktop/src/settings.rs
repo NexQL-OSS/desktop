@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{self, KeySet, Keymap};
 
 pub const DEFAULT_THEME: &str = "nexql-sentinel-prod";
+/// The light theme when following the system and none was picked.
+pub const DEFAULT_LIGHT_THEME: &str = "nexql-paper-white";
 
 /// The `schema_version` this build writes.
 pub const SETTINGS_VERSION: u32 = 1;
@@ -44,7 +46,13 @@ pub struct Settings {
     /// A higher number from a newer app is kept; 0 is a file from before 0.3,
     /// which had no version, until it is saved again.
     pub schema_version: u32,
+    /// The theme while `theme_mode` is `fixed`.
     pub theme: String,
+    /// `system` uses `theme_light` or `theme_dark`, whichever the system asks
+    /// for. Anything else reads as `fixed`.
+    pub theme_mode: String,
+    pub theme_light: String,
+    pub theme_dark: String,
     /// Result rows kept in memory before they spill to an encrypted file.
     pub results_memory_mb: u32,
     /// A connection left in the background this long is closed; 0 keeps them
@@ -106,6 +114,9 @@ impl Default for Settings {
         Self {
             schema_version: SETTINGS_VERSION,
             theme: DEFAULT_THEME.into(),
+            theme_mode: "fixed".into(),
+            theme_light: DEFAULT_LIGHT_THEME.into(),
+            theme_dark: DEFAULT_THEME.into(),
             results_memory_mb: 128,
             idle_close_minutes: 30,
             privacy: PrivacyMode::Standard,
@@ -264,6 +275,19 @@ impl Settings {
     /// next save ends it.
     pub fn just_updated_to_0_3(&self) -> bool {
         self.schema_version == 0 && self.onboarding_done
+    }
+
+    pub fn follows_system_theme(&self) -> bool {
+        self.theme_mode.eq_ignore_ascii_case("system")
+    }
+
+    /// The theme to show while the system is dark or light.
+    pub fn theme_for(&self, system_dark: bool) -> &str {
+        match (self.follows_system_theme(), system_dark) {
+            (false, _) => &self.theme,
+            (true, true) => &self.theme_dark,
+            (true, false) => &self.theme_light,
+        }
     }
 
     /// The default shortcuts in force on this machine.

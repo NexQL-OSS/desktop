@@ -29,6 +29,8 @@ pub(super) struct SavedTab {
     conn: Option<WorkspaceKey>,
     #[serde(default)]
     file: Option<SqlFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    columns: Option<crate::column_layout::SavedColumns>,
 }
 
 /// Sidebar sections that can be folded; the explorer's keys are static.
@@ -165,6 +167,7 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
                     sql: t.sql.clone(),
                     conn: t.conn.clone(),
                     file: t.file.clone(),
+                    columns: t.columns.clone(),
                     used: 0,
                 })
                 .collect()
@@ -178,6 +181,7 @@ pub(super) fn tabs_from(saved: Option<&SavedWorkspace>) -> Vec<QueryTab> {
             sql: WELCOME_SQL.into(),
             conn: None,
             file: None,
+            columns: None,
             used: 0,
         }]
     } else {
@@ -256,6 +260,7 @@ impl NexqlDesktopApp {
                     sql: t.sql.clone(),
                     conn: t.conn.clone(),
                     file: t.file.clone(),
+                    columns: t.columns.clone(),
                 })
                 .collect(),
             active_tab: self.active_tab,
@@ -306,7 +311,12 @@ impl NexqlDesktopApp {
             profile_id: self.ws.profile.clone(),
             database_name: self.live().map(|_| self.database_name()),
             sql_text: tab.sql.clone(),
-            tags_json: "[]".into(),
+            // Its snippet word stays when the text is saved again.
+            tags_json: self
+                .saved_queries
+                .iter()
+                .find(|q| q.id == tab.id.to_string())
+                .map_or_else(|| "[]".into(), |q| q.tags_json.clone()),
             updated_at: chrono::Utc::now().timestamp(),
         };
         match self.env.state_store.upsert_saved_query(&query) {
@@ -324,6 +334,7 @@ impl NexqlDesktopApp {
             .state_store
             .list_saved_queries()
             .unwrap_or_default();
+        self.reload_snippets();
     }
 
     pub(super) fn open_saved_query(

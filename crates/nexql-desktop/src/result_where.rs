@@ -166,7 +166,7 @@ fn table_browse(
         },
     };
     stmt.where_clause = Some(Box::new(combined));
-    let sql = pg_query::deparse(&tree).ok()?;
+    let sql = pg_query::deparse(&tree, Default::default()).ok()?;
     Some(format!("{sql};\n"))
 }
 

@@ -120,7 +120,7 @@ pub fn build_copy_in_sql(table: &str, mappings: &[ColumnMapping]) -> Result<Stri
         "COPY {table} ({}) FROM STDIN WITH (FORMAT text)",
         cols.join(", ")
     );
-    pg_query::parse(&sql).map_err(|e| format!("Invalid COPY statement: {e}"))?;
+    pg_query::parse(&sql, 0).map_err(|e| format!("Invalid COPY statement: {e}"))?;
     Ok(sql)
 }
 

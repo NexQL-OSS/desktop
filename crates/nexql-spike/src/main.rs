@@ -193,7 +193,7 @@ fn analyze_sql(sql: &str) -> SqlParseSummary {
             message: "Empty buffer".to_string(),
         };
     }
-    match pg_query::parse(sql) {
+    match pg_query::parse(sql, 0) {
         Ok(parsed) => {
             let count = parsed.protobuf.stmts.len();
             SqlParseSummary {

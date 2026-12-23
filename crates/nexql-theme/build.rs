@@ -13,6 +13,8 @@ use serde_json::Value;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContributedTheme {
+    /// What VS Code saves in its settings, since themes 0.2.
+    id: Option<String>,
     label: String,
     path: String,
     ui_theme: String,
@@ -29,6 +31,7 @@ struct ExtensionManifest {
 }
 
 struct ManifestEntry {
+    vsc_id: String,
     label: String,
     filename: String,
     ui_theme: String,
@@ -65,6 +68,28 @@ fn theme_kind_expr(ui_theme: &str) -> &'static str {
     }
 }
 
+/// `(id, replacement)` of each theme that leaves or has left the package, from
+/// the one-line entries of `src/retired.mjs`. Older themes have no such file.
+fn retired_themes(source: &str) -> Vec<(&str, &str)> {
+    let value = |line: &'_ str, key: &str| -> Option<(usize, usize)> {
+        let start = line.find(&format!("{key}: \""))? + key.len() + 3;
+        Some((start, start + line[start..].find('"')?))
+    };
+    source
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("{ id:"))
+        .map(|line| {
+            let field = |key| {
+                let (from, to) = value(line, key)
+                    .unwrap_or_else(|| panic!("no {key} in vsc-themes/src/retired.mjs: {line}"));
+                &line[from..to]
+            };
+            (field("id"), field("replacement"))
+        })
+        .collect()
+}
+
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     // The vsc-themes checkout: a sibling of this repository, at the commit in
@@ -98,6 +123,7 @@ fn main() {
                 .unwrap_or_else(|| panic!("bad theme path {:?} in vsc-themes/package.json", t.path))
                 .to_string();
             ManifestEntry {
+                vsc_id: t.id.unwrap_or_else(|| t.label.clone()),
                 label: t.label,
                 filename,
                 ui_theme: t.ui_theme,
@@ -219,12 +245,25 @@ fn main() {
         let kind = theme_kind_expr(&entry.ui_theme);
 
         out.push_str(&format!(
-            "    ThemeSpec {{\n        id: {id:?},\n        label: {:?},\n        kind: {kind},\n        bg0: 0x{bg0:08X},\n        bg1: 0x{bg1:08X},\n        bg2: 0x{bg2:08X},\n        border: 0x{border:08X},\n        border_strong: 0x{border_strong:08X},\n        fg0: 0x{fg0:08X},\n        fg1: 0x{fg1:08X},\n        fg_muted: 0x{fg_muted:08X},\n        accent: 0x{accent:08X},\n        accent_fg: 0x{accent_fg:08X},\n        status_bg: 0x{status_bg:08X},\n        status_fg: 0x{status_fg:08X},\n        ok: 0x{ok:08X},\n        warn: 0x{warn:08X},\n        err: 0x{err:08X},\n    }},\n",
-            entry.label
+            "    ThemeSpec {{\n        id: {id:?},\n        vsc_id: {:?},\n        label: {:?},\n        kind: {kind},\n        bg0: 0x{bg0:08X},\n        bg1: 0x{bg1:08X},\n        bg2: 0x{bg2:08X},\n        border: 0x{border:08X},\n        border_strong: 0x{border_strong:08X},\n        fg0: 0x{fg0:08X},\n        fg1: 0x{fg1:08X},\n        fg_muted: 0x{fg_muted:08X},\n        accent: 0x{accent:08X},\n        accent_fg: 0x{accent_fg:08X},\n        status_bg: 0x{status_bg:08X},\n        status_fg: 0x{status_fg:08X},\n        ok: 0x{ok:08X},\n        warn: 0x{warn:08X},\n        err: 0x{err:08X},\n    }},\n",
+            entry.vsc_id, entry.label
         ));
     }
 
     out.push_str("];\n");
+
+    let retired_path = themes_root.join("src/retired.mjs");
+    println!("cargo:rerun-if-changed={}", retired_path.display());
+    let retired = fs::read_to_string(&retired_path).unwrap_or_default();
+    out.push_str("pub static RETIRED_THEMES: &[(&str, &str)] = &[\n");
+    for (id, replacement) in retired_themes(&retired) {
+        out.push_str(&format!("    ({id:?}, {replacement:?}),\n"));
+    }
+    out.push_str("];\n");
+    out.push_str(&format!(
+        "#[cfg(test)]\nconst THEMES_IN_PACKAGE: usize = {};\n",
+        manifest_raw.matches("\"uiTheme\"").count()
+    ));
 
     let out_dir = Path::new(&env::var("OUT_DIR").expect("OUT_DIR")).join("generated_themes.rs");
     fs::write(&out_dir, out).expect("write generated_themes.rs");

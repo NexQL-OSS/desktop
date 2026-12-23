@@ -268,7 +268,7 @@ mod tests {
         assert!(!raw.contains("TOP_SECRET_PW"));
         assert!(!raw.contains("secret.db.internal"));
         let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(parsed["themes_compiled"], 39);
+        assert_eq!(parsed["themes_compiled"], builtin_themes().len());
         assert_eq!(parsed["telemetry_opt_in"], false);
 
         #[cfg(unix)]

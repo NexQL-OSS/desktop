@@ -17,11 +17,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The oldest and the newest supported server on every pull request, all five
+  # on main and before a release.
+  servers:
+    runs-on: ubuntu-24.04
+    outputs:
+      versions: ${{ steps.pick.outputs.versions }}
+    steps:
+      - id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then versions='[15, 19]'; else versions='[15, 16, 17, 18, 19]'; fi
+          echo "versions=$versions" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: servers
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ${{ fromJSON(needs.servers.outputs.versions) }}
+    name: check (PostgreSQL ${{ matrix.postgres }})
     runs-on: ubuntu-24.04
     services:
       postgres:
-        image: postgres:17
+        image: postgres:${{ matrix.postgres }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -49,7 +69,8 @@ jobs:
             libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-xcb-dev libxcb1-dev libdbus-1-dev \
             libfontconfig-dev libfreetype-dev \
-            openssh-server openssh-client
+            openssh-server openssh-client pgbouncer
+          sudo systemctl stop pgbouncer || true
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -69,6 +90,9 @@ jobs:
         working-directory: desktop
       - name: Test SSH tunnel
         run: scripts/test-ssh.sh
+        working-directory: desktop
+      - name: Test through PgBouncer, transaction and session mode
+        run: scripts/test-pooler.sh
         working-directory: desktop
 
   # Dependency and source hygiene; nothing is compiled. deny.toml lists the

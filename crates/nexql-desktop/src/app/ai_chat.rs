@@ -2190,7 +2190,7 @@ async fn serve_turn(
     }
     let database = match turn.scope.clone() {
         Some(scope) => {
-            let session = crate::ext::tool_session(scope, AccessMode::Read).await?;
+            let session = crate::ext::read_only_tool_session(scope).await?;
             let router = || {
                 nexql_tools::ToolRouter::new(session.clone())
                     .with_profile(turn.tool_profile)
@@ -2416,7 +2416,7 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
         None => {
             let mut backends: Vec<Arc<dyn ToolBackend>> = Vec::new();
             if let Some(scope) = scope {
-                match crate::ext::tool_session(scope, access).await {
+                match crate::ext::read_only_tool_session(scope).await {
                     Ok(tool_session) => {
                         let router = nexql_tools::ToolRouter::new(tool_session.clone())
                             .with_profile(tool_profile)

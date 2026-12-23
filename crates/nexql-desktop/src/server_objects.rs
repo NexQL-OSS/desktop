@@ -136,7 +136,7 @@ fn options(items: &[String], prefix: &str) -> String {
 /// smuggle another statement in.
 fn checked(sql: String, count: usize) -> Result<String, String> {
     let parsed =
-        pg_query::parse(&sql).map_err(|e| format!("The generated SQL does not parse: {e}"))?;
+        pg_query::parse(&sql, 0).map_err(|e| format!("The generated SQL does not parse: {e}"))?;
     let found = parsed.protobuf.stmts.len();
     if found == count {
         Ok(sql)
@@ -265,7 +265,7 @@ pub fn server_object_script(s: ServerObjectScript, o: &ServerObject) -> Result<S
             let statements = if o.definition.is_empty() {
                 1
             } else {
-                pg_query::parse(&o.definition)
+                pg_query::parse(&o.definition, 0)
                     .map_err(|e| format!("The definition does not parse: {e}"))?
                     .protobuf
                     .stmts
@@ -441,7 +441,7 @@ mod tests {
                 }
             }
             assert!(!new_server_object_script(kind).is_empty());
-            pg_query::parse(&new_server_object_script(kind)).unwrap();
+            pg_query::parse(&new_server_object_script(kind), 0).unwrap();
         }
     }
 

@@ -12,6 +12,7 @@ use nexql_policy::AccessMode;
 use tokio::sync::broadcast::error::RecvError;
 
 use super::conn_workspace::WorkspaceKey;
+use super::query::PendingRun;
 use super::server_tree::ServerList;
 use super::{CatalogSnapshot, NexqlDesktopApp, RailSection, UiEvent};
 use crate::completion::SchemaIndex;
@@ -537,6 +538,7 @@ impl NexqlDesktopApp {
             mode_label(self.ws.access_mode)
         ));
         self.explain_read_mode_once(cx);
+        self.mention_old_server_once(cx);
         // Until someone looks inside the database, its server's list of
         // databases is all that is read.
         if self.ws.schema_wanted || self.unfolded_dbs.contains(&self.ws.key().label()) {
@@ -546,7 +548,7 @@ impl NexqlDesktopApp {
         }
         if let Some(pending) = self.ws.pending_run.take() {
             let mode = limit_mode(pending.mode, self.ws.access_ceiling);
-            self.run_with_sent(pending.sql, mode, pending.origin, pending.sent, cx);
+            self.start_run(PendingRun { mode, ..pending }, cx);
         }
     }
 

@@ -54,6 +54,8 @@ pub(super) struct PendingRun {
     pub mode: AccessMode,
     pub origin: Origin,
     pub sent: Option<SentSql>,
+    /// The person was asked about changing a whole table and said yes.
+    pub confirmed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,7 +200,7 @@ impl NexqlDesktopApp {
 
     /// The selected SQL, or the statement the caret is on, along with its tab
     /// id and byte range in the tab text.
-    fn active_sql_span(
+    pub(super) fn active_sql_span(
         &self,
         whole_tab: bool,
         cx: &Context<Self>,
@@ -412,6 +414,29 @@ impl NexqlDesktopApp {
         sent: Option<SentSql>,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.start_run(
+            PendingRun {
+                sql,
+                mode,
+                origin,
+                sent,
+                confirmed: false,
+            },
+            cx,
+        )
+    }
+
+    /// Starts `run`, or puts up the question it needs first, which starts it
+    /// when the answer is yes. Returns false, with a message, when neither is
+    /// possible.
+    pub(super) fn start_run(&mut self, run: PendingRun, cx: &mut Context<Self>) -> bool {
+        let PendingRun {
+            sql,
+            mode,
+            origin,
+            sent,
+            confirmed,
+        } = run;
         if sql.trim().is_empty() {
             return false;
         }
@@ -425,6 +450,7 @@ impl NexqlDesktopApp {
                 mode,
                 origin,
                 sent,
+                confirmed,
             });
             self.reconnect(cx);
             return true;
@@ -446,6 +472,7 @@ impl NexqlDesktopApp {
                 mode,
                 origin,
                 sent,
+                confirmed,
             });
             self.reconnect(cx);
             return true;
@@ -485,6 +512,25 @@ impl NexqlDesktopApp {
             );
             return false;
         }
+        // A shortcut or the assistant, while a dialog waits for an answer.
+        if self.ws.whole_table.is_some() || self.ws.dry_run.is_some() {
+            self.log("Not run: answer the open question first.");
+            return false;
+        }
+        if !confirmed {
+            let changes = self.changes_to_confirm(&sql, mode, origin);
+            if !changes.is_empty() {
+                let run = PendingRun {
+                    sql,
+                    mode,
+                    origin,
+                    sent,
+                    confirmed,
+                };
+                self.ask_whole_table(run, changes, cx);
+                return true;
+            }
+        }
         if origin != Origin::Explain {
             self.reset_results(cx);
         }
@@ -499,6 +545,23 @@ impl NexqlDesktopApp {
             .as_ref()
             .map(|s| s.recorded(&sql))
             .unwrap_or_else(|| sql.clone());
+
+        // The columns hidden or moved in this tab before.
+        if origin != Origin::Explain {
+            match (&sent, origin) {
+                (Some(sent), _) => self.ws.result_tab = Some(sent.tab),
+                (None, Origin::Editor) => {}
+                (None, _) => self.ws.result_tab = None,
+            }
+            let saved = self
+                .ws
+                .result_tab
+                .and_then(|id| self.tabs.iter().find(|t| t.id == id))
+                .and_then(|t| t.columns.clone());
+            self.ws.table.update(cx, |table, _| {
+                table.delegate_mut().set_saved_columns(saved);
+            });
+        }
 
         let id = Uuid::new_v4();
         let started = Instant::now();
@@ -580,7 +643,7 @@ impl NexqlDesktopApp {
                 }
             }
             if result.is_ok()
-                && let Ok(fingerprint) = pg_query::fingerprint(&sql)
+                && let Ok(fingerprint) = pg_query::fingerprint(&sql, 0, 0)
             {
                 let _ =
                     store.update_baseline(&fingerprint.hex, duration.as_secs_f64() * 1000.0, now());
@@ -1397,10 +1460,11 @@ impl NexqlDesktopApp {
             let set = delegate
                 .active()
                 .ok_or_else(|| std::io::Error::other("there are no results to export"))?;
+            let columns = self.columns_to_write(None, set.schema.len(), cx);
             if json {
-                export_json(&path, set)
+                export_json(&path, set, &columns)
             } else {
-                export_csv(&path, set)
+                export_csv(&path, set, &columns)
             }
         });
         match outcome {
@@ -1433,11 +1497,16 @@ impl NexqlDesktopApp {
             sql_for_audit = set.sql.clone();
             let table = crate::result_analysis::source_table(&set.sql)
                 .unwrap_or_else(|| DEFAULT_TABLE.into());
-            let names: Vec<String> = set.schema.iter().map(|c| c.name.clone()).collect();
-            let types: Vec<String> = set.schema.iter().map(|c| c.pg_type.clone()).collect();
+            let columns = self.columns_to_write(None, set.schema.len(), cx);
+            let schema = || columns.iter().map(|&c| &set.schema[c]);
+            let names: Vec<String> = schema().map(|c| c.name.clone()).collect();
+            let types: Vec<String> = schema().map(|c| c.pg_type.clone()).collect();
             let mut writer = RowWriter::new(create_private(&path)?, format, options, &table);
             writer.columns(&names, &types)?;
-            set.for_each_row(|values| writer.row(values))?;
+            set.for_each_row(|values| {
+                let row: Vec<_> = columns.iter().map(|&c| values[c].clone()).collect();
+                writer.row(&row)
+            })?;
             writer.finish().map(|(_, rows)| rows)
         });
         match outcome {
@@ -1475,7 +1544,8 @@ impl NexqlDesktopApp {
                     .active()
                     .ok_or_else(|| "there are no results to export".to_string())?;
                 sql_for_audit = set.sql.clone();
-                export_xlsx(&path, set)
+                let columns = self.columns_to_write(None, set.schema.len(), cx);
+                export_xlsx(&path, set, &columns)
             });
         match outcome {
             Ok(rows) => {

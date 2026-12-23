@@ -374,6 +374,14 @@ impl NexqlDesktopApp {
             .filter(|s| filter.is_empty() || s.label.to_lowercase().contains(&filter))
             .collect();
 
+        let following = self.env.settings.follows_system_theme();
+        // Id and label of the theme picked for light and for dark.
+        let picked = |name: &str| {
+            super::shell::find_palette(name, &self.custom_themes)
+                .map_or_else(|| (name.to_string(), name.to_string()), |t| (t.id, t.label))
+        };
+        let light = picked(&self.env.settings.theme_light);
+        let dark = picked(&self.env.settings.theme_dark);
         let groups: [(&'static str, KindFilter); 3] = [
             ("Dark", |k| k == ThemeKind::Dark),
             ("Light", |k| k == ThemeKind::Light),
@@ -393,7 +401,11 @@ impl NexqlDesktopApp {
                             .w(zpx(240.))
                             .child(Input::new(&self.settings_form.theme_filter).small()),
                     )
-                    .child(self.muted(format!("Current: {}", self.palette.label)))
+                    .child(self.muted(if following {
+                        format!("Light: {}. Dark: {}.", light.1, dark.1)
+                    } else {
+                        format!("Current: {}", self.palette.label)
+                    }))
                     .child(div().flex_1())
                     .child(
                         self.kit()
@@ -405,7 +417,18 @@ impl NexqlDesktopApp {
                             )
                             .on_click(cx.listener(|this, _, _, cx| this.reload_custom_themes(cx))),
                     ),
-            );
+            )
+            .child(self.setting_row(
+                "Follow the system",
+                if following {
+                    "Uses one theme while the system is light and another while it is dark. Pick one of each below."
+                } else {
+                    "Switches between a light and a dark theme together with the system."
+                },
+                self.toggle("follow-system-theme-btn", following, cx, |this, on, _, cx| {
+                    this.set_follow_system_theme(on, cx);
+                }),
+            ));
         if swatches.is_empty() {
             section = section.child(self.muted("No theme matches that filter."));
         }
@@ -417,7 +440,11 @@ impl NexqlDesktopApp {
             }
             let mut grid = h_flex().flex_wrap().gap_2();
             for swatch in members {
-                let selected = swatch.id == self.palette.id;
+                let selected = if following {
+                    swatch.id == light.0 || swatch.id == dark.0
+                } else {
+                    swatch.id == self.palette.id
+                };
                 let id = swatch.id.clone();
                 let kit = self.kit();
                 grid = grid.child(

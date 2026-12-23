@@ -8,7 +8,7 @@
 pkgname=nexql-desktop
 pkgver=0.2.3
 pkgrel=1
-_themes_rev=d0fb61302ca78c6179c35bd26a63154375db654a # same as vsc-themes.ref
+_themes_rev=49ca58a776c16fcec602d901c11a84b3fe76e107 # same as vsc-themes.ref
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NexQL-OSS/desktop"

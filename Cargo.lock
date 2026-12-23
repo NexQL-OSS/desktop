@@ -5498,8 +5498,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-conn"
-version = "0.7.7"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=43cb1f95bb3cafa380333df09853bcef8ef25cb2#43cb1f95bb3cafa380333df09853bcef8ef25cb2"
+version = "0.8.0"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
 dependencies = [
  "chacha20poly1305",
  "deadpool-postgres",
@@ -5524,9 +5524,11 @@ version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "calamine",
  "chrono",
+ "ed25519-dalek",
  "embed-resource",
  "flate2",
  "fs2",
@@ -5623,8 +5625,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-index"
-version = "0.7.7"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=43cb1f95bb3cafa380333df09853bcef8ef25cb2#43cb1f95bb3cafa380333df09853bcef8ef25cb2"
+version = "0.8.0"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5651,8 +5653,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-policy"
-version = "0.7.7"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=43cb1f95bb3cafa380333df09853bcef8ef25cb2#43cb1f95bb3cafa380333df09853bcef8ef25cb2"
+version = "0.8.0"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
 dependencies = [
  "pg_query",
  "serde",
@@ -5663,8 +5665,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-proto"
-version = "0.7.7"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=43cb1f95bb3cafa380333df09853bcef8ef25cb2#43cb1f95bb3cafa380333df09853bcef8ef25cb2"
+version = "0.8.0"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
 dependencies = [
  "async-trait",
  "axum",
@@ -5712,8 +5714,8 @@ dependencies = [
 
 [[package]]
 name = "nexql-tools"
-version = "0.7.7"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=43cb1f95bb3cafa380333df09853bcef8ef25cb2#43cb1f95bb3cafa380333df09853bcef8ef25cb2"
+version = "0.8.0"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6702,9 +6704,9 @@ dependencies = [
 
 [[package]]
 name = "pg_query"
-version = "6.2.1"
+version = "18.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da43168013d137b3ca49b0044c1108ec09ff596a0626d4db89209c0a1d450cd2"
+checksum = "457bfe74085c505ecaf5468416450969e2e52a66d26bc1a4b2f6944a2daee73f"
 dependencies = [
  "bindgen",
  "cc",

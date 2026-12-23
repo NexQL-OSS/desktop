@@ -1213,6 +1213,9 @@ impl NexqlDesktopApp {
                 if let Err(why) = crate::access_memory::forget(&self.env.state_store, name) {
                     self.log(format!("Could not forget the access mode: {why}"));
                 }
+                if let Err(why) = crate::connection_marks::forget(&self.env.state_store, name) {
+                    self.log(format!("Could not forget what \"{name}\" was told: {why}"));
+                }
                 self.settings_note = format!("Deleted connection \"{name}\".");
             }
             Ok(false) => {

@@ -216,7 +216,7 @@ impl CopyOptions {
 }
 
 fn parsed(sql: String) -> Result<String, String> {
-    pg_query::parse(&sql).map_err(|e| format!("The COPY statement does not parse: {e}"))?;
+    pg_query::parse(&sql, 0).map_err(|e| format!("The COPY statement does not parse: {e}"))?;
     Ok(sql)
 }
 

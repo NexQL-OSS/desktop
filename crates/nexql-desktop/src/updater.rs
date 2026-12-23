@@ -8,8 +8,9 @@
 //! release exists and shown its page instead.
 //!
 //! Integrity comes from TLS to GitHub plus the checksum file published with
-//! the release. It is not a signature: whoever can publish the release can
-//! also publish matching checksums.
+//! the release. Whoever can publish the release can also publish matching
+//! checksums, so a release can carry a signed list as well: when it does, only
+//! what that list says is installed (see `update_signature`).
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -24,7 +25,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::mac_bundle;
+use crate::{mac_bundle, update_signature};
 
 pub const REPO: &str = "NexQL-OSS/desktop";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +47,16 @@ pub struct UpdateInfo {
     /// The archive for this platform, when the release has one.
     pub asset: Option<Asset>,
     pub sums_url: Option<String>,
+    /// `update.json` and its signature, when the release has both.
+    pub signed_list: Option<SignedListUrls>,
+    /// The channel it was found on.
+    pub channel: UpdateChannel,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedListUrls {
+    pub list: String,
+    pub signature: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,7 +228,7 @@ fn fmt_tag(tag: &str) -> String {
     })
 }
 
-fn to_info(release: GhRelease, asset_name: &str) -> UpdateInfo {
+fn to_info(release: GhRelease, asset_name: &str, channel: UpdateChannel) -> UpdateInfo {
     let asset = release
         .assets
         .iter()
@@ -227,11 +238,17 @@ fn to_info(release: GhRelease, asset_name: &str) -> UpdateInfo {
             url: a.browser_download_url.clone(),
             size: a.size,
         });
-    let sums_url = release
-        .assets
-        .iter()
-        .find(|a| a.name == "SHA256SUMS.txt")
-        .map(|a| a.browser_download_url.clone());
+    let url_of = |name: &str| {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .map(|a| a.browser_download_url.clone())
+    };
+    let sums_url = url_of("SHA256SUMS.txt");
+    let signed_list = url_of(update_signature::LIST_NAME)
+        .zip(url_of(update_signature::SIGNATURE_NAME))
+        .map(|(list, signature)| SignedListUrls { list, signature });
     let mut notes = release.body.unwrap_or_default();
     if notes.chars().count() > 1500 {
         notes = notes.chars().take(1500).collect::<String>() + "…";
@@ -242,6 +259,8 @@ fn to_info(release: GhRelease, asset_name: &str) -> UpdateInfo {
         page_url: release.html_url,
         asset,
         sums_url,
+        signed_list,
+        channel,
     }
 }
 
@@ -261,7 +280,11 @@ pub async fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String>
         return Ok(None);
     }
     let exe = std::env::current_exe().ok();
-    Ok(Some(to_info(release, &update_asset_name(exe.as_deref()))))
+    Ok(Some(to_info(
+        release,
+        &update_asset_name(exe.as_deref()),
+        channel,
+    )))
 }
 
 // -------------------------------------------------------------------- http
@@ -366,8 +389,25 @@ fn checksum_for(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+/// The checksum of `file` from a signed list, once the list is proven to be
+/// the one for this release.
+fn signed_checksum(
+    info: &UpdateInfo,
+    file: &str,
+    list: &[u8],
+    signature: &[u8],
+) -> Result<String, String> {
+    update_signature::verify(list, &String::from_utf8_lossy(signature))?.checksum_for(
+        file,
+        &info.version,
+        CURRENT_VERSION,
+        info.channel,
+    )
+}
+
 /// Downloads the archive into `dir`, reporting `(received, total)`, and
-/// returns its path once the SHA-256 matches the release's checksum file.
+/// returns its path once the SHA-256 matches the release's signed list, or its
+/// checksum file when the release is not signed.
 pub async fn download(
     info: &UpdateInfo,
     dir: &Path,
@@ -377,14 +417,24 @@ pub async fn download(
         .asset
         .as_ref()
         .ok_or_else(|| format!("this release has no build for {}", platform_asset_name()))?;
-    let sums_url = info
-        .sums_url
-        .as_ref()
-        .ok_or("this release has no SHA256SUMS.txt, so the download cannot be checked")?;
-    let sums = fetch_bytes(sums_url, MAX_SUMS_BYTES).await?;
-    let sums = String::from_utf8_lossy(&sums);
-    let expected = checksum_for(&sums, &asset.name)
-        .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", asset.name))?;
+    let expected = match &info.signed_list {
+        Some(urls) => {
+            let list = fetch_bytes(&urls.list, MAX_SUMS_BYTES).await?;
+            let signature = fetch_bytes(&urls.signature, MAX_SUMS_BYTES).await?;
+            signed_checksum(info, &asset.name, &list, &signature)?
+        }
+        None => {
+            tracing::warn!(version = %info.version, "this update has no signature");
+            let sums_url = info
+                .sums_url
+                .as_ref()
+                .ok_or("this release has no SHA256SUMS.txt, so the download cannot be checked")?;
+            let sums = fetch_bytes(sums_url, MAX_SUMS_BYTES).await?;
+            let sums = String::from_utf8_lossy(&sums);
+            checksum_for(&sums, &asset.name)
+                .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", asset.name))?
+        }
+    };
 
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let target = dir.join(&asset.name);
@@ -733,6 +783,49 @@ mod tests {
     }
 
     #[test]
+    fn a_signed_list_is_used_when_the_release_has_both_files() {
+        let release = |names: &[&str]| GhRelease {
+            tag_name: "v9.1.0".into(),
+            body: None,
+            html_url: "https://example.test/r".into(),
+            draft: false,
+            prerelease: false,
+            assets: names
+                .iter()
+                .map(|name| GhAsset {
+                    name: name.to_string(),
+                    browser_download_url: format!("https://example.test/{name}"),
+                    size: 1,
+                })
+                .collect(),
+        };
+        let info = |names: &[&str]| to_info(release(names), "a.tar.gz", UpdateChannel::Stable);
+        let signed = info(&[
+            "a.tar.gz",
+            "SHA256SUMS.txt",
+            "update.json",
+            "update.json.sig",
+        ]);
+        let urls = signed.signed_list.clone().expect("a signed list");
+        assert_eq!(urls.list, "https://example.test/update.json");
+        assert_eq!(urls.signature, "https://example.test/update.json.sig");
+        // A draft that was published before it was signed.
+        assert_eq!(info(&["a.tar.gz", "update.json"]).signed_list, None);
+
+        // This build does not know the key it was signed with.
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/signed-update");
+        let read = |name: &str| std::fs::read(format!("{dir}/{name}")).unwrap();
+        let why = signed_checksum(
+            &signed,
+            "a.tar.gz",
+            &read("update.json"),
+            &read("update.json.sig"),
+        )
+        .unwrap_err();
+        assert!(why.contains("does not know"), "{why}");
+    }
+
+    #[test]
     fn a_mac_app_is_updated_with_an_app() {
         let app = Path::new("/Applications/NexQL Desktop.app/Contents/MacOS/nexql-desktop");
         assert_eq!(
@@ -923,7 +1016,11 @@ mod tests {
                 ("SHA256SUMS.txt", 100),
             ],
         );
-        let info = to_info(release, "nexql-desktop-linux-x86_64.tar.gz");
+        let info = to_info(
+            release,
+            "nexql-desktop-linux-x86_64.tar.gz",
+            UpdateChannel::Stable,
+        );
         assert_eq!(info.version, "0.4.0");
         assert_eq!(info.notes, "notes");
         assert_eq!(
@@ -942,7 +1039,11 @@ mod tests {
     #[test]
     fn to_info_without_matching_assets_or_body() {
         let release = release_with("V0.5.0", None, vec![("other.zip", 1)]);
-        let info = to_info(release, "nexql-desktop-linux-x86_64.tar.gz");
+        let info = to_info(
+            release,
+            "nexql-desktop-linux-x86_64.tar.gz",
+            UpdateChannel::Stable,
+        );
         assert_eq!(info.version, "0.5.0");
         assert_eq!(info.notes, "");
         assert!(info.asset.is_none());
@@ -953,11 +1054,15 @@ mod tests {
     fn long_release_notes_are_cut_to_1500_chars() {
         let body = "é".repeat(2_000);
         let release = release_with("v0.6.0", Some(body), vec![]);
-        let info = to_info(release, "x");
+        let info = to_info(release, "x", UpdateChannel::Stable);
         assert_eq!(info.notes.chars().count(), 1_501);
         assert!(info.notes.ends_with('…'));
         // Short notes are kept whole.
-        let short = to_info(release_with("v0.6.0", Some("ok".into()), vec![]), "x");
+        let short = to_info(
+            release_with("v0.6.0", Some("ok".into()), vec![]),
+            "x",
+            UpdateChannel::Stable,
+        );
         assert_eq!(short.notes, "ok");
     }
 
@@ -1052,6 +1157,8 @@ mod tests {
                 page_url: String::new(),
                 asset: None,
                 sums_url: None,
+                signed_list: None,
+                channel: UpdateChannel::Stable,
             };
             let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
             assert!(err.starts_with("this release has no build for "), "{err}");
@@ -1065,6 +1172,15 @@ mod tests {
             assert!(err.contains("no SHA256SUMS.txt"), "{err}");
 
             info.sums_url = Some(unused_local_url("/SHA256SUMS.txt"));
+            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            assert!(err.starts_with("could not reach"), "{err}");
+
+            // A signature that cannot be fetched is not a missing one.
+            info.signed_list = Some(SignedListUrls {
+                list: unused_local_url("/update.json"),
+                signature: unused_local_url("/update.json.sig"),
+            });
+            info.sums_url = None;
             let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
             assert!(err.starts_with("could not reach"), "{err}");
         });

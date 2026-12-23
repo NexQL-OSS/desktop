@@ -1,0 +1,6 @@
+# The public keys that may sign update.json, one per line:
+#   <name> <base64 of the 32-byte Ed25519 public key>
+# Two are meant to be here: the active key and a spare that is kept elsewhere.
+# scripts/sign-update.sh makes keys and signs. See docs/code-signing.md.
+#
+# While there is none, a release that carries a signature is refused.

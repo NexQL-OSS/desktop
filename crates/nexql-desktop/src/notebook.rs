@@ -50,6 +50,28 @@ impl CellOutput {
         }
     }
 
+    /// The same rows with only `columns`, in that order.
+    pub fn with_columns(&self, columns: &[usize]) -> Self {
+        let pick = |from: &[String]| -> Vec<String> {
+            columns
+                .iter()
+                .map(|&c| from.get(c).cloned().unwrap_or_default())
+                .collect()
+        };
+        Self {
+            columns: pick(&self.columns),
+            types: pick(&self.types),
+            kinds: columns.iter().map(|&c| self.kinds[c]).collect(),
+            rows: self
+                .rows
+                .iter()
+                .map(|row| columns.iter().map(|&c| row[c].clone()).collect())
+                .collect(),
+            total: self.total,
+            sql: self.sql.clone(),
+        }
+    }
+
     /// Not every row the statement returned is here.
     pub fn partial(&self) -> bool {
         self.rows.len() < self.total

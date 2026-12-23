@@ -172,6 +172,7 @@ On macOS, read `Ctrl` as `Cmd`. The chords that start with `Ctrl+G` and `Ctrl+L`
 | `Ctrl+Enter` | Run the selection, or the statement at the cursor |
 | `Ctrl+Shift+Enter` | Explain |
 | `Ctrl+Alt+Enter` | Explain analyze (read-only statements) |
+| `Ctrl+E D` | Dry run: run a change, see what it did, roll it back |
 | `Ctrl+Shift+X` | Cancel the running query |
 | `Ctrl+P` | Find an object |
 | `Ctrl+S` | Save query |

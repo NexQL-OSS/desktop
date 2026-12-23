@@ -95,6 +95,11 @@ pub(super) struct Workspace {
     /// A brand-new statement waiting for a reconnect to finish (never a
     /// statement that was already sent to the server).
     pub pending_run: Option<super::query::PendingRun>,
+    /// The editor tab the results on screen came from.
+    pub result_tab: Option<Uuid>,
+    /// A run that changes a whole table, waiting for a yes.
+    pub whole_table: Option<super::run_guard::WholeTablePrompt>,
+    pub dry_run: Option<super::dry_run_view::DryRunView>,
     pub host_key_prompt: Option<HostKeyPrompt>,
     pub passphrase_prompt: Option<PassphrasePrompt>,
 
@@ -215,6 +220,9 @@ impl Workspace {
             max_rows: None,
             reconnect_mode: None,
             pending_run: None,
+            result_tab: None,
+            whole_table: None,
+            dry_run: None,
             host_key_prompt: None,
             passphrase_prompt: None,
             running: None,
@@ -317,6 +325,8 @@ impl Workspace {
     pub(super) fn idle(&self) -> bool {
         self.unsaved().is_none()
             && self.running.is_none()
+            && self.whole_table.is_none()
+            && self.dry_run.is_none()
             && self.notebook_queue.is_empty()
             && !self.psql.as_ref().is_some_and(PsqlTerminal::is_running)
     }
@@ -341,13 +351,19 @@ pub(super) fn new_result_table(
             }));
     });
     let sub = cx.subscribe_in(&entity, window, |this, _, event, window, cx| match event {
-        TableEvent::SelectCell(row, col) => this.select_cell(*row, *col, false, window, cx),
-        TableEvent::DoubleClickedCell(row, col) => this.select_cell(*row, *col, true, window, cx),
+        TableEvent::SelectCell(row, place) | TableEvent::DoubleClickedCell(row, place) => {
+            let col = this.ws.table.read(cx).delegate().layout().source(*place);
+            if let Some(col) = col {
+                let edit = matches!(event, TableEvent::DoubleClickedCell(..));
+                this.select_cell(*row, col, edit, window, cx);
+            }
+        }
         TableEvent::ClearSelection => {
             this.ws.selected_cell = None;
             set_value(&this.cell_edit_input, String::new(), window, cx);
             cx.notify();
         }
+        TableEvent::MoveColumn(..) => this.keep_columns(cx),
         _ => {}
     });
     ResultTable { entity, _sub: sub }
@@ -590,10 +606,17 @@ impl NexqlDesktopApp {
         ];
         for editor in editors {
             let index = Rc::clone(&self.ws.schema_index);
+            let snippets = Rc::clone(&self.snippets);
+            let offered = Rc::clone(&self.snippets_offered);
             let enabled = self.env.settings.autocomplete;
             editor.update(cx, |editor, _| {
-                editor.lsp_mut().completion_provider =
-                    enabled.then(|| Rc::new(SqlCompletion { index }) as _);
+                editor.lsp_mut().completion_provider = enabled.then(|| {
+                    Rc::new(SqlCompletion {
+                        index,
+                        snippets,
+                        offered,
+                    }) as _
+                });
             });
         }
     }
