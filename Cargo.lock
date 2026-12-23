@@ -5563,6 +5563,7 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio",
+ "tokio-postgres",
  "toml 0.8.23",
  "tracing",
  "uuid",
@@ -5648,6 +5649,8 @@ dependencies = [
  "pg_query",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 

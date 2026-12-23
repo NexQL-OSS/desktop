@@ -43,6 +43,7 @@ mod health_view;
 mod history_view;
 mod key_nav;
 mod layout;
+mod lock_forecast_view;
 mod maint_view;
 mod named;
 mod notebook_view;
@@ -255,6 +256,12 @@ enum UiEvent {
         id: Uuid,
         estimates: Vec<Option<i64>>,
     },
+    /// What the server says about the tables a schema change would lock.
+    LockFacts {
+        workspace: WorkspaceId,
+        id: Uuid,
+        result: Result<Vec<lock_forecast_view::Facts>, String>,
+    },
     DryRunDone {
         workspace: WorkspaceId,
         id: Uuid,
@@ -365,6 +372,7 @@ impl UiEvent {
             | Self::Query { workspace, .. }
             | Self::QueryDone { workspace, .. }
             | Self::RowEstimates { workspace, .. }
+            | Self::LockFacts { workspace, .. }
             | Self::DryRunDone { workspace, .. }
             | Self::EditTarget { workspace, .. }
             | Self::KeyLinks { workspace, .. }
@@ -1373,6 +1381,7 @@ impl NexqlDesktopApp {
                 ..
             } => self.on_edit_target(result_index, &sql, target, cx),
             UiEvent::RowEstimates { id, estimates, .. } => self.on_row_estimates(id, estimates),
+            UiEvent::LockFacts { id, result, .. } => self.on_lock_facts(id, result, cx),
             UiEvent::DryRunDone { id, result, .. } => self.on_dry_run_done(id, result),
             UiEvent::KeyLinks { request, found, .. } => self.on_key_links(request, found, cx),
             UiEvent::EditsApplied {
@@ -1527,7 +1536,6 @@ impl Render for NexqlDesktopApp {
             self.want_schema();
         }
         self.prepare_params_prompt(window, cx);
-        self.prepare_whole_table_prompt(window, cx);
         self.prepare_value_panel(window, cx);
         self.sync_bot_marks();
         if self.shown_rail != self.active_rail {

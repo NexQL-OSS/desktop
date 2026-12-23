@@ -3,7 +3,7 @@
 
 use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, hsla, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, div, hsla, prelude::FluentBuilder as _,
 };
 use nexql_desktop_engine::{WholeTableChange, WholeTableKind, quote_literal, whole_table_changes};
 use nexql_policy::AccessMode;
@@ -27,8 +27,6 @@ pub(super) struct WholeTablePrompt {
     changes: Vec<WholeTableChange>,
     /// The planner's row estimate of each table, once read.
     pub estimates: Vec<Option<i64>>,
-    /// The question took the keyboard away from the editor.
-    focused: bool,
 }
 
 impl WholeTablePrompt {
@@ -93,7 +91,7 @@ fn estimate_sql(changes: &[WholeTableChange]) -> String {
 }
 
 impl NexqlDesktopApp {
-    fn on_production(&self) -> bool {
+    pub(super) fn on_production(&self) -> bool {
         self.ws
             .profile
             .as_ref()
@@ -157,7 +155,6 @@ impl NexqlDesktopApp {
             estimates: vec![None; changes.len()],
             run,
             changes,
-            focused: false,
         });
         cx.notify();
     }
@@ -170,23 +167,18 @@ impl NexqlDesktopApp {
         }
     }
 
-    /// Typing goes nowhere while the question is up, not into the editor.
-    pub(super) fn prepare_whole_table_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(prompt) = self.ws.whole_table.as_mut().filter(|p| !p.focused) {
-            prompt.focused = true;
-            self.workspace_focus.focus(window, cx);
-        }
-    }
-
     pub(super) fn cancel_whole_table(&mut self, cx: &mut Context<Self>) {
         let Some(prompt) = self.ws.whole_table.take() else {
             return;
         };
-        if let Origin::Notebook(id) = prompt.run.origin {
+        self.drop_held_run(prompt.run.origin);
+        self.warn("Not run: the statement would change a whole table.", cx);
+    }
+
+    /// A run that was asked about and not agreed to: the cells after it in a
+    /// Run all do not run either.
+    pub(super) fn drop_held_run(&mut self, origin: Origin) {
+        if let Origin::Notebook(id) = origin {
             self.ws.notebook_queue.clear();
             self.ws.notebook_run = None;
             self.ws.edit_after = None;
@@ -196,7 +188,15 @@ impl NexqlDesktopApp {
                 cell.status = CellRunStatus::Idle;
             }
         }
-        self.warn("Not run: the statement would change a whole table.", cx);
+    }
+
+    /// Starts a run that waited for an answer.
+    pub(super) fn resume_run(&mut self, run: PendingRun, cx: &mut Context<Self>) {
+        let notebook = matches!(run.origin, Origin::Notebook(_));
+        if !self.start_run(run, cx) && notebook {
+            self.ws.notebook_queue.clear();
+        }
+        cx.notify();
     }
 
     pub(super) fn confirm_whole_table(&mut self, quiet: bool, cx: &mut Context<Self>) {
@@ -216,23 +216,20 @@ impl NexqlDesktopApp {
             mode,
             origin,
             sent,
+            locks_seen,
             ..
         } = prompt.run;
-        let notebook = matches!(origin, Origin::Notebook(_));
-        if !self.start_run(
+        self.resume_run(
             PendingRun {
                 sql,
                 mode,
                 origin,
                 sent,
                 confirmed: true,
+                locks_seen,
             },
             cx,
-        ) && notebook
-        {
-            self.ws.notebook_queue.clear();
-        }
-        cx.notify();
+        );
     }
 
     /// The dialog in words, for screen readers.

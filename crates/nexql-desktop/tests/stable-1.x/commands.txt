@@ -90,3 +90,4 @@ settings_ai
 settings_integrations
 health
 notifications
+lock_forecast

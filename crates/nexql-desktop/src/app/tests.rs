@@ -30,10 +30,14 @@ use nexql_desktop_engine::catalog::ServerObjectKind;
 
 type App = Entity<NexqlDesktopApp>;
 
+/// The lock forecast is switched off on the `local` connection: the suites
+/// change their own tables all the time. `cov_locks` switches it on again.
 fn store() -> Arc<StateStore> {
-    Arc::new(crate::first_run::tips_seen(
-        StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap(),
-    ))
+    let store =
+        crate::first_run::tips_seen(StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap());
+    use crate::connection_marks::{Mark, set};
+    set(&store, Mark::LockForecastQuiet, "local").unwrap();
+    Arc::new(store)
 }
 
 fn open_app(
@@ -4226,6 +4230,11 @@ fn a_link_reopens_its_connection_and_reveals_the_row(cx: &mut TestAppContext) {
          [profiles.again]\nurl = \"{url}\"\n"
     );
     let (app, mut cx) = open_app(cx, dir.path(), &config, true, store());
+    // The table is dropped on `again`, which `store` leaves asking.
+    app.update(&mut cx, |app, _| {
+        use crate::connection_marks::{Mark, set};
+        set(&app.env.state_store, Mark::LockForecastQuiet, "again").unwrap();
+    });
     wait_live(&mut cx, &app);
     app.update(&mut cx, |app, cx| {
         app.set_access_mode(AccessMode::Write, cx)
@@ -7152,6 +7161,7 @@ mod cov_ai;
 mod cov_data;
 mod cov_ddl;
 mod cov_health;
+mod cov_locks;
 mod cov_notify;
 mod cov_query;
 mod cov_settings;

@@ -34,10 +34,11 @@ pub(super) enum Dialog {
     Word,
     DryRun,
     WholeTable,
+    Locks,
     Quit,
 }
 
-const DIALOGS: [Dialog; 9] = [
+const DIALOGS: [Dialog; 10] = [
     Dialog::Ddl,
     Dialog::Connection,
     Dialog::Palette,
@@ -46,6 +47,7 @@ const DIALOGS: [Dialog; 9] = [
     Dialog::Word,
     Dialog::DryRun,
     Dialog::WholeTable,
+    Dialog::Locks,
     Dialog::Quit,
 ];
 
@@ -83,6 +85,7 @@ impl NexqlDesktopApp {
             Dialog::Word => self.word_prompt.is_some(),
             Dialog::DryRun => self.ws.dry_run.is_some(),
             Dialog::WholeTable => self.ws.whole_table.is_some(),
+            Dialog::Locks => self.ws.lock_forecast.as_ref().is_some_and(|p| p.is_shown()),
             Dialog::Quit => self.quit_prompt.is_some(),
         }
     }
@@ -102,6 +105,7 @@ impl NexqlDesktopApp {
                     Dialog::Word => self.render_word_prompt(cx).into_any_element(),
                     Dialog::DryRun => self.render_dry_run(cx).into_any_element(),
                     Dialog::WholeTable => self.render_whole_table_prompt(cx).into_any_element(),
+                    Dialog::Locks => self.render_lock_prompt(cx).into_any_element(),
                     Dialog::Quit => self.render_quit_prompt(cx).into_any_element(),
                 };
                 let (name, about) = self.dialog_text(dialog, cx);
@@ -134,6 +138,7 @@ impl NexqlDesktopApp {
             Dialog::Word => title("Snippet word"),
             Dialog::DryRun => self.dry_run_text(),
             Dialog::WholeTable => self.whole_table_text(),
+            Dialog::Locks => self.lock_text(),
             Dialog::Quit => self.quit_text(cx),
         }
     }

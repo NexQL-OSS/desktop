@@ -84,6 +84,8 @@ crash-at-start = []
 
 [dev-dependencies]
 nexql-conn = { workspace = true, features = ["isolated-credentials"] }
+# A second session that holds a lock, for the lock forecast tests.
+tokio-postgres = { workspace = true }
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Offscreen rendering for the screenshot test (already in the lockfile via gpui-kit).
 gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }

@@ -184,6 +184,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "lock_forecast",
+        "Lock forecast",
+        "Show the locks a schema change takes, without running it",
+        Group::Query,
+        "ctrl-e l",
+        PaletteAction::LockForecast,
+        true,
+    ),
+    c(
         "cancel_query",
         "Cancel running query",
         "Ask the server to stop it",
@@ -1283,6 +1292,7 @@ mod tests {
                 ("explain", "super-shift-enter"),
                 ("explain_analyze", "alt-super-enter"),
                 ("dry_run", "super-e d"),
+                ("lock_forecast", "super-e l"),
                 ("cancel_query", "super-shift-x"),
                 ("save_query", "super-s"),
                 ("format_sql", "super-shift-f"),

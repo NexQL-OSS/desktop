@@ -860,6 +860,7 @@ impl NexqlDesktopApp {
             ));
 
         let quiet = connection_marks::count(&self.env.state_store, Mark::WholeTableQuiet);
+        let locks_quiet = connection_marks::count(&self.env.state_store, Mark::LockForecastQuiet);
         let safety = self
             .section("Safety", "Questions before a statement runs.")
             .child(
@@ -885,6 +886,35 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Err(why) =
                             connection_marks::clear(&this.env.state_store, Mark::WholeTableQuiet)
+                        {
+                            this.settings_note = format!("Could not save it: {why}");
+                        }
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(
+                self.setting_row(
+                    "Schema changes that lock a table",
+                    match locks_quiet {
+                        0 => "NexQL shows the locks before a change that stops writes, rewrites \
+                              a table or has no forecast."
+                            .to_string(),
+                        1 => "Not asked on 1 connection. Production always asks.".to_string(),
+                        n => format!("Not asked on {n} connections. Production always asks."),
+                    },
+                    self.button(
+                        "ask-locks-again",
+                        "Ask everywhere again",
+                        if locks_quiet == 0 {
+                            Btn::Disabled
+                        } else {
+                            Btn::Normal
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(why) =
+                            connection_marks::clear(&this.env.state_store, Mark::LockForecastQuiet)
                         {
                             this.settings_note = format!("Could not save it: {why}");
                         }

@@ -223,6 +223,7 @@ impl NexqlDesktopApp {
             origin: Origin::Editor,
             sent: view.sent,
             confirmed: true,
+            locks_seen: false,
         };
         if self.start_run(run, cx) {
             self.show_result_tab(ResultTab::Results);

@@ -3598,7 +3598,7 @@ impl NexqlDesktopApp {
                 for line in sql.lines() {
                     code = code.child(div().child(line.to_string()));
                 }
-                preview_block = preview_block.child(code);
+                preview_block = preview_block.child(code).children(self.lock_summaries(sql));
             }
             Err(why) => {
                 preview_block = preview_block.child(

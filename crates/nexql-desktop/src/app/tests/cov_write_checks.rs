@@ -134,7 +134,9 @@ fn a_statement_without_a_condition_is_asked_about_first(cx: &mut TestAppContext)
     run_and_wait(&mut cx, app, "DELETE FROM cov_whole.t");
     assert!(!asked(&cx, app));
     app.update(&mut cx, |app, cx| {
-        app.set_access_mode(AccessMode::Write, cx)
+        app.set_access_mode(AccessMode::Write, cx);
+        // Production asks before the schema goes, whatever was marked.
+        app.profile_envs.remove("local");
     });
     drop_schema(&mut cx, app, "cov_whole");
 }
