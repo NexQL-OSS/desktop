@@ -35,6 +35,8 @@ type Rows = Vec<Vec<Option<String>>>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DbaTab {
     Dashboard,
+    Health,
+    Notifications,
     Activity,
     Locks,
     Maintenance,
@@ -50,6 +52,8 @@ pub(super) enum DbaTab {
 
 const TABS: &[(DbaTab, &str)] = &[
     (DbaTab::Dashboard, "Dashboard"),
+    (DbaTab::Health, "Health"),
+    (DbaTab::Notifications, "Notifications"),
     (DbaTab::Activity, "Activity"),
     (DbaTab::Locks, "Locks"),
     (DbaTab::Maintenance, "Maintenance"),
@@ -71,6 +75,7 @@ pub(super) enum DbaReply {
         kpis: Box<Result<crate::dashboard::Kpis, String>>,
     },
     Panels(Vec<super::dashboard_view::PanelReply>),
+    Health(Box<crate::health::Report>),
     Activity(Result<Rows, String>),
     Locks(Result<Rows, String>),
     Progress(Result<Rows, String>),
@@ -105,6 +110,8 @@ pub(super) struct DbaState {
     pub tool_running: bool,
     pub log: Vec<String>,
     pub dash: super::dashboard_view::DashState,
+    pub health: super::health_view::HealthState,
+    pub notify: super::notifications_view::NotifyState,
     pub sessions: super::sessions_view::SessionsState,
     /// Lets the session table take keyboard shortcuts.
     pub sessions_focus: gpui_kit::FocusHandle,
@@ -144,6 +151,8 @@ impl DbaState {
             tool_running: false,
             log: Vec::new(),
             dash: Default::default(),
+            health: Default::default(),
+            notify: super::notifications_view::NotifyState::new(window, cx),
             sessions: Default::default(),
             sessions_focus: cx.focus_handle(),
             progress: None,
@@ -169,6 +178,8 @@ impl DbaState {
     /// Clears everything read from the previous server.
     pub(super) fn forget_server(&mut self) {
         self.dash.forget_server();
+        self.health = Default::default();
+        self.notify.forget_server();
         self.sessions.forget_server();
         self.progress = None;
         self.restore_armed = false;
@@ -250,12 +261,13 @@ impl NexqlDesktopApp {
         }
         match self.ws.dba.tab {
             DbaTab::Dashboard => self.refresh_dashboard(),
+            DbaTab::Health => self.refresh_health(),
             DbaTab::Activity | DbaTab::Locks => {
                 self.ws.dba.sessions.terminate_armed = None;
                 self.refresh_sessions();
             }
             DbaTab::Maintenance => self.refresh_vacuum_progress(),
-            DbaTab::Backup => {}
+            DbaTab::Backup | DbaTab::Notifications => {}
             DbaTab::Config => self.refresh_settings(),
             DbaTab::SchemaDiff => {}
             DbaTab::ServerLog => self.refresh_server_log(),
@@ -272,6 +284,7 @@ impl NexqlDesktopApp {
                 kpis,
             } => self.on_dashboard_pulse(scope, sample, kpis),
             DbaReply::Panels(replies) => self.on_dashboard_panels(replies),
+            DbaReply::Health(report) => self.on_health(*report),
             DbaReply::Activity(result) => self.on_sessions_reply(false, result),
             DbaReply::Locks(result) => self.on_sessions_reply(true, result),
             DbaReply::Progress(result) => {
@@ -565,6 +578,8 @@ impl NexqlDesktopApp {
         let fg_muted = self.c(self.palette.fg_muted);
         let accent = self.c(self.palette.accent);
         let mut strip = h_flex()
+            .id("dba-tabs")
+            .overflow_x_scroll()
             .h(zpx(super::ui::TAB_BAR_H))
             .flex_shrink_0()
             .px_2()
@@ -583,6 +598,7 @@ impl NexqlDesktopApp {
                     .aria_selected(active)
                     .relative()
                     .h_full()
+                    .flex_shrink_0()
                     .px_2p5()
                     .flex()
                     .items_center()
@@ -608,6 +624,8 @@ impl NexqlDesktopApp {
 
         let body = match self.ws.dba.tab {
             DbaTab::Dashboard => self.render_dashboard(cx).into_any_element(),
+            DbaTab::Health => self.render_health(cx).into_any_element(),
+            DbaTab::Notifications => self.render_notifications(cx).into_any_element(),
             DbaTab::Activity => self.render_activity(cx).into_any_element(),
             DbaTab::Locks => self.render_locks(cx).into_any_element(),
             DbaTab::Maintenance => self.render_maintenance(cx).into_any_element(),
@@ -651,7 +669,10 @@ impl NexqlDesktopApp {
                     .id("dba-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    // The notification list scrolls by itself.
+                    .when(self.ws.dba.tab != DbaTab::Notifications, |el| {
+                        el.overflow_y_scroll()
+                    })
                     .child(body),
             )
             .child(log)

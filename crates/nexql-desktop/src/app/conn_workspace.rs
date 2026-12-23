@@ -302,6 +302,7 @@ impl Workspace {
             || matches!(self.conn, ConnState::Disconnected(_))
             || self.running.is_some()
             || self.psql.is_some()
+            || self.dba.notify.subscribed()
             || !self.staging.is_empty()
             || !self.table.read(cx).delegate().results().is_empty()
     }
@@ -924,6 +925,7 @@ impl NexqlDesktopApp {
             return;
         }
         self.drop_connection(false, cx);
+        self.ws.dba.notify.close();
         self.forget_fold(&key);
         self.ws.schema_wanted = false;
         let next = self
@@ -953,8 +955,12 @@ impl NexqlDesktopApp {
             return;
         }
         let limit = Duration::from_secs(u64::from(minutes) * 60);
-        let closed = self
-            .close_parked(|ws| ws.idle() && now.saturating_duration_since(ws.last_used) >= limit);
+        // One that is listening is at work, however long ago it was looked at.
+        let closed = self.close_parked(|ws| {
+            ws.idle()
+                && !ws.dba.notify.subscribed()
+                && now.saturating_duration_since(ws.last_used) >= limit
+        });
         if !closed.is_empty() {
             self.log(format!(
                 "Closed idle connections: {}. Choose a tab to open one again.",

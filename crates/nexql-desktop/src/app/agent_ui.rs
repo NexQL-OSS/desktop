@@ -133,6 +133,18 @@ fn action_specs() -> Vec<ActionSpec> {
             true,
         ),
         a(
+            "open_health",
+            PaletteAction::OpenHealth,
+            "Bloat, unused and duplicate indexes, vacuum age, replication, cache",
+            true,
+        ),
+        a(
+            "open_notifications",
+            PaletteAction::OpenNotifications,
+            "LISTEN and NOTIFY page",
+            true,
+        ),
+        a(
             "open_erd",
             PaletteAction::OpenErd,
             "Tables, columns and foreign keys as a diagram",

@@ -755,6 +755,7 @@ fn schema_connection_and_group_menus(cx: &mut TestAppContext) {
         tab("query_2.sql"),
         "none".into(),
         "rail:Dashboard".into(),
+        "rail:Dashboard".into(),
         dialog(DialogKind::CreateSchema),
         dialog(DialogKind::CreateRole),
         "none".into(),
@@ -767,6 +768,10 @@ fn schema_connection_and_group_menus(cx: &mut TestAppContext) {
         app.ws.dba.tab = super::super::dba_view::DbaTab::Backup
     });
     f.reset();
+    f.press(conn(), &[3]);
+    f.app.read_with(&f.cx, |app, _| {
+        assert_eq!(app.ws.dba.tab, super::super::dba_view::DbaTab::Health);
+    });
     f.press(conn(), &[2]);
     f.app.read_with(&f.cx, |app, _| {
         assert_eq!(app.ws.dba.tab, super::super::dba_view::DbaTab::Dashboard);
@@ -775,12 +780,12 @@ fn schema_connection_and_group_menus(cx: &mut TestAppContext) {
         .into_iter()
         .map(|s| tab(s.tab_title()))
         .collect();
-    f.submenu(&conn, 5, &database);
+    f.submenu(&conn, 6, &database);
 
     // A connection that is not on screen only offers to connect, and the one
     // on screen ends with Disconnect.
     f.reset();
-    f.press(conn(), &[7]);
+    f.press(conn(), &[8]);
     f.app.read_with(&f.cx, |app, _| {
         assert!(app.live().is_none(), "Disconnect closes the connection");
     });

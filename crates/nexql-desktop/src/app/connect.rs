@@ -169,6 +169,7 @@ impl NexqlDesktopApp {
         self.close_parked(|ws| ws.profile.as_deref() == Some(name));
         if self.ws.profile.as_deref() == Some(name) {
             self.drop_connection(false, cx);
+            self.ws.dba.notify.close();
         }
         self.ai.tools = None;
     }
@@ -183,6 +184,7 @@ impl NexqlDesktopApp {
         self.close_parked(|ws| ws.profile == profile);
         self.pending_reveal = None;
         self.drop_connection(false, cx);
+        self.ws.dba.notify.close();
         self.forget_fold(&self.ws.key());
         self.ws.schema_wanted = false;
         true
@@ -388,13 +390,34 @@ impl NexqlDesktopApp {
             .unwrap_or_default()
     }
 
+    /// How to open another connection of the workspace: profile `name`, on
+    /// the database it was switched to.
+    pub(super) fn connect_request(&self, name: &str) -> Result<ConnectRequest, String> {
+        let profile = self
+            .config
+            .profiles
+            .get(name)
+            .cloned()
+            .ok_or_else(|| format!("Profile \"{name}\" was not found"))?;
+        // Never connect without the tunnel the profile asks for.
+        let desktop = read_desktop_profile(&self.env.config_path, name)
+            .map_err(|err| format!("Could not read the settings of \"{name}\": {err}"))?;
+        Ok(ConnectRequest {
+            name: name.to_string(),
+            profile,
+            desktop,
+            confirmed_fingerprints: self.confirmed_fingerprints.clone(),
+            ssh_passphrase: self.ssh_passphrases.get(name).cloned(),
+            database: self.ws.database_override.clone(),
+        })
+    }
+
     /// Connects the workspace on screen. `same_server` keeps the explorer's
     /// server-wide lists.
     pub(super) fn connect_current(&mut self, same_server: bool, cx: &mut Context<Self>) {
         let Some(name) = self.ws.profile.clone() else {
             return;
         };
-        let database = self.ws.database_override.clone();
         self.drop_connection(same_server, cx);
         if !same_server {
             // A new connection opens unfolded.
@@ -410,24 +433,12 @@ impl NexqlDesktopApp {
         self.ws.conn = ConnState::Connecting;
         self.ws.settings = Some(self.settings_fingerprint(&name));
 
-        // Never connect without the tunnel the profile asks for.
-        let desktop = match read_desktop_profile(&self.env.config_path, &name) {
-            Ok(desktop) => desktop,
-            Err(err) => {
-                self.on_connect_failed(ConnectError::Failed(format!(
-                    "Could not read the settings of \"{name}\": {err}"
-                )));
+        let request = match self.connect_request(&name) {
+            Ok(request) => request,
+            Err(why) => {
+                self.on_connect_failed(ConnectError::Failed(why));
                 return;
             }
-        };
-
-        let request = ConnectRequest {
-            name: name.clone(),
-            profile,
-            desktop,
-            confirmed_fingerprints: self.confirmed_fingerprints.clone(),
-            ssh_passphrase: self.ssh_passphrases.get(&name).cloned(),
-            database,
         };
         let workspace = self.ws.id;
         let registry = self.registry.clone();
@@ -523,6 +534,7 @@ impl NexqlDesktopApp {
             }
         });
         self.ws.conn = ConnState::Live(live);
+        self.start_listener();
         let name = self.ws.profile.clone().unwrap_or_default();
         self.ws.access_mode = match self.ws.reconnect_mode.take() {
             Some(mode) => limit_mode(mode, self.ws.access_ceiling),

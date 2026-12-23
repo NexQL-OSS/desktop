@@ -145,7 +145,7 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 | **Results** | One result tab per statement, every column type, cancel, hide, pin and reorder columns, charts, statistics, pivot and transpose, CSV and JSON export |
 | **Connections** | Several servers and databases open at once, each with its own access mode, results and psql session |
 | **ERD** | Walk the schema by its foreign keys, from any table |
-| **DBA** | Dashboard, activity, lock tree, server configuration, schema diff |
+| **DBA** | Dashboard, health page, LISTEN/NOTIFY, activity, lock tree, server configuration, schema diff |
 | **Maintenance and backup** | `VACUUM`, `ANALYZE`, `REINDEX`, and backup and restore with your own `pg_dump` and `pg_restore` |
 | **psql** | Your own `psql`, in a pane beside the editor |
 | **Guided dialogs** | Create and alter tables, views, indexes, functions, roles, triggers, grants, policies and more, always with the SQL shown first |

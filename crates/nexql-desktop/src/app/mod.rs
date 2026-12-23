@@ -39,12 +39,14 @@ mod focus_areas;
 mod grid_filter_bar;
 #[cfg(feature = "test-support")]
 pub mod harness;
+mod health_view;
 mod history_view;
 mod key_nav;
 mod layout;
 mod maint_view;
 mod named;
 mod notebook_view;
+mod notifications_view;
 mod notify;
 mod object_menu;
 mod object_view;
@@ -275,6 +277,12 @@ enum UiEvent {
         statements: Vec<String>,
         result: Result<u64, String>,
     },
+    /// From the listening connection numbered `generation`.
+    Notify {
+        workspace: WorkspaceId,
+        generation: u64,
+        event: notifications_view::NotifyEvent,
+    },
     Dba {
         workspace: WorkspaceId,
         reply: dba_view::DbaReply,
@@ -362,6 +370,7 @@ impl UiEvent {
             | Self::KeyLinks { workspace, .. }
             | Self::EditsApplied { workspace, .. }
             | Self::Dba { workspace, .. }
+            | Self::Notify { workspace, .. }
             | Self::TableParts { workspace, .. }
             | Self::ServerList { workspace, .. }
             | Self::OpenScript { workspace, .. }
@@ -1364,6 +1373,9 @@ impl NexqlDesktopApp {
             UiEvent::EditsApplied {
                 statements, result, ..
             } => self.on_edits_applied(statements, result, cx),
+            UiEvent::Notify {
+                generation, event, ..
+            } => self.on_notify_event(generation, event),
             UiEvent::Dba { reply, .. } => {
                 self.on_dba_reply(reply);
             }
