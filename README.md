@@ -164,6 +164,8 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 
 ## Keys
 
+On macOS, read `Ctrl` as `Cmd`. The chords that start with `Ctrl+G` and `Ctrl+L`, and `Ctrl+Tab`, stay on `Ctrl`; replace is `Cmd+Alt+F`. **Settings › Editor & keys** can switch all of them back to `Ctrl`.
+
 | Key | Action |
 |---|---|
 | `Ctrl+K` | Command palette |
