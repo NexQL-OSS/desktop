@@ -204,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_app_is_replaced_and_the_old_one_kept_until_the_next_start() {
+    fn the_whole_app_is_replaced_and_the_old_one_kept() {
         let dir = tempfile::tempdir().unwrap();
         let app = make_app(dir.path(), "0.3.0");
         let new = make_app(&dir.path().join("unpacked"), "0.4.0");
@@ -216,11 +216,15 @@ mod tests {
             std::fs::read_to_string(app.join("Contents/MacOS/nexql-desktop")).unwrap(),
             "0.4.0"
         );
-        let old = dir.path().join(".NexQL Desktop.app.old");
+        let old = kept(&app);
         assert_eq!(bundle_version(&old).as_deref(), Some("0.3.0"));
 
+        // Going back needs the old one after the next start too.
+        make_app(&dir.path().join("again"), "0.5.0");
+        std::fs::rename(dir.path().join("again/NexQL Desktop.app"), staged(&app)).unwrap();
         clean_up(&app);
-        assert!(!old.exists() && app.exists());
+        assert!(!staged(&app).exists() && app.exists());
+        assert_eq!(bundle_version(&old).as_deref(), Some("0.3.0"));
     }
 
     #[test]
