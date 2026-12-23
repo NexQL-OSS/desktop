@@ -54,11 +54,11 @@ gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
 # Cargo.lock holds only their version, because the `[patch]` below swaps them
 # for a sibling `../mcp` checkout, which has to be at the same commit.
 # `cargo update -p nexql-conn` and the like also move unrelated crates.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "43cb1f95bb3cafa380333df09853bcef8ef25cb2" }
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "8eeed34ced0775b2ca507c7a836464dc37989488" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "8eeed34ced0775b2ca507c7a836464dc37989488" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "8eeed34ced0775b2ca507c7a836464dc37989488" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "8eeed34ced0775b2ca507c7a836464dc37989488" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "8eeed34ced0775b2ca507c7a836464dc37989488" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }

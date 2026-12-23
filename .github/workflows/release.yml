@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: nexql-oss/mcp
-          ref: 43cb1f95bb3cafa380333df09853bcef8ef25cb2 # nexql-mcp 0.7.7, same as Cargo.toml
+          ref: 8eeed34ced0775b2ca507c7a836464dc37989488 # nexql-mcp 0.7.7, same as Cargo.toml
           path: mcp
       - uses: actions/checkout@v4
         with:
