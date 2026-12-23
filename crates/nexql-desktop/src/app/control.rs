@@ -707,6 +707,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use serde_json::json;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     use super::*;
 
@@ -733,6 +734,58 @@ mod tests {
                 is_error: false,
             }
         }
+        /// Says that it was given the handle a cancel arrives on.
+        async fn call_tool_cancellable(
+            &self,
+            name: &str,
+            arguments: Value,
+            _: CallHandle,
+        ) -> ToolCallResult {
+            let mut result = self.call_tool(name, arguments).await;
+            result.text.push_str(" cancellable");
+            result
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancel_reaches_the_database_tools_only() {
+        let backend = ControlBackend::new(
+            ControlClient::new("agent", || true),
+            Some(Arc::new(Database)),
+            |call| call.reply.send(ToolResult::ok(call.name)).is_ok(),
+        );
+        // Over the protocol: only the server makes the handle.
+        let call = |id: u8, name: &str| {
+            json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": name, "arguments": {}}})
+        };
+        let input = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {},
+                "clientInfo": {"name": "t", "version": "1"}}}),
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            call(2, "run_select"),
+            call(3, "app_state"),
+        ]
+        .map(|message| format!("{message}\n"))
+        .concat();
+        let (mut client, server) = tokio::io::duplex(1024 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let serving =
+            tokio::spawn(nexql_proto::StdioServer::new(Arc::new(backend)).serve(reader, writer));
+        client.write_all(input.as_bytes()).await.unwrap();
+        let mut answers = tokio::io::BufReader::new(client).lines();
+        let mut text = std::collections::BTreeMap::new();
+        while text.len() < 2 {
+            let line = answers.next_line().await.unwrap().expect("an answer");
+            let answer: Value = serde_json::from_str(&line).unwrap();
+            if let Some(id @ 2..) = answer["id"].as_u64() {
+                text.insert(id, answer["result"]["content"][0]["text"].to_string());
+            }
+        }
+        assert_eq!(text[&2], "\"database:run_select cancellable\"");
+        assert!(!text[&3].contains("cancellable"), "{}", text[&3]);
+        serving.abort();
     }
 
     #[test]
