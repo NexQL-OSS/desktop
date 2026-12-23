@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::AccountError;
 
 const BOOT_PENDING_FILE: &str = ".boot-pending";
-const ROLLBACK_CRASH_THRESHOLD: u32 = 2;
+/// After this many failed starts in a row, the next one offers a way back.
+const FAILED_STARTS: u32 = 3;
 
 /// Release update channels selectable in Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -105,72 +106,57 @@ struct BootPendingState {
     attempts: u32,
 }
 
-/// Crash-loop detection outcome reported by [`BootGuard::record_boot_start`].
+/// What [`BootGuard::record_boot_start`] found about the starts before this one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BootStatus {
     Clean,
-    PreviousCrashDetected { attempts: u32 },
-    RollbackRequired { attempts: u32 },
+    /// The last start, or a few, never got as far as running well.
+    PreviousCrashDetected {
+        failed: u32,
+    },
+    /// So many that this version may never start.
+    RollbackRequired {
+        failed: u32,
+    },
 }
 
-/// Manages `data_dir/.boot-pending` (`0600`) for crash-loop rollback detection.
+/// Counts starts in `data_dir/.boot-pending` (`0600`) until one runs well.
 pub struct BootGuard;
 
 impl BootGuard {
+    /// Counts this start as failed until [`Self::confirm_boot_healthy`]. Only
+    /// failures of the same `version` add up.
     pub fn record_boot_start(data_dir: &Path, version: &str) -> Result<BootStatus, AccountError> {
         fs::create_dir_all(data_dir)?;
         let path = data_dir.join(BOOT_PENDING_FILE);
-
-        let (state, status) = if path.exists() {
-            let bytes = fs::read(&path)?;
-            match serde_json::from_slice::<BootPendingState>(&bytes) {
-                Ok(prev) if prev.version == version => {
-                    let attempts = prev.attempts.saturating_add(1);
-                    let status = if attempts >= ROLLBACK_CRASH_THRESHOLD {
-                        BootStatus::RollbackRequired { attempts }
-                    } else {
-                        BootStatus::PreviousCrashDetected { attempts }
-                    };
-                    (
-                        BootPendingState {
-                            version: version.to_string(),
-                            attempts,
-                        },
-                        status,
-                    )
-                }
-                Ok(prev) => (
-                    BootPendingState {
-                        version: version.to_string(),
-                        attempts: 1,
-                    },
-                    BootStatus::PreviousCrashDetected {
-                        attempts: prev.attempts,
-                    },
-                ),
-                Err(_) => (
-                    BootPendingState {
-                        version: version.to_string(),
-                        attempts: 1,
-                    },
-                    BootStatus::PreviousCrashDetected { attempts: 1 },
-                ),
-            }
-        } else {
-            (
-                BootPendingState {
-                    version: version.to_string(),
-                    attempts: 1,
-                },
-                BootStatus::Clean,
-            )
+        let before = match fs::read(&path) {
+            // A file cut short by a crash still means one.
+            Ok(bytes) => Some(serde_json::from_slice::<BootPendingState>(&bytes).ok()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => return Err(err.into()),
         };
-
-        let json = serde_json::to_vec_pretty(&state)?;
-        nexql_hub::write_private_atomic(&path, &json)?;
+        let same_version = match &before {
+            Some(Some(state)) if state.version == version => state.attempts,
+            _ => 0,
+        };
+        let status = match before {
+            None => BootStatus::Clean,
+            Some(_) if same_version >= FAILED_STARTS => BootStatus::RollbackRequired {
+                failed: same_version,
+            },
+            Some(_) => BootStatus::PreviousCrashDetected {
+                failed: same_version.max(1),
+            },
+        };
+        let state = BootPendingState {
+            version: version.to_string(),
+            attempts: same_version.saturating_add(1),
+        };
+        nexql_hub::write_private_atomic(&path, &serde_json::to_vec_pretty(&state)?)?;
         Ok(status)
     }
 
+    /// This start went well, or its failures were dealt with.
     pub fn confirm_boot_healthy(data_dir: &Path) -> Result<(), AccountError> {
         let path = data_dir.join(BOOT_PENDING_FILE);
         match fs::remove_file(&path) {
@@ -247,10 +233,16 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        // Second start without confirm_boot_healthy hits threshold >= 2.
+        // Three starts that never ran well, then the fourth hears about it.
+        for failed in [1, 2] {
+            assert_eq!(
+                BootGuard::record_boot_start(dir.path(), "0.2.0").unwrap(),
+                BootStatus::PreviousCrashDetected { failed }
+            );
+        }
         assert_eq!(
             BootGuard::record_boot_start(dir.path(), "0.2.0").unwrap(),
-            BootStatus::RollbackRequired { attempts: 2 }
+            BootStatus::RollbackRequired { failed: 3 }
         );
 
         // Healthy confirmation clears .boot-pending so next boot is Clean again.
@@ -258,6 +250,27 @@ mod tests {
         assert_eq!(
             BootGuard::record_boot_start(dir.path(), "0.2.0").unwrap(),
             BootStatus::Clean
+        );
+    }
+    #[test]
+    fn failures_of_another_version_do_not_count() {
+        let dir = tempdir().unwrap();
+        for _ in 0..5 {
+            BootGuard::record_boot_start(dir.path(), "0.2.0").unwrap();
+        }
+        // An update, or the version that came back.
+        assert_eq!(
+            BootGuard::record_boot_start(dir.path(), "0.3.0").unwrap(),
+            BootStatus::PreviousCrashDetected { failed: 1 }
+        );
+        assert_eq!(
+            BootGuard::record_boot_start(dir.path(), "0.3.0").unwrap(),
+            BootStatus::PreviousCrashDetected { failed: 1 }
+        );
+        fs::write(dir.path().join(BOOT_PENDING_FILE), "{").unwrap();
+        assert_eq!(
+            BootGuard::record_boot_start(dir.path(), "0.3.0").unwrap(),
+            BootStatus::PreviousCrashDetected { failed: 1 }
         );
     }
 }

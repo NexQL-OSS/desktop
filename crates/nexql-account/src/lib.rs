@@ -1,10 +1,9 @@
-//! Licensing, tier gates, device identity, and zero-knowledge encrypted sync
-//! for NexQL Desktop.
+//! Licensing, tier gates, device identity, update channels and the count of
+//! failed starts for NexQL Desktop.
 
 pub mod device;
 pub mod error;
 pub mod license;
-pub mod sync;
 pub mod updater;
 
 pub use device::load_or_create_device_id;
@@ -14,7 +13,6 @@ pub use license::{
     generate_signing_keypair, hash_license_key, load_cached_license, normalize_license_key,
     require_feature, save_cached_license, sign_license_envelope, verify_license_envelope,
 };
-pub use sync::{SyncEnvelope, open_sync_envelope, seal_sync_envelope};
 pub use updater::{BootGuard, BootStatus, PackageManager, UpdateChannel, detect_package_manager};
 
 #[cfg(test)]
@@ -128,28 +126,6 @@ mod tests {
         assert!(PaidFeature::MultiDeviceVault.is_enabled(AccountTier::Singularity));
         assert!(require_feature(AccountTier::Free, PaidFeature::PriorityAiGateway).is_err());
         assert!(require_feature(AccountTier::Sponsor, PaidFeature::PriorityAiGateway).is_ok());
-    }
-
-    #[test]
-    fn encrypted_sync_envelope_round_trips_and_rejects_tampered_aad_or_wrong_passphrase() {
-        let secret = br#"{"connections":[{"name":"prod-ro"}]}"#;
-        let env = seal_sync_envelope("dev-001", "connections", 4, "correct-horse-battery", secret)
-            .unwrap();
-
-        let opened = open_sync_envelope(&env, "correct-horse-battery").unwrap();
-        assert_eq!(opened, secret);
-
-        // Wrong passphrase must fail AEAD tag verification.
-        assert!(open_sync_envelope(&env, "wrong-passphrase").is_err());
-
-        // Tampered AAD metadata (revision or scope) must fail AEAD authentication.
-        let mut tampered_rev = env.clone();
-        tampered_rev.revision += 1;
-        assert!(open_sync_envelope(&tampered_rev, "correct-horse-battery").is_err());
-
-        let mut tampered_scope = env;
-        tampered_scope.scope = "settings".to_string();
-        assert!(open_sync_envelope(&tampered_scope, "correct-horse-battery").is_err());
     }
 
     #[test]

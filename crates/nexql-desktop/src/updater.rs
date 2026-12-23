@@ -1,16 +1,17 @@
 //! Self-update: finds a newer GitHub release, downloads the build for this
-//! platform, checks it against the release's `SHA256SUMS.txt`, swaps the
-//! running binary (on macOS the whole app, see `mac_bundle`) and
-//! restarts.
+//! platform, checks it against the release's signed list (see
+//! `update_signature`), swaps the running binary (on macOS the whole app, see
+//! `mac_bundle`) and restarts. The replaced build is kept until the new one
+//! has run well (see `previous_build`).
 //!
 //! Installs owned by a package manager (apt, pacman, Homebrew, Flatpak, MSI
 //! in a protected folder, AppImage) are never overwritten: the person is told a
 //! release exists and shown its page instead.
 //!
-//! Integrity comes from TLS to GitHub plus the checksum file published with
-//! the release. Whoever can publish the release can also publish matching
-//! checksums, so a release can carry a signed list as well: when it does, only
-//! what that list says is installed (see `update_signature`).
+//! Whoever can publish a release on GitHub can also publish checksums that
+//! match it, so those are not enough: a release without a valid signature is
+//! shown, but not installed. `SHA256SUMS.txt` is still published for versions
+//! before 1.0, which know nothing else, and for people who check by hand.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,7 @@ use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 use tokio::io::AsyncWriteExt as _;
 
-use crate::{mac_bundle, update_signature};
+use crate::{mac_bundle, previous_build, update_signature};
 
 pub const REPO: &str = "NexQL-OSS/desktop";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,10 +35,13 @@ const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 6;
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
-const MAX_SUMS_BYTES: usize = 256 * 1024;
+const MAX_LIST_BYTES: usize = 256 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// A binary smaller than this is a truncated or wrong file.
 const MIN_BINARY_BYTES: u64 = 1024 * 1024;
+/// How long a new program may take to say its version. A virus scanner may
+/// read all of it first.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -46,7 +50,6 @@ pub struct UpdateInfo {
     pub page_url: String,
     /// The archive for this platform, when the release has one.
     pub asset: Option<Asset>,
-    pub sums_url: Option<String>,
     /// `update.json` and its signature, when the release has both.
     pub signed_list: Option<SignedListUrls>,
     /// The channel it was found on.
@@ -73,6 +76,8 @@ pub enum InstallSupport {
     /// Someone else owns updates (a package manager, an AppImage, a folder
     /// the person cannot write). The text says who, for the notification.
     No(String),
+    /// It could be, but the release carries no signature.
+    Unsigned,
 }
 
 // ---------------------------------------------------------------- versions
@@ -200,10 +205,16 @@ fn asset_name_for(os: &str, arch: &str) -> String {
     }
 }
 
-fn pick_release(releases: Vec<GhRelease>, channel: UpdateChannel) -> Option<GhRelease> {
+/// `failed` are versions that did not start on this computer.
+fn pick_release(
+    releases: Vec<GhRelease>,
+    channel: UpdateChannel,
+    failed: &[String],
+) -> Option<GhRelease> {
     releases
         .into_iter()
         .filter(|r| !r.draft)
+        .filter(|r| !failed.contains(&fmt_tag(&r.tag_name)))
         .filter(|r| channel != UpdateChannel::Stable || !r.prerelease)
         .filter(|r| parse_version(&r.tag_name).is_some())
         .max_by(|a, b| {
@@ -245,7 +256,6 @@ fn to_info(release: GhRelease, asset_name: &str, channel: UpdateChannel) -> Upda
             .find(|a| a.name == name)
             .map(|a| a.browser_download_url.clone())
     };
-    let sums_url = url_of("SHA256SUMS.txt");
     let signed_list = url_of(update_signature::LIST_NAME)
         .zip(url_of(update_signature::SIGNATURE_NAME))
         .map(|(list, signature)| SignedListUrls { list, signature });
@@ -258,22 +268,24 @@ fn to_info(release: GhRelease, asset_name: &str, channel: UpdateChannel) -> Upda
         notes,
         page_url: release.html_url,
         asset,
-        sums_url,
         signed_list,
         channel,
     }
 }
 
 /// Asks GitHub for the newest release on `channel`. `Ok(None)` means the
-/// running build is current.
-pub async fn check(channel: UpdateChannel) -> Result<Option<UpdateInfo>, String> {
+/// running build is current. Versions in `failed` are passed over.
+pub async fn check(
+    channel: UpdateChannel,
+    failed: &[String],
+) -> Result<Option<UpdateInfo>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases?per_page=15");
     let body = tokio::time::timeout(API_TIMEOUT, fetch_bytes(&url, MAX_API_BYTES))
         .await
         .map_err(|_| "GitHub did not answer in time".to_string())??;
     let releases: Vec<GhRelease> =
         serde_json::from_slice(&body).map_err(|e| format!("unexpected release list: {e}"))?;
-    let Some(release) = pick_release(releases, channel) else {
+    let Some(release) = pick_release(releases, channel, failed) else {
         return Ok(None);
     };
     if !is_newer(CURRENT_VERSION, &release.tag_name) {
@@ -379,16 +391,6 @@ async fn fetch_bytes(url: &str, limit: usize) -> Result<Vec<u8>, String> {
 
 // ---------------------------------------------------------------- download
 
-/// Looks up `name` in the text of a `sha256sum` file.
-fn checksum_for(sums: &str, name: &str) -> Option<String> {
-    sums.lines().find_map(|line| {
-        let (hash, file) = line.split_once(char::is_whitespace)?;
-        let file = file.trim().trim_start_matches('*');
-        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-            .then(|| hash.to_ascii_lowercase())
-    })
-}
-
 /// The checksum of `file` from a signed list, once the list is proven to be
 /// the one for this release.
 fn signed_checksum(
@@ -406,8 +408,8 @@ fn signed_checksum(
 }
 
 /// Downloads the archive into `dir`, reporting `(received, total)`, and
-/// returns its path once the SHA-256 matches the release's signed list, or its
-/// checksum file when the release is not signed.
+/// returns its path once the SHA-256 matches the release's signed list. A
+/// release without one is refused.
 pub async fn download(
     info: &UpdateInfo,
     dir: &Path,
@@ -417,24 +419,13 @@ pub async fn download(
         .asset
         .as_ref()
         .ok_or_else(|| format!("this release has no build for {}", platform_asset_name()))?;
-    let expected = match &info.signed_list {
-        Some(urls) => {
-            let list = fetch_bytes(&urls.list, MAX_SUMS_BYTES).await?;
-            let signature = fetch_bytes(&urls.signature, MAX_SUMS_BYTES).await?;
-            signed_checksum(info, &asset.name, &list, &signature)?
-        }
-        None => {
-            tracing::warn!(version = %info.version, "this update has no signature");
-            let sums_url = info
-                .sums_url
-                .as_ref()
-                .ok_or("this release has no SHA256SUMS.txt, so the download cannot be checked")?;
-            let sums = fetch_bytes(sums_url, MAX_SUMS_BYTES).await?;
-            let sums = String::from_utf8_lossy(&sums);
-            checksum_for(&sums, &asset.name)
-                .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {}", asset.name))?
-        }
-    };
+    let urls = info
+        .signed_list
+        .as_ref()
+        .ok_or("this release is not signed, so it was not installed")?;
+    let list = fetch_bytes(&urls.list, MAX_LIST_BYTES).await?;
+    let signature = fetch_bytes(&urls.signature, MAX_LIST_BYTES).await?;
+    let expected = signed_checksum(info, &asset.name, &list, &signature)?;
 
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let target = dir.join(&asset.name);
@@ -516,6 +507,14 @@ async fn write_download(
 
 // ----------------------------------------------------------------- install
 
+/// Whether the app may replace `exe` with this release itself.
+pub fn support_for(info: &UpdateInfo, exe: &Path) -> InstallSupport {
+    match install_support(exe) {
+        InstallSupport::Yes if info.signed_list.is_none() => InstallSupport::Unsigned,
+        support => support,
+    }
+}
+
 /// Decides whether the app may replace `exe` itself.
 pub fn install_support(exe: &Path) -> InstallSupport {
     if let Some(pm) = detect_package_manager(exe) {
@@ -568,12 +567,17 @@ fn find_binary(dir: &Path, depth: usize) -> Option<PathBuf> {
 }
 
 /// Unpacks `archive` and swaps the new binary in for `exe`. The old binary is
-/// kept as `<exe>.old` until the next start (Windows cannot delete a running
-/// program, Unix can and does). On failure `exe` is left as it was.
-pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
+/// kept as `<exe>.old` until the new one, `version`, has run well. On failure
+/// `exe` is left as it was.
+pub fn install(archive: &Path, exe: &Path, version: &str, data_dir: &Path) -> Result<(), String> {
     if let InstallSupport::No(why) = install_support(exe) {
         return Err(why);
     }
+    let note = || {
+        if let Err(why) = previous_build::note_update(data_dir, version) {
+            tracing::warn!("{why}");
+        }
+    };
     let work = archive
         .parent()
         .ok_or("bad download path")?
@@ -581,8 +585,14 @@ pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).map_err(|e| format!("cannot create {}: {e}", work.display()))?;
     if let Some(app) = mac_bundle::bundle_of(exe) {
-        let installed = mac_bundle::unpack(archive, &work)
-            .and_then(|()| install_app(&work, &app, mac_bundle::check_signature));
+        let installed = mac_bundle::unpack(archive, &work).and_then(|()| {
+            install_app(&work, &app, |new, current| {
+                mac_bundle::check_signature(new, current)?;
+                starts_as(&new.join("Contents/MacOS").join(binary_name()), version)?;
+                note();
+                Ok(())
+            })
+        });
         let _ = std::fs::remove_dir_all(&work);
         let _ = std::fs::remove_file(archive);
         return installed;
@@ -624,13 +634,93 @@ pub fn install(archive: &Path, exe: &Path) -> Result<(), String> {
         std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("cannot mark the update executable: {e}"))?;
     }
-    let swapped = swap(&staged, exe, &old);
+    // Windows runs only files named as programs.
+    let runnable = if cfg!(windows) { &new_binary } else { &staged };
+    let swapped = on_disk(&staged)
+        .and_then(|()| starts_as(runnable, version))
+        .and_then(|()| {
+            note();
+            swap(&staged, exe, &old)
+        });
     if swapped.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_file(archive);
     swapped
+}
+
+/// Waits until a file is on the disk: a power cut after the swap must not
+/// leave an empty program.
+fn on_disk(file: &Path) -> Result<(), String> {
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("cannot save the update: {e}"))
+}
+
+/// Runs a new program with `--version` before it replaces this one. One that
+/// cannot be loaded here, say for want of a system library, could not offer
+/// the way back either.
+fn starts_as(program: &Path, version: &str) -> Result<(), String> {
+    let unusable = |why: String| format!("the update does not run on this computer: {why}");
+    let started = std::time::Instant::now();
+    let mut child = loop {
+        let child = crate::win_console::hide_window(&mut std::process::Command::new(program))
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        match child {
+            Ok(child) => break child,
+            // Another child of this app, started while the file was written,
+            // still has it open for a moment.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && started.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(unusable(e.to_string())),
+        }
+    };
+    // The answer is one line, so it fits in the pipe while nobody reads it.
+    while child
+        .try_wait()
+        .map_err(|e| unusable(e.to_string()))?
+        .is_none()
+    {
+        if started.elapsed() > VERSION_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(unusable("it does not answer".to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| unusable(e.to_string()))?;
+    let said = String::from_utf8_lossy(&output.stdout);
+    if output.status.success() && said.trim() == version_line(version) {
+        return Ok(());
+    }
+    let error = String::from_utf8_lossy(&output.stderr);
+    let why = [error.trim(), said.trim()]
+        .into_iter()
+        .find(|text| !text.is_empty())
+        .map_or_else(
+            || output.status.to_string(),
+            |t| t.chars().take(300).collect(),
+        );
+    Err(unusable(why))
+}
+
+/// What `--version` prints. Every version has to print this, or the one
+/// before it refuses the update.
+pub fn version_line(version: &str) -> String {
+    format!("nexql-desktop {version}")
 }
 
 /// Checks the app unpacked in `work` and puts it in the place of `app`.
@@ -665,10 +755,13 @@ pub fn outdated_app_around(exe: &Path) -> Option<String> {
 
 #[cfg(unix)]
 fn swap(staged: &Path, exe: &Path, old: &Path) -> Result<(), String> {
-    // Keep the previous build beside the new one for manual rollback, then an
-    // atomic rename: the running process keeps its old inode.
+    // Keep the previous build beside the new one, then an atomic rename: the
+    // running process keeps its old inode. Without a way back there is no
+    // update; some file systems have no links, so a copy will do.
     let _ = std::fs::remove_file(old);
-    let _ = std::fs::hard_link(exe, old);
+    std::fs::hard_link(exe, old)
+        .or_else(|_| std::fs::copy(exe, old).map(drop))
+        .map_err(|e| format!("cannot keep the current program: {e}"))?;
     std::fs::rename(staged, exe).map_err(|e| format!("cannot replace {}: {e}", exe.display()))
 }
 
@@ -683,7 +776,8 @@ fn swap(staged: &Path, exe: &Path, old: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes the previous build left behind by the last update.
+/// Removes what an unfinished update, or a version that was given up, left
+/// behind. The previous build stays until this one has run well.
 pub fn cleanup_after_update() {
     let Ok(exe) = std::env::current_exe() else {
         return;
@@ -692,7 +786,6 @@ pub fn cleanup_after_update() {
         mac_bundle::clean_up(&app);
     }
     if let Some(name) = exe.file_name().map(|n| n.to_string_lossy().into_owned()) {
-        let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.old")));
         let _ = std::fs::remove_file(exe.with_file_name(format!("{name}.new")));
     }
 }
@@ -701,22 +794,26 @@ pub fn cleanup_after_update() {
 /// running window has released the MCP socket first.
 pub fn relaunch(exe: &Path) -> Result<(), String> {
     // Files given at the start are in the restored tabs by now.
-    let files = crate::open_files::files_in(&std::env::args().skip(1).collect::<Vec<_>>());
-    let args: Vec<String> = if files.is_empty() {
-        std::env::args().skip(1).collect()
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if crate::open_files::files_in(&args).is_empty() {
+        relaunch_with(exe, &args)
     } else {
-        Vec::new()
-    };
+        relaunch_with(exe, &[])
+    }
+}
+
+/// Starts `exe` with these arguments, once this process has had time to end.
+pub fn relaunch_with(exe: &Path, args: &[String]) -> Result<(), String> {
     #[cfg(unix)]
     let spawned = std::process::Command::new("sh")
         .arg("-c")
         .arg("sleep 1; exec \"$0\" \"$@\"")
         .arg(exe)
-        .args(&args)
+        .args(args)
         .stdin(std::process::Stdio::null())
         .spawn();
     #[cfg(not(unix))]
-    let spawned = std::process::Command::new(exe).args(&args).spawn();
+    let spawned = std::process::Command::new(exe).args(args).spawn();
     spawned
         .map(|_| ())
         .map_err(|e| format!("cannot restart: {e}"))
@@ -774,23 +871,6 @@ mod tests {
             asset_name_for("windows", "aarch64"),
             "nexql-desktop-windows-arm64.zip"
         );
-    }
-
-    #[test]
-    fn checksum_lookup() {
-        let hash = "a".repeat(64);
-        let sums = format!(
-            "{hash}  nexql-desktop-linux-x86_64.tar.gz\n{}  other.zip\n",
-            "b".repeat(64)
-        );
-        assert_eq!(
-            checksum_for(&sums, "nexql-desktop-linux-x86_64.tar.gz"),
-            Some(hash.clone())
-        );
-        assert_eq!(checksum_for(&sums, "missing"), None);
-        let binary = format!("{hash} *file.zip");
-        assert_eq!(checksum_for(&binary, "file.zip"), Some(hash));
-        assert_eq!(checksum_for("short  file.zip", "file.zip"), None);
     }
 
     #[test]
@@ -944,9 +1024,9 @@ mod tests {
                 release("v0.9.0", true, false),
             ]
         };
-        let stable = pick_release(list(), UpdateChannel::Stable).unwrap();
+        let stable = pick_release(list(), UpdateChannel::Stable, &[]).unwrap();
         assert_eq!(stable.tag_name, "v0.2.0");
-        let beta = pick_release(list(), UpdateChannel::Beta).unwrap();
+        let beta = pick_release(list(), UpdateChannel::Beta, &[]).unwrap();
         assert_eq!(beta.tag_name, "v0.3.0-beta.1");
     }
 
@@ -1018,7 +1098,7 @@ mod tests {
     }
 
     #[test]
-    fn to_info_selects_platform_archive_and_checksums() {
+    fn to_info_selects_the_platform_archive() {
         let release = release_with(
             "v0.4.0",
             Some("notes".into()),
@@ -1041,10 +1121,7 @@ mod tests {
         let asset = info.asset.expect("platform asset present");
         assert_eq!(asset.name, "nexql-desktop-linux-x86_64.tar.gz");
         assert_eq!(asset.size, 5_000);
-        assert_eq!(
-            info.sums_url.as_deref(),
-            Some("https://github.com/dl/SHA256SUMS.txt")
-        );
+        assert!(info.signed_list.is_none());
     }
 
     #[test]
@@ -1058,7 +1135,6 @@ mod tests {
         assert_eq!(info.version, "0.5.0");
         assert_eq!(info.notes, "");
         assert!(info.asset.is_none());
-        assert!(info.sums_url.is_none());
     }
 
     #[test]
@@ -1079,22 +1155,22 @@ mod tests {
 
     #[test]
     fn pick_release_ignores_junk_and_returns_highest() {
-        assert!(pick_release(vec![], UpdateChannel::Stable).is_none());
+        assert!(pick_release(vec![], UpdateChannel::Stable, &[]).is_none());
         let only_junk = vec![release("nightly", false, false)];
-        assert!(pick_release(only_junk, UpdateChannel::Nightly).is_none());
+        assert!(pick_release(only_junk, UpdateChannel::Nightly, &[]).is_none());
         let list = vec![
             release("v0.2.0", false, false),
             release("v0.10.0", false, false),
             release("junk", false, false),
             release("v0.10.0-rc.1", false, true),
         ];
-        let stable = pick_release(list, UpdateChannel::Stable).unwrap();
+        let stable = pick_release(list, UpdateChannel::Stable, &[]).unwrap();
         assert_eq!(stable.tag_name, "v0.10.0");
         let nightly = vec![
             release("v1.0.0-rc.1", false, true),
             release("v0.9.0", false, false),
         ];
-        let picked = pick_release(nightly, UpdateChannel::Nightly).unwrap();
+        let picked = pick_release(nightly, UpdateChannel::Nightly, &[]).unwrap();
         assert_eq!(picked.tag_name, "v1.0.0-rc.1");
     }
 
@@ -1121,18 +1197,6 @@ mod tests {
         );
         assert_eq!(host_of("https://objects.example/a/b"), "objects.example");
         assert_eq!(host_of("no-scheme-here"), "the update server");
-    }
-
-    #[test]
-    fn checksum_lookup_normalises_case_and_rejects_bad_lines() {
-        let upper = "A".repeat(64);
-        let sums = format!("{upper}  file.tar.gz\n");
-        assert_eq!(checksum_for(&sums, "file.tar.gz"), Some("a".repeat(64)));
-        // A non-hex digest is not a checksum.
-        let bad = format!("{}z  file.tar.gz", "a".repeat(63));
-        assert_eq!(checksum_for(&bad, "file.tar.gz"), None);
-        // A line with no separator is skipped.
-        assert_eq!(checksum_for("nosplithere", "nosplithere"), None);
     }
 
     #[test]
@@ -1167,7 +1231,6 @@ mod tests {
                 notes: String::new(),
                 page_url: String::new(),
                 asset: None,
-                sums_url: None,
                 signed_list: None,
                 channel: UpdateChannel::Stable,
             };
@@ -1180,18 +1243,12 @@ mod tests {
                 size: 10,
             });
             let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
-            assert!(err.contains("no SHA256SUMS.txt"), "{err}");
+            assert!(err.contains("not signed"), "{err}");
 
-            info.sums_url = Some(unused_local_url("/SHA256SUMS.txt"));
-            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
-            assert!(err.starts_with("could not reach"), "{err}");
-
-            // A signature that cannot be fetched is not a missing one.
             info.signed_list = Some(SignedListUrls {
                 list: unused_local_url("/update.json"),
                 signature: unused_local_url("/update.json.sig"),
             });
-            info.sums_url = None;
             let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
             assert!(err.starts_with("could not reach"), "{err}");
         });
@@ -1237,7 +1294,7 @@ mod tests {
         let missing = dir.path().join("missing").join("nexql-desktop");
         match install_support(&missing) {
             InstallSupport::No(why) => assert!(why.ends_with("is not writable"), "{why}"),
-            InstallSupport::Yes => panic!("a missing folder cannot be written"),
+            other => panic!("a missing folder cannot be written: {other:?}"),
         }
         let exe = dir.path().join("nexql-desktop");
         assert_eq!(install_support(&exe), InstallSupport::Yes);
@@ -1272,7 +1329,10 @@ mod tests {
     fn make_archive(dir: &Path, size: usize) -> PathBuf {
         let src = dir.join("src").join("bin");
         std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("nexql-desktop"), vec![7u8; size]).unwrap();
+        // A program that says its version, padded to a believable size.
+        let mut program = format!("#!/bin/sh\necho {}\nexit\n", version_line("9.1.0"));
+        program.push_str(&"#".repeat(size.saturating_sub(program.len())));
+        std::fs::write(src.join("nexql-desktop"), program).unwrap();
         let archive = dir.join("dl").join("nexql-desktop-linux-x86_64.tar.gz");
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         let status = std::process::Command::new("tar")
@@ -1300,7 +1360,10 @@ mod tests {
         let exe = install_dir.join("nexql-desktop");
         std::fs::write(&exe, b"old build").unwrap();
 
-        install(&archive, &exe).unwrap();
+        let data = dir.path().join("data");
+        install(&archive, &exe, "9.1.0", &data).unwrap();
+        let history = previous_build::UpdateHistory::load(&data);
+        assert_eq!(history.updated_to.as_deref(), Some("9.1.0"));
 
         let new = std::fs::read(&exe).unwrap();
         assert_eq!(new.len(), MIN_BINARY_BYTES as usize + 16);
@@ -1311,6 +1374,92 @@ mod tests {
         assert!(!archive.exists(), "archive is removed after install");
         assert!(!archive.parent().unwrap().join("unpacked").exists());
         assert!(!install_dir.join("nexql-desktop.new").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_does_not_run_here_replaces_nothing() {
+        if std::env::var_os("APPIMAGE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("nexql-desktop");
+        std::fs::write(&exe, b"keep me").unwrap();
+        // The archive holds 9.1.0, whatever the release is called.
+        let archive = make_archive(dir.path(), MIN_BINARY_BYTES as usize + 16);
+        let err = install(&archive, &exe, "9.2.0", dir.path()).unwrap_err();
+        assert!(err.contains("does not run on this computer"), "{err}");
+        assert!(err.contains("nexql-desktop 9.1.0"), "{err}");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"keep me");
+        assert!(!dir.path().join("nexql-desktop.new").exists());
+        assert!(!previous_build::is_kept(&exe), "nothing was replaced");
+        let history = previous_build::UpdateHistory::load(dir.path());
+        assert_eq!(history, Default::default());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_program_has_to_say_its_version() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let program = |name: &str, script: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let good = program("good", "[ \"$1\" = --version ] && echo nexql-desktop 9.1.0");
+        starts_as(&good, "9.1.0").unwrap();
+        // As when a system library is missing.
+        let broken = program("broken", "echo 'libexample.so.9: not found' >&2; exit 127");
+        let err = starts_as(&broken, "9.1.0").unwrap_err();
+        assert!(err.contains("libexample.so.9"), "{err}");
+        let crashes = program("crashes", "echo nexql-desktop 9.1.0; kill -9 $$");
+        assert!(starts_as(&crashes, "9.1.0").is_err());
+        assert!(starts_as(&dir.path().join("missing"), "9.1.0").is_err());
+    }
+
+    #[test]
+    fn a_release_without_a_signature_is_shown_but_not_installed() {
+        if std::env::var_os("APPIMAGE").is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("nexql-desktop");
+        let archive = asset_name_for("linux", "x86_64");
+        let info = |files: Vec<(&str, u64)>| {
+            to_info(
+                release_with("v9.1.0", None, files),
+                &archive,
+                UpdateChannel::Stable,
+            )
+        };
+        let list = (update_signature::LIST_NAME, 1);
+        let signature = (update_signature::SIGNATURE_NAME, 1);
+        let bare = info(vec![(&archive, 9), ("SHA256SUMS.txt", 1), list]);
+        assert_eq!(support_for(&bare, &exe), InstallSupport::Unsigned);
+        let signed = info(vec![(&archive, 9), list, signature]);
+        assert_eq!(support_for(&signed, &exe), InstallSupport::Yes);
+        // Who installed it matters more.
+        let packaged = support_for(&bare, Path::new("/usr/bin/nexql-desktop"));
+        assert!(matches!(packaged, InstallSupport::No(_)));
+    }
+
+    #[test]
+    fn a_version_that_failed_here_is_not_offered_again() {
+        let list = || {
+            vec![
+                release("v9.1.0", false, false),
+                release("v9.0.1", false, false),
+            ]
+        };
+        let pick = |failed: &[&str]| {
+            let failed: Vec<String> = failed.iter().map(|v| v.to_string()).collect();
+            pick_release(list(), UpdateChannel::Stable, &failed).map(|r| r.tag_name)
+        };
+        assert_eq!(pick(&[]).as_deref(), Some("v9.1.0"));
+        assert_eq!(pick(&["9.1.0"]).as_deref(), Some("v9.0.1"));
+        assert_eq!(pick(&["9.1.0", "9.0.1"]), None);
     }
 
     #[cfg(unix)]
@@ -1327,7 +1476,7 @@ mod tests {
 
         // A truncated binary is refused.
         let small = make_archive(&dir.path().join("small"), 10);
-        let err = install(&small, &exe).unwrap_err();
+        let err = install(&small, &exe, "9.1.0", dir.path()).unwrap_err();
         assert!(err.contains("too small"), "{err}");
 
         // An archive without the program is refused.
@@ -1344,18 +1493,19 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let err = install(&no_binary, &exe).unwrap_err();
+        let err = install(&no_binary, &exe, "9.1.0", dir.path()).unwrap_err();
         assert!(err.contains("does not contain nexql-desktop"), "{err}");
 
         // Bytes that are not an archive fail to unpack.
         let garbage = empty_src.join("garbage.tar.gz");
         std::fs::write(&garbage, b"not an archive at all").unwrap();
-        let err = install(&garbage, &exe).unwrap_err();
+        let err = install(&garbage, &exe, "9.1.0", dir.path()).unwrap_err();
         assert!(err.starts_with("unpacking failed"), "{err}");
 
         assert_eq!(std::fs::read(&exe).unwrap(), b"keep me");
         // Package-managed installs are refused before anything is unpacked.
-        let err = install(&garbage, Path::new("/usr/bin/nexql-desktop")).unwrap_err();
+        let packaged = Path::new("/usr/bin/nexql-desktop");
+        let err = install(&garbage, packaged, "9.1.0", dir.path()).unwrap_err();
         assert_eq!(err, "Installed with system-package");
     }
 
@@ -1383,6 +1533,7 @@ mod tests {
         cleanup_after_update();
         // The relaunch helper spawns a shell that waits and then tries the path;
         // spawning itself succeeds.
+        // The build an update kept is not removed here.
         let missing = Path::new("/nonexistent/nexql-desktop");
         assert!(relaunch(missing).is_ok());
     }

@@ -64,7 +64,11 @@ Once, before the first signed release:
 2. Put both lines in `crates/nexql-desktop/src/update_keys.txt` and commit them.
 3. Keep the two private keys in different places, each with a tested backup.
 
-For every release that runs a version with the keys in it:
+The `publish` job stops when there are fewer than two keys
+(`scripts/check-update-keys.sh`): such a version could never update itself.
+
+**For every release, without exception.** Versions from 1.0 do not install a
+release that has no `update.json.sig`; they only show it.
 
 1. Download every file of the draft into one folder:
    `gh release download vX.Y.Z --dir release`.
@@ -72,10 +76,23 @@ For every release that runs a version with the keys in it:
    file against the list first.
 3. `gh release upload vX.Y.Z release/update.json.sig`, then publish the draft.
 
-What the app does (from 0.4): a signature that does not fit, or by a key it
-does not know, stops the update. A release without `update.json.sig` is still
-installed, checked with `SHA256SUMS.txt`, and logged. So do not sign a release
-before the version people update from has the key.
+What the app does:
+
+| People have | A valid signature | A wrong one, or an unknown key | No signature |
+|---|---|---|---|
+| 0.2, 0.3 | not looked at | not looked at | installed, checked with `SHA256SUMS.txt` |
+| 0.4 | installed | refused | installed, checked with `SHA256SUMS.txt` |
+| 1.0 and later | installed | refused | shown, not installed |
+
+So keep `SHA256SUMS.txt`, `update.json` and the archive names as they are, for
+good. Sign only with a key that the versions people update from have.
+
+Before an update replaces anything, the app also runs the new program with
+`--version` and expects `nexql-desktop <version>`. Do not change that line.
+
+If a version turns out not to start, return its release to a draft and publish
+a fix with a higher version. People who have it are offered the version before
+it after three failed starts (ADR-008).
 
 If the active key is lost or leaked, sign with the spare and ship a version with
 a new spare. If both are lost, people have to install the next version by hand.

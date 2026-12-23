@@ -77,7 +77,7 @@ impl ToastAction {
 
 pub(super) struct Toast {
     id: u64,
-    title: String,
+    pub title: String,
     detail: String,
     pub actions: Vec<ToastAction>,
 }

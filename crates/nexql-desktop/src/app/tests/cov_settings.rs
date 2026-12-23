@@ -269,7 +269,6 @@ fn release(version: &str) -> UpdateInfo {
         page_url: "https://example.invalid/releases".into(),
         asset: None,
         notes: String::new(),
-        sums_url: None,
         signed_list: None,
         channel: UpdateChannel::Stable,
     }
@@ -1625,7 +1624,11 @@ fn update_card_follows_the_state_of_the_update(cx: &mut TestAppContext) {
     app.update(&mut cx, |app, cx| app.check_for_updates(true, cx));
     assert_eq!(line(&mut cx), "9.1.0 is available");
 
-    for support in [InstallSupport::Yes, InstallSupport::No("Packaged".into())] {
+    for support in [
+        InstallSupport::Yes,
+        InstallSupport::Unsigned,
+        InstallSupport::No("Packaged".into()),
+    ] {
         set(
             &mut cx,
             UpdateState::Available {

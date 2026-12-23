@@ -39,6 +39,7 @@ mod open_files;
 mod palette;
 mod pg_tools;
 mod pg_tools_fetch;
+mod previous_build;
 mod profiles;
 mod psql;
 mod result_analysis;
@@ -213,12 +214,72 @@ fn bind_keys(config_dir: &Path, settings: &Settings, cx: &mut App) -> Vec<String
     problems
 }
 
+/// The previous version was put back and is starting: this one has to end.
+struct Restarted;
+
+/// Counts this start until the app runs well, and offers the way back after
+/// too many that did not. Returns what to tell in the message log.
+fn count_start(data_dir: &Path, args: &[String]) -> Result<Option<String>, Restarted> {
+    let version = updater::CURRENT_VERSION;
+    let failed = match BootGuard::record_boot_start(data_dir, version) {
+        Ok(BootStatus::Clean) => return Ok(None),
+        Ok(BootStatus::PreviousCrashDetected { failed }) => {
+            return Ok(Some(format!(
+                "NexQL did not close normally last time (failed starts: {failed})."
+            )));
+        }
+        Ok(BootStatus::RollbackRequired { failed }) => failed,
+        Err(err) => return Ok(Some(format!("Starts cannot be counted: {err}"))),
+    };
+    let went_back = previous_build::current_exe().and_then(|exe| {
+        let ask = previous_build::ask_with_system_dialog;
+        let back = previous_build::offer(&exe, data_dir, version, failed, ask)?;
+        // Whatever the answer was, the count starts again from here.
+        let _ = BootGuard::confirm_boot_healthy(data_dir);
+        if back {
+            updater::relaunch_with(&exe, args)?;
+        } else {
+            let _ = BootGuard::record_boot_start(data_dir, version);
+        }
+        Ok(back)
+    });
+    match went_back {
+        Ok(true) => Err(Restarted),
+        Ok(false) => Ok(Some(format!(
+            "NexQL did not start {failed} times in a row."
+        ))),
+        Err(why) => Ok(Some(format!(
+            "NexQL could not go back to the previous version: {why}"
+        ))),
+    }
+}
+
 /// Starts NexQL Desktop: command-line modes first, then the window.
 pub fn run(extensions: ext::Extensions) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // The bridge talks over the pipes it was given, never a console.
     if args.first().is_some_and(|a| a != "attach") {
         win_console::attach_parent();
+    }
+    // An older version runs this to see that an update works here
+    // (`updater::install`), so it must stay as it is.
+    if args.iter().any(|a| a == "--version") {
+        println!("{}", updater::version_line(updater::CURRENT_VERSION));
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--rollback") {
+        let done = previous_build::current_exe()
+            .and_then(|exe| previous_build::roll_back_now(&exe, &nexql_data_dir()));
+        return match done {
+            Ok(said) => {
+                println!("{said}");
+                ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("nexql-desktop --rollback: {why}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if args.iter().any(|a| a == "--gpu-info") {
         print_gpu_info();
@@ -283,13 +344,24 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     // A double-clicked file goes to the running app, if there is one.
     let files = open_files::files_in(&args);
     let mut inbox = open_files::Inbox::new(&data_dir);
-    if !smoke_mode && !inbox.claim() && !files.is_empty() {
+    // False when another window of the app is a process of its own.
+    let first = !smoke_mode && inbox.claim();
+    if !smoke_mode && !first && !files.is_empty() {
         win_console::let_others_take_focus();
         match inbox.send(&files) {
             Ok(()) => return ExitCode::SUCCESS,
             Err(why) => {
                 startup_messages.push(format!("Could not reach the running window: {why}"));
             }
+        }
+    }
+
+    // Before anything that may be what fails. A second process says nothing
+    // about whether this version starts, so only the first one counts.
+    if first {
+        match count_start(&data_dir, &args) {
+            Ok(message) => startup_messages.extend(message),
+            Err(Restarted) => return ExitCode::SUCCESS,
         }
     }
 
@@ -302,22 +374,6 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
             .map(|store| (store, None))
             .map_err(|e| e.to_string())
     } else {
-        match BootGuard::record_boot_start(&data_dir, env!("CARGO_PKG_VERSION")) {
-            Ok(BootStatus::RollbackRequired { attempts }) => {
-                startup_messages.push(format!(
-                    "Detected {attempts} consecutive interrupted starts; crash-loop rollback guard triggered."
-                ));
-            }
-            Ok(BootStatus::PreviousCrashDetected { attempts }) => {
-                startup_messages.push(format!(
-                    "Recovered from a previous interrupted start (attempts={attempts})."
-                ));
-            }
-            Ok(BootStatus::Clean) => {}
-            Err(err) => {
-                startup_messages.push(format!("Boot guard warning: {err}"));
-            }
-        }
         clean_old_spill(&data_dir.join("spill"));
         local_state::open(&data_dir, settings.privacy)
     };
@@ -380,6 +436,10 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         extensions,
     };
 
+    #[cfg(feature = "crash-at-start")]
+    std::process::abort();
+
+    #[cfg_attr(feature = "crash-at-start", allow(unreachable_code))]
     gpui_kit::application()
         .with_assets(AllAssets)
         .run(move |cx| {

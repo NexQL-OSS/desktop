@@ -143,6 +143,13 @@ jobs:
         working-directory: desktop
         run: cargo run -q -p nexql-desktop -- --smoke-exit-after-first-frame 2>&1 | tee "../qa-out/smoke.txt"
 
+      # A build that crashes at every start gives way to the one before it.
+      - name: Return from a broken update
+        if: ${{ !cancelled() }}
+        timeout-minutes: 30
+        working-directory: desktop
+        run: scripts/test-rollback.sh 2>&1 | tee "../qa-out/rollback.txt"
+
       # The same demo shop as ci.yml's screenshots job, so the connected
       # screens have something to show.
       - name: Seed the demo shop

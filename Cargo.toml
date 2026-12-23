@@ -27,7 +27,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.0"
+version = "1.0.0"
 edition = "2024"
 license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/NexQL-OSS/desktop"
@@ -68,7 +68,6 @@ nexql-account = { path = "crates/nexql-account" }
 nexql-viz = { path = "crates/nexql-viz" }
 base64 = "0.22"
 ed25519-dalek = "3"
-hkdf = "0.12"
 bytes = "1"
 http = "1"
 http-body-util = "0.1"

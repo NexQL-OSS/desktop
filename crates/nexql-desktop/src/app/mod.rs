@@ -1188,6 +1188,7 @@ impl NexqlDesktopApp {
         // Nothing is left running on a server after the app goes.
         app._subs.push(cx.on_app_quit(|app, _| {
             app.cancel_all_running();
+            app.note_it_runs();
             async {}
         }));
 
@@ -1199,7 +1200,7 @@ impl NexqlDesktopApp {
         app.load_slash_commands();
         if !smoke_mode {
             if primary {
-                let _ = nexql_account::BootGuard::confirm_boot_healthy(&app.env.data_dir);
+                app.watch_whether_it_runs(cx);
                 app.offer_ctrl_keys_once(cx);
             }
             app.start_background_ticks(cx);

@@ -78,6 +78,9 @@ telemetry = []
 # An offscreen window harness (`nexql_desktop::testing`) for screenshot tests
 # in crates that extend the app. Never enabled in release builds.
 test-support = ["gpui-kit/test-support", "dep:gpui_wgpu"]
+# A program that ends before its window opens, for scripts/test-rollback.sh.
+# Never enabled in release builds.
+crash-at-start = []
 
 [dev-dependencies]
 nexql-conn = { workspace = true, features = ["isolated-credentials"] }

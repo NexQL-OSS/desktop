@@ -5009,7 +5009,6 @@ fn what_is_shared_changes_in_every_window(cx: &mut TestAppContext) {
             page_url: "https://example.invalid/releases".into(),
             asset: None,
             notes: String::new(),
-            sums_url: None,
             signed_list: None,
             channel: UpdateChannel::Stable,
         };
@@ -7048,6 +7047,58 @@ fn a_half_updated_mac_app_is_told_once(cx: &mut TestAppContext) {
     plist("0.2.4");
     assert_eq!(toasts(&mut cx), [vec![ToastAction::OpenDownloads]]);
     assert!(toasts(&mut cx).is_empty(), "only once");
+}
+
+#[gpui_kit::test]
+fn a_version_counts_as_working_after_a_while_or_a_normal_end(cx: &mut TestAppContext) {
+    use crate::previous_build::{UpdateHistory, note_update};
+    use nexql_account::{BootGuard, BootStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let version = crate::updater::CURRENT_VERSION;
+    let start = || {
+        note_update(&data, version).unwrap();
+        BootGuard::record_boot_start(&data, version).unwrap()
+    };
+    assert_eq!(start(), BootStatus::Clean);
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let confirmed = || UpdateHistory::load(&data).updated_to.is_none();
+    let wait = |cx: &mut VisualTestContext, time| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+    };
+    // An open window alone proves little.
+    wait(&mut cx, super::update_ui::RUNS_WELL_AFTER / 2);
+    assert!(!confirmed());
+    wait(&mut cx, super::update_ui::RUNS_WELL_AFTER);
+    assert!(confirmed());
+    assert_eq!(start(), BootStatus::Clean, "nothing left to count");
+
+    app.read_with(&cx, |app, _| app.note_it_runs());
+    assert!(confirmed(), "closed in the normal way");
+}
+
+#[gpui_kit::test]
+fn the_version_that_is_back_says_so_once(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("nexql-desktop");
+    for name in ["nexql-desktop", "nexql-desktop.old"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let data = dir.path().join("data");
+    crate::previous_build::go_back(&exe, &data, "9.1.0").unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    app.update(&mut cx, |app, cx| {
+        let told = |app: &NexqlDesktopApp| {
+            app.toasts
+                .iter()
+                .filter(|t| t.title.contains("9.1.0 did not start"))
+                .count()
+        };
+        assert_eq!(told(app), 1);
+        app.watch_whether_it_runs(cx);
+        assert_eq!(told(app), 1);
+    });
 }
 
 #[gpui_kit::test]

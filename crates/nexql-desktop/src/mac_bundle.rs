@@ -46,10 +46,20 @@ fn beside(app: &Path, end: &str) -> PathBuf {
     app.with_file_name(format!(".{name}.{end}"))
 }
 
-/// Puts `new` in the place of `app`, and keeps the replaced one until the
-/// next start. On failure `app` is as it was.
+/// Where the app that an update replaced is kept.
+pub fn kept(app: &Path) -> PathBuf {
+    beside(app, "old")
+}
+
+/// Where an app waits to be put in place, or to be removed.
+pub fn staged(app: &Path) -> PathBuf {
+    beside(app, "new")
+}
+
+/// Puts `new` in the place of `app`, and keeps the replaced one as [`kept`].
+/// On failure `app` is as it was.
 pub fn replace(new: &Path, app: &Path) -> Result<(), String> {
-    let (staged, old) = (beside(app, "new"), beside(app, "old"));
+    let (staged, old) = (staged(app), kept(app));
     for left in [&staged, &old] {
         if left.exists() {
             std::fs::remove_dir_all(left)
@@ -76,11 +86,9 @@ pub fn replace(new: &Path, app: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Removes what [`replace`] kept.
+/// Removes what an update or a way back left behind, but not the [`kept`] app.
 pub fn clean_up(app: &Path) {
-    for end in ["new", "old"] {
-        let _ = std::fs::remove_dir_all(beside(app, end));
-    }
+    let _ = std::fs::remove_dir_all(staged(app));
 }
 
 fn run(command: &mut Command) -> Result<String, String> {

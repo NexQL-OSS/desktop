@@ -297,7 +297,12 @@ jobs:
             CHANGELOG.md
             docs/qa-signoff.md
             scripts/make-update-list.sh
+            scripts/check-update-keys.sh
+            crates/nexql-desktop/src/update_keys.txt
           sparse-checkout-cone-mode: false
+      # Without them, this version would refuse every later one.
+      - name: The app has its update keys
+        run: source/scripts/check-update-keys.sh
       # The CHANGELOG.md section for the tag, e.g. "## [0.2.0] - ..." for
       # v0.2.0. Empty when there is none: the generated notes still apply.
       - name: Extract release notes

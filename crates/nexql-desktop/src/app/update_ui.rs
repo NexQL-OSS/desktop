@@ -4,6 +4,7 @@
 
 use crate::kit::zpx;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -16,6 +17,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::NexqlDesktopApp;
 use super::ui::{Btn, TextScale as _};
 use super::windows::{Change, Message};
+use crate::previous_build;
 use crate::updater::{self, InstallSupport, UpdateInfo};
 
 #[derive(Debug, Clone, Default)]
@@ -60,7 +62,49 @@ pub(super) enum UpdateEvent {
     Installed(Result<PathBuf, String>),
 }
 
+/// Use without a crash for this long means that this version works here.
+pub(super) const RUNS_WELL_AFTER: Duration = Duration::from_secs(30);
+
 impl NexqlDesktopApp {
+    /// Confirms this version once it has been in use for a while, and says so
+    /// if it is only back because the next one failed.
+    pub(super) fn watch_whether_it_runs(&mut self, cx: &mut Context<Self>) {
+        if let Some(version) = previous_build::take_went_back(&self.env.data_dir) {
+            self.push_toast(
+                format!("NexQL {version} did not start"),
+                format!(
+                    "This is {} again, the version you had before. {version} is not offered \
+                     again; the next version will be.",
+                    updater::CURRENT_VERSION
+                ),
+                vec![super::toast::ToastAction::OpenDownloads],
+                cx,
+            );
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(RUNS_WELL_AFTER).await;
+            let _ = this.update(cx, |app, _| app.note_it_runs());
+        })
+        .detach();
+    }
+
+    /// Ends the count of failed starts and lets go of the previous version.
+    /// Also called when the app is closed in the normal way.
+    pub(super) fn note_it_runs(&self) {
+        if self.env.smoke_mode || !self.primary {
+            return;
+        }
+        let data_dir = &self.env.data_dir;
+        let _ = nexql_account::BootGuard::confirm_boot_healthy(data_dir);
+        // Again: Windows keeps a program that is still ending.
+        updater::cleanup_after_update();
+        let done = previous_build::current_exe()
+            .and_then(|exe| previous_build::runs_well(&exe, data_dir, updater::CURRENT_VERSION));
+        if let Err(why) = done {
+            tracing::warn!("{why}");
+        }
+    }
+
     pub(super) fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
         if manual {
             self.update_dismissed = None;
@@ -80,9 +124,10 @@ impl NexqlDesktopApp {
             _ => return,
         }
         let channel = self.env.settings.update_channel;
+        let failed = previous_build::UpdateHistory::load(&self.env.data_dir).failed;
         let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn(async move {
-            let result = updater::check(channel).await;
+            let result = updater::check(channel, &failed).await;
             report(&bus, from, UpdateEvent::Checked { manual, result });
         });
         cx.notify();
@@ -99,10 +144,9 @@ impl NexqlDesktopApp {
                     Ok(Some(info)) => self.offer_update(info),
                     Ok(None) => {
                         if manual {
-                            self.warn(
-                                format!("NexQL {} is up to date.", updater::CURRENT_VERSION),
-                                cx,
-                            );
+                            let failed =
+                                previous_build::UpdateHistory::load(&self.env.data_dir).failed;
+                            self.warn(up_to_date(&failed), cx);
                         }
                     }
                     Err(error) => {
@@ -173,7 +217,7 @@ impl NexqlDesktopApp {
             _ => return,
         }
         let support = std::env::current_exe()
-            .map(|exe| updater::install_support(&exe))
+            .map(|exe| updater::support_for(&info, &exe))
             .unwrap_or_else(|e| InstallSupport::No(e.to_string()));
         self.log(format!("NexQL {} is available.", info.version));
         self.update = UpdateState::Available { info, support };
@@ -215,7 +259,7 @@ impl NexqlDesktopApp {
     fn fail_update(&mut self, info: UpdateInfo, error: String) {
         self.log(format!("Update to {} failed: {error}", info.version));
         let support = std::env::current_exe()
-            .map(|exe| updater::install_support(&exe))
+            .map(|exe| updater::support_for(&info, &exe))
             .unwrap_or(InstallSupport::Yes);
         self.update = UpdateState::Failed {
             info,
@@ -258,14 +302,17 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
-    fn install_downloaded(&mut self, archive: PathBuf, _info: UpdateInfo) {
+    fn install_downloaded(&mut self, archive: PathBuf, info: UpdateInfo) {
+        let data_dir = self.env.data_dir.clone();
         let (bus, from) = (self.bus.clone(), self.seq);
         self.env.runtime.spawn_blocking(move || {
             // The path to restart is read before the swap: afterwards Linux
             // reports the replaced file as "(deleted)".
             let result = std::env::current_exe()
                 .map_err(|e| format!("cannot find the running program: {e}"))
-                .and_then(|exe| updater::install(&archive, &exe).map(|()| exe));
+                .and_then(|exe| {
+                    updater::install(&archive, &exe, &info.version, &data_dir).map(|()| exe)
+                });
             report(&bus, from, UpdateEvent::Installed(result));
         });
     }
@@ -338,6 +385,9 @@ impl NexqlDesktopApp {
                     InstallSupport::Yes => format!("You have {}.", updater::CURRENT_VERSION),
                     InstallSupport::No(why) => {
                         format!("{why}, so update it the way you installed it.")
+                    }
+                    InstallSupport::Unsigned => {
+                        "It has no signature, so NexQL does not install it by itself.".to_string()
                     }
                 },
             ),
@@ -492,6 +542,16 @@ impl NexqlDesktopApp {
             support: support.clone(),
         };
         self.start_update_install(cx);
+    }
+}
+
+fn up_to_date(failed: &[String]) -> String {
+    let current = updater::CURRENT_VERSION;
+    match failed.last() {
+        Some(version) => format!(
+            "NexQL {current} is the newest version that works here. {version} did not start."
+        ),
+        None => format!("NexQL {current} is up to date."),
     }
 }
 
