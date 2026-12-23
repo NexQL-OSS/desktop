@@ -53,6 +53,7 @@ pub(super) enum MenuCommand {
     NewQuery,
     Refresh,
     Dashboard,
+    Health,
     Connect(String),
     Disconnect,
     /// The grant dialog for an object: kind, schema, name and a function's
@@ -773,6 +774,12 @@ pub(super) fn connection_menu(
             ))
             .item(entry(
                 &weak,
+                "Health",
+                Some(LucideIcon::HeartPulse),
+                MenuCommand::Health,
+            ))
+            .item(entry(
+                &weak,
                 "Create schema…",
                 Some(LucideIcon::FolderPlus),
                 MenuCommand::Dialog(DialogKind::CreateSchema, String::new(), String::new()),
@@ -881,6 +888,10 @@ impl NexqlDesktopApp {
             MenuCommand::Dashboard => {
                 self.active_rail = RailSection::Dashboard;
                 self.open_dba_tab(DbaTab::Dashboard, cx);
+            }
+            MenuCommand::Health => {
+                self.active_rail = RailSection::Dashboard;
+                self.open_dba_tab(DbaTab::Health, cx);
             }
             MenuCommand::Connect(profile) => self.open_profile(&profile, window, cx),
             MenuCommand::Disconnect => {

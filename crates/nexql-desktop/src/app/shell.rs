@@ -285,6 +285,7 @@ impl NexqlDesktopApp {
                 self.pick_notebook(window, cx);
             }
             PaletteAction::OpenDashboard => self.show_dba(DbaTab::Dashboard, cx),
+            PaletteAction::OpenHealth => self.show_dba(DbaTab::Health, cx),
             PaletteAction::OpenErd => {
                 self.active_rail = RailSection::Erd;
             }

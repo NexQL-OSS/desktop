@@ -38,6 +38,7 @@ mod find_bar;
 mod grid_filter_bar;
 #[cfg(feature = "test-support")]
 pub mod harness;
+mod health_view;
 mod history_view;
 mod key_nav;
 mod layout;

@@ -7099,6 +7099,7 @@ fn the_dashboard_entry_switches_the_sidebar(cx: &mut TestAppContext) {
 mod cov_ai;
 mod cov_data;
 mod cov_ddl;
+mod cov_health;
 mod cov_query;
 mod cov_settings;
 mod cov_tools;

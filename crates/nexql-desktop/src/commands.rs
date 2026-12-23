@@ -661,6 +661,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "health",
+        "Open health page",
+        "Bloat, unused indexes, vacuum age, replication lag",
+        Group::GoTo,
+        "ctrl-g i",
+        PaletteAction::OpenHealth,
+        true,
+    ),
+    c(
         "erd",
         "Open schema ERD",
         "Tables, columns, and foreign-key relationships",
@@ -1291,6 +1300,7 @@ mod tests {
                 ("toggle_assistant", "super-shift-b"),
                 ("notebooks", "ctrl-g n"),
                 ("dashboard", "ctrl-g d"),
+                ("health", "ctrl-g i"),
                 ("erd", "ctrl-g e"),
                 ("activity", "ctrl-g a"),
                 ("locks", "ctrl-g l"),

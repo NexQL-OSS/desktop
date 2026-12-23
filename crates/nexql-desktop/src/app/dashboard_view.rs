@@ -121,6 +121,7 @@ impl NexqlDesktopApp {
         self.sessions_tick(every);
         self.maintenance_tick(every);
         self.server_log_tick();
+        self.health_tick();
         if every == 0 || !self.dashboard_visible() {
             return;
         }

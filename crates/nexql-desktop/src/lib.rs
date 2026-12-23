@@ -28,6 +28,7 @@ pub mod ext;
 mod file_import;
 mod first_run;
 mod grid;
+mod health;
 mod heap;
 pub mod kit;
 mod local_discovery;

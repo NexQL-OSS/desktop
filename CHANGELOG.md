@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### New
+
+- **Health page** (`Ctrl+G I`): estimated table and index bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate. Each finding opens a proposed statement in a new tab. Nothing is run for you.
+
 ## [0.4.0] - Unreleased
 
 NexQL checks a write before it runs, works with PostgreSQL 15 to 19, and moves to version 1 of its UI toolkit.

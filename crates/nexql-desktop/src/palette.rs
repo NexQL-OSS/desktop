@@ -26,6 +26,7 @@ pub enum PaletteAction {
     /// A page of Settings, by its key (`appearance`, `editor`, `ai`, ...).
     OpenSettingsPage(&'static str),
     OpenDashboard,
+    OpenHealth,
     OpenErd,
     OpenLocks,
     OpenNotebookFile,
