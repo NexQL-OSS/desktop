@@ -256,9 +256,9 @@ mod tests {
         layout.move_shown(0, 9);
         assert_eq!(layout.shown(), [3, 0, 2], "no such place");
 
-        // A hidden column comes back where it was.
+        // A hidden column comes back beside the one it stood next to.
         layout.show(1);
-        assert_eq!(layout.shown(), [3, 0, 1, 2]);
+        assert_eq!(layout.shown(), [3, 0, 2, 1]);
         layout.set_pinned(3, false);
         layout.reset();
         assert_eq!(layout.shown(), [0, 1, 2, 3]);

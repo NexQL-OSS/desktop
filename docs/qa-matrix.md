@@ -31,7 +31,7 @@ workflow checks and which part a person checks, and where the evidence goes.
 - **n/a** - does not apply to that platform.
 
 Job names: `check` = ci.yml `check` (unit, headless UI, live PostgreSQL, `Test
-SSH tunnel`); `shots` = ci.yml `screenshots`; `qa` = qa-matrix.yml `qa` job for
+SSH tunnel`, `Test through PgBouncer`; PostgreSQL 15 and 19 on pull requests, 15 to 19 on main); `shots` = ci.yml `screenshots`; `qa` = qa-matrix.yml `qa` job for
 that platform; `qa:ssh`, `qa:smoke`, `qa:shots` = its non-gating steps;
 `installers` = installers.yml.
 

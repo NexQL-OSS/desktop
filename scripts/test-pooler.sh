@@ -64,7 +64,7 @@ INI
   echo "== PgBouncer, pool_mode = $mode"
   NEXQL_TEST_POOLER="$mode" \
     NEXQL_TEST_PG_URL="postgres://$user@127.0.0.1:$PORT/$database?sslmode=disable" \
-    cargo test --locked -p nexql-desktop-engine \
+    cargo test --locked --no-fail-fast -p nexql-desktop-engine \
     --test live_postgres --test result_fidelity --test live_pooler || {
     echo "--- pgbouncer log ---"
     tail -40 "$DIR/pgbouncer.log"

@@ -59,6 +59,8 @@ Two locks, not one: NexQL's shared policy checks each statement in the app, and 
 
 When READ mode stops a statement, nothing has changed. You can run it once in WRITE, or switch.
 
+In WRITE, an `UPDATE` or `DELETE` without `WHERE` asks first and says how many rows it would touch. **Dry run** (`Ctrl+E D`) shows what a change does and rolls it back.
+
 ![READ mode blocks an UPDATE and offers Run once in WRITE](docs/images/read-mode.webp)
 
 ## See why it's slow
@@ -139,8 +141,8 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 
 | | |
 |---|---|
-| **Editor** | Autocomplete, syntax diagnostics, formatting, saved queries, history, tabs restored after a restart |
-| **Results** | One result tab per statement, every column type, cancel, charts, statistics, pivot and transpose, CSV and JSON export |
+| **Editor** | Autocomplete, snippets, syntax diagnostics, formatting, saved queries, history, dry run, tabs restored after a restart |
+| **Results** | One result tab per statement, every column type, cancel, hide, pin and reorder columns, charts, statistics, pivot and transpose, CSV and JSON export |
 | **Connections** | Several servers and databases open at once, each with its own access mode, results and psql session |
 | **ERD** | Walk the schema by its foreign keys, from any table |
 | **DBA** | Dashboard, activity, lock tree, server configuration, schema diff |
@@ -220,9 +222,10 @@ The `+ Table`, `+ View`, `+ Index`, `+ Sequence`, `+ Function`, `+ Procedure`, `
 | Path | Contents |
 |---|---|
 | `~/.config/nexql/config.toml` | Connection profiles, shared with `nexql-mcp` |
-| `~/.config/nexql/settings.json` | Everything on the Settings page: theme, privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, notifications for long queries (on, over 10 s), `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
+| `~/.config/nexql/settings.json` | Everything on the Settings page: theme (or one for light and one for dark), privacy mode, result memory, autocomplete, keymap preset, telemetry, update channel, notifications for long queries (on, over 10 s), `pg_tools_dir`, AI provider (never the key itself). Comments and trailing commas are allowed; saving from Settings rewrites only the values that changed |
 | `~/.config/nexql/keymap.json` | Key overrides, for example `{"run": "f5"}`. Settings > Editor & keys edits it in place, and changes made there apply at once; edits made to the file by hand apply on the next launch |
 | `~/.config/nexql/themes/` | Custom themes |
+| `~/.config/nexql/snippets/` | `*.code-snippets` files in the format of VS Code. Read when NexQL starts |
 | `~/.config/nexql/mcp-clients.json` | Approved MCP client programs |
 | `~/.local/share/nexql/` | Encrypted state database (history, saved queries, open tabs, audit log) |
 
@@ -252,6 +255,8 @@ Remaining release hardening:
 
 Known limits:
 
+- Tested on PostgreSQL 15 to 19. The parser knows the syntax of 18: on a 19 server, READ mode refuses what is new in 19.
+- A dry run cannot undo everything. Sequences advance, and functions that reach outside the database are not taken back.
 - Behind a transaction-mode pooler, column types are shown only for SELECT and VALUES. The grid can be edited only when the SELECT reads one table and lists plain columns or `*`. Expressions stay read-only. On servers older than PostgreSQL 14 no column types are shown.
 - A passphrase typed for an SSH key is kept in memory until NexQL quits. It is not saved, so you type it again after a restart, unless the key is in `ssh-agent`.
 

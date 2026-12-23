@@ -215,3 +215,110 @@ impl ToolBackend for ScopedToolBackend {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use nexql_policy::{AccessMode, PolicyCaps};
+    use nexql_tools::{ConnectionInfo, policy_from_profile};
+    use tokio::io::AsyncWriteExt as _;
+
+    use super::*;
+
+    /// Needs `NEXQL_TEST_PG_URL`, like the engine's live tests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cancelled_request_stops_its_query() {
+        let Ok(url) = std::env::var("NEXQL_TEST_PG_URL") else {
+            eprintln!("skipped: NEXQL_TEST_PG_URL is not set");
+            return;
+        };
+        let params = nexql_conn::params_from_url(&url).unwrap();
+        let info = ConnectionInfo {
+            id: "local".into(),
+            name: "local".into(),
+            host: params.host.clone(),
+            port: params.port,
+            database: params.dbname.clone(),
+            params: nexql_conn::ConnectionParams {
+                url: Some(url),
+                ..params
+            },
+            policy: policy_from_profile(None, AccessMode::Read, PolicyCaps::default()),
+        };
+        let session = ToolSession::from_connections(vec![info], Some("local".into()))
+            .await
+            .unwrap();
+        let backend = |session: &Arc<ToolSession>| {
+            ScopedToolBackend::new(
+                session.clone(),
+                ToolRouter::new(session.clone()),
+                McpSessionContext::new("test", Some("local".into()), None),
+            )
+        };
+        // A join too large to finish, with a name to find it by.
+        let mark = format!("cancel_{}", uuid::Uuid::new_v4().simple());
+        let slow = format!(
+            "SELECT count(*) AS {mark} FROM generate_series(1, 100000) a, generate_series(1, 100000) b"
+        );
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let (reader, writer) = tokio::io::split(server);
+        let serving = tokio::spawn({
+            let backend = Arc::new(backend(&session));
+            async move { crate::ipc::serve_client(reader, writer, backend, "test").await }
+        });
+        let mut send = async |message: Value| {
+            client
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .unwrap();
+        };
+        send(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "t", "version": "1"}}}),
+        )
+        .await;
+        send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"})).await;
+        send(
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "run_select", "arguments": {"sql": slow}}}),
+        )
+        .await;
+
+        let watcher = backend(&session);
+        let running = async || {
+            let sql = format!(
+                "SELECT count(*) AS n FROM pg_stat_activity WHERE state = 'active' \
+                 AND pid <> pg_backend_pid() AND query LIKE '%{mark}%'"
+            );
+            let out = watcher.call_tool("run_select", json!({ "sql": sql })).await;
+            assert!(!out.is_error, "{}", out.text);
+            let result = out.structured.unwrap();
+            let n = result["rows"][0][0].to_string();
+            // `bigint` arrives as text.
+            n.trim_matches('"')
+                .parse::<u32>()
+                .expect(&result.to_string())
+                > 0
+        };
+        let wait_for = async |wanted: bool| {
+            for _ in 0..100 {
+                if running().await == wanted {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            false
+        };
+        assert!(wait_for(true).await, "the query never started");
+        send(
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled",
+            "params": {"requestId": 2}}),
+        )
+        .await;
+        assert!(wait_for(false).await, "the query still runs");
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
+    }
+}

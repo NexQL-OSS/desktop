@@ -17,5 +17,8 @@ Steps and cell values: `docs/qa-matrix.md`. Every cell needs a value.
 | FIRST-GPU: start without a usable GPU | | | | | |
 | FIRST-TOOLS: start without the PostgreSQL client tools | | | | | |
 | Result grid: a very wide, a very long and a NULL-heavy result; copy, export, edit | | | | | |
+| WRITE-CHECK: DELETE without WHERE asks and names the rows; a dry run changes nothing | | | | | |
+| THEME-SYSTEM: follow the system, switch the system between light and dark while NexQL runs | | | | | |
+| COLUMNS: hide, pin, drag a header, restart, export | | | | | |
 | Shortcuts: Run, palette, find, sidebar from the editor | | | | | |
 | Tester, date | | | | | |

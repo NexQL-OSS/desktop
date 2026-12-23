@@ -753,7 +753,8 @@ fn cov_ddl_live_domain_rule_and_event_trigger(cx: &mut TestAppContext) {
         &app,
         "INSERT INTO cov_ddl.cov_ddl_orders VALUES (1, 1)",
     );
-    exec(&mut cx, &app, "DELETE FROM cov_ddl.cov_ddl_orders");
+    run_and_agree(&mut cx, &app, "DELETE FROM cov_ddl.cov_ddl_orders");
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
     assert_eq!(
         scalar(&mut cx, &app, "SELECT count(*) FROM cov_ddl.cov_ddl_orders"),
         "1"

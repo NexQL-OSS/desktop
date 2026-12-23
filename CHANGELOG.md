@@ -2,6 +2,33 @@
 
 ## [Unreleased]
 
+## [0.4.0] - Unreleased
+
+NexQL checks a write before it runs, works with PostgreSQL 15 to 19, and moves to version 1 of its UI toolkit.
+
+### New
+
+- **PostgreSQL 18 and 19.** PostgreSQL 18 syntax is understood in the editor and in READ mode. NexQL is tested on 15 to 19. Syntax that is new in 19 is not marked as an error when you are connected to a 19 server, but READ mode cannot check it: run it in WRITE.
+- **A question before a whole table changes.** `UPDATE` or `DELETE` without `WHERE`, and `TRUNCATE`, name the table and about how many rows it has before they run. You can turn it off per connection, but not on a production one.
+- **Dry run** (`Ctrl+E D`) runs a change, shows the rows it touched and rolls it back. Sequences still advance and triggers still run; the dialog says so first.
+- **Hide, pin and reorder columns** in results: right-click a cell, or drag a header. The choice stays with the tab. Copy and export write the columns you see, or all of them if you ask.
+- **Follow the system theme:** Settings › Appearance takes one theme for light and one for dark.
+- **Snippets.** Give a saved query a short word and complete it in the editor. `$1` and `${1:text}` are places `Tab` stops at. `*.code-snippets` files from VS Code work in `~/.config/nexql/snippets`.
+- **Homebrew:** the macOS cask is ready for a tap. An app that Homebrew installed is updated by Homebrew, and `--zap` leaves the files shared with NexQL MCP and the VS Code extension.
+
+### Changed
+
+- `SHOW` works in READ mode.
+- NexQL runs on version 1 of its UI toolkit.
+- **An update can carry a signature, and one that does not match is refused.** Updates without a signature are still accepted.
+- Agent tools use NexQL MCP 0.8: in tools that only read, they can call only functions known to change nothing. SQL you type yourself is not affected.
+- The least readable colors of the built-in themes have more contrast.
+- PostgreSQL 14 and older still connect, but are no longer tested. NexQL says so once per connection.
+
+### Fixed
+
+- An AI program that cancels a request through the app also stops its query in PostgreSQL.
+
 ## [0.3.0] - Unreleased
 
 macOS gets its own shortcuts and complete updates, and a release is only made when the tests pass on Linux, macOS and Windows.

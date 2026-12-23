@@ -762,7 +762,7 @@ fn statements_errors_and_cancel(cx: &mut TestAppContext) {
     ) else {
         return;
     };
-    run_and_wait(
+    run_and_agree(
         &mut cx,
         &app,
         "INSERT INTO cov_query_run.t VALUES (1, 1), (2, 2); UPDATE cov_query_run.t SET v = v + 1; \

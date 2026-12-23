@@ -6,5 +6,6 @@
   1. `gpui-kit` + `pg_query 6.1` + `nexql-conn` must compile cleanly together.
   2. Live Wayland/Hyprland (hybrid Intel iGPU + NVIDIA GTX 1660 Ti @ 4K) must render without init panics or visible stutter.
   3. Basic keyboard/IME input (`fcitx5`) and 100k-row virtualized grid must sustain >=90 fps.
+- **0.4.0 (2026-12-23):** on `gpui-kit` 1.1 and the released `gpui` 0.3.
 - **Consequences:** Native zero-IPC speed and full IDE ergonomics; requires rebuilding TS webview visualizations (ERD, FlameGraph, Charts) in Rust and tracking `gpui-kit` migration to upstream `gpui 0.3.0+`.
 - **Revisit Trigger / Kill Date:** Day 5 of Phase 0 (2026-12-15) and end of Phase 2. If >20% of engineering time goes to GPUI framework workarounds or any kill criterion fails, switch UI shell to **Tauri v2** over the identical UI-agnostic Rust core.

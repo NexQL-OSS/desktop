@@ -525,6 +525,16 @@ fn run_and_wait(cx: &mut VisualTestContext, app: &App, sql: &str) {
     wait_until(cx, app, sql, |app, _| app.ws.running.is_none());
 }
 
+/// [`run_and_wait`] for SQL that changes a whole table on purpose: says yes.
+fn run_and_agree(cx: &mut VisualTestContext, app: &App, sql: &str) {
+    run_and_wait(cx, app, sql);
+    app.update(cx, |app, cx| {
+        assert!(app.ws.whole_table.is_some(), "not asked about {sql}");
+        app.confirm_whole_table(false, cx);
+    });
+    wait_until(cx, app, sql, |app, _| app.ws.running.is_none());
+}
+
 fn cell(cx: &VisualTestContext, app: &App, row: usize, col: usize) -> Option<String> {
     app.read_with(cx, |app, cx| {
         app.ws.table.read(cx).delegate().value(row, col).flatten()
@@ -1068,7 +1078,10 @@ fn working_against_a_live_server(cx: &mut TestAppContext) {
         app.export_table(&table, exported.clone(), &Default::default(), cx)
     });
     wait_until(&mut cx, &app, "table export", |app, _| {
-        app.messages.iter().any(|m| m.starts_with("Exported "))
+        // The export of the result above says "Exported" too.
+        app.messages
+            .iter()
+            .any(|m| m.starts_with("Exported ") && m.ends_with("ui_t.csv"))
     });
     let csv = std::fs::read_to_string(&exported).unwrap();
     assert!(csv.starts_with("id,name\n"), "{csv}");

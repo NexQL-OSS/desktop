@@ -505,6 +505,25 @@ mod tests {
     }
 
     #[test]
+    fn postgres_18_syntax_is_no_problem_and_19_may_be_none() {
+        for sql in [
+            "UPDATE t SET a = 1 RETURNING WITH (OLD AS o, NEW AS n) o.a, n.a",
+            "CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a * 2) VIRTUAL)",
+            "CREATE TABLE t (id int, d daterange, PRIMARY KEY (id, d WITHOUT OVERLAPS))",
+            "ALTER TABLE t ADD CONSTRAINT c CHECK (a > 0) NOT ENFORCED",
+            "SHOW work_mem",
+        ] {
+            assert_eq!(syntax_problem(sql), None, "{sql}");
+        }
+        let wrong = syntax_problem("SELEC 1").unwrap();
+        let on = |major| wrong.clone().on_server(major);
+        assert_eq!(on(None), wrong);
+        assert_eq!(on(Some(18)), wrong);
+        assert!(on(Some(19)).uncertain && on(Some(19)).message.contains("syntax error"));
+        assert_eq!(on(Some(19)).range, wrong.range);
+    }
+
+    #[test]
     fn snippets_are_offered_for_their_word_but_not_in_text() {
         let snippet = |word: &str, body: &str| Snippet {
             word: word.into(),

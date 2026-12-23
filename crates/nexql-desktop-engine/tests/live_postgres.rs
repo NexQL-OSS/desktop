@@ -12,7 +12,7 @@ use nexql_conn::ConnectionParams;
 use nexql_desktop_engine::{
     ActiveQueryRegistry, ColumnSchema, CommitMode, EngineError, LinkDirection, PinnedSession,
     PoolerMode, QueryEvent, ResultPage, ScriptOptions, ServerEvent, build_edit_target, catalog,
-    column_rules, editable_table_oid, key_links,
+    column_rules, editable_source_table, editable_table_oid, infer_column_origins, key_links,
 };
 use nexql_policy::AccessMode;
 use tokio::sync::mpsc;
@@ -97,6 +97,30 @@ async fn fresh_schema(session: &PinnedSession) -> String {
     let name = format!("t_{}", Uuid::new_v4().simple());
     ok(session, &format!("CREATE SCHEMA {name}"), AccessMode::Write).await;
     name
+}
+
+/// The table the only result of `sql` can be edited in, and its columns. A
+/// transaction pooler does not say where they come from; then the statement
+/// tells, as in the app.
+async fn edit_source(
+    s: &PinnedSession,
+    sql: &str,
+    columns: &[ColumnSchema],
+) -> (catalog::TableInfo, Vec<ColumnSchema>) {
+    if mode() == PoolerMode::Session {
+        let oid = editable_table_oid(sql, columns).expect("editable");
+        let info = catalog::table_info(s, oid).await.expect("table info");
+        return (info, columns.to_vec());
+    }
+    assert!(editable_table_oid(sql, columns).is_err());
+    let source = editable_source_table(sql).expect("one table");
+    let oid = catalog::resolve_relation_oid(s, source.schema.as_deref(), &source.name)
+        .await
+        .expect("look the table up")
+        .expect("the table exists");
+    let info = catalog::table_info(s, oid).await.expect("table info");
+    let mapped = infer_column_origins(sql, columns, &info).expect("columns found");
+    (info, mapped)
 }
 
 async fn count(session: &PinnedSession, table: &str) -> String {
@@ -260,9 +284,8 @@ async fn grid_edits_use_the_real_primary_key_and_are_atomic() {
     let sql = format!("SELECT customer_id, order_id, line_no, qty FROM {schema}.lines");
     let outcome = ok(&s, &sql, AccessMode::Read).await;
     let columns = &outcome.sets[0].1;
-    let oid = editable_table_oid(&sql, columns).expect("editable");
-    let info = catalog::table_info(&s, oid).await.expect("table info");
-    let target = build_edit_target(&info, columns, &[]).expect("edit target");
+    let (info, columns) = edit_source(&s, &sql, columns).await;
+    let target = build_edit_target(&info, &columns, &[]).expect("edit target");
     let keys: Vec<&str> = target.key_columns.iter().map(|(_, n)| n.as_str()).collect();
     assert_eq!(keys, vec!["order_id", "line_no"]);
 
@@ -311,9 +334,8 @@ async fn new_rows_take_defaults_and_foreign_keys_can_be_followed() {
     .await;
     let sql = format!("SELECT * FROM {schema}.lines");
     let columns = ok(&s, &sql, AccessMode::Read).await.sets[0].1.clone();
-    let oid = editable_table_oid(&sql, &columns).expect("editable");
-    let info = catalog::table_info(&s, oid).await.expect("table info");
-    let rules = column_rules(&s, oid).await.expect("column rules");
+    let (info, columns) = edit_source(&s, &sql, &columns).await;
+    let rules = column_rules(&s, info.oid).await.expect("column rules");
     let target = build_edit_target(&info, &columns, &rules).expect("edit target");
     assert_eq!(target.locked, [0, 3].into());
     assert_eq!(target.key_defaults, [2].into());
@@ -335,6 +357,7 @@ async fn new_rows_take_defaults_and_foreign_keys_can_be_followed() {
 
     let ship = format!("SELECT * FROM {schema}.ship");
     let columns = ok(&s, &ship, AccessMode::Read).await.sets[0].1.clone();
+    let (_, columns) = edit_source(&s, &ship, &columns).await;
     let links = key_links(&s, &columns).await.expect("links");
     assert_eq!(links.len(), 1, "{links:?}");
     assert_eq!(links[0].direction, LinkDirection::Referenced);
@@ -1087,7 +1110,9 @@ async fn search_extras_reads_indexes_and_routine_fields() {
 
 #[tokio::test]
 async fn statement_timeout_cancels_slow_queries_in_session_and_pooler_modes() {
-    for mode in [PoolerMode::Session, PoolerMode::Transaction] {
+    // Session settings do not hold behind a transaction pooler.
+    let direct = (mode() == PoolerMode::Session).then_some(PoolerMode::Session);
+    for mode in direct.into_iter().chain([PoolerMode::Transaction]) {
         let Some(s) = connect_with(mode, ActiveQueryRegistry::default()).await else {
             return;
         };
@@ -1178,6 +1203,12 @@ async fn max_rows_stops_select_and_does_not_cut_update_returning_short() {
 
 #[tokio::test]
 async fn terminated_backend_is_detected_as_connection_lost() {
+    if mode() == PoolerMode::Transaction {
+        // The pooler hides which server a client has, and that one is lost:
+        // the session that ends it may be on the same one.
+        eprintln!("skipped behind a transaction pooler");
+        return;
+    }
     let Some(s) = connect().await else { return };
     let Some(killer) = connect().await else {
         return;
@@ -1389,7 +1420,8 @@ async fn show_and_new_syntax_run_where_the_server_knows_them() {
     ));
 
     if major >= 18 {
-        // A window of PostgreSQL 18: reading with it, and writing with it.
+        // PostgreSQL 18 added no syntax for reading, so READ mode gets a
+        // new function and a column that only new syntax can make.
         let schema = fresh_schema(&s).await;
         ok(
             &s,
@@ -1403,8 +1435,11 @@ async fn show_and_new_syntax_run_where_the_server_knows_them() {
             (out.cell(0, 0, 0), out.cell(0, 0, 1)),
             (None, Some("8".into()))
         );
-        let sql = format!("EXPLAIN UPDATE {schema}.t SET a = 1 RETURNING WITH (OLD AS o) o.a");
-        ok(&s, &sql, AccessMode::Read).await;
+        let read = format!("SELECT b, casefold('ẞ') FROM {schema}.t");
+        assert_eq!(
+            ok(&s, &read, AccessMode::Read).await.cell(0, 0, 0),
+            Some("8".into())
+        );
         ok(
             &s,
             &format!("DROP SCHEMA {schema} CASCADE"),

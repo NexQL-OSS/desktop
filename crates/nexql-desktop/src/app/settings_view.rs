@@ -1072,9 +1072,9 @@ impl NexqlDesktopApp {
         }
         vec![
             startup.into_any_element(),
-            safety.into_any_element(),
             list.into_any_element(),
             import.into_any_element(),
+            safety.into_any_element(),
         ]
     }
 
