@@ -385,6 +385,7 @@ fn has_option(options: &[Node], name: &str) -> bool {
 
 const INDEXES_WAIT: &str =
     "Queries that use the table's indexes wait too: the indexes are locked ACCESS EXCLUSIVE.";
+const EVERY_TABLE: &str = "There is no rule for every table at once.";
 const NO_TRANSACTION: &str = "Waits for transactions that are already open.";
 const FK_ELSEWHERE: &str =
     "Tables joined to it by a foreign key that goes away are locked ACCESS EXCLUSIVE too.";
@@ -505,21 +506,22 @@ fn visit(node: &NodeEnum, major: u32, out: &mut Vec<LockForecast>) {
                     _ => None,
                 })
                 .collect();
-            let targets = if targets.is_empty() {
-                vec![Target::Unnamed]
-            } else {
-                targets
-            };
+            if targets.is_empty() {
+                out.push(not_known(label, Target::Unnamed, EVERY_TABLE));
+            }
             for target in targets {
                 let mut entry = known(label, target, lock, rewrite.clone(), scan.clone());
                 entry.note = note.map(str::to_string);
                 out.push(entry);
             }
         }
-        NodeEnum::ClusterStmt(cluster) => {
-            let target = table(cluster.relation.as_ref());
-            out.push(known("CLUSTER", target, AccessExclusive, full(), Scan::Yes));
-        }
+        NodeEnum::ClusterStmt(cluster) => out.push(match cluster.relation.as_ref() {
+            Some(range) => {
+                let target = table(Some(range));
+                known("CLUSTER", target, AccessExclusive, full(), Scan::Yes)
+            }
+            None => not_known("CLUSTER", Target::Unnamed, EVERY_TABLE),
+        }),
         NodeEnum::RefreshMatViewStmt(refresh) => {
             let target = relation(refresh.relation.as_ref(), RelationKind::MaterializedView);
             let scan = Scan::Depends("the view's query runs while the lock is held".into());
@@ -1558,6 +1560,9 @@ mod tests {
             ("ALTER TABLE 'oops", Target::Unparsed),
             ("DROP OWNED BY someone", Target::Unnamed),
             ("REINDEX SCHEMA public", Target::Unnamed),
+            ("VACUUM", Target::Unnamed),
+            ("ANALYZE", Target::Unnamed),
+            ("CLUSTER", Target::Unnamed),
         ] {
             let entry = one(sql, 17);
             assert!(!entry.is_known(), "{sql}: {entry:?}");
