@@ -291,10 +291,23 @@ jobs:
           path: desktop/lcov.info
 
   # A build that crashes at every start gives way to the one before it.
-  # macOS and Windows do the same in qa-matrix.yml.
+  # macOS and Windows do the same in qa-matrix.yml. The same program then does
+  # the ACCESS scenario of docs/qa-matrix.md, told only what a screen reader is.
   rollback:
     needs: check
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -308,7 +321,8 @@ jobs:
             libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libx11-xcb-dev libxcb1-dev libdbus-1-dev \
             libfontconfig-dev libfreetype-dev \
-            mesa-vulkan-drivers xvfb
+            mesa-vulkan-drivers xvfb \
+            dbus at-spi2-core python3-pyatspi xdotool postgresql-client
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -317,6 +331,11 @@ jobs:
       - name: Return from a broken update
         run: scripts/test-rollback.sh
         working-directory: desktop
+      - name: Connect, query, edit and commit with a screen reader
+        run: scripts/test-screen-reader.sh
+        working-directory: desktop
+        env:
+          NEXQL_TEST_PG_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
 
   # Every platform the release ships has to keep compiling, not only the one
   # the tests run on. Release builds are in release.yml; this is the cheaper
