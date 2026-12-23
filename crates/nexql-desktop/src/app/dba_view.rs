@@ -1,6 +1,6 @@
 //! The DBA panel: dashboard, activity, lock tree, maintenance and backup.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -671,7 +671,7 @@ impl NexqlDesktopApp {
                     .min_h_0()
                     // The notification list scrolls by itself.
                     .when(self.ws.dba.tab != DbaTab::Notifications, |el| {
-                        el.overflow_y_scroll()
+                        el.scrolls("dba-scroll")
                     })
                     .child(body),
             )

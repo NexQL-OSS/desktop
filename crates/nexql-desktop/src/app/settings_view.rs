@@ -2,7 +2,7 @@
 //! files, adding and importing connections, MCP client approval and
 //! help. The other pages are in `settings_pages`.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::{tpx, zpx};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -319,7 +319,7 @@ impl NexqlDesktopApp {
             .w(zpx(236.))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scroll()
+            .scrolls("settings-nav")
             .pt_6()
             .pb_6()
             .px_3()
@@ -497,7 +497,7 @@ impl NexqlDesktopApp {
                     .id("settings-scroll")
                     .flex_1()
                     .h_full()
-                    .overflow_y_scroll()
+                    .scrolls("settings-scroll")
                     .child(body),
             )
     }

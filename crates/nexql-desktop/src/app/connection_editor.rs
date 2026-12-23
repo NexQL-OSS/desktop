@@ -3,7 +3,7 @@
 //! fields, pick a platform for sensible defaults, test, then save. The
 //! password goes to the keyring and never into `config.toml`.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
@@ -768,7 +768,7 @@ impl NexqlDesktopApp {
                             .id("conn-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .scrolls("conn-scroll")
                             .px_4()
                             .pb_4()
                             .gap_3()

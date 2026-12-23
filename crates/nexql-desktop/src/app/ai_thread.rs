@@ -1,7 +1,7 @@
 //! The conversation with NexQL Bot: messages, the steps it took, and cards
 //! for results, plans and approvals. `ai_view.rs` has the frame around it.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use std::ops::Range;
 use std::rc::Rc;
@@ -852,7 +852,9 @@ impl NexqlDesktopApp {
                 .id(("ai-steps-body", start))
                 .max_h(zpx(320.))
                 .overflow_y_scroll()
-                .when_some(follow.as_ref(), |el, scroll| el.track_scroll(scroll))
+                .when_some(follow.as_ref(), |el, scroll| {
+                    el.track_scroll(scroll).follows_focus(scroll)
+                })
                 .ml(zpx(9.5))
                 .pl_3()
                 .border_l_1()

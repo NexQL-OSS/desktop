@@ -1,6 +1,7 @@
 //! The keyboard shortcuts window: find a command by name or by its keys,
 //! record a new shortcut, and have it work at once.
 
+use crate::access::FollowsFocus as _;
 use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
@@ -503,7 +504,8 @@ impl NexqlDesktopApp {
             .min_h_0()
             .p_2()
             .overflow_y_scroll()
-            .track_scroll(&ui.scroll);
+            .track_scroll(&ui.scroll)
+            .follows_focus(&ui.scroll);
         let mut group = None;
         for (idx, command) in matches.iter().enumerate() {
             let heading = (group != Some(command.group)).then(|| {

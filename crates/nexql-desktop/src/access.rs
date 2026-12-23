@@ -7,6 +7,7 @@
 //! one that is not.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui_kit::accesskit::Live;
 use gpui_kit::{
@@ -34,9 +35,19 @@ thread_local! {
         std::cell::RefCell::default();
 }
 
+thread_local! {
+    /// The scrolled areas on screen, and whether this frame drew them.
+    static AREAS: std::cell::RefCell<std::collections::HashMap<SharedString, (ScrollHandle, bool)>> =
+        std::cell::RefCell::default();
+}
+
 /// Called before a window is drawn from its root.
 pub fn start_frame() {
     SPOKEN.with_borrow_mut(std::collections::HashMap::clear);
+    // One that was closed starts at the top when it opens again.
+    AREAS.with_borrow_mut(|areas| {
+        areas.retain(|_, (_, drawn)| std::mem::replace(drawn, false));
+    });
 }
 
 /// Text on screen that a screen reader can go to. GPUI leaves out a plain
@@ -79,6 +90,8 @@ pub trait Control: StatefulInteractiveElement + ParentElement + Styled + Sized {
     /// go on from there.
     fn row(self, role: Role, name: impl Into<SharedString>) -> Self {
         let color = FOCUS_COLOR.get();
+        let at = Rc::new(Cell::new(None));
+        let drawn = at.clone();
         self.role(role)
             .aria_label(name)
             .tab_index(0)
@@ -91,7 +104,13 @@ pub trait Control: StatefulInteractiveElement + ParentElement + Styled + Sized {
                     inset: true,
                 }])
             })
-            .child(where_it_is())
+            .on_action(move |Reveal(target): &Reveal, _, cx| {
+                if target.get().is_none() {
+                    target.set(at.get());
+                }
+                cx.propagate();
+            })
+            .child(where_it_is(drawn))
     }
 
     /// For what is there for the mouse only, because the keyboard has another
@@ -138,28 +157,11 @@ pub trait Control: StatefulInteractiveElement + ParentElement + Styled + Sized {
 
 impl<T: StatefulInteractiveElement + ParentElement + Styled> Control for T {}
 
-/// Takes no room. Answers [`Reveal`] for the element it is in.
-fn where_it_is() -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        |bounds, (), window, _| {
-            window.on_action(
-                std::any::TypeId::of::<Reveal>(),
-                move |action, phase, _, cx| {
-                    if phase == gpui_kit::DispatchPhase::Bubble
-                        && let Some(Reveal(target)) = action.downcast_ref()
-                    {
-                        if target.get().is_none() {
-                            target.set(Some(bounds));
-                        }
-                        cx.propagate();
-                    }
-                },
-            );
-        },
-    )
-    .absolute()
-    .size_full()
+/// Takes no room. Notes where the element it is in was drawn.
+fn where_it_is(at: Rc<Cell<Option<Bounds<Pixels>>>>) -> impl IntoElement {
+    canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| ())
+        .absolute()
+        .size_full()
 }
 
 /// A scrolled area that follows the keyboard focus.
@@ -181,6 +183,22 @@ pub trait FollowsFocus: InteractiveElement + Sized {
             }
             cx.propagate();
         })
+    }
+
+    /// Scrolls up and down, and follows the focus. `name` is its own among
+    /// the scrolled areas on screen.
+    fn scrolls(self, name: impl Into<SharedString>) -> Self
+    where
+        Self: StatefulInteractiveElement + Styled,
+    {
+        let handle = AREAS.with_borrow_mut(|areas| {
+            let (handle, drawn) = areas.entry(name.into()).or_default();
+            *drawn = true;
+            handle.clone()
+        });
+        self.overflow_y_scroll()
+            .track_scroll(&handle)
+            .follows_focus(&handle)
     }
 }
 
@@ -227,6 +245,12 @@ pub fn reveal_focus_on_keys(window: &Window, cx: &mut App) -> Subscription {
             }
         });
     })
+}
+
+/// How far down the scrolled area `name` is.
+#[cfg(test)]
+pub fn scrolled_by(name: &str) -> Pixels {
+    AREAS.with_borrow(|areas| -areas[name].0.offset().y)
 }
 
 /// A line that is not on screen, for [`Control::announced`].

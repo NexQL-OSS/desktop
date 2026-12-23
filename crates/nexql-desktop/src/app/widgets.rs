@@ -1,6 +1,7 @@
 //! Small pieces the panels share: icon chips, hover hints, facts, and the
 //! coloured, laid-out SQL block.
 
+use crate::access::FollowsFocus as _;
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, tooltip::Tooltip, v_flex};
@@ -142,9 +143,9 @@ impl NexqlDesktopApp {
         }
         let body = self.code_lines(text.trim_end(), true);
         div()
-            .id(SharedString::from(id))
+            .id(SharedString::from(id.clone()))
             .max_h(zpx(320.))
-            .overflow_y_scroll()
+            .scrolls(SharedString::from(id))
             .rounded(zpx(4.))
             .bg(self.c(p.bg0))
             .border_1()

@@ -15,7 +15,7 @@ use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind};
 use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
-use crate::access::{Control as _, Role, spoken};
+use crate::access::{Control as _, FollowsFocus as _, Role, spoken};
 use crate::erd_svg::{self, ErdSvgTheme};
 use crate::kit::zpx;
 
@@ -646,7 +646,7 @@ impl NexqlDesktopApp {
                     .flex_1()
                     .min_h_0()
                     .overflow_x_scroll()
-                    .overflow_y_scroll()
+                    .scrolls("erd-scroll")
                     .child(v_flex().child(canvas).child(edges_view)),
             )
             .into_any_element()

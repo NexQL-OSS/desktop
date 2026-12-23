@@ -2,7 +2,7 @@
 //! summed per column, or pivoted. Notebook cell outputs and the results
 //! panel draw the same views from a [`CellOutput`].
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::chart::{AreaChart, BarChart, PieChart};
@@ -330,7 +330,7 @@ impl NexqlDesktopApp {
             .w_full()
             .when_some(max_h, |el, h| el.max_h(h))
             .when(max_h.is_none(), |el| el.flex_1().min_h_0())
-            .overflow_y_scroll()
+            .scrolls(format!("rv-body-{slot}"))
             .child(body);
 
         // Ids below are scoped by this one, so they only need to differ

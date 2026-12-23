@@ -1,2 +1,41 @@
 # Keys of settings.json that 1.0 shipped and what they hold. Every 1.x version
 # reads all of them. Add new keys; never remove or change one.
+schema_version number
+theme text
+theme_mode text
+theme_light text
+theme_dark text
+results_memory_mb number
+idle_close_minutes number
+privacy text
+privacy_chosen true or false
+autocomplete true or false
+onboarding_done true or false
+telemetry_opt_in true or false
+pg_tools_dir optional
+keymap_preset text
+mac_modifier text
+update_channel text
+auto_update_check true or false
+reduce_motion true or false
+ai.kind text
+ai.model text
+ai.base_url text
+ai.api_key_env text
+ai.monthly_budget_usd number
+ai.allow_cloud_under_hipaa true or false
+ai.agentic_max_steps number
+ai.tool_profile text
+ui_font text
+ui_font_size number
+editor_font text
+editor_font_size number
+zoom number
+indent_width number
+indent_tabs true or false
+word_wrap true or false
+format_on_save true or false
+ask_parameters true or false
+notify_long_queries true or false
+notify_after_secs number
+connect_at_startup true or false

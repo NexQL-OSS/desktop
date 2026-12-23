@@ -30,6 +30,7 @@ use super::agent_ui::{
 };
 use super::conn_workspace::WorkspaceKey;
 use super::{NexqlDesktopApp, windows};
+use crate::access::FollowsFocus as _;
 use crate::kit::{Btn, zpx};
 use crate::profiles::mode_label;
 
@@ -656,7 +657,7 @@ impl NexqlDesktopApp {
                     div()
                         .id("control-ask-body")
                         .max_h(px(360.))
-                        .overflow_y_scroll()
+                        .scrolls("control-ask-body")
                         .child(card),
                 )
                 .child(

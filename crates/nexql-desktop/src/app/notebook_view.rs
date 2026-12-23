@@ -6,7 +6,7 @@
 //! selected in command mode (Esc), where single keys add, delete, move and
 //! convert cells.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -829,6 +829,7 @@ impl NexqlDesktopApp {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(&self.notebook_scroll)
+                .follows_focus(&self.notebook_scroll)
                 .track_focus(&self.notebook_focus)
                 .key_context("Notebook")
                 .px_3()

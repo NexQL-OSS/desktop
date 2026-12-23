@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use crate::open_files::{self, SqlFile};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -820,7 +820,7 @@ impl NexqlDesktopApp {
     }
 
     fn render_result_body(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
-        let scroll = |id: &'static str| div().id(id).size_full().overflow_y_scroll();
+        let scroll = |id: &'static str| div().id(id).size_full().scrolls(id);
         match self.active_result_tab {
             ResultTab::Results
                 if self.ws.running.is_none()

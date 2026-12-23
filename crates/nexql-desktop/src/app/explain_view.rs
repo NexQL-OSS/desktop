@@ -1,5 +1,6 @@
 //! Visual EXPLAIN tree, PlanDiff comparison, and one-click hypopg / SQL fixes.
 
+use crate::access::FollowsFocus as _;
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -30,7 +31,7 @@ impl NexqlDesktopApp {
             return div()
                 .id("explain-scroll")
                 .size_full()
-                .overflow_y_scroll()
+                .scrolls("explain-scroll")
                 .child(lines)
                 .into_any_element();
         };
@@ -233,7 +234,7 @@ impl NexqlDesktopApp {
                     div()
                         .id("explain-raw-scroll")
                         .flex_1()
-                        .overflow_y_scroll()
+                        .scrolls("explain-raw-scroll")
                         .child(raw),
                 )
                 .into_any_element();
@@ -448,7 +449,7 @@ impl NexqlDesktopApp {
                 .id("explain-tree-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .scrolls("explain-tree-scroll")
                 .child(tree),
         )
         .into_any_element()

@@ -16,6 +16,7 @@ use nexql_desktop_engine::ObjectKind;
 
 use super::NexqlDesktopApp;
 use super::ui::{Btn, TextScale as _};
+use crate::access::FollowsFocus as _;
 use crate::dba::{BackupFormat, BackupOpt, BackupOptions, ObjectRef, RestoreOptions};
 use crate::kit::zpx;
 
@@ -281,7 +282,7 @@ impl NexqlDesktopApp {
         let mut list = v_flex()
             .id("bak-tables")
             .max_h(zpx(220.))
-            .overflow_y_scroll()
+            .scrolls("bak-tables")
             .gap_1();
         for (idx, table) in rows.into_iter().enumerate() {
             let (include, skip) = (form.tables.contains(table), form.exclude.contains(table));

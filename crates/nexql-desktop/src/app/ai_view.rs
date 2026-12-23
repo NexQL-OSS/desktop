@@ -1,7 +1,7 @@
 //! The assistant drawer: thread, composer, pop-ups. State and behaviour are
 //! in `ai_chat.rs`.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -224,6 +224,7 @@ impl NexqlDesktopApp {
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.ai.scroll)
+                            .follows_focus(&self.ai.scroll)
                             .on_scroll(cx.listener(
                                 |this, event: &gpui_kit::ScrollEvent, window, cx| {
                                     let dy = event.delta.pixel_delta(window.line_height()).y;
@@ -748,7 +749,7 @@ impl NexqlDesktopApp {
         let mut list = v_flex()
             .id("ai-model-list")
             .gap_0p5()
-            .overflow_y_scroll()
+            .scrolls("ai-model-list")
             .max_h(zpx(220.));
         let found = self.model_matches(cx);
         if found.is_empty() {
@@ -859,7 +860,7 @@ impl NexqlDesktopApp {
         let mut body = v_flex()
             .id("ai-history-list")
             .gap_0p5()
-            .overflow_y_scroll()
+            .scrolls("ai-history-list")
             .max_h(zpx(240.));
         if self.ai.history.is_empty() {
             body = body.child(div().px_2().py_2().child(self.muted("No saved chats yet.")));
@@ -933,7 +934,7 @@ impl NexqlDesktopApp {
         let mut list = v_flex()
             .id("ai-tools-list")
             .gap_0p5()
-            .overflow_y_scroll()
+            .scrolls("ai-tools-list")
             .max_h(zpx(170.));
         if tools.is_empty() {
             list = list.child(div().px_2().py_1().child(

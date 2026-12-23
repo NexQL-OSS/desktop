@@ -996,11 +996,13 @@ mod privacy_tests {
         for line in &listed {
             assert!(now.iter().any(|n| n == line), "gone or changed: {line}");
         }
-        for line in &now {
-            assert!(
-                listed.contains(&line.as_str()),
-                "add \"{line}\" to tests/stable-1.x/settings.txt"
-            );
-        }
+        let missing: Vec<&String> = now
+            .iter()
+            .filter(|line| !listed.contains(&line.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "add to tests/stable-1.x/settings.txt: {missing:#?}"
+        );
     }
 }

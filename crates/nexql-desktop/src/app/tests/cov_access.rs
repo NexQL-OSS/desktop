@@ -205,3 +205,32 @@ fn a_click_on_a_button_leaves_the_cursor_in_the_editor(cx: &mut TestAppContext) 
         });
     }
 }
+
+#[gpui_kit::test]
+fn a_scrolled_page_follows_the_keyboard(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    cx.simulate_resize(gpui_kit::size(px(1100.), px(420.)));
+    app.update(&mut cx, |app, cx| {
+        app.active_rail = RailSection::Settings;
+        cx.notify();
+    });
+    draw(&mut cx);
+    let at = || f32::from(crate::access::scrolled_by("settings-scroll"));
+    assert_eq!(at(), 0.);
+    let mut furthest = 0f32;
+    // `Tab` starts again at the first control after the last one, which is
+    // under the heading of the page.
+    let mut then_up_to = f32::MAX;
+    for _ in 0..300 {
+        cx.simulate_keystrokes("tab");
+        draw(&mut cx);
+        if at() > furthest {
+            furthest = at();
+            then_up_to = f32::MAX;
+        }
+        then_up_to = then_up_to.min(at());
+    }
+    assert!(furthest > 1000., "stayed at {furthest}");
+    assert!(then_up_to < 200., "from {furthest} to {then_up_to}");
+}

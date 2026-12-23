@@ -1,6 +1,7 @@
 //! The Maintenance and Backup / Restore tabs of the DBA panel, in the
 //! dashboard's card style with icon controls.
 
+use crate::access::FollowsFocus as _;
 use crate::kit::zpx;
 use std::time::{Duration, Instant};
 
@@ -546,7 +547,7 @@ impl NexqlDesktopApp {
         let mut output = v_flex()
             .id("bak-output")
             .max_h(zpx(280.))
-            .overflow_y_scroll()
+            .scrolls("bak-output")
             .p_2()
             .rounded(zpx(4.))
             .bg(self.c(p.bg0))

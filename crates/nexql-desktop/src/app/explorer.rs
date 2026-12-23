@@ -1,7 +1,7 @@
 //! The sidebar: connections, saved queries, the live object tree, and the
 //! properties of the selected object.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -636,6 +636,7 @@ impl NexqlDesktopApp {
                                     .size_full()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.sidebar_scroll)
+                                    .follows_focus(&self.sidebar_scroll)
                                     .child(body)
                                     .child(self.settle_pins(&self.sidebar_scroll)),
                             )
@@ -679,7 +680,7 @@ impl NexqlDesktopApp {
                 .id("saved-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
+                .scrolls("saved-scroll")
                 .child(self.render_saved_queries(cx)),
         );
         let weak = cx.weak_entity();

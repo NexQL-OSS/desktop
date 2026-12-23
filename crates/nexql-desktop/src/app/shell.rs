@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
-use crate::access::{Control as _, Role, Toggled};
+use crate::access::{Control as _, FollowsFocus as _, Role, Toggled};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Escape as InputEscape, MoveDown, MoveUp};
@@ -1212,6 +1212,7 @@ impl NexqlDesktopApp {
                             .min_h_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.palette_scroll)
+                            .follows_focus(&self.palette_scroll)
                             .child(list),
                     )
                     .child(

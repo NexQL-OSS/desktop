@@ -3,7 +3,7 @@
 //! Running it is the editor's ordinary Run, so the access mode, the shared
 //! policy and the audit log apply exactly as for typed SQL.
 
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
@@ -3691,7 +3691,7 @@ impl NexqlDesktopApp {
                             .id("ddl-scroll")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .scrolls("ddl-scroll")
                             .child(body)
                             .child(preview_block),
                     )

@@ -15,7 +15,7 @@ use gpui_kit::{
 
 use super::ui::{Btn, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab};
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::zpx;
 
 /// Most of a text export shown in the preview pane.
@@ -483,7 +483,7 @@ impl NexqlDesktopApp {
             .debug_selector(|| "exports-file-list".into())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll();
+            .scrolls("exports-file-list");
         if self.exports.files.is_empty() {
             list = list.child(self.empty_state(
                 LucideIcon::FolderOpen,

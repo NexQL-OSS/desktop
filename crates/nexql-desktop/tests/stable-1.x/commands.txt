@@ -88,3 +88,5 @@ settings_connections
 settings_privacy
 settings_ai
 settings_integrations
+health
+notifications

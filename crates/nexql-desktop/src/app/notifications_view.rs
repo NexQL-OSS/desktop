@@ -2,7 +2,7 @@
 //! person's session and its transaction are left alone, and NOTIFY through
 //! `pg_notify`. The list lives in `crate::notifications`.
 
-use crate::access::{Control as _, Role, spoken};
+use crate::access::{Control as _, FollowsFocus as _, Role, spoken};
 use crate::kit::zpx;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -592,7 +592,7 @@ impl NexqlDesktopApp {
                         div()
                             .id("notify-payload")
                             .max_h(zpx(160.))
-                            .overflow_y_scroll()
+                            .scrolls("notify-payload")
                             .text_ui()
                             .child(payload.clone()),
                     ),

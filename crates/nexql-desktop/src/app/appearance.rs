@@ -13,7 +13,7 @@ use gpui_kit::{
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::kit::{tpx, zpx};
 use crate::settings::{
     EDITOR_FONT_SIZES, INDENT_WIDTHS, Settings, UI_FONT_SIZE, UI_FONT_SIZES, zoom_step,
@@ -446,7 +446,7 @@ impl NexqlDesktopApp {
         let mut list = v_flex()
             .id("font-list")
             .max_h(zpx(220.))
-            .overflow_y_scroll()
+            .scrolls("font-list")
             .gap_0p5();
         for (index, (name, label)) in names.enumerate() {
             let name = name.to_string();

@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 use super::ui::{Btn, CARD_RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, workspace_view};
+use crate::access::FollowsFocus as _;
 use crate::completion::SyntaxProblem;
 use crate::kit::zpx;
 use crate::sent_sql::{self, SentSql};
@@ -334,7 +335,7 @@ impl NexqlDesktopApp {
                         div()
                             .id("params-prompt-fields")
                             .max_h(zpx(320.))
-                            .overflow_y_scroll()
+                            .scrolls("params-prompt-fields")
                             .py_1()
                             .child(rows),
                     )
