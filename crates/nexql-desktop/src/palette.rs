@@ -27,6 +27,7 @@ pub enum PaletteAction {
     OpenSettingsPage(&'static str),
     OpenDashboard,
     OpenHealth,
+    OpenNotifications,
     OpenErd,
     OpenLocks,
     OpenNotebookFile,

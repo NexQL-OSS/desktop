@@ -36,6 +36,7 @@ mod local_state;
 mod mac_bundle;
 mod notebook;
 mod notebook_text;
+mod notifications;
 mod open_files;
 mod palette;
 mod pg_tools;

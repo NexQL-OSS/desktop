@@ -286,6 +286,7 @@ impl NexqlDesktopApp {
             }
             PaletteAction::OpenDashboard => self.show_dba(DbaTab::Dashboard, cx),
             PaletteAction::OpenHealth => self.show_dba(DbaTab::Health, cx),
+            PaletteAction::OpenNotifications => self.show_dba(DbaTab::Notifications, cx),
             PaletteAction::OpenErd => {
                 self.active_rail = RailSection::Erd;
             }

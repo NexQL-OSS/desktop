@@ -5,6 +5,7 @@
 ### New
 
 - **Health page** (`Ctrl+G I`): estimated table and index bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate. Each finding opens a proposed statement in a new tab. Nothing is run for you.
+- **Notifications** (`Ctrl+G Shift+N`): subscribe to `LISTEN` channels on a connection of their own, filter what arrives, and send with `pg_notify` in WRITE mode. Not available through a transaction pooler.
 
 ## [0.4.0] - Unreleased
 

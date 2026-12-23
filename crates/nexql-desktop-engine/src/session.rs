@@ -15,9 +15,11 @@ use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 use tokio_postgres::{
     AsyncMessage, CancelToken, Client, Config, Connection, NoTls, SimpleQueryMessage, Socket,
+    types::Type,
 };
 use uuid::Uuid;
 
+use crate::catalog::quote_ident;
 use crate::columnar::{ColumnSchema, PAGE_SIZE, ResultPage};
 use crate::copy_stream::CopyChunk;
 use crate::error::EngineError;
@@ -514,7 +516,7 @@ impl PinnedSession {
         pg_cfg.connect_timeout(Duration::from_secs(20));
         apply_default_keepalives(&mut pg_cfg);
 
-        let (events_tx, _) = broadcast::channel(128);
+        let (events_tx, _) = broadcast::channel(1024);
         let (client, driver_task, server_version) =
             open_client(pg_cfg, &effective, &events_tx).await?;
 
@@ -585,6 +587,46 @@ impl PinnedSession {
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<ServerEvent> {
         self.events_tx.subscribe()
+    }
+
+    /// Subscribes this session to `channel`, named exactly. Listening changes
+    /// no data, so it is allowed in every access mode.
+    pub async fn listen(&self, channel: &str) -> Result<(), EngineError> {
+        if !self.capabilities.supports_listen {
+            return Err(EngineError::Unsupported(
+                "LISTEN does not work through a transaction pooler".into(),
+            ));
+        }
+        let _guard = self.run_lock.lock().await;
+        self.client
+            .batch_execute(&format!("LISTEN {}", quote_ident(channel)))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unlisten(&self, channel: &str) -> Result<(), EngineError> {
+        let _guard = self.run_lock.lock().await;
+        self.client
+            .batch_execute(&format!("UNLISTEN {}", quote_ident(channel)))
+            .await?;
+        Ok(())
+    }
+
+    /// Sends a notification, with the channel and payload as parameters. The
+    /// caller checks that the access mode allows it.
+    pub async fn notify(&self, channel: &str, payload: &str) -> Result<(), EngineError> {
+        let _guard = self.run_lock.lock().await;
+        if self.in_transaction() {
+            return Err(EngineError::TransactionOpen);
+        }
+        // Unnamed, which a transaction pooler also accepts.
+        self.client
+            .query_typed(
+                "SELECT pg_notify($1, $2)",
+                &[(&channel, Type::TEXT), (&payload, Type::TEXT)],
+            )
+            .await?;
+        Ok(())
     }
 
     pub fn cancel_token(&self) -> CancelToken {

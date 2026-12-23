@@ -7100,6 +7100,7 @@ mod cov_ai;
 mod cov_data;
 mod cov_ddl;
 mod cov_health;
+mod cov_notify;
 mod cov_query;
 mod cov_settings;
 mod cov_tools;

@@ -670,6 +670,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "notifications",
+        "Open notifications",
+        "LISTEN and NOTIFY channels",
+        Group::GoTo,
+        "ctrl-g shift-n",
+        PaletteAction::OpenNotifications,
+        true,
+    ),
+    c(
         "erd",
         "Open schema ERD",
         "Tables, columns, and foreign-key relationships",
@@ -1301,6 +1310,7 @@ mod tests {
                 ("notebooks", "ctrl-g n"),
                 ("dashboard", "ctrl-g d"),
                 ("health", "ctrl-g i"),
+                ("notifications", "ctrl-g shift-n"),
                 ("erd", "ctrl-g e"),
                 ("activity", "ctrl-g a"),
                 ("locks", "ctrl-g l"),
