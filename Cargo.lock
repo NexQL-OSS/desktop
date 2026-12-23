@@ -5648,6 +5648,8 @@ dependencies = [
  "pg_query",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
  "uuid",
 ]
 

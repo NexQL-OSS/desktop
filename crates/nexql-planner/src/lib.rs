@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod diff;
 pub mod hypopg;
+pub mod locks;
 pub mod plan;
 
 use thiserror::Error;
@@ -31,5 +32,8 @@ pub use diff::{NodeChange, PlanDiff};
 pub use hypopg::{
     WhatIfResult, check_hypopg_available, evaluate_what_if, to_concurrent_migration,
     validate_candidate_index_ddl,
+};
+pub use locks::{
+    FORECAST_MAJORS, LockForecast, LockMode, Outcome, RelationKind, Rewrite, Scan, Target, forecast,
 };
 pub use plan::{DiagnosticSeverity, ExplainPlan, PlanDiagnostic, PlanNode, PlanOutlineRow};
