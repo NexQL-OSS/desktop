@@ -525,6 +525,7 @@ mod tests {
 
     #[test]
     fn snippets_are_offered_for_their_word_but_not_in_text() {
+        use std::slice::from_ref;
         let snippet = |word: &str, body: &str| Snippet {
             word: word.into(),
             title: "t".into(),
@@ -546,7 +547,10 @@ mod tests {
         assert_eq!(words("-- top"), Vec::<String>::new());
         assert_eq!(words("o.top"), Vec::<String>::new());
         assert_eq!(words("SELECT "), Vec::<String>::new());
-        assert_eq!(matching_snippets(&all, "top", 3)[0].1.stops, [14..14]);
+        assert_eq!(
+            matching_snippets(&all, "top", 3)[0].1.stops,
+            from_ref(&(14..14))
+        );
     }
 
     #[test]

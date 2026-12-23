@@ -327,6 +327,10 @@ fn dollar_tag(bytes: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
 
+    fn one(stop: Range<usize>) -> Vec<Range<usize>> {
+        std::iter::once(stop).collect()
+    }
+
     fn expanded(body: &str) -> (String, Vec<Range<usize>>) {
         let out = expand(body);
         (out.text, out.stops)
@@ -341,9 +345,9 @@ mod tests {
                 vec![14..14, 7..8, 21..23, 24..24]
             )
         );
-        assert_eq!(expanded("a ${1|x,y|} b"), ("a x b".into(), vec![2..3]));
+        assert_eq!(expanded("a ${1|x,y|} b"), ("a x b".into(), one(2..3)));
         assert_eq!(expanded("${1:a ${2:b}}"), ("a b".into(), vec![0..3, 2..3]));
-        assert_eq!(expanded("$1 = $1"), (" = ".into(), vec![0..0]));
+        assert_eq!(expanded("$1 = $1"), (" = ".into(), one(0..0)));
         for sql in [
             "DO $$ BEGIN END $$",
             "$body$ x $body$",

@@ -299,7 +299,7 @@ mod tests {
             // `bigint` arrives as text.
             n.trim_matches('"')
                 .parse::<u32>()
-                .expect(&result.to_string())
+                .unwrap_or_else(|_| panic!("not a count: {result}"))
                 > 0
         };
         let wait_for = async |wanted: bool| {

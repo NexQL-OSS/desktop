@@ -294,6 +294,8 @@ impl NexqlDesktopApp {
 
 #[cfg(test)]
 mod tests {
+    use std::slice::from_ref;
+
     use super::*;
 
     #[test]
@@ -306,8 +308,8 @@ mod tests {
         // Two deleted at 4 (the text from 4 to 6).
         assert_eq!(shifted(&stops, 4, -2), [2..3, 4..4]);
         // Deleting 1..5 takes the first place with it.
-        assert_eq!(shifted(&stops, 1, -4), [2..2]);
+        assert_eq!(shifted(&stops, 1, -4), from_ref(&(2..2)));
         // Typing at a place itself keeps the later ones right.
-        assert_eq!(shifted(&[6..6], 3, 1), [7..7]);
+        assert_eq!(shifted(from_ref(&(6..6)), 3, 1), from_ref(&(7..7)));
     }
 }
