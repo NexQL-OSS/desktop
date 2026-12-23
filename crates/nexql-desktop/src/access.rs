@@ -10,9 +10,9 @@ use std::cell::Cell;
 
 use gpui_kit::accesskit::Live;
 use gpui_kit::{
-    Action, App, Bounds, BoxShadow, Hsla, InteractiveElement, IntoElement, MouseButton,
+    Action, App, Bounds, BoxShadow, ElementId, Hsla, InteractiveElement, IntoElement, MouseButton,
     ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Window, canvas, div, point, px,
+    Subscription, Text, Window, canvas, div, point, px,
 };
 pub use gpui_kit::{Role, Toggled};
 
@@ -26,6 +26,37 @@ thread_local! {
 /// Sets the colour of the ring around the focused control.
 pub fn set_focus_color(color: Hsla) {
     FOCUS_COLOR.set(color);
+}
+
+thread_local! {
+    /// How often each text was drawn since the window was last built anew.
+    static SPOKEN: std::cell::RefCell<std::collections::HashMap<u64, u32>> =
+        std::cell::RefCell::default();
+}
+
+/// Called before a window is drawn from its root.
+pub fn start_frame() {
+    SPOKEN.with_borrow_mut(std::collections::HashMap::clear);
+}
+
+/// Text on screen that a screen reader can go to. GPUI leaves out a plain
+/// string: an element needs an id, and one text may be drawn more than once.
+pub fn spoken(text: impl Into<SharedString>) -> Text {
+    use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+    let text = text.into();
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    let hash = hasher.finish();
+    let nth = SPOKEN.with_borrow_mut(|seen| {
+        let nth = seen.entry(hash).or_default();
+        *nth += 1;
+        *nth
+    });
+    hasher.write_u32(nth);
+    Text::new(
+        ElementId::NamedInteger("spoken".into(), hasher.finish()),
+        text,
+    )
 }
 
 /// Asks the scrolled areas around the focused control to show it. The control

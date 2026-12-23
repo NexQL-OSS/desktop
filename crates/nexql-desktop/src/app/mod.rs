@@ -511,6 +511,9 @@ pub struct NexqlDesktopApp {
     explain_raw_mode: bool,
     exports: exports_view::ExportsUi,
     messages: Vec<String>,
+    /// What a screen reader says next.
+    announcements: [String; 3],
+    next_announcement: usize,
     /// Error-jump metadata parallel to `messages` (`None` for non-positioned lines).
     message_marks: Vec<Option<params_prompt::ErrorMark>>,
     /// Last parameter values used in each SQL tab. Memory only; never persisted.
@@ -1129,6 +1132,8 @@ impl NexqlDesktopApp {
             exports,
             message_marks: vec![None; messages.len()],
             messages,
+            announcements: Default::default(),
+            next_announcement: 0,
             tab_params: HashMap::new(),
             params_prompt: None,
             query_error: None,
@@ -1406,11 +1411,22 @@ impl NexqlDesktopApp {
         }
     }
 
-    /// The newest message, read out when there is a new one.
-    fn render_announcement(&self) -> impl IntoElement {
-        use crate::access::Control as _;
-        let text = self.messages.last().cloned().unwrap_or_default();
-        crate::access::unseen("announcement").announced(text, false)
+    /// What is read out when it is new: the newest messages and changes, each
+    /// in a place of its own, so that two at once are both heard.
+    fn render_announcements(&self) -> impl IntoElement + use<> {
+        use crate::access::{Control as _, unseen};
+        const PLACES: [&str; 3] = ["announcement-1", "announcement-2", "announcement-3"];
+        div().absolute().size_0().children(
+            self.announcements
+                .iter()
+                .zip(PLACES)
+                .map(|(text, place)| unseen(place).announced(text.clone(), false)),
+        )
+    }
+
+    pub(super) fn announce(&mut self, text: impl Into<String>) {
+        self.announcements[self.next_announcement] = text.into();
+        self.next_announcement = (self.next_announcement + 1) % self.announcements.len();
     }
 
     fn log(&mut self, message: impl Into<String>) {
@@ -1429,6 +1445,7 @@ impl NexqlDesktopApp {
         if self.message_marks.len() != self.messages.len() {
             self.message_marks.resize(self.messages.len(), None);
         }
+        self.announce(message.clone());
         self.messages.push(message);
         self.message_marks.push(mark);
         if self.messages.len() > 500 {
@@ -1518,6 +1535,7 @@ impl Render for NexqlDesktopApp {
             cx.defer_in(window, |app, window, cx| app.on_rail_changed(window, cx));
         }
         self.glide_chat(window);
+        crate::access::start_frame();
         crate::access::set_focus_color(self.c(self.palette.accent));
         // Settings is a page of its own: the agent drawer steps aside and
         // comes back, at its saved width, when Settings closes.
@@ -1605,7 +1623,7 @@ impl Render for NexqlDesktopApp {
             // Not on the root: a click on any empty space would then take
             // focus from the editor.
             .child(div().absolute().size_0().track_focus(&self.workspace_focus))
-            .child(self.render_announcement())
+            .child(self.render_announcements())
             .child(self.render_top_bar(cx))
             .child(div().flex_1().min_h_0().child(workspace))
             .child(self.render_status_bar(cx))

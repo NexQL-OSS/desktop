@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 use std::time::Duration;
 
-use crate::access::Control as _;
+use crate::access::{Control as _, spoken};
 use nexql_theme::{ThemePalette, rgba_to_hsla, with_alpha};
 
 /// Heights of the fixed chrome rows.
@@ -602,14 +602,14 @@ impl<'a> Kit<'a> {
                     .text_ui()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(self.c(self.palette.fg0))
-                    .child(title.into()),
+                    .child(spoken(title)),
             )
             .when_some(description, |el, d| {
                 el.child(
                     div()
                         .text_small()
                         .text_color(self.c(self.palette.fg_muted))
-                        .child(d),
+                        .child(spoken(d)),
                 )
             });
         div()
@@ -631,7 +631,7 @@ impl<'a> Kit<'a> {
         div()
             .text_small()
             .text_color(self.c(self.palette.fg_muted))
-            .child(text.into())
+            .child(spoken(text))
     }
 
     /// A small label for a group of controls. Callers may pass ALL-CAPS
@@ -641,7 +641,7 @@ impl<'a> Kit<'a> {
             .text_small()
             .font_weight(gpui_kit::FontWeight::MEDIUM)
             .text_color(self.c(self.palette.fg_muted))
-            .child(sentence_case(text.into()))
+            .child(spoken(sentence_case(text.into())))
     }
 
     /// A keyboard shortcut hint, e.g. `Ctrl K`.
@@ -689,7 +689,7 @@ impl<'a> Kit<'a> {
             .text_label()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .whitespace_nowrap()
-            .child(text.into())
+            .child(spoken(text))
     }
 
     /// A coloured status dot.
@@ -721,7 +721,7 @@ impl<'a> Kit<'a> {
                     .text_ui()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(self.c(self.palette.fg0))
-                    .child(title.into()),
+                    .child(spoken(title)),
             )
     }
 
@@ -749,7 +749,7 @@ impl<'a> Kit<'a> {
                 div()
                     .text_ui()
                     .text_color(self.c(self.palette.fg1))
-                    .child(title.into()),
+                    .child(spoken(title)),
             )
             .child(self.muted(hint))
     }

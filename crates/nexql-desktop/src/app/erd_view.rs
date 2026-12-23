@@ -15,7 +15,7 @@ use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind};
 use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
-use crate::access::{Control as _, Role};
+use crate::access::{Control as _, Role, spoken};
 use crate::erd_svg::{self, ErdSvgTheme};
 use crate::kit::zpx;
 
@@ -559,6 +559,14 @@ impl NexqlDesktopApp {
             let card = v_flex()
                 .id(("erd-card", idx))
                 .control(Role::Button, format!("Table {}", node.table.name))
+                .aria_description(
+                    node.table
+                        .columns
+                        .iter()
+                        .map(|c| format!("{} {}", c.name, c.type_name))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                )
                 .absolute()
                 .left(zpx(node.x))
                 .top(zpx(node.y))
@@ -600,27 +608,30 @@ impl NexqlDesktopApp {
             edges_view = edges_view.child(self.muted("No foreign keys matching current filter."));
         } else {
             for fk in visible_fks.iter().take(40) {
-                edges_view = edges_view.child(
-                    h_flex()
-                        .px_2()
-                        .py_1()
-                        .bg(bg1)
-                        .border_1()
-                        .border_color(border)
-                        .rounded(zpx(RADIUS))
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_small().font_family(mono.clone()).child(format!(
-                            "{}.{}.{}  ──▶  {}.{}.{}",
-                            fk.from_schema,
-                            fk.from_table,
-                            fk.from_column,
-                            fk.to_schema,
-                            fk.to_table,
-                            fk.to_column
-                        )))
-                        .child(self.muted(fk.constraint_name.clone())),
-                );
+                edges_view =
+                    edges_view.child(
+                        h_flex()
+                            .px_2()
+                            .py_1()
+                            .bg(bg1)
+                            .border_1()
+                            .border_color(border)
+                            .rounded(zpx(RADIUS))
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_small().font_family(mono.clone()).child(spoken(
+                                format!(
+                                    "{}.{}.{}  ──▶  {}.{}.{}",
+                                    fk.from_schema,
+                                    fk.from_table,
+                                    fk.from_column,
+                                    fk.to_schema,
+                                    fk.to_table,
+                                    fk.to_column
+                                ),
+                            )))
+                            .child(self.muted(fk.constraint_name.clone())),
+                    );
             }
         }
 

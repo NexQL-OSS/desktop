@@ -2,6 +2,7 @@
 //! person's session and its transaction are left alone, and NOTIFY through
 //! `pg_notify`. The list lives in `crate::notifications`.
 
+use crate::access::{Control as _, Role, spoken};
 use crate::kit::zpx;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -421,7 +422,7 @@ impl NexqlDesktopApp {
             .gap_2()
             .items_start()
             .child(self.kit().chip("Warning", self.palette.warn))
-            .child(div().flex_1().min_w_0().text_ui().child(text))
+            .child(div().flex_1().min_w_0().text_ui().child(spoken(text)))
     }
 
     fn render_subscriptions(&self, pooled: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -452,9 +453,11 @@ impl NexqlDesktopApp {
                     .gap_2()
                     .items_center()
                     .child(
-                        div()
-                            .w(zpx(260.))
-                            .child(Input::new(&notify.channel_input).disabled(pooled)),
+                        div().w(zpx(260.)).child(
+                            Input::new(&notify.channel_input)
+                                .aria_label("Channel to subscribe to")
+                                .disabled(pooled),
+                        ),
                     )
                     .child(
                         self.button(
@@ -492,13 +495,13 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .w(zpx(200.))
-                    .child(Input::new(&notify.send_channel_input)),
+                    .child(Input::new(&notify.send_channel_input).aria_label("Channel to send on")),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(&notify.payload_input)),
+                    .child(Input::new(&notify.payload_input).aria_label("Payload")),
             )
             .child(
                 self.button("notify-send", "Send", Btn::Normal)
@@ -523,7 +526,11 @@ impl NexqlDesktopApp {
             h_flex()
                 .gap_2()
                 .items_center()
-                .child(div().w(zpx(260.)).child(Input::new(&notify.filter_input)))
+                .child(
+                    div()
+                        .w(zpx(260.))
+                        .child(Input::new(&notify.filter_input).aria_label("Filter notifications")),
+                )
                 .child(
                     self.button("notify-clear", "Clear", Btn::Ghost)
                         .debug_selector(|| "notify-clear".into())
@@ -617,6 +624,11 @@ impl NexqlDesktopApp {
                 payload,
                 pid,
             } => row
+                .control(
+                    Role::ListItem,
+                    format!("{time}, {channel}, {payload}, from process {pid}"),
+                )
+                .aria_expanded(notify.open == Some(seq))
                 .debug_selector(move || format!("notify-row-{seq}"))
                 .cursor_pointer()
                 .when(notify.open == Some(seq), |row| {

@@ -2,6 +2,7 @@
 //! their own while the tab is open, headline tiles coloured by health, and
 //! detail panels. The data and SQL live in `crate::dashboard`.
 
+use crate::access::{Control as _, Role, spoken};
 use crate::kit::zpx;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -459,11 +460,13 @@ impl NexqlDesktopApp {
         for graph in GRAPHS {
             let latest = history.latest();
             let mut legend = h_flex().gap_3().flex_wrap();
+            let mut spoken_now = Vec::new();
             for s in graph.series {
                 let color = self.tone_color(s.tone);
                 let value = latest
                     .map(|p| format!("{}{}", fmt_axis((s.value)(p)), graph.unit))
                     .unwrap_or_default();
+                spoken_now.push(format!("{} {value}", s.name));
                 legend = legend.child(
                     h_flex()
                         .gap_1()
@@ -473,7 +476,7 @@ impl NexqlDesktopApp {
                             div()
                                 .text_xs()
                                 .text_color(self.c(self.palette.fg_muted))
-                                .child(format!("{} {value}", s.name)),
+                                .child(spoken(format!("{} {value}", s.name))),
                         ),
                 );
             }
@@ -509,7 +512,13 @@ impl NexqlDesktopApp {
                         .fill(color.opacity(0.10))
                         .name(s.name);
                 }
-                div().h(zpx(140.)).child(chart).into_any_element()
+                div()
+                    .id((graph.id, 0_usize))
+                    .described(Role::Image, format!("Graph: {}", graph.title))
+                    .aria_description(spoken_now.join(", "))
+                    .h(zpx(140.))
+                    .child(chart)
+                    .into_any_element()
             };
             grid = grid.child(
                 v_flex()
@@ -525,7 +534,7 @@ impl NexqlDesktopApp {
                         div()
                             .text_ui()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(graph.title),
+                            .child(spoken(graph.title)),
                     )
                     .child(legend)
                     .child(plot),

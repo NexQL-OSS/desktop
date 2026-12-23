@@ -5,11 +5,13 @@
 //! become fractions of the plot, so the chart follows the width of the chat.
 //! Lines, areas and pies are painted on a canvas over the same plot.
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, Div, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, Styled as _, canvas, div, point, prelude::FluentBuilder as _, relative,
+    PathBuilder, StatefulInteractiveElement as _, Styled as _, canvas, div, point,
+    prelude::FluentBuilder as _, relative,
 };
 use nexql_viz::{
     Block, Cell, Chart, ChartKind, DataTable, Mark, Rule, Stat, Ticks, Tone, fmt_axis, fmt_num,
@@ -30,6 +32,37 @@ struct Poly {
     points: Vec<Option<(f32, f32)>>,
     color: Hsla,
     fill_to: Option<f32>,
+}
+
+/// The numbers of a chart as a list, for a screen reader.
+fn chart_in_words(chart: &Chart) -> String {
+    /// More than anyone listens to; the answer usually has the query too.
+    const POINTS: usize = 60;
+    let unit = chart.unit.as_deref().unwrap_or_default();
+    let mut lines: Vec<String> = chart
+        .x
+        .labels
+        .iter()
+        .take(POINTS)
+        .enumerate()
+        .map(|(i, label)| {
+            let values: Vec<String> = chart
+                .series
+                .iter()
+                .map(|s| match s.values.get(i).copied().flatten() {
+                    Some(v) => {
+                        format!("{} {}{unit}", s.name, crate::result_analysis::fmt_number(v))
+                    }
+                    None => format!("{} none", s.name),
+                })
+                .collect();
+            format!("{label}: {}", values.join(", "))
+        })
+        .collect();
+    if chart.x.len() > POINTS {
+        lines.push(format!("{} more points", chart.x.len() - POINTS));
+    }
+    lines.join("; ")
 }
 
 impl NexqlDesktopApp {
@@ -242,12 +275,21 @@ impl NexqlDesktopApp {
         if chart.legend && chart.kind != ChartKind::Pie {
             card = card.child(self.legend(chart));
         }
-        card.child(match chart.kind {
-            ChartKind::Pie => self.pie(chart, cx),
-            ChartKind::HBar => self.hbar(chart, cx),
-            _ => self.plot(chart, id, cx),
-        })
-        .into_any_element()
+        card.id(("viz-chart", id))
+            .described(
+                Role::Image,
+                chart
+                    .title
+                    .as_ref()
+                    .map_or_else(|| "Chart".to_string(), |title| format!("Chart: {title}")),
+            )
+            .aria_description(chart_in_words(chart))
+            .child(match chart.kind {
+                ChartKind::Pie => self.pie(chart, cx),
+                ChartKind::HBar => self.hbar(chart, cx),
+                _ => self.plot(chart, id, cx),
+            })
+            .into_any_element()
     }
 
     fn legend(&self, chart: &Chart) -> Div {
@@ -935,6 +977,16 @@ fn runs(points: &[Option<(f32, f32)>]) -> Vec<Vec<(f32, f32)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chart_can_be_read_as_a_list() {
+        let body = r#"{"type":"bar","title":"Orders","x":["Mon","Tue"],"y":{"paid":[1200,null]}}"#;
+        let doc = parse(body, &nexql_viz::NoTables).unwrap();
+        let Block::Chart(chart) = &doc.blocks[0] else {
+            panic!("a chart");
+        };
+        assert_eq!(chart_in_words(chart), "Mon: paid 1,200; Tue: paid none");
+    }
 
     #[test]
     fn gaps_break_a_line() {

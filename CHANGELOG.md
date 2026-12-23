@@ -2,10 +2,29 @@
 
 ## [Unreleased]
 
+## [1.0.0] - Unreleased
+
+Updates are signed and can be undone, the main tasks work with a screen reader and without a mouse, and what 1.x keeps the same is written down.
+
 ### New
 
-- **Health page** (`Ctrl+G I`): estimated table and index bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate. Each finding opens a proposed statement in a new tab. Nothing is run for you.
-- **Notifications** (`Ctrl+G Shift+N`): subscribe to `LISTEN` channels on a connection of their own, filter what arrives, and send with `pg_notify` in WRITE mode. Not available through a transaction pooler.
+- **Screen reader and keyboard support** for connecting, the explorer, the editor, results, dialogs and settings. `F6` goes to the next part of the window, the arrow keys go through the explorer and the results, and `F2` edits a cell. New results, errors and changes are read out. Diagrams and charts can be read as lists.
+- **Back to the previous version.** If NexQL fails to start three times in a row after an update, it offers the version you had, and does not offer the failed one again. `nexql-desktop --rollback` does it by hand.
+- **Lock forecast** before a schema change: which lock it takes, whether the table is rewritten and who would wait. Measured on PostgreSQL 15 to 19; a statement without a measured answer says "not known".
+- **Health page** (`Ctrl+G I`): bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate, each with a statement to review. It works without superuser rights and names what it could not read.
+- **Notifications** (`Ctrl+G Shift+N`): subscribe to channels, filter what arrives, and send. Does not work through a transaction pooler.
+- **winget and Flatpak** packages are ready to publish.
+
+### Changed
+
+- **Updates install only with a valid signature.** A release without one is shown, not installed. The new program also has to run on your computer before it replaces the old one.
+- **What stays the same in 1.x** is in [docs/stable.md](docs/stable.md): command ids, settings, profiles, notebooks and local data.
+- `Tab` now reaches every button. A click on a button leaves the cursor in the editor.
+- An installation from the .msi is updated by its installer or winget, also when NexQL runs as an administrator.
+
+### Fixed
+
+- Closing the command palette goes back to where you were, not always to the editor.
 
 ## [0.4.0] - Unreleased
 

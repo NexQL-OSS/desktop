@@ -1154,7 +1154,15 @@ impl NexqlDesktopApp {
         }
         v_flex()
             .child(controls)
-            .child(div().px_3().py_1().child(plot))
+            .child(
+                div()
+                    .id("result-chart")
+                    .described(Role::Image, format!("Chart of {}", names.join(", ")))
+                    .aria_description("The Table view has the same numbers.")
+                    .px_3()
+                    .py_1()
+                    .child(plot),
+            )
             .when(!notes.is_empty(), |el| {
                 el.child(
                     div()

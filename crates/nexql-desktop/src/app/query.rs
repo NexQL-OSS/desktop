@@ -1344,6 +1344,11 @@ impl NexqlDesktopApp {
                 Ok(statements) => preview_sql(&statements),
                 Err(why) => why,
             });
+        self.announce(match self.ws.staging.change_count() {
+            0 => "No changes left to commit".into(),
+            1 => "1 change to commit".to_string(),
+            n => format!("{n} changes to commit"),
+        });
     }
 
     /// Applies staged edits in one transaction. They stay staged until the

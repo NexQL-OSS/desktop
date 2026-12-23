@@ -159,9 +159,9 @@ def main():
     key("ctrl+a")
     write("Ada Lovelace")
     key("ctrl+Return")
-    print(hear("1 change"))
+    print(hear("1 change to commit"))
     key("ctrl+shift+s")
-    print(hear("Committed"))
+    print(hear("Committed changes"))
 
 
 main()

@@ -1,6 +1,7 @@
 //! The Health tab of the DBA panel. The queries and their judgement live in
 //! `crate::health`; a proposed statement only ever opens in an editor tab.
 
+use crate::access::spoken;
 use crate::kit::zpx;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -151,7 +152,7 @@ impl NexqlDesktopApp {
                 div()
                     .text_ui()
                     .debug_selector(|| "health-nothing".into())
-                    .child("Nothing needs attention"),
+                    .child(spoken("Nothing needs attention")),
             );
         }
         for check in Check::ALL {
@@ -177,7 +178,7 @@ impl NexqlDesktopApp {
                 div()
                     .text_ui()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(check.title()),
+                    .child(spoken(check.title())),
             );
         for (_, note) in report.notes.iter().filter(|(c, _)| *c == check) {
             card = card.child(self.muted(note.clone()));
@@ -209,7 +210,7 @@ impl NexqlDesktopApp {
             .gap_2()
             .items_start()
             .child(self.kit().chip("Not read", self.palette.warn))
-            .child(div().flex_1().min_w_0().text_ui().child(text))
+            .child(div().flex_1().min_w_0().text_ui().child(spoken(text)))
     }
 
     fn render_finding(
@@ -229,11 +230,12 @@ impl NexqlDesktopApp {
                 v_flex()
                     .flex_1()
                     .min_w_0()
-                    .child(div().text_ui().child(finding.subject.clone()))
+                    .child(div().text_ui().child(spoken(finding.subject.clone())))
                     .child(self.muted(finding.detail.clone())),
             )
             .child(
                 self.button(("health-open", index), "Open statement", Btn::Normal)
+                    .aria_label(format!("Open statement for {}", finding.subject))
                     .debug_selector(move || format!("health-open-{index}"))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_health_statement(index, window, cx);

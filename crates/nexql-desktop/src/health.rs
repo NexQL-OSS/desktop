@@ -700,7 +700,8 @@ fn wraparound(report: &mut Report, rows: &Rows) {
             } else {
                 format!(
                     "-- Connect to database {} and run this there.\nVACUUM (FREEZE, ANALYZE);",
-                    quote_ident(database)
+                    // A line break in the name would end the comment.
+                    quote_ident(database).replace(char::is_control, " ")
                 )
             };
             report.find(check, severity, format!("database {database}"), detail, sql);
