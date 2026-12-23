@@ -100,6 +100,8 @@ pub(super) struct Workspace {
     /// A run that changes a whole table, waiting for a yes.
     pub whole_table: Option<super::run_guard::WholeTablePrompt>,
     pub dry_run: Option<super::dry_run_view::DryRunView>,
+    /// A schema change being looked up or waiting for a yes.
+    pub lock_forecast: Option<super::lock_forecast_view::LockPrompt>,
     pub host_key_prompt: Option<HostKeyPrompt>,
     pub passphrase_prompt: Option<PassphrasePrompt>,
 
@@ -223,6 +225,7 @@ impl Workspace {
             result_tab: None,
             whole_table: None,
             dry_run: None,
+            lock_forecast: None,
             host_key_prompt: None,
             passphrase_prompt: None,
             running: None,
@@ -327,6 +330,7 @@ impl Workspace {
             && self.running.is_none()
             && self.whole_table.is_none()
             && self.dry_run.is_none()
+            && self.lock_forecast.is_none()
             && self.notebook_queue.is_empty()
             && !self.psql.as_ref().is_some_and(PsqlTerminal::is_running)
     }

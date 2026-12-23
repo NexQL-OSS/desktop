@@ -9,16 +9,23 @@ use nexql_state::{StateStore, WorkspaceLayout};
 pub enum Mark {
     /// Do not ask before a statement that changes every row of a table.
     WholeTableQuiet,
+    /// Do not show the lock forecast before a schema change runs.
+    LockForecastQuiet,
     /// Was told that the server is older than the versions NexQL is tested on.
     OldServerTold,
 }
 
 impl Mark {
-    const ALL: [Self; 2] = [Self::WholeTableQuiet, Self::OldServerTold];
+    const ALL: [Self; 3] = [
+        Self::WholeTableQuiet,
+        Self::LockForecastQuiet,
+        Self::OldServerTold,
+    ];
 
     fn id(self) -> &'static str {
         match self {
             Self::WholeTableQuiet => "whole-table-quiet",
+            Self::LockForecastQuiet => "lock-forecast-quiet",
             Self::OldServerTold => "old-server-told",
         }
     }

@@ -30,10 +30,15 @@ use nexql_desktop_engine::catalog::ServerObjectKind;
 
 type App = Entity<NexqlDesktopApp>;
 
+/// The lock forecast is switched off on the `local` connection: the suites
+/// change their own tables all the time. `cov_locks` switches it on again.
 fn store() -> Arc<StateStore> {
-    Arc::new(crate::first_run::tips_seen(
+    let store = crate::first_run::tips_seen(
         StateStore::open_in_memory(PrivacyMode::HipaaStrict).unwrap(),
-    ))
+    );
+    use crate::connection_marks::{Mark, set};
+    set(&store, Mark::LockForecastQuiet, "local").unwrap();
+    Arc::new(store)
 }
 
 fn open_app(
@@ -7099,6 +7104,7 @@ fn the_dashboard_entry_switches_the_sidebar(cx: &mut TestAppContext) {
 mod cov_ai;
 mod cov_data;
 mod cov_ddl;
+mod cov_locks;
 mod cov_query;
 mod cov_settings;
 mod cov_tools;

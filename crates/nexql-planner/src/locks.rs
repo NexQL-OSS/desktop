@@ -654,6 +654,22 @@ fn visit(node: &NodeEnum, major: u32, out: &mut Vec<LockForecast>) {
             out.push(other_object("DATABASE"));
         }
         NodeEnum::CreateExtensionStmt(_) => out.push(other_object("CREATE EXTENSION")),
+        NodeEnum::CreateEventTrigStmt(_) => out.push(other_object("CREATE EVENT TRIGGER")),
+        NodeEnum::CreateForeignServerStmt(_) => out.push(other_object("CREATE SERVER")),
+        NodeEnum::CreateUserMappingStmt(_) => out.push(other_object("CREATE USER MAPPING")),
+        NodeEnum::AlterDatabaseStmt(_) | NodeEnum::AlterDatabaseSetStmt(_) => {
+            out.push(other_object("ALTER DATABASE"));
+        }
+        NodeEnum::RuleStmt(rule) => out.push(not_known(
+            "CREATE RULE",
+            table(rule.relation.as_ref()),
+            "There is no rule for rewrite rules.",
+        )),
+        NodeEnum::AlterDomainStmt(_) => out.push(not_known(
+            "ALTER DOMAIN",
+            Target::Unnamed,
+            "It can read and lock every table that uses the domain.",
+        )),
 
         // Rows, session settings, and statements that only make new relations.
         NodeEnum::SelectStmt(_)

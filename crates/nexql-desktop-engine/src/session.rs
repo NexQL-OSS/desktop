@@ -1112,6 +1112,17 @@ impl PinnedSession {
         Ok(out)
     }
 
+    /// The server process of this session. Only settled while a transaction is
+    /// open when a transaction pooler sits in between.
+    pub async fn backend_pid(&self) -> Result<i32, EngineError> {
+        let _guard = self.run_lock.lock().await;
+        let row = self
+            .client
+            .query_one("SELECT pg_catalog.pg_backend_pid()", &[])
+            .await?;
+        Ok(row.try_get(0)?)
+    }
+
     /// The tables of `schema` with their columns, constraints and indexes,
     /// read by the shared schema diff loader inside a `READ ONLY`
     /// transaction, like [`Self::query_rows`].

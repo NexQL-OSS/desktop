@@ -82,7 +82,7 @@ fn estimate_sql(changes: &[WholeTableChange]) -> String {
 }
 
 impl NexqlDesktopApp {
-    fn on_production(&self) -> bool {
+    pub(super) fn on_production(&self) -> bool {
         self.ws
             .profile
             .as_ref()
@@ -175,7 +175,14 @@ impl NexqlDesktopApp {
         let Some(prompt) = self.ws.whole_table.take() else {
             return;
         };
-        if let Origin::Notebook(id) = prompt.run.origin {
+        self.drop_held_run(prompt.run.origin);
+        self.warn("Not run: the statement would change a whole table.", cx);
+    }
+
+    /// A run that was asked about and not agreed to: the cells after it in a
+    /// Run all do not run either.
+    pub(super) fn drop_held_run(&mut self, origin: Origin) {
+        if let Origin::Notebook(id) = origin {
             self.ws.notebook_queue.clear();
             self.ws.notebook_run = None;
             self.ws.edit_after = None;
@@ -185,7 +192,15 @@ impl NexqlDesktopApp {
                 cell.status = CellRunStatus::Idle;
             }
         }
-        self.warn("Not run: the statement would change a whole table.", cx);
+    }
+
+    /// Starts a run that waited for an answer.
+    pub(super) fn resume_run(&mut self, run: PendingRun, cx: &mut Context<Self>) {
+        let notebook = matches!(run.origin, Origin::Notebook(_));
+        if !self.start_run(run, cx) && notebook {
+            self.ws.notebook_queue.clear();
+        }
+        cx.notify();
     }
 
     pub(super) fn confirm_whole_table(&mut self, quiet: bool, cx: &mut Context<Self>) {
@@ -205,23 +220,20 @@ impl NexqlDesktopApp {
             mode,
             origin,
             sent,
+            locks_seen,
             ..
         } = prompt.run;
-        let notebook = matches!(origin, Origin::Notebook(_));
-        if !self.start_run(
+        self.resume_run(
             PendingRun {
                 sql,
                 mode,
                 origin,
                 sent,
                 confirmed: true,
+                locks_seen,
             },
             cx,
-        ) && notebook
-        {
-            self.ws.notebook_queue.clear();
-        }
-        cx.notify();
+        );
     }
 
     pub(super) fn render_whole_table_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {

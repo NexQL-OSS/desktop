@@ -194,6 +194,10 @@ impl NexqlDesktopApp {
             self.cancel_whole_table(cx);
             return;
         }
+        if self.ws.lock_forecast.is_some() {
+            self.cancel_lock_prompt(cx);
+            return;
+        }
         if self.ws.dry_run.is_some() {
             self.close_dry_run(window, cx);
             return;
@@ -236,6 +240,7 @@ impl NexqlDesktopApp {
             PaletteAction::ExplainQuery => self.explain_active_sql(false, cx),
             PaletteAction::ExplainAnalyze => self.explain_active_sql(true, cx),
             PaletteAction::DryRun => self.dry_run_active_sql(cx),
+            PaletteAction::LockForecast => self.forecast_active_sql(cx),
             PaletteAction::CancelQuery => self.cancel_running(cx),
             PaletteAction::NewTab => {
                 self.active_rail = RailSection::Sql;

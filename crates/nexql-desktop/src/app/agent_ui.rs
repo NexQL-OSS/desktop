@@ -1051,6 +1051,14 @@ impl NexqlDesktopApp {
                     .into(),
             ));
         }
+        if self.ws.lock_forecast.is_some() {
+            return Ok(Reply::Text(
+                "not run yet: the app is checking which locks it takes, and asks the person \
+                 if it would lock an existing table. Do not send it again; the result shows \
+                 in the app."
+                    .into(),
+            ));
+        }
         match self.ws.running.as_ref().map(|r| r.id) {
             Some(id) => Ok(Reply::Wait(id)),
             None => Ok(Reply::Text("started".into())),

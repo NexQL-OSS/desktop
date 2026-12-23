@@ -56,6 +56,8 @@ pub(super) struct PendingRun {
     pub sent: Option<SentSql>,
     /// The person was asked about changing a whole table and said yes.
     pub confirmed: bool,
+    /// The locks were looked at: agreed to, or nothing to ask about.
+    pub locks_seen: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +423,7 @@ impl NexqlDesktopApp {
                 origin,
                 sent,
                 confirmed: false,
+                locks_seen: false,
             },
             cx,
         )
@@ -436,6 +439,7 @@ impl NexqlDesktopApp {
             origin,
             sent,
             confirmed,
+            locks_seen,
         } = run;
         if sql.trim().is_empty() {
             return false;
@@ -451,6 +455,7 @@ impl NexqlDesktopApp {
                 origin,
                 sent,
                 confirmed,
+                locks_seen,
             });
             self.reconnect(cx);
             return true;
@@ -473,6 +478,7 @@ impl NexqlDesktopApp {
                 origin,
                 sent,
                 confirmed,
+                locks_seen,
             });
             self.reconnect(cx);
             return true;
@@ -512,8 +518,16 @@ impl NexqlDesktopApp {
             );
             return false;
         }
+        // A shortcut or the assistant, while the last run is still looked up.
+        if self.ws.lock_forecast.as_ref().is_some_and(|p| !p.is_shown()) {
+            self.log("Not run: the locks of the last statement are still being read.");
+            return false;
+        }
         // A shortcut or the assistant, while a dialog waits for an answer.
-        if self.ws.whole_table.is_some() || self.ws.dry_run.is_some() {
+        if self.ws.whole_table.is_some()
+            || self.ws.dry_run.is_some()
+            || self.ws.lock_forecast.is_some()
+        {
             self.log("Not run: answer the open question first.");
             return false;
         }
@@ -526,8 +540,24 @@ impl NexqlDesktopApp {
                     origin,
                     sent,
                     confirmed,
+                    locks_seen,
                 };
                 self.ask_whole_table(run, changes, cx);
+                return true;
+            }
+        }
+        if !locks_seen {
+            let entries = self.locks_to_check(&sql, mode, origin, confirmed);
+            if !entries.is_empty() {
+                let run = PendingRun {
+                    sql,
+                    mode,
+                    origin,
+                    sent,
+                    confirmed,
+                    locks_seen,
+                };
+                self.check_locks(Some(run), entries, cx);
                 return true;
             }
         }
