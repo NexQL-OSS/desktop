@@ -48,7 +48,7 @@ strip = "symbols"
 panic = "abort"
 
 [workspace.dependencies]
-gpui-kit = { version = "0.13.0", features = ["tree-sitter-sql"] }
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-sql"] }
 # Shared crates from nexql-mcp 0.7.7 (ADR-002). To move the pin, change the five
 # lines here and set `MCP_PACKAGE` in crates/nexql-ai/src/agent/external.rs, then
 # run `cargo check` to update Cargo.lock and scripts/check-pins.sh to check it.

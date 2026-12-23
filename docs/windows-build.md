@@ -19,7 +19,7 @@ one Windows build:
 
 1. Download the `windows-shaders-cso` artifact from a Release workflow run, or build once on Windows and copy the 16 files
    `{quad,opaque_quad,shadow,path_tile,underline,monochrome_sprite,subpixel_sprite,polychrome_sprite}_{vs,ps}.cso`
-   from `target/release/build/gpui-pre-d3d11-*/out/`.
+   from `target/release/build/gpui_renderer_d3d11-*/out/`.
 2. Put them in a folder and build:
 
 ```bash
@@ -28,7 +28,7 @@ GPUI_SHADERS_DIR=/path/to/cso make build-windows
 ```
 
 The `.cso` files only change when GPUI's `shaders.hlsl` changes (i.e. when the
-`gpui-pre-d3d11` version changes), so they can be kept and reused.
+`gpui_renderer_d3d11` version changes), so they can be kept and reused.
 
 A debug cross-build (`cargo xwin build -p nexql-desktop --target x86_64-pc-windows-msvc`)
 works without them but uses empty placeholder shaders: the exe cannot render.
