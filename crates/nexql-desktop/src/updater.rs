@@ -447,12 +447,23 @@ pub async fn download(
             return Err(e);
         }
     };
+    keep_if_matching(&partial, &target, &hash, &expected)?;
+    Ok(target)
+}
+
+/// Gives a finished download its name when `hash` is the one that was
+/// promised, and deletes it otherwise.
+fn keep_if_matching(
+    partial: &Path,
+    target: &Path,
+    hash: &str,
+    expected: &str,
+) -> Result<(), String> {
     if hash != expected {
-        let _ = std::fs::remove_file(&partial);
+        let _ = std::fs::remove_file(partial);
         return Err("the download does not match its checksum and was discarded".to_string());
     }
-    std::fs::rename(&partial, &target).map_err(|e| format!("cannot save the download: {e}"))?;
-    Ok(target)
+    std::fs::rename(partial, target).map_err(|e| format!("cannot save the download: {e}"))
 }
 
 async fn write_download(
@@ -1186,6 +1197,23 @@ mod tests {
         });
         // Nothing was written before the checksum was known.
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_changed_file_is_deleted_and_never_gets_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (partial, target) = (dir.path().join("a.part"), dir.path().join("a"));
+        std::fs::write(&partial, "changed").unwrap();
+        let found = format!("{:x}", Sha256::digest("changed"));
+        let promised = format!("{:x}", Sha256::digest("original"));
+        let why = keep_if_matching(&partial, &target, &found, &promised).unwrap_err();
+        assert!(why.contains("does not match"), "{why}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        std::fs::write(&partial, "original").unwrap();
+        keep_if_matching(&partial, &target, &promised, &promised).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "original");
+        assert!(!partial.exists());
     }
 
     #[test]
