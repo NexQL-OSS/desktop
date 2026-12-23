@@ -1083,6 +1083,16 @@ mod tests {
     }
 
     #[test]
+    fn a_database_name_stays_inside_its_comment() {
+        let row = ["database", "a\nb", "", "1600000000", "200000000", "f"];
+        let report = judged(Check::Wraparound, &[&row]);
+        assert_eq!(
+            of(&report, Check::Wraparound)[0].sql,
+            "-- Connect to database \"a b\" and run this there.\nVACUUM (FREEZE, ANALYZE);"
+        );
+    }
+
+    #[test]
     fn wraparound_levels() {
         let report = judged(
             Check::Wraparound,
