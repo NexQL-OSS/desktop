@@ -2205,6 +2205,11 @@ fn the_assistant_on_a_live_server(cx: &mut TestAppContext) {
     let (_dir, app, mut cx) = start_with(cx, &config);
     wait_live(&mut cx, &app);
     app.update(&mut cx, |app, cx| app.cycle_access_mode(cx));
+    // A table left by an earlier run is dropped without the lock question.
+    app.update(&mut cx, |app, _| {
+        use crate::connection_marks::{Mark, set};
+        set(&app.env.state_store, Mark::LockForecastQuiet, "cov_ai_live").unwrap();
+    });
     run_and_wait(
         &mut cx,
         &app,
