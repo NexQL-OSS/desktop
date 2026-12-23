@@ -313,7 +313,22 @@ fn screenshots() {
             app.ws.dry_run.as_ref().is_some_and(|d| !d.is_running())
         });
         s.shoot("01-dry-run-done");
-        s.update(|app, window, cx| app.close_dry_run(window, cx));
+        s.update(|app, window, cx| {
+            app.close_dry_run(window, cx);
+            app.set_access_mode(nexql_policy::AccessMode::Admin, cx);
+            let sql = "ALTER TABLE orders ADD COLUMN token uuid DEFAULT gen_random_uuid();\n";
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.run_active_sql(cx);
+        });
+        s.wait("the locks", |app, _| {
+            app.ws.lock_forecast.as_ref().is_some_and(|p| p.ready)
+        });
+        s.shoot("01-lock-forecast");
+        s.update(|app, _, cx| {
+            app.cancel_lock_prompt(cx);
+            app.set_access_mode(nexql_policy::AccessMode::Write, cx);
+        });
 
         // One column hidden and one pinned.
         s.update(|app, window, cx| {
@@ -450,6 +465,8 @@ fn screenshots() {
     let mode = s.read(|app| app.ws.access_mode);
     s.update(|app, _, _| app.ws.access_mode = nexql_policy::AccessMode::Admin);
     for (tab, name) in [
+        (DbaTab::Health, "04-dba-health"),
+        (DbaTab::Notifications, "04-dba-notifications"),
         (DbaTab::Activity, "04-dba-activity"),
         (DbaTab::Locks, "04-dba-locks"),
         (DbaTab::Maintenance, "04-dba-maintenance"),
@@ -460,6 +477,30 @@ fn screenshots() {
         s.update(move |app, _, cx| app.open_dba_tab(tab, cx));
         if live {
             match tab {
+                DbaTab::Health => s.wait("the health report", |app, _| {
+                    app.ws.dba.health.report.is_some()
+                }),
+                DbaTab::Notifications => {
+                    s.update(|app, _, _| {
+                        app.subscribe_channel("orders".into());
+                    });
+                    s.wait("the subscription", |app, _| {
+                        app.ws.dba.notify.channels.get("orders") == Some(&true)
+                    });
+                    s.update(|app, window, cx| {
+                        for (input, text) in [
+                            (&app.ws.dba.notify.send_channel_input, "orders"),
+                            (
+                                &app.ws.dba.notify.payload_input,
+                                "{\"id\": 42, \"status\": \"paid\"}",
+                            ),
+                        ] {
+                            input.update(cx, |i, cx| i.set_value(text, window, cx));
+                        }
+                        app.send_notification(cx);
+                    });
+                    s.wait("the message", |app, _| app.ws.dba.notify.log.len() > 0);
+                }
                 DbaTab::Activity => s.wait("activity rows", |app, _| {
                     !app.ws.dba.sessions.activity.is_empty()
                 }),
