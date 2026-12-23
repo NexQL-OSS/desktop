@@ -59,7 +59,7 @@ Two locks, not one: NexQL's shared policy checks each statement in the app, and 
 
 When READ mode stops a statement, nothing has changed. You can run it once in WRITE, or switch.
 
-In WRITE, an `UPDATE` or `DELETE` without `WHERE` asks first and says how many rows it would touch. **Dry run** (`Ctrl+E D`) shows what a change does and rolls it back.
+In WRITE, an `UPDATE` or `DELETE` without `WHERE` asks first and says how many rows it would touch. **Dry run** (`Ctrl+E D`) shows what a change does and rolls it back. Before a schema change on an existing table, the **lock forecast** (`Ctrl+E L`) says which lock it takes, whether the table is rewritten and who would wait.
 
 ![READ mode blocks an UPDATE and offers Run once in WRITE](docs/images/read-mode.webp)
 
@@ -151,6 +151,7 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 | **Guided dialogs** | Create and alter tables, views, indexes, functions, roles, triggers, grants, policies and more, always with the SQL shown first |
 | **Notebooks** | Open, run and save `.pgsql` files. Outputs are never written to the file |
 | **Keys** | Standard or Vim, and every shortcut can be changed (`F1`) |
+| **Without a mouse** | Every control has a name for screen readers and is reached with the keyboard |
 
 **ERD explorer**
 
@@ -175,6 +176,7 @@ On macOS, read `Ctrl` as `Cmd`. The chords that start with `Ctrl+G` and `Ctrl+L`
 | `Ctrl+Shift+Enter` | Explain |
 | `Ctrl+Alt+Enter` | Explain analyze (read-only statements) |
 | `Ctrl+E D` | Dry run: run a change, see what it did, roll it back |
+| `Ctrl+E L` | Lock forecast: what a schema change would lock. Nothing is run |
 | `Ctrl+Shift+X` | Cancel the running query |
 | `Ctrl+P` | Find an object |
 | `Ctrl+S` | Save query |
@@ -183,6 +185,8 @@ On macOS, read `Ctrl` as `Cmd`. The chords that start with `Ctrl+G` and `Ctrl+L`
 | `Ctrl+T` / `Ctrl+W` | New tab / close tab |
 | `Ctrl+Shift+W` | New window |
 | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset |
+| `F6` / `Shift+F6` | Next / previous part of the window |
+| `F2` | Edit the selected cell |
 | `F1` | Search, record and reset shortcuts |
 | `Esc` | Close overlay |
 
