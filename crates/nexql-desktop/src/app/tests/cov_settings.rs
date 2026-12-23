@@ -1356,8 +1356,9 @@ fn editing_a_profile_shows_it_and_saves_the_changes(cx: &mut TestAppContext) {
         &[("name", "cov_new"), ("host", "127.0.0.1"), ("port", "1")],
     );
     app.update(&mut cx, |app, cx| app.save_connection_form(cx));
+    // The earlier profile may have been refused already.
     wait_until(&mut cx, &app, "the refused connection", |app, _| {
-        matches!(app.ws.conn, ConnState::Failed(_))
+        app.ws.profile.as_deref() == Some("cov_new") && matches!(app.ws.conn, ConnState::Failed(_))
     });
     app.read_with(&cx, |app, _| {
         assert_eq!(app.settings_note, "Added \"cov_new\".");
