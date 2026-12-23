@@ -1201,6 +1201,30 @@ async fn max_rows_stops_select_and_does_not_cut_update_returning_short() {
     .await;
 }
 
+/// What a foreign table does whose server cannot be reached.
+#[tokio::test]
+async fn an_unreachable_foreign_server_does_not_end_the_session() {
+    let Some(s) = connect().await else { return };
+    let unreachable = "DO $$ BEGIN RAISE EXCEPTION 'could not connect to server' \
+                       USING ERRCODE = 'sqlclient_unable_to_establish_sqlconnection'; END $$";
+    let failed = run(&s, unreachable, AccessMode::Write).await;
+    let Err(EngineError::Database(info)) = &failed.result else {
+        panic!("{:?}", failed.result);
+    };
+    assert_eq!(info.code, "08001");
+    assert!(!failed.result.unwrap_err().is_connection_lost());
+
+    // An open transaction is still there, to be rolled back.
+    let failed = run(&s, &format!("BEGIN; {unreachable}"), AccessMode::Write).await;
+    assert!(failed.result.is_err());
+    assert!(!s.in_transaction(), "a failed script leaves nothing open");
+    ok(&s, "BEGIN", AccessMode::Write).await;
+    run(&s, unreachable, AccessMode::Write).await;
+    assert!(s.in_transaction() && s.tx_aborted());
+    ok(&s, "ROLLBACK", AccessMode::Write).await;
+    ok(&s, "SELECT 1", AccessMode::Read).await;
+}
+
 #[tokio::test]
 async fn terminated_backend_is_detected_as_connection_lost() {
     if mode() == PoolerMode::Transaction {

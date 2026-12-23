@@ -3,6 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
+use tokio_postgres::error::Severity;
 
 fn ssh_key_passphrase_message(key_path: &Path, wrong: bool) -> String {
     if wrong {
@@ -26,6 +27,9 @@ pub struct DbErrorInfo {
     pub hint: Option<String>,
     /// 1-based character position in the failing statement.
     pub position: Option<u32>,
+    /// `FATAL` or worse: the server ended the session with this error. An
+    /// `ERROR` only ends the statement, whatever its code says.
+    pub ends_session: bool,
 }
 
 impl fmt::Display for DbErrorInfo {
@@ -96,8 +100,10 @@ pub enum EngineError {
     Cancelled,
 }
 
-/// True when a PostgreSQL SQLSTATE reports that the server connection ended
+/// True when a PostgreSQL SQLSTATE reports that a server connection ended
 /// (class `08` connection exceptions and server termination `57P01`/`57P02`/`57P03`).
+/// It need not be this one: a foreign table or `dblink` whose server cannot be
+/// reached reports the same codes.
 pub fn is_disconnect_sqlstate(code: &str) -> bool {
     code.starts_with("08") || matches!(code, "57P01" | "57P02" | "57P03")
 }
@@ -119,7 +125,7 @@ impl EngineError {
     pub fn is_connection_lost(&self) -> bool {
         match self {
             Self::ConnectionLost(_) | Self::Io(_) => true,
-            Self::Database(info) => is_disconnect_sqlstate(&info.code),
+            Self::Database(info) => info.ends_session && is_disconnect_sqlstate(&info.code),
             _ => false,
         }
     }
@@ -153,6 +159,9 @@ impl From<tokio_postgres::Error> for EngineError {
                 detail: db.detail().map(str::to_string),
                 hint: db.hint().map(str::to_string),
                 position,
+                // The plain severity is translated. Servers before 9.6 send
+                // only that one; the code decides for them.
+                ends_session: db.parsed_severity() != Some(Severity::Error),
             }));
         }
         let lost = err.is_closed() || has_io_source(&err);
@@ -184,6 +193,7 @@ mod tests {
             detail: None,
             hint: None,
             position: None,
+            ends_session: true,
         }))
     }
 
@@ -200,6 +210,15 @@ mod tests {
             assert!(!is_disconnect_sqlstate(code), "{code}");
             assert!(!db_err(code).is_connection_lost(), "{code}");
         }
+    }
+
+    #[test]
+    fn an_error_about_another_server_keeps_the_connection() {
+        let EngineError::Database(mut info) = db_err("08001") else {
+            unreachable!()
+        };
+        info.ends_session = false;
+        assert!(!EngineError::Database(info).is_connection_lost());
     }
 
     #[test]

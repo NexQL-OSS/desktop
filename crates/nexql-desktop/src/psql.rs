@@ -485,13 +485,13 @@ mod tests {
 
     #[test]
     fn scrolling_moves_back_through_output_and_typing_returns_to_live() {
+        // Printed, not typed: the terminal echoes what is typed, so each row
+        // would come twice, in no fixed order.
+        let rows = "i=10; while [ $i -lt 40 ]; do echo \"row $i\"; i=$((i+1)); done; exec cat";
         let mut term =
-            PsqlTerminal::spawn_program(OsStr::new("cat"), &[], &[], 5, 40, None).unwrap();
-        for i in 0..30 {
-            term.send(format!("row {i:02}\r").as_bytes()).unwrap();
-        }
+            PsqlTerminal::spawn_program(OsStr::new("sh"), &["-c", rows], &[], 5, 40, None).unwrap();
         settle(&mut term, |t| {
-            t.lines().iter().any(|l| l.contains("row 29"))
+            t.lines().iter().any(|l| l.contains("row 39"))
         });
 
         // The live screen marks the cursor with a bar.
@@ -501,7 +501,7 @@ mod tests {
         assert!(term.parser.screen().scrollback() > 0);
         let scrolled = term.lines();
         assert!(
-            !scrolled.iter().any(|l| l.contains("row 29")),
+            !scrolled.iter().any(|l| l.contains("row 39")),
             "{scrolled:?}"
         );
         assert!(

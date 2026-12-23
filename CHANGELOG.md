@@ -28,6 +28,7 @@ NexQL checks a write before it runs, works with PostgreSQL 15 to 19, and moves t
 ### Fixed
 
 - An AI program that cancels a request through the app also stops its query in PostgreSQL.
+- Reading a foreign table whose server cannot be reached no longer closes your connection, and an open transaction with it.
 
 ## [0.3.0] - Unreleased
 
