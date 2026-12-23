@@ -348,7 +348,11 @@ fn the_command_shows_a_forecast_and_runs_nothing(cx: &mut TestAppContext) {
     click_control(&mut cx, "lock-cancel");
 
     // A lookup that failed is said, and the run is still possible.
-    start(&mut cx, app, "ALTER TABLE cov_locks_look.t ADD COLUMN x int");
+    start(
+        &mut cx,
+        app,
+        "ALTER TABLE cov_locks_look.t ADD COLUMN x int",
+    );
     question(&mut cx, app);
     app.update(&mut cx, |app, cx| {
         let prompt = app.ws.lock_forecast.as_mut().unwrap();
@@ -367,13 +371,7 @@ fn the_command_shows_a_forecast_and_runs_nothing(cx: &mut TestAppContext) {
 
     // The guided dialogs say it under their SQL.
     app.update_in(&mut cx, |app, window, cx| {
-        app.open_ddl_dialog(
-            DialogKind::CreateRule,
-            "cov_locks_look",
-            "t",
-            window,
-            cx,
-        );
+        app.open_ddl_dialog(DialogKind::CreateRule, "cov_locks_look", "t", window, cx);
         let name = app.ddl_dialog.as_ref().unwrap().name.clone();
         name.update(cx, |input, cx| input.set_value("mine", window, cx));
     });

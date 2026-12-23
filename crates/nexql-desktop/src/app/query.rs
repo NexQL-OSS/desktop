@@ -519,7 +519,12 @@ impl NexqlDesktopApp {
             return false;
         }
         // A shortcut or the assistant, while the last run is still looked up.
-        if self.ws.lock_forecast.as_ref().is_some_and(|p| !p.is_shown()) {
+        if self
+            .ws
+            .lock_forecast
+            .as_ref()
+            .is_some_and(|p| !p.is_shown())
+        {
             self.log("Not run: the locks of the last statement are still being read.");
             return false;
         }

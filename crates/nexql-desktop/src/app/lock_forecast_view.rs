@@ -578,7 +578,11 @@ impl NexqlDesktopApp {
         div()
             .flex()
             .flex_col()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child(heading(entry)))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(heading(entry)),
+            )
             .child(lock)
             .children(data_line(entry).map(|line| div().child(line)))
             .children(entry.note.clone().map(|note| self.muted(note)))
@@ -662,16 +666,11 @@ impl NexqlDesktopApp {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .children(
-                                prompt
-                                    .entries
-                                    .iter()
-                                    .take(ENTRIES_LISTED)
-                                    .enumerate()
-                                    .map(|(ix, entry)| {
-                                        self.lock_entry(entry, prompt.facts.get(ix), prompt.ready)
-                                    }),
-                            )
+                            .children(prompt.entries.iter().take(ENTRIES_LISTED).enumerate().map(
+                                |(ix, entry)| {
+                                    self.lock_entry(entry, prompt.facts.get(ix), prompt.ready)
+                                },
+                            ))
                             .when(more > 0, |el| {
                                 el.child(self.muted(format!("And {more} more.")))
                             })
@@ -708,9 +707,9 @@ impl NexqlDesktopApp {
                                         Btn::Ghost,
                                     )
                                     .debug_selector(|| "lock-quiet".into())
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| this.confirm_locks(true, cx),
-                                    )),
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.confirm_locks(true, cx)),
+                                    ),
                                 )
                             })
                             .when(asks, |el| {
@@ -735,11 +734,7 @@ mod tests {
 
     #[test]
     fn only_risky_changes_are_asked_about() {
-        let asked = |sql: &str, major| {
-            forecast(sql, major)
-                .iter()
-                .any(|e| worth_asking(e, major))
-        };
+        let asked = |sql: &str, major| forecast(sql, major).iter().any(|e| worth_asking(e, major));
         for sql in [
             "ALTER TABLE t ADD COLUMN x int",
             "CREATE INDEX ON t (a)",

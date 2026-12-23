@@ -852,8 +852,7 @@ impl NexqlDesktopApp {
             ));
 
         let quiet = connection_marks::count(&self.env.state_store, Mark::WholeTableQuiet);
-        let locks_quiet =
-            connection_marks::count(&self.env.state_store, Mark::LockForecastQuiet);
+        let locks_quiet = connection_marks::count(&self.env.state_store, Mark::LockForecastQuiet);
         let safety = self
             .section("Safety", "Questions before a statement runs.")
             .child(
