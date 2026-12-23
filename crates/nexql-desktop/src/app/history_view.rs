@@ -1,6 +1,7 @@
 //! The History tab of the results panel: past queries as rows that open to
 //! show the query laid out and coloured, with icon actions and keys.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -246,6 +247,18 @@ impl NexqlDesktopApp {
             let click_id = id.clone();
             let mut row = h_flex()
                 .id(row_id.clone())
+                .row(
+                    Role::ListItem,
+                    format!(
+                        "{}, {}",
+                        crate::grid::one_line(&entry.sql_text),
+                        if entry.succeeded { "ran" } else { "failed" }
+                    ),
+                )
+                // The arrow keys go from row to row in this list.
+                .tab_stop(false)
+                .aria_selected(selected)
+                .aria_expanded(open)
                 .debug_selector(move || row_id.to_string())
                 .px_3()
                 .h(zpx(30.))

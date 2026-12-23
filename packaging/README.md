@@ -33,14 +33,14 @@ folder to the new version. Set `RELEASE_DATE=YYYY-MM-DD` to override the date
   (Flatpak, taken from the app's own id and the macOS bundle id), the AUR
   maintainer line, and the developer name in the metainfo are guesses from the
   repo name. Confirm them.
-- **Signing.** The beta is not signed (`docs/code-signing.md`). Homebrew has said
-  it will stop accepting casks that fail Gatekeeper (TODO: check its current
-  policy), and winget users see SmartScreen. Ship signed builds first.
+- **Signing.** Publish the Homebrew cask and the winget package only from signed
+  builds (`docs/code-signing.md`): Homebrew does not accept a cask that fails
+  Gatekeeper, and winget runs the installer without the person seeing who made
+  it. In-app updates are off for both, so a bad package is only fixed by a new
+  one.
 - **Licence files** are `LICENSE-APACHE` and `LICENSE-GPL` in the repo root. The
   built program contains GPL-3.0-only crates (`nexql-*` from nexql-oss/mcp), so
   confirm the `license` fields of the manifests before the first submission.
-- **Release tag.** `v0.2.1` is not among the local tags. The manifests assume the
-  tag exists and the release is public.
 
 ## Homebrew cask
 
@@ -76,9 +76,12 @@ winget install --manifest packaging\winget\NexQL-OSS.NexQLDesktop\0.2.1   # test
 ```
 
 Then submit, either with `wingetcreate submit <folder>` (needs a GitHub token)
-or by hand: copy the folder to `manifests/n/NexQL-OSS/NexQLDesktop/0.2.1/` in
+or by hand: copy the folder to `manifests/n/NexQL-OSS/NexQLDesktop/<version>/` in
 your fork and open a PR. The PR bot runs the validation pipeline. The
 ProductCode is left out because WiX generates a new one per build.
+
+The app does not update an .msi install itself, also when it runs as an
+administrator (`PackageManager::WindowsInstaller`): `winget upgrade` does.
 
 ## Flatpak
 
@@ -89,7 +92,7 @@ Needs: `flatpak` and `flatpak-builder`; for Flathub, a PR to `flathub/flathub`
 flatpak install flathub org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
 flatpak-builder --user --install --force-clean build-dir packaging/flatpak/dev.nexql.desktop.yml
 flatpak run dev.nexql.desktop
-flatpak run --command=appstreamcli org.flatpak.Builder validate packaging/flatpak/dev.nexql.desktop.metainfo.xml
+appstreamcli validate packaging/flatpak/dev.nexql.desktop.metainfo.xml
 ```
 
 Why each permission is there:
@@ -101,25 +104,35 @@ Why each permission is there:
 | `--device=dri` | GPUI renders with wgpu on Vulkan |
 | `--talk-name=org.freedesktop.secrets` | Passwords are stored in the OS keyring |
 | `--socket=ssh-auth` | SSH tunnels read the agent from `SSH_AUTH_SOCK` |
-| `--filesystem=~/.config/nexql`, `~/.local/share/nexql` | Shared profiles and schema index (ADR-006) |
+| `--filesystem=~/.ssh` | Key files, and `known_hosts`, where an approved host key is written |
+| `--filesystem=~/.pgpass:ro`, `~/.postgresql:ro` | Passwords and certificates kept where psql keeps them |
+| `--filesystem=/run/postgresql` | Local servers, over their socket |
+| `--filesystem=~/.config/nexql`, `~/.local/share/nexql` | Shared profiles and schema index (ADR-006). `nexql-desktop.sh` makes the app look there and not in the private folder Flatpak points it to |
 | `--filesystem=xdg-run/nexql` | MCP attach socket for host AI tools |
 | no `--filesystem=home` | `.pgsql`, `.sql` and exports go through the file chooser portal |
 
-Unverified, test before Flathub:
+What works differently in the sandbox:
 
-- Flatpak points `XDG_CONFIG_HOME` and `XDG_DATA_HOME` into `~/.var/app/dev.nexql.desktop/`.
-  Whether `nexql-conn` follows those variables (then the `~/.config/nexql` grant
-  does nothing and the sandbox keeps a private config) is decided in the `mcp`
-  repo, not here.
-- The hub socket path (`xdg-run/nexql`) is a guess.
-- `psql`, `pg_dump` and `pg_restore` are not in the sandbox. Use the in-app
-  client-tools download (`pg_tools_fetch.rs`) or add a PostgreSQL extension.
+- `psql`, `pg_dump` and `pg_restore` of the system are not there. Settings ›
+  Integrations downloads them (`pg_tools_fetch.rs`).
+- A `password_command` or an AI program that is installed on the system cannot
+  be started.
+- A server whose socket is in `/tmp` is reached over localhost only.
+- In-app updates are off: `/.flatpak-info` exists.
+
+Not built yet, because the runtime could not be downloaded where this was
+written. Before Flathub, build it with the commands above and check:
+
+- a saved connection of the VS Code extension shows up, and a new one shows up there
+- a password is kept in the keyring, and a tunnel works with the agent and with a key file
+- an outside AI tool attaches over `xdg-run/nexql`
+- a `.pgsql` file opens and saves through the file chooser
 - Flathub prefers apps built from source. A binary tarball source is accepted
   only case by case, so expect questions in review. A source build needs
   `flatpak-cargo-generator` and the vsc-themes checkout (see `linux/PKGBUILD`).
-- The screenshot URL in the metainfo points to a PNG that does not exist yet
-  (`docs/images/workbench.webp` is WebP; Flathub wants PNG or JPEG).
-- The runtime version `25.08` is from memory.
+- The metainfo shows `docs/images/workbench.png` at the release tag. It is made
+  from `workbench.webp`; make it again when that changes.
+- Check that the runtime version `25.08` is still supported.
 
 ## AUR
 

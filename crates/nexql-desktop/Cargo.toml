@@ -87,4 +87,6 @@ nexql-conn = { workspace = true, features = ["isolated-credentials"] }
 gpui-kit = { workspace = true, features = ["test-support"] }
 # Offscreen rendering for the screenshot test (already in the lockfile via gpui-kit).
 gpui_wgpu = { package = "gpui_renderer_wgpu", version = "=0.3.0" }
+proc-macro2 = { workspace = true }
+syn = { workspace = true }
 tempfile = { workspace = true }

@@ -14,6 +14,7 @@ use gpui_kit::{
 use super::NexqlDesktopApp;
 use super::explorer::row_name;
 use super::ui::TextScale as _;
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 
 const ROW: f32 = 24.;
@@ -140,6 +141,8 @@ impl NexqlDesktopApp {
             out = out.child(
                 h_flex()
                     .id(("pinned-row", ix))
+                    .control(Role::Button, format!("Close {}", pin.label))
+                    .mouse_only()
                     .h(zpx(ROW))
                     .pl(zpx(8. + 11. * ix as f32))
                     .pr_2()

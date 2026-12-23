@@ -35,6 +35,7 @@ mod explain_view;
 mod explorer;
 mod exports_view;
 mod find_bar;
+mod focus_areas;
 mod grid_filter_bar;
 #[cfg(feature = "test-support")]
 pub mod harness;
@@ -526,6 +527,7 @@ pub struct NexqlDesktopApp {
     notebook_focus: FocusHandle,
     /// Holds focus when nothing on screen has it, so shortcuts still work.
     workspace_focus: FocusHandle,
+    focus_areas: focus_areas::FocusAreas,
     /// Filters the rows of the result whose filter box is open.
     result_filter_input: Entity<InputState>,
     /// The WHERE clause box for the results: re-runs the query with it.
@@ -1001,6 +1003,7 @@ impl NexqlDesktopApp {
             .unwrap_or(true)
         });
 
+        subs.push(crate::access::reveal_focus_on_keys(window, cx));
         subs.push(cx.observe_window_appearance(window, |app, window, cx| {
             app.on_system_theme(is_dark(window.appearance()), cx);
         }));
@@ -1135,6 +1138,7 @@ impl NexqlDesktopApp {
             where_clause_input,
             notebook_focus: cx.focus_handle(),
             workspace_focus: cx.focus_handle(),
+            focus_areas: focus_areas::FocusAreas::new(cx),
             notebook_scroll: ScrollHandle::new(),
             vim: vim_view::VimStates::default(),
             ai,
@@ -1390,6 +1394,13 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// The newest message, read out when there is a new one.
+    fn render_announcement(&self) -> impl IntoElement {
+        use crate::access::Control as _;
+        let text = self.messages.last().cloned().unwrap_or_default();
+        crate::access::unseen("announcement").announced(text, false)
+    }
+
     fn log(&mut self, message: impl Into<String>) {
         self.log_with_mark(message, None);
     }
@@ -1495,6 +1506,7 @@ impl Render for NexqlDesktopApp {
             cx.defer_in(window, |app, window, cx| app.on_rail_changed(window, cx));
         }
         self.glide_chat(window);
+        crate::access::set_focus_color(self.c(self.palette.accent));
         // Settings is a page of its own: the agent drawer steps aside and
         // comes back, at its saved width, when Settings closes.
         let show_drawer = self.chat_visible();
@@ -1510,7 +1522,7 @@ impl Render for NexqlDesktopApp {
         let center = div()
             .size_full()
             .relative()
-            .child(self.floating(center))
+            .child(self.floating(self.area(focus_areas::Area::Main, center)))
             .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
                 this.use_bot_surface(page, cx);
             }))
@@ -1551,11 +1563,12 @@ impl Render for NexqlDesktopApp {
                 }
                 None => self.render_ai_drawer(cx).into_any_element(),
             };
-            self.floating(drawer)
+            self.floating(self.area(focus_areas::Area::Assistant, drawer))
                 .child(self.measure_chat(cx))
                 .into_any_element()
         });
         self.draw_other_trees(cx);
+        self.follow_dialogs(window, cx);
         let workspace = self.render_workspace(center.into_any_element(), drawer, cx);
         let corner: Vec<gpui_kit::AnyElement> = self
             .render_update_card(cx)
@@ -1580,36 +1593,11 @@ impl Render for NexqlDesktopApp {
             // Not on the root: a click on any empty space would then take
             // focus from the editor.
             .child(div().absolute().size_0().track_focus(&self.workspace_focus))
+            .child(self.render_announcement())
             .child(self.render_top_bar(cx))
             .child(div().flex_1().min_h_0().child(workspace))
             .child(self.render_status_bar(cx))
-            .when(self.ddl_dialog.is_some(), |el| {
-                el.child(self.render_ddl_dialog(cx))
-            })
-            .when(self.conn_form.open, |el| {
-                el.child(self.render_connection_editor(cx))
-            })
-            .when(self.palette_open, |el| {
-                el.child(self.render_palette_overlay(cx))
-            })
-            .when(self.shortcuts.open, |el| {
-                el.child(self.render_shortcuts(cx))
-            })
-            .when(self.params_prompt.is_some(), |el| {
-                el.child(self.render_params_prompt(cx))
-            })
-            .when(self.word_prompt.is_some(), |el| {
-                el.child(self.render_word_prompt(cx))
-            })
-            .when(self.ws.dry_run.is_some(), |el| {
-                el.child(self.render_dry_run(cx))
-            })
-            .when(self.ws.whole_table.is_some(), |el| {
-                el.child(self.render_whole_table_prompt(cx))
-            })
-            .when(self.quit_prompt.is_some(), |el| {
-                el.child(self.render_quit_prompt(cx))
-            })
+            .children(self.render_dialogs(cx))
             .children(self.render_agent_note())
             .when(!corner.is_empty(), |el| {
                 el.child(

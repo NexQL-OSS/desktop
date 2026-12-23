@@ -369,14 +369,18 @@ impl NexqlDesktopApp {
                             .flex_1()
                             .gap_1()
                             .child(self.label("DATABASE"))
-                            .child(Input::new(&t.source_database).small()),
+                            .child(
+                                Input::new(&t.source_database)
+                                    .aria_label("Source database")
+                                    .small(),
+                            ),
                     )
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(self.label("TABLE"))
-                            .child(Input::new(&t.source_table).small()),
+                        v_flex().flex_1().gap_1().child(self.label("TABLE")).child(
+                            Input::new(&t.source_table)
+                                .aria_label("Source table")
+                                .small(),
+                        ),
                     ),
             );
 
@@ -391,10 +395,11 @@ impl NexqlDesktopApp {
                     .child(format!("{active} / {database}")),
             )
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(self.label("TABLE"))
-                    .child(Input::new(&t.target_table).small()),
+                v_flex().gap_1().child(self.label("TABLE")).child(
+                    Input::new(&t.target_table)
+                        .aria_label("Target table")
+                        .small(),
+                ),
             )
             .child(
                 self.toggle_chip("tr-truncate", "Truncate target first", t.truncate_first)

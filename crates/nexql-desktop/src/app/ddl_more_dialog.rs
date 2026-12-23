@@ -474,8 +474,20 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(zpx(180.)).child(Input::new(&row.key).small()))
-                    .child(div().flex_1().child(Input::new(&row.value).small()))
+                    .child(
+                        div().w(zpx(180.)).child(
+                            Input::new(&row.key)
+                                .aria_label(format!("Option {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.value)
+                                .aria_label(format!("Value of option {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(self.remove_button((id_prefix, idx)).on_click(cx.listener(
                         move |this, _, _, cx| {
                             if let Some(d) = this.dialog_mut()
@@ -513,8 +525,20 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(zpx(180.)).child(Input::new(&row.name).small()))
-                    .child(div().flex_1().child(Input::new(&row.condition).small()))
+                    .child(
+                        div().w(zpx(180.)).child(
+                            Input::new(&row.name)
+                                .aria_label(format!("Name of check {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.condition)
+                                .aria_label(format!("Condition of check {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(
                         self.remove_button(("ddl-check-remove", idx))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -788,7 +812,12 @@ impl NexqlDesktopApp {
                     .border_1()
                     .border_color(border)
                     .overflow_hidden()
-                    .child(Editor::new(&m.rule_action).h(relative(1.0)).bordered(false)),
+                    .child(
+                        Editor::new(&m.rule_action)
+                            .aria_label("Action")
+                            .h(relative(1.0))
+                            .bordered(false),
+                    ),
             )
     }
 
@@ -1129,14 +1158,34 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(zpx(130.)).child(Input::new(&row.name).small()))
-                    .child(div().w(zpx(120.)).child(Input::new(&row.data_type).small()))
                     .child(
-                        div()
-                            .w(zpx(130.))
-                            .child(Input::new(&row.remote_name).small()),
+                        div().w(zpx(130.)).child(
+                            Input::new(&row.name)
+                                .aria_label(format!("Name of column {}", idx + 1))
+                                .small(),
+                        ),
                     )
-                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .child(
+                        div().w(zpx(120.)).child(
+                            Input::new(&row.data_type)
+                                .aria_label(format!("Type of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().w(zpx(130.)).child(
+                            Input::new(&row.remote_name)
+                                .aria_label(format!("Remote name of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.default)
+                                .aria_label(format!("Default of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(
                         self.toggle_chip(("ddl-fcol-null", idx), "NULL", row.nullable)
                             .on_click(cx.listener(move |this, _, _, cx| {

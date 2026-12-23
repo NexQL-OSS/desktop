@@ -56,6 +56,8 @@ that platform; `qa:ssh`, `qa:smoke`, `qa:shots` = its non-gating steps;
 | INSTALL | Install, upgrade, uninstall, signature | M (+ `installers`) | M (+ `installers`) | M (+ `installers`) | M (+ `installers`) |
 | FIRST-GPU | First run without a usable GPU / Vulkan | A\* `qa:smoke` + M | A\* `qa:smoke` + M | A\* `qa:smoke` + M | M |
 | FIRST-TOOLS | First run with the PostgreSQL client tools missing | A `qa` (doctor) + M | A `qa` (doctor) + M | A `qa` (doctor) + M | M |
+| ROLLBACK | A version that does not start gives way to the one before | A `qa` + M | A `qa` + M | A `qa` + M | A `rollback` + M |
+| ACCESS | One task with a screen reader, without the mouse | M (VoiceOver) | M (VoiceOver) | M (NVDA) | M (Orca) |
 | DIAG | `--doctor`, `--diagnostics-bundle` | A `qa` | A `qa` | A `qa` | M |
 
 Every row with an **M** needs a screenshot per platform (see below), named
@@ -353,6 +355,44 @@ upgrade and uninstall (they live in the config and data directories printed by
 `docs/code-signing.md` (Checking a signed build). In-app updates: **Settings** > **Check for updates** >
 **Check now** reports the new version; installs from a package manager are left
 to it (`package_manager_guard` in `--doctor`).
+
+### ROLLBACK: back to the version before
+
+`scripts/test-rollback.sh` does it with a build that crashes. By hand, with an
+install that updates itself (.tar.gz, .zip, or the .dmg):
+
+1. Update in the app from the last release to this one, and restart.
+2. Within 30 seconds of the window opening, end the process hard (`kill -9`, or
+   Task Manager > End task). Start it again and repeat, three times in all.
+3. Start it once more. A dialog of the system asks whether to go back. Choose
+   **Go back**.
+
+Expected: the last release opens with the same tabs, connections and history.
+From 1.0 on it also says which version did not start, and **Check now** in
+Settings does not offer that version. **Not now** in step 3 opens the new
+version, and the question comes back after three more failures.
+
+### ACCESS: screen reader and keyboard
+
+VoiceOver (macOS, `Cmd+F5`), NVDA (Windows) or Orca (Linux, `Super+Alt+S`).
+Turn the reader on before NexQL starts, and put the mouse away. `F6` goes to
+the next part of the window, `Tab` to the next control, `Shift+F10` opens the
+menu of a row.
+
+1. `F6` to the explorer, `Tab` to **Add connection**, `Enter`. Fill in the form
+   for the demo shop and save. Every field says its name.
+2. Open the connection: `Tab` to it, `Enter`. The new state is read out.
+3. `F6` to the editor. Write `SELECT id, name, country FROM customers ORDER BY id LIMIT 5;`
+   and run it (`Ctrl+Enter`). The number of rows is read out.
+4. `F6` to the results. Arrow keys go from cell to cell, and each says its
+   value and column.
+5. Switch the connection to WRITE and turn on editing (command palette,
+   `Ctrl+K`). Change one name and commit. The change is asked about and read out.
+6. Open Settings, change one switch, and close it. Open the shortcuts (`F1`)
+   and close them (`Escape`): the reader is back where it was.
+
+Expected: the task can be done from start to end; nothing is only "button" or
+silent; the focus is always visible; no dialog lets the focus out behind it.
 
 ### FIRST-GPU: no usable GPU
 

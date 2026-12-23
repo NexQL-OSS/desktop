@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{EditorState, InputState};
 use gpui_kit::component::table::{TableEvent, TableState};
-use gpui_kit::{AppContext as _, Context, Entity, Subscription, Window};
+use gpui_kit::{AppContext as _, Context, Entity, Focusable as _, Subscription, Window};
 
 use nexql_desktop_engine::{CommitMode, DbObject, EditTarget};
 use nexql_hub::read_desktop_profile;
@@ -68,7 +68,7 @@ impl WorkspaceKey {
 /// The grid of one workspace's results, and the subscription to it.
 pub(super) struct ResultTable {
     pub entity: Entity<TableState<ResultGridDelegate>>,
-    _sub: Subscription,
+    _subs: [Subscription; 2],
 }
 
 pub(super) struct Workspace {
@@ -191,7 +191,7 @@ pub(super) struct Workspace {
     /// The rows of the last run. Each workspace has its own, so a result
     /// that arrives in the background never lands in the visible grid.
     pub table: Entity<TableState<ResultGridDelegate>>,
-    _table_sub: Subscription,
+    _table_subs: [Subscription; 2],
     /// The id the running backup or restore was started under.
     pub tool_id: Option<WorkspaceId>,
     /// When the window last moved away from it.
@@ -279,7 +279,7 @@ impl Workspace {
             psql: None,
             psql_error: None,
             table: table.entity,
-            _table_sub: table._sub,
+            _table_subs: table._subs,
             tool_id: None,
             last_used: Instant::now(),
         }
@@ -366,7 +366,24 @@ pub(super) fn new_result_table(
         TableEvent::MoveColumn(..) => this.keep_columns(cx),
         _ => {}
     });
-    ResultTable { entity, _sub: sub }
+    // The arrow keys go from cell to cell only once one is selected, and a
+    // screen reader reads the selected one.
+    let handle = entity.focus_handle(cx);
+    let first_cell = cx.on_focus(&handle, window, |this, window, cx| {
+        let table = this.ws.table.clone();
+        table.update(cx, |table, cx| {
+            if window.last_input_was_keyboard()
+                && table.selected_cell().is_none()
+                && !table.delegate().results().is_empty()
+            {
+                table.set_selected_cell(0, 0, cx);
+            }
+        });
+    });
+    ResultTable {
+        entity,
+        _subs: [sub, first_cell],
+    }
 }
 
 impl NexqlDesktopApp {

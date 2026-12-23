@@ -21,6 +21,7 @@ use super::dba_view::{DbaReply, execute};
 use super::query::audit;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent};
+use crate::access::{Control as _, Role};
 use crate::cron_jobs::{
     AGENT_SQL, AgentJob, CronJob, JOBS_SQL, JobSpec, Notice, PROBE_SQL, Probe, RUNS_SQL,
     active_sql, create_sql, delete_sql, edit_sql, notice, parse_agent_jobs, parse_jobs,
@@ -556,7 +557,11 @@ impl NexqlDesktopApp {
                         .text_color(self.c(p.fg_muted))
                         .child(label),
                 )
-                .child(div().flex_1().child(Input::new(input).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(Input::new(input).aria_label(label).small()),
+                )
         };
 
         let mut card = v_flex()
@@ -697,6 +702,7 @@ impl NexqlDesktopApp {
 
             let mut row = h_flex()
                 .id(("cron-job", idx))
+                .control(Role::ListItem, job.title())
                 .py_1()
                 .items_center()
                 .text_ui()

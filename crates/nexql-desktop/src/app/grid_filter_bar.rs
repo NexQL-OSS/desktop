@@ -14,6 +14,7 @@ use gpui_kit::{
 use super::query::Origin;
 use super::ui::{Btn, TextScale as _};
 use super::{NexqlDesktopApp, ResultTab};
+use crate::access::{Control as _, Role};
 use crate::grid::refilter;
 use crate::kit::zpx;
 use crate::result_where::filtered_sql;
@@ -120,9 +121,12 @@ impl NexqlDesktopApp {
             )
             .child(div().text_small().text_color(muted).child("WHERE"))
             .child(
-                div()
-                    .w(zpx(280.))
-                    .child(Input::new(&self.where_clause_input).small().cleanable(true)),
+                div().w(zpx(280.)).child(
+                    Input::new(&self.where_clause_input)
+                        .aria_label("WHERE condition")
+                        .small()
+                        .cleanable(true),
+                ),
             )
             .child(
                 self.icon_button(
@@ -180,6 +184,10 @@ impl NexqlDesktopApp {
             chips = chips.child(
                 h_flex()
                     .id(("col-filter-chip", col))
+                    .control(
+                        Role::Button,
+                        format!("Remove the filter {name} contains {text}"),
+                    )
                     .gap_1()
                     .items_center()
                     .px_1p5()
@@ -205,6 +213,7 @@ impl NexqlDesktopApp {
             chips = chips.child(
                 h_flex()
                     .id("col-sort-chip")
+                    .control(Role::Button, format!("Remove the sorting by {name}"))
                     .gap_1()
                     .items_center()
                     .px_1p5()

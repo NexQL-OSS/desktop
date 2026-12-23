@@ -2,6 +2,7 @@
 //! indexes, constraints and triggers, each with a right-click menu of
 //! scripts.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -243,6 +244,8 @@ impl NexqlDesktopApp {
             out = out.child(
                 h_flex()
                     .id(("tbl-group", oid as usize * 8 + kind as usize))
+                    .control(Role::TreeItem, format!("{label}, {}", items.len()))
+                    .aria_expanded(open)
                     .h(zpx(24.))
                     .pl(zpx(4.))
                     .gap_1()
@@ -292,6 +295,7 @@ impl NexqlDesktopApp {
                         gpui_kit::SharedString::from(format!("tbl-part-{oid}-{}", kind as usize)),
                         i,
                     ))
+                    .control(Role::TreeItem, format!("{name}, {detail}"))
                     .h(zpx(24.))
                     .pl(zpx(22.))
                     .pr_2()

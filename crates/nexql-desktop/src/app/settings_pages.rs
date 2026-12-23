@@ -6,6 +6,7 @@ mod pg_tools_ui;
 
 pub(in crate::app) use pg_tools_ui::{MissingTool, ToolsFetch};
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use std::path::{Path, PathBuf};
 
@@ -399,7 +400,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .w(zpx(240.))
-                            .child(Input::new(&self.settings_form.theme_filter).small()),
+                            .child(Input::new(&self.settings_form.theme_filter).aria_label("Search themes").small()),
                     )
                     .child(self.muted(if following {
                         format!("Light: {}. Dark: {}.", light.1, dark.1)
@@ -425,7 +426,7 @@ impl NexqlDesktopApp {
                 } else {
                     "Switches between a light and a dark theme together with the system."
                 },
-                self.toggle("follow-system-theme-btn", following, cx, |this, on, _, cx| {
+                self.toggle("follow-system-theme-btn", "Follow the system theme", following, cx, |this, on, _, cx| {
                     this.set_follow_system_theme(on, cx);
                 }),
             ));
@@ -450,6 +451,7 @@ impl NexqlDesktopApp {
                 grid = grid.child(
                     v_flex()
                         .id(("theme-swatch", idx))
+                        .control(Role::RadioButton, format!("Theme {}", swatch.label))
                         .w(zpx(176.))
                         .rounded(zpx(8.))
                         .overflow_hidden()
@@ -546,6 +548,7 @@ impl NexqlDesktopApp {
                 "Pages and panels appear at once instead of fading in, and switches snap.",
                 self.toggle(
                     "reduce-motion-btn",
+                    "Reduce motion",
                     self.env.settings.reduce_motion,
                     cx,
                     |this, on, _, _| {
@@ -618,6 +621,7 @@ impl NexqlDesktopApp {
                 "Suggest tables, columns and keywords from the schema index as you type.",
                 self.toggle(
                     "autocomplete-btn",
+                    "Autocomplete",
                     settings.autocomplete,
                     cx,
                     |this, on, _, cx| {
@@ -699,6 +703,8 @@ impl NexqlDesktopApp {
                          selected: bool| {
             let mut card = v_flex()
                 .id(id)
+                .control(Role::RadioButton, title)
+                .aria_toggled(selected.into())
                 .debug_selector(|| id.to_string())
                 .flex_1()
                 .min_w(zpx(260.))
@@ -910,7 +916,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .w(zpx(100.))
-                            .child(Input::new(&self.settings_form.results_mb).small()),
+                            .child(Input::new(&self.settings_form.results_mb).aria_label("Memory for results in MB").small()),
                     )
                     .when(
                         self.form_value(&self.settings_form.results_mb, cx)
@@ -1122,7 +1128,7 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().child(Input::new(&form.pg_tools_dir).small()))
+                    .child(div().flex_1().child(Input::new(&form.pg_tools_dir).aria_label("Folder of the PostgreSQL tools").small()))
                     .child(
                         self.icon_button("tools-browse", LucideIcon::FolderOpen, "Browse", false)
                             .on_click(cx.listener(|this, _, window, cx| this.browse_tools_dir(window, cx))),

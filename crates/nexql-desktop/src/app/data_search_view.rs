@@ -22,6 +22,7 @@ use uuid::Uuid;
 use super::dba_view::DbaReply;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent};
+use crate::access::{Control as _, Role};
 use crate::dashboard::fmt_bytes;
 use crate::data_search::{
     Hit, MAX_HITS, MatchMode, SearchOptions, TablePlan, not_found, number, open_sql, parse_hits,
@@ -463,9 +464,15 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .w(zpx(280.))
-                    .child(Input::new(&s.needle_input).small()),
+                    .child(Input::new(&s.needle_input).aria_label("Search for").small()),
             )
-            .child(div().w(zpx(260.)).child(Input::new(&s.scope_input).small()))
+            .child(
+                div().w(zpx(260.)).child(
+                    Input::new(&s.scope_input)
+                        .aria_label("Schemas and tables")
+                        .small(),
+                ),
+            )
             .child(if s.running || s.planning {
                 self.icon_label_button("ds-cancel", LucideIcon::Square, "Cancel", Btn::Danger)
                     .on_click(cx.listener(|this, _, _, cx| this.cancel_data_search(cx)))
@@ -515,7 +522,13 @@ impl NexqlDesktopApp {
                     .gap_1()
                     .items_center()
                     .child(self.muted("Rows/table"))
-                    .child(div().w(zpx(64.)).child(Input::new(&s.limit_input).small())),
+                    .child(
+                        div().w(zpx(64.)).child(
+                            Input::new(&s.limit_input)
+                                .aria_label("Rows per table")
+                                .small(),
+                        ),
+                    ),
             )
             .child(
                 h_flex()
@@ -523,9 +536,11 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(self.muted("Timeout (s)"))
                     .child(
-                        div()
-                            .w(zpx(64.))
-                            .child(Input::new(&s.timeout_input).small()),
+                        div().w(zpx(64.)).child(
+                            Input::new(&s.timeout_input)
+                                .aria_label("Timeout in seconds")
+                                .small(),
+                        ),
                     ),
             );
 
@@ -722,6 +737,10 @@ impl NexqlDesktopApp {
 
             let header = h_flex()
                 .id(("ds-group", g_idx))
+                .control(
+                    Role::Button,
+                    format!("{label}, {} rows found", group.hits.len()),
+                )
                 .px_2()
                 .py_1()
                 .gap_2()
@@ -820,6 +839,7 @@ impl NexqlDesktopApp {
                     rows_box = rows_box.child(
                         h_flex()
                             .id(SharedString::from(format!("ds-hit-{g_idx}-{h_idx}")))
+                            .control(Role::ListItem, format!("{key_text}, open the row"))
                             .px_2()
                             .py_1()
                             .gap_2()

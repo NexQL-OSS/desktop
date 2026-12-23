@@ -12,9 +12,10 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, Image, ImageFormat, InteractiveElement as _,
-    IntoElement, ObjectFit, ParentElement as _, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, relative,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, Image, ImageFormat,
+    InteractiveElement as _, IntoElement, ObjectFit, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window, div, img,
+    prelude::FluentBuilder as _, relative,
 };
 use nexql_policy::AccessMode;
 
@@ -296,6 +297,42 @@ impl NexqlDesktopApp {
         self.value_edit_blocked_for(row_ref, col, &view)
     }
 
+    /// `F2`: edits the selected cell, or the first one, as a double click
+    /// does.
+    pub(super) fn edit_cell_with_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let table = self.ws.table.read(cx).delegate();
+        if table.results().is_empty() {
+            self.warn("There is no result to edit.", cx);
+            return;
+        }
+        let (row, col) = match self.ws.selected_cell {
+            Some(cell) => cell,
+            None => (0, table.layout().source(0).unwrap_or(0)),
+        };
+        self.select_cell(row, col, true, window, cx);
+    }
+
+    /// Run, while a value is being typed, keeps the value. False when none is.
+    pub(super) fn save_edited_value(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let typing = self.ws.value_panel.editing
+            && self
+                .ws
+                .value_panel
+                .editor
+                .as_ref()
+                .is_some_and(|e| e.focus_handle(cx).is_focused(window));
+        if typing {
+            self.save_value_panel(window, cx);
+            // The panel's editor goes, so back to the cell.
+            self.ws.table.focus_handle(cx).focus(window, cx);
+        }
+        typing
+    }
+
     /// Checks the edited value and stages it for the selected cell.
     fn save_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(why) = self.value_edit_blocked() {
@@ -393,6 +430,7 @@ impl NexqlDesktopApp {
                 Some(editor) => body.child(
                     div().flex_1().min_h_0().child(
                         Editor::new(editor)
+                            .aria_label(format!("Value of {}", loaded.column))
                             .h(relative(1.0))
                             .bordered(true)
                             .readonly(false),
@@ -418,6 +456,7 @@ impl NexqlDesktopApp {
                     Some(editor) => body.child(
                         div().flex_1().min_h_0().child(
                             Editor::new(editor)
+                                .aria_label(format!("Value of {}", loaded.column))
                                 .h(relative(1.0))
                                 .bordered(editing)
                                 .readonly(!editing),

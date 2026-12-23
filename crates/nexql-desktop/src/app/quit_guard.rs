@@ -109,9 +109,8 @@ impl NexqlDesktopApp {
         }
     }
 
-    pub(super) fn render_quit_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let kind = self.quit_prompt.unwrap_or(QuitKind::CloseWindow);
-        let (question, action) = match kind {
+    fn quit_question(&self, kind: QuitKind, cx: &App) -> (&'static str, &'static str) {
+        match kind {
             QuitKind::RestartForUpdate => ("Restart and lose unfinished work?", "Restart anyway"),
             QuitKind::CloseWindow if windows::others(self.seq, cx).is_empty() => {
                 ("Quit and lose unfinished work?", "Quit anyway")
@@ -120,7 +119,23 @@ impl NexqlDesktopApp {
                 "Close this window and lose unfinished work?",
                 "Close anyway",
             ),
-        };
+        }
+    }
+
+    /// The dialog in words, for screen readers.
+    pub(super) fn quit_text(&self, cx: &App) -> (String, String) {
+        let kind = self.quit_prompt.unwrap_or(QuitKind::CloseWindow);
+        let lost: Vec<String> = self
+            .work_at_risk(kind, cx)
+            .into_iter()
+            .map(|(label, what)| format!("{label} has {what}."))
+            .collect();
+        (self.quit_question(kind, cx).0.to_string(), lost.join(" "))
+    }
+
+    pub(super) fn render_quit_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let kind = self.quit_prompt.unwrap_or(QuitKind::CloseWindow);
+        let (question, action) = self.quit_question(kind, cx);
         div()
             .absolute()
             .inset_0()

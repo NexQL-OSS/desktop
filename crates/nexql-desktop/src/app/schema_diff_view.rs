@@ -4,6 +4,7 @@
 //! connected database, so the script opens in an editor tab already pointed
 //! at it and runs with the usual mode, policy and audit log.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -372,14 +373,18 @@ impl NexqlDesktopApp {
                             .flex_1()
                             .gap_1()
                             .child(self.label("DATABASE"))
-                            .child(Input::new(&d.source_database).small()),
+                            .child(
+                                Input::new(&d.source_database)
+                                    .aria_label("Source database")
+                                    .small(),
+                            ),
                     )
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .gap_1()
-                            .child(self.label("SCHEMA"))
-                            .child(Input::new(&d.source_schema).small()),
+                        v_flex().flex_1().gap_1().child(self.label("SCHEMA")).child(
+                            Input::new(&d.source_schema)
+                                .aria_label("Source schema")
+                                .small(),
+                        ),
                     ),
             )
             .when(same_server, |el| {
@@ -396,10 +401,11 @@ impl NexqlDesktopApp {
                     .child(format!("{active} / {database}")),
             )
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(self.label("SCHEMA"))
-                    .child(Input::new(&d.target_schema).small()),
+                v_flex().gap_1().child(self.label("SCHEMA")).child(
+                    Input::new(&d.target_schema)
+                        .aria_label("Target schema")
+                        .small(),
+                ),
             )
             .child(schema_chips("diff-tgt-schema", &d.target_schema, cx));
 
@@ -535,6 +541,7 @@ impl NexqlDesktopApp {
             list = list.child(
                 h_flex()
                     .id(("diff-table", idx))
+                    .control(Role::Button, format!("{name}, {note}"))
                     .px_2()
                     .py_1()
                     .gap_2()

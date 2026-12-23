@@ -1,0 +1,2 @@
+# Keys of settings.json that 1.0 shipped and what they hold. Every 1.x version
+# reads all of them. Add new keys; never remove or change one.

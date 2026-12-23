@@ -2,6 +2,7 @@
 //! files, adding and importing connections, MCP client approval and
 //! help. The other pages are in `settings_pages`.
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -292,13 +293,14 @@ impl NexqlDesktopApp {
     pub(super) fn toggle(
         &self,
         id: &'static str,
+        name: &'static str,
         on: bool,
         cx: &mut Context<Self>,
         on_change: impl Fn(&mut Self, bool, &mut Window, &mut Context<Self>) + 'static,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let animate = self.settings_form.just_toggled == Some(id);
         self.kit()
-            .switch(id, on, animate)
+            .switch(id, name, on, animate)
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.settings_form.just_toggled = Some(id);
                 on_change(this, !on, window, cx);
@@ -355,6 +357,8 @@ impl NexqlDesktopApp {
             nav = nav.child(
                 h_flex()
                     .id(("settings-nav-item", idx))
+                    .control(Role::Tab, item.label())
+                    .aria_selected(active)
                     .relative()
                     .gap_3()
                     .px_3()
@@ -634,6 +638,7 @@ impl NexqlDesktopApp {
                     "Asks GitHub for new releases a few seconds after start and every hour. Sends nothing about you.",
                     self.toggle(
                         "auto-update-btn",
+                        "Check for updates",
                         settings.auto_update_check,
                         cx,
                         |this, on, _, _| {
@@ -662,6 +667,7 @@ impl NexqlDesktopApp {
                 "Shows the connection, whether it worked and how long it took. Never SQL, data or error text.",
                 self.toggle(
                     "notify-btn",
+                    "Notify when a long query finishes",
                     settings.notify_long_queries,
                     cx,
                     |this, on, _, _| {
@@ -695,6 +701,7 @@ impl NexqlDesktopApp {
                     "Allowlisted counters only. Never SQL, results, hostnames or PHI. Off by default.",
                     self.toggle(
                         "telemetry-btn",
+                        "Send usage statistics",
                         settings.telemetry_opt_in,
                         cx,
                         |this, on, _, _| {
@@ -842,6 +849,7 @@ impl NexqlDesktopApp {
                 "Opens your last connection when NexQL starts. Off: NexQL waits until you connect.",
                 self.toggle(
                     "connect-at-startup-btn",
+                    "Connect at startup",
                     self.env.settings.connect_at_startup,
                     cx,
                     |this, on, _, _| {

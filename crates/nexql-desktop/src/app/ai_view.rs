@@ -1,6 +1,7 @@
 //! The assistant drawer: thread, composer, pop-ups. State and behaviour are
 //! in `ai_chat.rs`.
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::Focusable as _;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -287,6 +288,7 @@ impl NexqlDesktopApp {
             .child(
                 h_flex()
                     .id("ai-jump")
+                    .control(Role::Button, "Jump to latest")
                     .h(zpx(28.))
                     .px_3()
                     .gap_1p5()
@@ -318,6 +320,8 @@ impl NexqlDesktopApp {
             let hover = self.hover_bg();
             h_flex()
                 .id(id)
+                .control(Role::Button, title)
+                .tab_stop(enabled)
                 .w_full()
                 .px_3()
                 .py_2p5()
@@ -520,6 +524,12 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         h_flex()
             .id(("ai-popup", i))
+            .control(
+                Role::ListBoxOption,
+                format!("{}, {}", entry.label, entry.detail),
+            )
+            .aria_selected(selected)
+            .mouse_only()
             .px_2()
             .py_1()
             .gap_2()
@@ -588,6 +598,8 @@ impl NexqlDesktopApp {
             panel = panel.child(
                 h_flex()
                     .id(("ai-mode-row", idx))
+                    .control(Role::RadioButton, format!("{label}, {about}"))
+                    .aria_toggled(on.into())
                     .px_2()
                     .py_1p5()
                     .gap_2p5()
@@ -711,6 +723,8 @@ impl NexqlDesktopApp {
             providers = providers.child(
                 div()
                     .id(("ai-mp", idx))
+                    .control(Role::RadioButton, k.short_label())
+                    .aria_toggled(on.into())
                     .px_1p5()
                     .py_0p5()
                     .rounded(zpx(10.))
@@ -752,6 +766,8 @@ impl NexqlDesktopApp {
             list = list.child(
                 h_flex()
                     .id(("ai-mm", idx))
+                    .control(Role::RadioButton, title.clone())
+                    .aria_toggled(active.into())
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -785,10 +801,12 @@ impl NexqlDesktopApp {
         self.panel_shell("MODEL", None, cx)
             .max_h(zpx(380.))
             .child(
-                div()
-                    .px_1()
-                    .pb_1()
-                    .child(Input::new(&setup.model_search).small().cleanable(true)),
+                div().px_1().pb_1().child(
+                    Input::new(&setup.model_search)
+                        .aria_label("Search models")
+                        .small()
+                        .cleanable(true),
+                ),
             )
             .child(providers)
             .child(div().h(zpx(1.)).my_1().bg(self.c(self.palette.border)))
@@ -854,6 +872,11 @@ impl NexqlDesktopApp {
             body = body.child(
                 h_flex()
                     .id(("ai-hist", idx))
+                    .control(
+                        Role::ListItem,
+                        format!("Chat {}, {}", h.title, ago(h.updated_at)),
+                    )
+                    .aria_selected(current)
                     .px_2()
                     .py_1()
                     .gap_2()
@@ -995,6 +1018,7 @@ impl NexqlDesktopApp {
         let can_send = !busy && (!text_empty || !self.ai.files.is_empty());
         let send = div()
             .id("ai-send-btn")
+            .control(Role::Button, if busy { "Stop" } else { "Send" })
             .size(zpx(28.))
             .flex()
             .flex_shrink_0()
@@ -1038,6 +1062,8 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let model_chip = h_flex()
             .id("ai-model-chip")
+            .control(Role::Button, format!("Model {model_label}, change"))
+            .aria_expanded(model_open)
             .min_w_0()
             .overflow_hidden()
             .gap_1()
@@ -1089,6 +1115,8 @@ impl NexqlDesktopApp {
         let mode_open = self.ai.menu == Some(Menu::Mode);
         let mode_chip = h_flex()
             .id("ai-mode-chip")
+            .control(Role::Button, format!("Mode {}, change", mode.1))
+            .aria_expanded(mode_open)
             .flex_shrink_0()
             .gap_1()
             .items_center()
@@ -1114,6 +1142,7 @@ impl NexqlDesktopApp {
 
         let weak = cx.weak_entity();
         let textarea = Textarea::new(&self.ai.prompt_input)
+            .aria_label("Message to NexQL Bot")
             .appearance(false)
             .on_paste(move |clip, _window, cx| {
                 // Files copied in a file manager attach instead of pasting a path.

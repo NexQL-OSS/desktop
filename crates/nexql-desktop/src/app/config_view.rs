@@ -1,6 +1,7 @@
 //! The Configuration tab: `pg_settings` grouped by category, searchable,
 //! with scripts to change a setting and a button to reload the config.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::sync::Arc;
 
@@ -199,7 +200,7 @@ impl NexqlDesktopApp {
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(div().w(zpx(320.)).child(Input::new(&c.search).small()))
+            .child(div().w(zpx(320.)).child(Input::new(&c.search).aria_label("Search settings of the server").small()))
             .child(filters)
             .child(div().flex_1())
             .child(self.icon_chip(
@@ -322,6 +323,7 @@ impl NexqlDesktopApp {
             let toggle = name.clone();
             let mut line = h_flex()
                 .id(SharedString::from(format!("setting-{name}")))
+                .control(Role::ListItem, format!("{name}, {}", s.value))
                 .debug_selector(|| format!("setting-{}", toggle))
                 .py_1()
                 .items_center()

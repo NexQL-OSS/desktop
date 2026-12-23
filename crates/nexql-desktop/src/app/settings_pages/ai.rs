@@ -1,6 +1,7 @@
 //! The AI assistant settings page: pick a provider, add its key, choose a
 //! model, test it. The flow is the VS Code extension's AI Settings.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::tooltip::Tooltip;
@@ -197,7 +198,12 @@ impl NexqlDesktopApp {
                     )
                     .when_some(hint, |el, h| el.child(self.muted(h))),
             )
-            .child(div().flex_1().min_w_0().child(Input::new(input).small()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(input).aria_label(label).small()),
+            )
     }
 
     /// Every provider as a pill, grouped by where it runs. The dot says
@@ -225,6 +231,11 @@ impl NexqlDesktopApp {
                 pills = pills.child(
                     h_flex()
                         .id(("ai-prov", idx))
+                        .control(
+                            Role::RadioButton,
+                            format!("{}, {status}", kind.short_label()),
+                        )
+                        .aria_toggled(selected.into())
                         .gap_1p5()
                         .items_center()
                         .px_2()
@@ -320,10 +331,12 @@ impl NexqlDesktopApp {
                             .child("API key"),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&setup.key_input).small().mask_toggle()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&setup.key_input)
+                                .aria_label("API key")
+                                .small()
+                                .mask_toggle(),
+                        ),
                     )
                     .child(
                         self.button(
@@ -405,6 +418,8 @@ impl NexqlDesktopApp {
             chips = chips.child(
                 div()
                     .id(("ai-model-chip", idx))
+                    .control(Role::RadioButton, model.clone())
+                    .aria_toggled(active.into())
                     .px_2()
                     .py_0p5()
                     .rounded(zpx(10.))
@@ -443,10 +458,11 @@ impl NexqlDesktopApp {
                             .child("Model"),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.settings_form.ai_model).small()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.settings_form.ai_model)
+                                .aria_label("Model")
+                                .small(),
+                        ),
                     )
                     .child(
                         self.icon_label_button(
@@ -539,6 +555,8 @@ impl NexqlDesktopApp {
             setup_card = setup_card.child(
                 h_flex()
                     .id("ai-advanced-toggle")
+                    .control(Role::Button, "Advanced")
+                    .aria_expanded(setup.show_advanced)
                     .gap_1p5()
                     .items_center()
                     .cursor_pointer()
@@ -684,6 +702,7 @@ impl NexqlDesktopApp {
             },
             self.toggle(
                 "ai-cloud-hipaa-btn",
+                "Allow cloud models in strict mode",
                 ai.allow_cloud_under_hipaa,
                 cx,
                 |this, allow, _, _| {

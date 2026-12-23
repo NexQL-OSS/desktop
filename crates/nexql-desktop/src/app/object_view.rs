@@ -2,6 +2,7 @@
 //! or function, with its actions as icons and keys, its columns as a table,
 //! and its definition coloured.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, tooltip::Tooltip, v_flex};
@@ -464,6 +465,7 @@ impl NexqlDesktopApp {
                 if !d.columns.is_empty() {
                     name.push_str(&format!(" ({})", d.columns.join(", ")));
                 }
+                let spoken = name.clone();
                 let path_text = transitive.then(|| dependency_path_text(d)).flatten();
                 let mut row = v_flex()
                     .id(SharedString::from(format!("dep-{on}-{ix}")))
@@ -532,6 +534,7 @@ impl NexqlDesktopApp {
                 if target.is_some() {
                     let dep = (*d).clone();
                     row = row
+                        .control(Role::Link, spoken.clone())
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -586,6 +589,7 @@ impl NexqlDesktopApp {
                         el = el.font_weight(gpui_kit::FontWeight::SEMIBOLD);
                     } else {
                         el = el
+                            .control(Role::Link, crumb.name.clone())
                             .cursor_pointer()
                             .hover(move |s| s.bg(hover))
                             .on_click(cx.listener(move |this, _, window, cx| {

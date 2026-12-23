@@ -245,17 +245,25 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn params_prompt_title(&self) -> &'static str {
+        match self.params_prompt.as_ref().map(|p| &p.kind) {
+            None | Some(ParamRunKind::Run) => "Query parameters",
+            Some(ParamRunKind::DryRun) => "Dry run parameters",
+            Some(ParamRunKind::Explain { analyze: false }) => "Explain parameters",
+            Some(ParamRunKind::Explain { analyze: true }) => "Explain Analyze parameters",
+        }
+    }
+
     pub(super) fn render_params_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(prompt) = self.params_prompt.as_ref() else {
             return div().into_any_element();
         };
-        let (title, action_label) = match prompt.kind {
-            ParamRunKind::Run => ("Query parameters", "Run"),
-            ParamRunKind::DryRun => ("Dry run parameters", "Continue"),
-            ParamRunKind::Explain { analyze: false } => ("Explain parameters", "Explain"),
-            ParamRunKind::Explain { analyze: true } => {
-                ("Explain Analyze parameters", "Explain Analyze")
-            }
+        let title = self.params_prompt_title();
+        let action_label = match prompt.kind {
+            ParamRunKind::Run => "Run",
+            ParamRunKind::DryRun => "Continue",
+            ParamRunKind::Explain { analyze: false } => "Explain",
+            ParamRunKind::Explain { analyze: true } => "Explain Analyze",
         };
         let mono = cx.theme().mono_font_family.clone();
         let mut rows = v_flex().gap_2();
@@ -280,7 +288,11 @@ impl NexqlDesktopApp {
                             .flex_1()
                             .min_w_0()
                             .when(is_null, |el| el.opacity(0.45))
-                            .child(Input::new(&field.input).small()),
+                            .child(
+                                Input::new(&field.input)
+                                    .aria_label(field.name.clone())
+                                    .small(),
+                            ),
                     )
                     .child(
                         self.button(
@@ -288,6 +300,8 @@ impl NexqlDesktopApp {
                             "NULL",
                             if is_null { Btn::Primary } else { Btn::Normal },
                         )
+                        // Tab goes from value to value first.
+                        .tab_index(1)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_param_null(idx, cx);
                         })),

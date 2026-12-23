@@ -12,6 +12,7 @@ use gpui_kit::{
     Anchor, AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div, px,
 };
 
+use super::focus_areas::Area;
 use super::{NexqlDesktopApp, RailSection};
 
 /// What the bottom panel spans.
@@ -101,8 +102,10 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Settings is a full page of its own; the explorer would only crowd it.
-        let sidebar = (self.sidebar_open && self.active_rail != RailSection::Settings)
-            .then(|| self.floating(self.render_sidebar(cx)).into_any_element());
+        let sidebar = (self.sidebar_open && self.active_rail != RailSection::Settings).then(|| {
+            let sidebar = self.area(Area::Explorer, self.render_sidebar(cx));
+            self.floating(sidebar).into_any_element()
+        });
         let rail = self.render_activity_rail(cx).into_any_element();
 
         // Settings and the welcome page have no panel.
@@ -123,7 +126,7 @@ impl NexqlDesktopApp {
         }
 
         let panel = self
-            .floating(self.render_results_panel(cx))
+            .floating(self.area(Area::Results, self.render_results_panel(cx)))
             .into_any_element();
         match self.panel_align {
             PanelAlign::Left => {

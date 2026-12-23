@@ -3,6 +3,7 @@
 //! Running it is the editor's ordinary Run, so the access mode, the shared
 //! policy and the audit log apply exactly as for typed SQL.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
@@ -69,7 +70,7 @@ pub(super) enum DialogKind {
 }
 
 impl DialogKind {
-    fn title(self) -> &'static str {
+    pub(super) fn title(self) -> &'static str {
         match self {
             Self::CreateTable => "Create table",
             Self::AlterTable => "Alter table",
@@ -2082,8 +2083,11 @@ impl NexqlDesktopApp {
         on: bool,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let hover = self.hover_bg();
+        let label = label.into();
         h_flex()
             .id(id)
+            .control(Role::CheckBox, label.clone())
+            .aria_toggled(on.into())
             .h(zpx(22.))
             .px_1p5()
             .gap_1()
@@ -2104,7 +2108,7 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.fg1))
                     .hover(move |s| s.bg(hover))
             })
-            .child(label.into())
+            .child(label)
     }
 
     pub(super) fn field(
@@ -2117,7 +2121,11 @@ impl NexqlDesktopApp {
             .flex_1()
             .min_w_0()
             .child(self.label(label))
-            .child(Input::new(input).small())
+            .child(
+                Input::new(input)
+                    .small()
+                    .aria_label(crate::kit::sentence_case(label.into())),
+            )
     }
 
     pub(super) fn remove_button(
@@ -2134,9 +2142,27 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
-                    .child(div().w(zpx(150.)).child(Input::new(&row.data_type).small()))
-                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .child(
+                        div().w(zpx(150.)).child(
+                            Input::new(&row.name)
+                                .aria_label(format!("Name of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().w(zpx(150.)).child(
+                            Input::new(&row.data_type)
+                                .aria_label(format!("Type of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.default)
+                                .aria_label(format!("Default of column {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(
                         self.toggle_chip(("ddl-col-null", idx), "NULL", row.nullable)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2204,10 +2230,34 @@ impl NexqlDesktopApp {
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(div().w(zpx(140.)).child(Input::new(&row.columns).small()))
+                    .child(
+                        div().w(zpx(140.)).child(
+                            Input::new(&row.columns)
+                                .aria_label(format!("Columns of foreign key {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(self.muted("→"))
-                    .child(div().w(zpx(170.)).child(Input::new(&row.ref_table).small()))
-                    .child(div().flex_1().child(Input::new(&row.ref_columns).small()))
+                    .child(
+                        div().w(zpx(170.)).child(
+                            Input::new(&row.ref_table)
+                                .aria_label(format!(
+                                    "Table that foreign key points to: {}",
+                                    idx + 1
+                                ))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.ref_columns)
+                                .aria_label(format!(
+                                    "Columns that foreign key points to: {}",
+                                    idx + 1
+                                ))
+                                .small(),
+                        ),
+                    )
                     .child(
                         self.toggle_chip(
                             ("ddl-fk-upd", idx),
@@ -2278,8 +2328,14 @@ impl NexqlDesktopApp {
                     .child(row.kind.label()),
             );
             for (field, input) in row.kind.fields().iter().zip(&row.inputs) {
-                if field.is_some() {
-                    line = line.child(div().flex_1().min_w_0().child(Input::new(input).small()));
+                if let Some(field) = field {
+                    let name = format!("{}, {field}", row.kind.label());
+                    line = line.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(input).small().aria_label(name)),
+                    );
                 }
             }
             if let Some(flag) = row.kind.flag() {
@@ -2526,9 +2582,27 @@ impl NexqlDesktopApp {
                             )),
                         ),
                     )
-                    .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
-                    .child(div().w(zpx(170.)).child(Input::new(&row.data_type).small()))
-                    .child(div().flex_1().child(Input::new(&row.default).small()))
+                    .child(
+                        div().w(zpx(150.)).child(
+                            Input::new(&row.name)
+                                .aria_label(format!("Name of argument {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().w(zpx(170.)).child(
+                            Input::new(&row.data_type)
+                                .aria_label(format!("Type of argument {}", idx + 1))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&row.default)
+                                .aria_label(format!("Default of argument {}", idx + 1))
+                                .small(),
+                        ),
+                    )
                     .child(
                         self.remove_button(("ddl-arg-remove", idx))
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2588,8 +2662,20 @@ impl NexqlDesktopApp {
                     h_flex()
                         .gap_1()
                         .items_center()
-                        .child(div().w(zpx(150.)).child(Input::new(&row.name).small()))
-                        .child(div().flex_1().child(Input::new(&row.data_type).small()))
+                        .child(
+                            div().w(zpx(150.)).child(
+                                Input::new(&row.name)
+                                    .aria_label(format!("Name of result column {}", idx + 1))
+                                    .small(),
+                            ),
+                        )
+                        .child(
+                            div().flex_1().child(
+                                Input::new(&row.data_type)
+                                    .aria_label(format!("Type of result column {}", idx + 1))
+                                    .small(),
+                            ),
+                        )
                         .child(
                             self.remove_button(("ddl-ret-remove", idx))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2620,7 +2706,7 @@ impl NexqlDesktopApp {
                 ),
             );
         } else {
-            returns = returns.child(Input::new(&f.return_type).small());
+            returns = returns.child(Input::new(&f.return_type).aria_label("Return type").small());
         }
 
         let mut options = h_flex().gap_1().flex_wrap().items_center();
@@ -2696,7 +2782,7 @@ impl NexqlDesktopApp {
                     .border_1()
                     .border_color(border)
                     .overflow_hidden()
-                    .child(Editor::new(&f.body).h(relative(1.0)).bordered(false)),
+                    .child(Editor::new(&f.body).aria_label("Body").h(relative(1.0)).bordered(false)),
             )
             .when(f.security_definer, |el| {
                 el.child(self.muted(
@@ -2737,8 +2823,20 @@ impl NexqlDesktopApp {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(div().w(zpx(180.)).child(Input::new(&row.name).small()))
-                            .child(div().flex_1().child(Input::new(&row.data_type).small()))
+                            .child(
+                                div().w(zpx(180.)).child(
+                                    Input::new(&row.name)
+                                        .aria_label(format!("Name of attribute {}", idx + 1))
+                                        .small(),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&row.data_type)
+                                        .aria_label(format!("Type of attribute {}", idx + 1))
+                                        .small(),
+                                ),
+                            )
                             .child(self.remove_button(("ddl-attr-remove", idx)).on_click(
                                 cx.listener(move |this, _, _, cx| {
                                     if let Some(d) = this.dialog_mut()
@@ -3356,7 +3454,12 @@ impl NexqlDesktopApp {
                         .border_1()
                         .border_color(border)
                         .overflow_hidden()
-                        .child(Editor::new(&dialog.query).h(relative(1.0)).bordered(false)),
+                        .child(
+                            Editor::new(&dialog.query)
+                                .aria_label("Query")
+                                .h(relative(1.0))
+                                .bordered(false),
+                        ),
                 ),
             DialogKind::CreateSchema => body
                 .child(

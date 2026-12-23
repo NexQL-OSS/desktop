@@ -10,12 +10,13 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::Icon;
 use gpui_kit::{
     Animation, AnimationExt as _, Bounds, Div, ElementId, Hsla, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement as _, Styled, Window, div, ease_out_quint, fill, linear_color_stop,
-    linear_gradient, point, prelude::FluentBuilder as _, px, size,
+    IntoElement as _, ParentElement as _, Pixels, Rgba, Role, SharedString, Stateful,
+    StatefulInteractiveElement as _, Styled, Toggled, Window, div, ease_out_quint, fill,
+    linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _, px, size,
 };
 use std::time::Duration;
 
+use crate::access::Control as _;
 use nexql_theme::{ThemePalette, rgba_to_hsla, with_alpha};
 
 /// Heights of the fixed chrome rows.
@@ -285,7 +286,8 @@ impl<'a> Kit<'a> {
         label: impl Into<SharedString>,
         kind: Btn,
     ) -> Stateful<Div> {
-        self.button_base(id, kind).child(label.into())
+        let label = label.into();
+        self.button_base(id, &label, kind).child(label)
     }
 
     /// A text button with a leading icon.
@@ -296,15 +298,27 @@ impl<'a> Kit<'a> {
         label: impl Into<SharedString>,
         kind: Btn,
     ) -> Stateful<Div> {
-        self.button_base(id, kind)
+        let label = label.into();
+        self.button_base(id, &label, kind)
             .gap_1p5()
             .child(Icon::new(icon).size(zpx(14.)))
-            .child(label.into())
+            .child(label)
     }
 
-    fn button_base(&self, id: impl Into<ElementId>, kind: Btn) -> Stateful<Div> {
+    fn button_base(
+        &self,
+        id: impl Into<ElementId>,
+        name: &SharedString,
+        kind: Btn,
+    ) -> Stateful<Div> {
         let base = div()
             .id(id)
+            .control(Role::Button, name.clone())
+            .when(kind == Btn::Active, |el| el.aria_toggled(Toggled::True))
+            .when(kind == Btn::Disabled, |el| {
+                el.tab_stop(false)
+                    .a11y_synthetic_children(|tree| tree.parent_node().set_disabled())
+            })
             .h(zpx(CONTROL_H))
             .px_2p5()
             .flex()
@@ -384,6 +398,8 @@ impl<'a> Kit<'a> {
         let tooltip: SharedString = tooltip.into();
         let base = div()
             .id(id)
+            .control(Role::Button, tooltip.clone())
+            .when(active, |el| el.aria_toggled(Toggled::True))
             .size(zpx(box_size))
             .flex()
             .flex_shrink_0()
@@ -431,9 +447,15 @@ impl<'a> Kit<'a> {
     }
 
     /// An on/off switch. With `animate` the knob glides across, for the
-    /// switch the user just flipped; otherwise it is drawn at rest. The caller
-    /// adds `on_click`.
-    pub fn switch(&self, id: impl Into<ElementId>, on: bool, animate: bool) -> Stateful<Div> {
+    /// switch the user just flipped; otherwise it is drawn at rest. `name` is
+    /// what it switches, for screen readers. The caller adds `on_click`.
+    pub fn switch(
+        &self,
+        id: impl Into<ElementId>,
+        name: impl Into<SharedString>,
+        on: bool,
+        animate: bool,
+    ) -> Stateful<Div> {
         let id: ElementId = id.into();
         let (track, border) = if on {
             (self.c(self.palette.accent), self.c(self.palette.accent))
@@ -451,6 +473,8 @@ impl<'a> Kit<'a> {
         let (from, to) = if on { (3., 17.) } else { (17., 3.) };
         div()
             .id(id.clone())
+            .control(Role::Switch, name)
+            .aria_toggled(on.into())
             .relative()
             .w(zpx(36.))
             .h(zpx(20.))
@@ -493,18 +517,17 @@ impl<'a> Kit<'a> {
         label: impl Into<SharedString>,
         kind: Btn,
     ) -> Stateful<Div> {
+        let label = label.into();
         let button = self
-            .button_base(id, kind)
+            .button_base(id, &label, kind)
             .h(zpx(32.))
             .px_4()
             .gap_1p5()
             .rounded(zpx(RADIUS + 2.))
             .font_weight(gpui_kit::FontWeight::MEDIUM);
         match icon {
-            Some(icon) => button
-                .child(Icon::new(icon).size(zpx(14.)))
-                .child(label.into()),
-            None => button.child(label.into()),
+            Some(icon) => button.child(Icon::new(icon).size(zpx(14.))).child(label),
+            None => button.child(label),
         }
     }
 
@@ -529,8 +552,11 @@ impl<'a> Kit<'a> {
     ) -> Stateful<Div> {
         let hover = self.hover_bg();
         let fg = self.c(self.palette.fg0);
+        let label = label.into();
         let base = div()
             .id(id)
+            .control(Role::RadioButton, label.clone())
+            .aria_toggled(active.into())
             .h(zpx(CONTROL_H - 6.))
             .px_3()
             .flex()
@@ -540,7 +566,7 @@ impl<'a> Kit<'a> {
             .whitespace_nowrap()
             .cursor_pointer()
             .border_1()
-            .child(label.into());
+            .child(label);
         if active {
             base.bg(self.ca(self.palette.accent, 0.2))
                 .border_color(gpui_kit::transparent_black())

@@ -7147,6 +7147,7 @@ fn the_dashboard_entry_switches_the_sidebar(cx: &mut TestAppContext) {
 
 // Coverage suites, one file per area so they can be written in parallel.
 // Each file may use every helper above through `super::*`.
+mod cov_access;
 mod cov_ai;
 mod cov_data;
 mod cov_ddl;

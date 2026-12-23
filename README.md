@@ -32,7 +32,7 @@ Every release ships [`SHA256SUMS.txt`](https://github.com/NexQL-OSS/desktop/rele
 Manifests for Homebrew, winget, Flatpak and the AUR are in [`packaging/`](packaging/README.md); they are not published yet.
 
 > [!NOTE]
-> Beta builds are not code-signed yet. On macOS, allow the app under System Settings › Privacy & Security › Open Anyway. On Windows, choose More info › Run anyway. NexQL Desktop is developed and tested on Linux; macOS and Windows have had less testing.
+> Builds that are not code-signed yet show a warning when you open them. A signed Windows build may show one too until enough people have downloaded it. On macOS, allow the app under System Settings › Privacy & Security › Open Anyway. On Windows, choose More info › Run anyway. NexQL Desktop is developed and tested on Linux; macOS and Windows have had less testing.
 
 **Check it before you connect anything.** The doctor prints where NexQL keeps its files, how many profiles it found, and which PostgreSQL tools it will use.
 
@@ -249,7 +249,7 @@ jump = "user@jump.example.com:22"     # optional
 Remaining release hardening:
 
 - Code signing certificates (Apple Developer / Windows Authenticode; unsigned beta builds first).
-- Screen reader support, translations.
+- Translations.
 - Vim preset: no macros (`q` / `@`) and no uppercase (file) marks. Search patterns cover the common syntax listed under [Vim preset](#vim-preset) but not back-references, `\{-}`, `\zs`, `\%` atoms or look-around; those give `E486: Invalid pattern`. A Visual-mode `p` is not repeated by `.`.
 - Guided dialogs for domains, event triggers, rules, casts, extensions and foreign objects.
 

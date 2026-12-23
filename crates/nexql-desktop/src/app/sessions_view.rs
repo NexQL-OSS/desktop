@@ -3,6 +3,7 @@
 //! and act on a session from its own row or from the keyboard. The SQL and
 //! parsing live in `crate::dba`; the query layout in `crate::sql_pretty`.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -834,6 +835,14 @@ impl NexqlDesktopApp {
             let focus = focus.clone();
             let mut line = h_flex()
                 .id(SharedString::from(format!("{id}-row-{pid}")))
+                .row(
+                    Role::ListItem,
+                    format!("Process {pid}, {}, {}", s.user, s.state),
+                )
+                // The arrow keys go from row to row in this list.
+                .tab_stop(false)
+                .aria_selected(selected)
+                .aria_expanded(open)
                 .debug_selector(|| format!("{id}-row-{pid}"))
                 .py_1()
                 .items_center()

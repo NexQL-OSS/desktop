@@ -1,0 +1,236 @@
+//! What a screen reader and a keyboard need from an element: a role, a name,
+//! a place in the Tab order and a visible focus.
+//!
+//! GPUI tells assistive technology only about elements that have an id and a
+//! role. So whatever reacts to a click is a [`Control::control`] or a
+//! [`Control::row`]; the test `every_control_has_a_role_and_a_name` fails for
+//! one that is not.
+
+use std::cell::Cell;
+
+use gpui_kit::accesskit::Live;
+use gpui_kit::{
+    Action, App, Bounds, BoxShadow, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Pixels, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Window, canvas, div, point, px,
+};
+pub use gpui_kit::{Role, Toggled};
+
+thread_local! {
+    /// Of the active theme. Per thread for the same reason as the zoom.
+    static FOCUS_COLOR: Cell<Hsla> = const {
+        Cell::new(Hsla { h: 0.6, s: 0.8, l: 0.6, a: 1. })
+    };
+}
+
+/// Sets the colour of the ring around the focused control.
+pub fn set_focus_color(color: Hsla) {
+    FOCUS_COLOR.set(color);
+}
+
+/// Asks the scrolled areas around the focused control to show it. The control
+/// fills in where it is.
+#[derive(Action, Clone, Default, PartialEq)]
+#[action(namespace = nexql_access, no_json)]
+struct Reveal(Cell<Option<Bounds<Pixels>>>);
+
+/// Controls and rows. Both are for elements with an id.
+pub trait Control: StatefulInteractiveElement + ParentElement + Styled + Sized {
+    /// Something to press: `Tab` reaches it, `Enter` and `Space` press it, and
+    /// a screen reader says `name` and what it is. Clicking it leaves the
+    /// focus where it was, so that typing goes on in the editor.
+    fn control(self, role: Role, name: impl Into<SharedString>) -> Self {
+        self.row(role, name)
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+    }
+
+    /// A control that takes the focus when clicked, for lists whose arrow keys
+    /// go on from there.
+    fn row(self, role: Role, name: impl Into<SharedString>) -> Self {
+        let color = FOCUS_COLOR.get();
+        self.role(role)
+            .aria_label(name)
+            .tab_index(0)
+            .focus_visible(move |s| {
+                s.shadow(vec![BoxShadow {
+                    color,
+                    offset: point(px(0.), px(0.)),
+                    blur_radius: px(0.),
+                    spread_radius: px(2.),
+                    inset: true,
+                }])
+            })
+            .child(where_it_is())
+    }
+
+    /// For what is there for the mouse only, because the keyboard has another
+    /// way: the arrow beside a row that folds it (`Left` and `Right`), or the
+    /// buttons that show up on a row under the pointer (its menu).
+    fn mouse_only(self) -> Self {
+        self.tab_stop(false)
+    }
+
+    /// A row that opens and closes what is under it, also with `Right` and
+    /// `Left`.
+    fn folds(self, open: bool, toggle: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        self.aria_expanded(open)
+            .on_key_down(move |event, window, cx| {
+                let key = event.keystroke.key.as_str();
+                if !event.keystroke.modifiers.modified()
+                    && ((key == "right" && !open) || (key == "left" && open))
+                {
+                    cx.stop_propagation();
+                    toggle(window, cx);
+                }
+            })
+    }
+
+    /// Text for a screen reader that is on screen as something else, such as
+    /// a picture or several pieces.
+    fn described(self, role: Role, name: impl Into<SharedString>) -> Self {
+        self.role(role).aria_label(name)
+    }
+
+    /// Text that is read out when it changes, without moving the focus there.
+    /// `urgent` interrupts what is being read.
+    fn announced(self, text: impl Into<SharedString>, urgent: bool) -> Self {
+        let live = if urgent {
+            Live::Assertive
+        } else {
+            Live::Polite
+        };
+        self.role(if urgent { Role::Alert } else { Role::Status })
+            .aria_label(text)
+            .a11y_synthetic_children(move |tree| tree.parent_node().set_live(live))
+    }
+}
+
+impl<T: StatefulInteractiveElement + ParentElement + Styled> Control for T {}
+
+/// Takes no room. Answers [`Reveal`] for the element it is in.
+fn where_it_is() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, (), window, _| {
+            window.on_action(
+                std::any::TypeId::of::<Reveal>(),
+                move |action, phase, _, cx| {
+                    if phase == gpui_kit::DispatchPhase::Bubble
+                        && let Some(Reveal(target)) = action.downcast_ref()
+                    {
+                        if target.get().is_none() {
+                            target.set(Some(bounds));
+                        }
+                        cx.propagate();
+                    }
+                },
+            );
+        },
+    )
+    .absolute()
+    .size_full()
+}
+
+/// A scrolled area that follows the keyboard focus.
+pub trait FollowsFocus: InteractiveElement + Sized {
+    fn follows_focus(self, handle: &ScrollHandle) -> Self {
+        let handle = handle.clone();
+        self.on_action(move |Reveal(target): &Reveal, window, cx| {
+            if let Some(bounds) = target.get() {
+                let by = shift_into_view(bounds, handle.bounds());
+                if by != point(px(0.), px(0.)) {
+                    handle.set_offset(handle.offset() + by);
+                    // An area around this one sees where it is now.
+                    target.set(Some(Bounds {
+                        origin: bounds.origin + by,
+                        size: bounds.size,
+                    }));
+                    window.refresh();
+                }
+            }
+            cx.propagate();
+        })
+    }
+}
+
+impl<T: InteractiveElement> FollowsFocus for T {}
+
+/// How far the content has to move for `target` to be inside `view`. The start
+/// of something larger than the view is what counts.
+fn shift_into_view(target: Bounds<Pixels>, view: Bounds<Pixels>) -> gpui_kit::Point<Pixels> {
+    let along = |start: Pixels, end: Pixels, from: Pixels, to: Pixels| {
+        if start < from || end - start > to - from {
+            from - start
+        } else if end > to {
+            to - end
+        } else {
+            px(0.)
+        }
+    };
+    if view.size.width <= px(0.) || view.size.height <= px(0.) {
+        return point(px(0.), px(0.));
+    }
+    point(
+        // Rows are often wider than a narrow panel, which is no reason to
+        // move it sideways.
+        px(0.),
+        along(target.top(), target.bottom(), view.top(), view.bottom()),
+    )
+}
+
+/// Scrolls the focused control into view after a key moved the focus to it.
+pub fn reveal_focus_on_keys(window: &Window, cx: &mut App) -> Subscription {
+    let this = window.window_handle();
+    cx.intercept_keystrokes(move |event, window, cx| {
+        let moves = matches!(event.keystroke.key.as_str(), "tab" | "up" | "down");
+        if !moves || window.window_handle() != this {
+            return;
+        }
+        let before = window.focused(cx);
+        window.defer(cx, move |window, cx| {
+            if let Some(now) = window
+                .focused(cx)
+                .filter(|now| Some(now) != before.as_ref())
+            {
+                now.dispatch_action(&Reveal::default(), window, cx);
+            }
+        });
+    })
+}
+
+/// A line that is not on screen, for [`Control::announced`].
+pub fn unseen(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div().id(id).absolute().size_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::size;
+
+    #[test]
+    fn a_control_is_moved_just_into_view() {
+        let at = |top: f32, height: f32| Bounds {
+            origin: point(px(0.), px(top)),
+            size: size(px(500.), px(height)),
+        };
+        let view = Bounds {
+            origin: point(px(0.), px(100.)),
+            size: size(px(200.), px(300.)),
+        };
+        let moved = |top, height| f32::from(shift_into_view(at(top, height), view).y);
+        assert_eq!(moved(100., 24.), 0.);
+        assert_eq!(moved(376., 24.), 0.);
+        assert_eq!(moved(390., 24.), -14.);
+        assert_eq!(moved(80., 24.), 20.);
+        // Its start, when it does not fit.
+        assert_eq!(moved(150., 900.), -50.);
+        assert_eq!(f32::from(shift_into_view(at(0., 24.), view).x), 0.);
+        // Not laid out yet.
+        let nothing = Bounds::default();
+        assert_eq!(
+            shift_into_view(at(390., 24.), nothing),
+            point(px(0.), px(0.))
+        );
+    }
+}

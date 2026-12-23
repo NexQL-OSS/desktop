@@ -6,6 +6,7 @@
 //! selected in command mode (Esc), where single keys add, delete, move and
 //! convert cells.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -815,6 +816,7 @@ impl NexqlDesktopApp {
                 .min_h_0()
                 .child(
                     Editor::new(&self.notebook_text_editor)
+                        .aria_label("Notebook as text")
                         .h(relative(1.0))
                         .bordered(false),
                 )
@@ -980,7 +982,12 @@ impl NexqlDesktopApp {
             let rows = lines.clamp(1, EDITOR_MAX_ROWS) as f32;
             div()
                 .py_0p5()
-                .child(Editor::new(editor).h(zpx(rows * line + 8.)).bordered(false))
+                .child(
+                    Editor::new(editor)
+                        .aria_label("Cell")
+                        .h(zpx(rows * line + 8.))
+                        .bordered(false),
+                )
                 .into_any_element()
         } else if value.trim().is_empty() {
             div()
@@ -1011,6 +1018,8 @@ impl NexqlDesktopApp {
         };
         let content = div()
             .id(("nb-content", key))
+            .control(Role::Group, format!("Cell {}, {}", idx + 1, value.trim()))
+            .mouse_only()
             .debug_selector(move || format!("nb-content-{idx}"))
             .cursor_text()
             .child(content)
@@ -1147,6 +1156,8 @@ impl NexqlDesktopApp {
         let pending_delete = active && self.notebook_ui.pending_delete;
         let card = v_flex()
             .id(("nb-cell-row", key))
+            .control(Role::Group, format!("Cell {}", idx + 1))
+            .mouse_only()
             .relative()
             .flex_1()
             .min_w_0()

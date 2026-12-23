@@ -270,6 +270,24 @@ impl NexqlDesktopApp {
             .into_any_element()
     }
 
+    /// The dialog in words, for screen readers.
+    pub(super) fn dry_run_text(&self) -> (String, String) {
+        let (title, text) = match self.ws.dry_run.as_ref().map(|v| &v.stage) {
+            None => ("", String::new()),
+            Some(Stage::Ask) => (
+                "Dry run",
+                format!(
+                    "Runs the statement, shows what it changed and rolls it back. {}",
+                    CAVEATS.join(" ")
+                ),
+            ),
+            Some(Stage::Running) => ("Dry run is running", String::new()),
+            Some(Stage::Done(done)) => ("Dry run finished", summary(done)),
+            Some(Stage::Failed(why)) => ("Dry run failed", why.clone()),
+        };
+        (title.to_string(), text)
+    }
+
     pub(super) fn render_dry_run(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(view) = self.ws.dry_run.as_ref() else {
             return div().into_any_element();

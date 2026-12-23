@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Validate: flatpak run --command=appstreamcli org.flatpak.Builder validate packaging/flatpak/dev.nexql.desktop.metainfo.xml -->
+<!-- Validate: appstreamcli validate packaging/flatpak/dev.nexql.desktop.metainfo.xml -->
 <component type="desktop-application">
   <id>dev.nexql.desktop</id>
   <name>NexQL Desktop</name>
@@ -32,7 +32,7 @@
   </keywords>
   <screenshots>
     <screenshot type="default">
-      <!-- TODO use a raw URL at a release tag: docs/images/workbench.webp may not be accepted, Flathub wants PNG or JPEG -->
+      <!-- Flathub takes PNG or JPEG, not the WebP of the README. -->
       <image>https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.3/docs/images/workbench.png</image>
       <caption>Explorer, SQL editor, results and NexQL Bot in one window</caption>
     </screenshot>

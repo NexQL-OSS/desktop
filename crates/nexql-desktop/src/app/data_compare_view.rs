@@ -535,30 +535,36 @@ impl NexqlDesktopApp {
                             .flex_1()
                             .gap_1()
                             .child(self.label("DATABASE"))
-                            .child(Input::new(&dc.source_database).small()),
+                            .child(
+                                Input::new(&dc.source_database)
+                                    .aria_label("Source database")
+                                    .small(),
+                            ),
                     )
                     .when(dc.mode == CompareMode::Table, |el| {
                         el.child(
-                            v_flex()
-                                .flex_1()
-                                .gap_1()
-                                .child(self.label("TABLE"))
-                                .child(Input::new(&dc.source_table).small()),
+                            v_flex().flex_1().gap_1().child(self.label("TABLE")).child(
+                                Input::new(&dc.source_table)
+                                    .aria_label("Source table")
+                                    .small(),
+                            ),
                         )
                     }),
             )
             .when(dc.mode == CompareMode::Query, |el| {
                 el.child(
-                    v_flex()
-                        .gap_1()
-                        .child(self.label("READ-ONLY QUERY"))
-                        .child(Input::new(&dc.source_query).small()),
+                    v_flex().gap_1().child(self.label("READ-ONLY QUERY")).child(
+                        Input::new(&dc.source_query)
+                            .aria_label("Source query")
+                            .small(),
+                    ),
                 )
                 .child(
-                    v_flex()
-                        .gap_1()
-                        .child(self.label("KEY COLUMN(S)"))
-                        .child(Input::new(&dc.key_columns).small()),
+                    v_flex().gap_1().child(self.label("KEY COLUMN(S)")).child(
+                        Input::new(&dc.key_columns)
+                            .aria_label("Key columns")
+                            .small(),
+                    ),
                 )
             });
 
@@ -574,18 +580,20 @@ impl NexqlDesktopApp {
             )
             .when(dc.mode == CompareMode::Table, |el| {
                 el.child(
-                    v_flex()
-                        .gap_1()
-                        .child(self.label("TABLE"))
-                        .child(Input::new(&dc.target_table).small()),
+                    v_flex().gap_1().child(self.label("TABLE")).child(
+                        Input::new(&dc.target_table)
+                            .aria_label("Target table")
+                            .small(),
+                    ),
                 )
             })
             .when(dc.mode == CompareMode::Query, |el| {
                 el.child(
-                    v_flex()
-                        .gap_1()
-                        .child(self.label("READ-ONLY QUERY"))
-                        .child(Input::new(&dc.target_query).small()),
+                    v_flex().gap_1().child(self.label("READ-ONLY QUERY")).child(
+                        Input::new(&dc.target_query)
+                            .aria_label("Target query")
+                            .small(),
+                    ),
                 )
             });
 

@@ -2,6 +2,7 @@
 //! extensions, roles, databases and the server's other objects. Each has a row
 //! in the explorer and a card in the Object panel.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
@@ -189,7 +190,8 @@ impl NexqlDesktopApp {
         let row = if matches!(kind, NamedKind::Schema | NamedKind::Database) {
             row
         } else {
-            row.cursor_pointer()
+            row.control(Role::TreeItem, name.to_string())
+                .cursor_pointer()
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.show_named(picked.clone(), false, window, cx);
                 }))

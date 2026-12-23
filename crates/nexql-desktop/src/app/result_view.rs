@@ -2,6 +2,7 @@
 //! summed per column, or pivoted. Notebook cell outputs and the results
 //! panel draw the same views from a [`CellOutput`].
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::chart::{AreaChart, BarChart, PieChart};
@@ -396,6 +397,7 @@ impl NexqlDesktopApp {
                 .w(zpx(200.))
                 .child(
                     Input::new(&self.result_filter_input)
+                        .aria_label("Filter rows")
                         .small()
                         .cleanable(true)
                         .prefix(
@@ -829,6 +831,7 @@ impl NexqlDesktopApp {
                 header.child(
                     div()
                         .id(("rv-sort", c))
+                        .control(Role::ColumnHeader, format!("{name}, sort"))
                         .relative()
                         .cursor_pointer()
                         .hover(|el| el.bg(self.hover_bg()))

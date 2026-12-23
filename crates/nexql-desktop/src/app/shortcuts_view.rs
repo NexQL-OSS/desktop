@@ -560,9 +560,12 @@ impl NexqlDesktopApp {
                         .text_color(self.c(self.palette.fg_muted)),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(&self.shortcuts_input).appearance(false).small()),
+                    div().flex_1().child(
+                        Input::new(&self.shortcuts_input)
+                            .aria_label("Search shortcuts")
+                            .appearance(false)
+                            .small(),
+                    ),
                 )
                 .into_any_element()
         };

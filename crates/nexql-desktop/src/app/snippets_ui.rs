@@ -260,7 +260,7 @@ impl NexqlDesktopApp {
                     .child(self.muted(
                         "Type this word in an editor to complete the whole query. $1, $2 and ${1:text} in the query are places Tab stops at. Leave it empty for none.",
                     ))
-                    .child(Input::new(&prompt.input).small())
+                    .child(Input::new(&prompt.input).aria_label("Snippet word").small())
                     .when_some(prompt.error.clone(), |el, why| {
                         el.child(
                             div()

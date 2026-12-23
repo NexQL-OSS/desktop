@@ -3,6 +3,7 @@
 //! fields, pick a platform for sensible defaults, test, then save. The
 //! password goes to the keyring and never into `config.toml`.
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::Escape as InputEscape;
@@ -32,7 +33,7 @@ impl NexqlDesktopApp {
             .flex_1()
             .min_w_0()
             .child(self.label(label))
-            .child(Input::new(input).small())
+            .child(Input::new(input).small().aria_label(label))
     }
 
     /// Folders already in use that start like what is typed, as pills that
@@ -75,6 +76,7 @@ impl NexqlDesktopApp {
             row = row.child(
                 h_flex()
                     .id(("conn-folder-pick", idx))
+                    .control(Role::Button, format!("Folder {folder}"))
                     .h(zpx(22.))
                     .px_2()
                     .gap_1()
@@ -111,8 +113,11 @@ impl NexqlDesktopApp {
         on: bool,
     ) -> Chip {
         let hover = self.hover_bg();
+        let label = label.into();
         h_flex()
             .id(id)
+            .control(Role::RadioButton, label.clone())
+            .aria_toggled(on.into())
             .h(zpx(28.))
             .px_3()
             .items_center()
@@ -131,7 +136,7 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.fg1))
                     .hover(move |s| s.bg(hover))
             })
-            .child(label.into())
+            .child(label)
     }
 
     /// A card whose header folds its body away. `summary` is shown while it
@@ -147,6 +152,8 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let head = h_flex()
             .id(id)
+            .control(Role::Button, title)
+            .aria_expanded(open)
             .h(zpx(40.))
             .px_3()
             .gap_2()
@@ -213,9 +220,11 @@ impl NexqlDesktopApp {
                             .gap_2()
                             .items_center()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&form.url_paste_input).small()),
+                                div().flex_1().child(
+                                    Input::new(&form.url_paste_input)
+                                        .aria_label("Connection URL")
+                                        .small(),
+                                ),
                             )
                             .child(
                                 self.button("conn-apply-url", "Fill fields", Btn::Normal)
@@ -254,7 +263,11 @@ impl NexqlDesktopApp {
                     v_flex()
                         .gap_1()
                         .child(self.label("Password"))
-                        .child(Input::new(&form.password_input).small())
+                        .child(
+                            Input::new(&form.password_input)
+                                .aria_label("Password")
+                                .small(),
+                        )
                         .child(self.muted(if editing.is_some() {
                             "Leave blank to keep the saved password. Stored in your keyring."
                         } else {
@@ -310,7 +323,7 @@ impl NexqlDesktopApp {
                             v_flex()
                                 .gap_1()
                                 .child(self.label("Port"))
-                                .child(Input::new(&form.port_input).small()),
+                                .child(Input::new(&form.port_input).aria_label("Port").small()),
                         ),
                     ),
             )
@@ -452,7 +465,12 @@ impl NexqlDesktopApp {
                             .items_center()
                             .child(
                                 self.kit()
-                                    .switch("conn-ssh-switch", form.ssh_enabled, false)
+                                    .switch(
+                                        "conn-ssh-switch",
+                                        "Connect through SSH",
+                                        form.ssh_enabled,
+                                        false,
+                                    )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.conn_form.ssh_enabled = !this.conn_form.ssh_enabled;
                                         cx.notify();
@@ -467,10 +485,11 @@ impl NexqlDesktopApp {
                                 .child(self.conn_field("SSH host", &form.ssh_host_input))
                                 .child(
                                     div().w(zpx(110.)).flex_shrink_0().child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(self.label("SSH port"))
-                                            .child(Input::new(&form.ssh_port_input).small()),
+                                        v_flex().gap_1().child(self.label("SSH port")).child(
+                                            Input::new(&form.ssh_port_input)
+                                                .aria_label("SSH port")
+                                                .small(),
+                                        ),
                                     ),
                                 ),
                         )
@@ -540,7 +559,12 @@ impl NexqlDesktopApp {
                                 .items_center()
                                 .child(
                                     self.kit()
-                                        .switch("conn-proxy-switch", form.proxy_enabled, false)
+                                        .switch(
+                                            "conn-proxy-switch",
+                                            "Connect through a proxy",
+                                            form.proxy_enabled,
+                                            false,
+                                        )
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.conn_form.proxy_enabled =
                                                 !this.conn_form.proxy_enabled;
@@ -562,10 +586,11 @@ impl NexqlDesktopApp {
                                     .child(self.conn_field("Proxy host", &form.proxy_host_input))
                                     .child(
                                         div().w(zpx(130.)).flex_shrink_0().child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(self.label("Proxy port"))
-                                                .child(Input::new(&form.proxy_port_input).small()),
+                                            v_flex().gap_1().child(self.label("Proxy port")).child(
+                                                Input::new(&form.proxy_port_input)
+                                                    .aria_label("Proxy port")
+                                                    .small(),
+                                            ),
                                         ),
                                     ),
                             )

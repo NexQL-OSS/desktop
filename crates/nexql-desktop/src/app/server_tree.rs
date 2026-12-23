@@ -4,6 +4,7 @@
 //! triggers. Each opens on demand and every row has a right-click menu of
 //! scripts.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -346,6 +347,11 @@ impl NexqlDesktopApp {
         let muted = self.c(self.palette.fg_muted);
         h_flex()
             .id(("server-group", group as usize))
+            .control(Role::TreeItem, super::explorer::counted(label, count))
+            .folds(
+                open,
+                self.on_fold(cx, move |this, _, cx| this.toggle_server_group(group, cx)),
+            )
             .h(zpx(24.))
             .pl(zpx(4.))
             .pr_2()
@@ -536,12 +542,21 @@ impl NexqlDesktopApp {
                 .as_ref()
                 .is_some_and(|key| self.unfolded_dbs.contains(&key.label()));
             let fold = connected.clone();
+            let folded = connected.clone();
             let pinned = connected.clone();
             let clicked = connected.clone();
             let group: gpui_kit::SharedString = format!("db-row-{ix}").into();
             let row =
                 h_flex()
                     .id(("server-db", ix))
+                    .control(Role::TreeItem, format!("Database {name}"))
+                    .aria_selected(on_screen)
+                    .when_some(folded.clone(), |el, key| {
+                        el.folds(
+                            open,
+                            self.on_fold(cx, move |this, _, cx| this.toggle_database(&key, cx)),
+                        )
+                    })
                     .debug_selector(|| format!("db-{selector}"))
                     .group(group.clone())
                     .h(zpx(24.))
@@ -569,6 +584,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .id(("db-unfold", ix))
+                            .mouse_only()
                             .w(zpx(14.))
                             .flex_shrink_0()
                             .when_some(fold, |el, key| {
@@ -616,6 +632,7 @@ impl NexqlDesktopApp {
                                         20.,
                                         12.,
                                     )
+                                    .mouse_only()
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             cx.stop_propagation();

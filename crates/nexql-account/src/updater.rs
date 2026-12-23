@@ -46,6 +46,9 @@ pub enum PackageManager {
     Flatpak,
     Homebrew,
     Winget,
+    /// The .msi, by hand or through winget. Windows keeps the list of its
+    /// files, so replacing one behind its back breaks repair and uninstall.
+    WindowsInstaller,
 }
 
 impl PackageManager {
@@ -55,6 +58,7 @@ impl PackageManager {
             Self::Flatpak => "flatpak",
             Self::Homebrew => "homebrew",
             Self::Winget => "winget",
+            Self::WindowsInstaller => "the Windows installer",
         }
     }
 }
@@ -93,6 +97,13 @@ pub fn detect_package_manager(exe_path: &Path) -> Option<PackageManager> {
     }
     if normalized.contains("WindowsApps") {
         return Some(PackageManager::Winget);
+    }
+    // Where the .msi puts it (packaging/windows/nexql-desktop.wxs).
+    if normalized
+        .to_ascii_lowercase()
+        .contains("/program files/nexql desktop/")
+    {
+        return Some(PackageManager::WindowsInstaller);
     }
     if normalized.starts_with("/usr/bin/") || normalized.starts_with("/usr/lib/") {
         return Some(PackageManager::SystemUsr);
@@ -188,6 +199,17 @@ mod tests {
                 "C:\\Program Files\\WindowsApps\\nexql-desktop.exe"
             )),
             Some(PackageManager::Winget)
+        );
+        assert_eq!(
+            detect_package_manager(Path::new(
+                "C:\\Program Files\\NexQL Desktop\\nexql-desktop.exe"
+            )),
+            Some(PackageManager::WindowsInstaller)
+        );
+        // Unpacked from the .zip.
+        assert_eq!(
+            detect_package_manager(Path::new("D:\\Tools\\NexQL Desktop\\nexql-desktop.exe")),
+            None
         );
         assert_eq!(
             detect_package_manager(Path::new("/usr/bin/nexql-desktop")),

@@ -1,6 +1,7 @@
 //! The welcome page: what the centre shows when no query tab is open, so
 //! closing the last tab leaves a calm start screen instead of an empty editor.
 
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -102,6 +103,7 @@ impl NexqlDesktopApp {
         let row = |id: (&'static str, usize), icon: LucideIcon, title: String, detail: String| {
             h_flex()
                 .id(id)
+                .control(Role::Button, title.clone())
                 .h(zpx(34.))
                 .px_3()
                 .gap_2p5()

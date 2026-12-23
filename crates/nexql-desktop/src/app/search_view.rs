@@ -11,6 +11,7 @@ use super::chat_links::ObjectRef;
 use super::conn_workspace::WorkspaceKey;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, UiEvent};
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use crate::profiles::{self, ConnectRequest};
 use crate::search::{self, Hit};
@@ -231,6 +232,10 @@ impl NexqlDesktopApp {
             list = list.child(
                 v_flex()
                     .id(("search-hit", idx))
+                    .control(
+                        Role::ListItem,
+                        format!("{}, {}", hit.path.join(", "), hit.kind),
+                    )
                     .px_3()
                     .py_0p5()
                     .cursor_pointer()

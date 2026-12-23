@@ -117,6 +117,13 @@ jobs:
       - name: Unused dependencies (cargo-machete)
         run: cargo machete
         working-directory: desktop
+      - name: Package descriptions (AppStream, desktop entry)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends appstream desktop-file-utils
+          appstreamcli validate --no-net packaging/flatpak/dev.nexql.desktop.metainfo.xml
+          desktop-file-validate packaging/linux/nexql-desktop.desktop
+        working-directory: desktop
       - name: Spelling (typos, words in _typos.toml)
         run: typos
         working-directory: desktop
@@ -193,8 +200,14 @@ jobs:
         with:
           workspaces: desktop
           key: downgrade
-      - name: Use one database with both versions
+      - name: Use one database with 0.2.4 and this version
         run: scripts/test-downgrade.sh
+        working-directory: desktop
+      # What a failed update to this version goes back to.
+      - name: Use one database with 0.4.0 and this version
+        run: scripts/test-downgrade.sh
+        env:
+          OLD_REF: 8ccc440277259e1091cb7779b4421cbe708d9992 # the tag v0.4.0 once it exists
         working-directory: desktop
 
   # Line coverage of the whole workspace, live PostgreSQL included. Two gates:
@@ -276,6 +289,34 @@ jobs:
         with:
           name: coverage-lcov
           path: desktop/lcov.info
+
+  # A build that crashes at every start gives way to the one before it.
+  # macOS and Windows do the same in qa-matrix.yml.
+  rollback:
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: desktop
+      - uses: ./desktop/.github/actions/themes
+      - name: Install system libraries (with lavapipe)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang libclang-dev pkg-config libssl-dev \
+            libvulkan-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libx11-xcb-dev libxcb1-dev libdbus-1-dev \
+            libfontconfig-dev libfreetype-dev \
+            mesa-vulkan-drivers xvfb
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: rollback
+      - name: Return from a broken update
+        run: scripts/test-rollback.sh
+        working-directory: desktop
 
   # Every platform the release ships has to keep compiling, not only the one
   # the tests run on. Release builds are in release.yml; this is the cheaper

@@ -964,4 +964,43 @@ mod privacy_tests {
             assert_eq!(settings.key_set_on(false), KeySet::Ctrl, "{text}");
         }
     }
+
+    /// docs/stable.md. The type counts too: a file with another one would
+    /// lose that setting in the version before.
+    #[test]
+    fn every_setting_of_1_0_keeps_its_name_and_type() {
+        fn kinds(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
+            use serde_json::Value;
+            let kind = match value {
+                Value::Object(map) => {
+                    for (key, value) in map {
+                        kinds(&format!("{prefix}{key}."), value, out);
+                    }
+                    return;
+                }
+                Value::Null => "optional",
+                Value::Bool(_) => "true or false",
+                Value::Number(_) => "number",
+                Value::String(_) => "text",
+                Value::Array(_) => "list",
+            };
+            out.push(format!("{} {kind}", prefix.trim_end_matches('.')));
+        }
+        let mut now = Vec::new();
+        let defaults = serde_json::to_value(Settings::default()).unwrap();
+        kinds("", &defaults, &mut now);
+        let listed: Vec<&str> = include_str!("../tests/stable-1.x/settings.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        for line in &listed {
+            assert!(now.iter().any(|n| n == line), "gone or changed: {line}");
+        }
+        for line in &now {
+            assert!(
+                listed.contains(&line.as_str()),
+                "add \"{line}\" to tests/stable-1.x/settings.txt"
+            );
+        }
+    }
 }

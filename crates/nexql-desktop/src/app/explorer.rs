@@ -1,6 +1,7 @@
 //! The sidebar: connections, saved queries, the live object tree, and the
 //! properties of the selected object.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -156,6 +157,14 @@ pub(super) fn row_text(name: impl Into<SharedString>) -> gpui_kit::Div {
 
 /// The `tag:` words of the explorer filter (lowercased, without the prefix)
 /// and the rest of it, which filters objects.
+/// The name of a tree row with how many are in it, for screen readers.
+pub(super) fn counted(label: &str, count: Option<usize>) -> String {
+    match count {
+        Some(count) => format!("{label}, {count}"),
+        None => label.to_string(),
+    }
+}
+
 pub(super) fn split_tag_filter(filter: &str) -> (Vec<String>, String) {
     let mut tags = Vec::new();
     let mut rest = Vec::new();
@@ -384,6 +393,8 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         h_flex()
             .id(key)
+            .control(Role::Button, title)
+            .aria_expanded(open)
             .h(zpx(26.))
             .flex_shrink_0()
             .pl_1()
@@ -447,6 +458,8 @@ impl NexqlDesktopApp {
         let muted = self.c(self.palette.fg_muted);
         h_flex()
             .id(id)
+            .control(Role::TreeItem, counted(label, count))
+            .aria_expanded(open)
             .h(zpx(24.))
             .pl(zpx(4.))
             .pr_2()
@@ -599,6 +612,7 @@ impl NexqlDesktopApp {
                     el.child(
                         div().px_2().pb_1p5().child(
                             Input::new(&self.filter_input)
+                                .aria_label("Filter objects")
                                 .small()
                                 .cleanable(true)
                                 .prefix(
@@ -734,6 +748,18 @@ impl NexqlDesktopApp {
         });
         h_flex()
             .id(("conn-prof", idx))
+            .control(
+                Role::TreeItem,
+                format!("Connection {name}, {}", self.connection_state(name)),
+            )
+            .aria_selected(active)
+            .when(expandable, |el| {
+                let fold = target.clone();
+                el.folds(
+                    open,
+                    self.on_fold(cx, move |this, _, cx| this.toggle_connection(&fold, cx)),
+                )
+            })
             .debug_selector(|| format!("conn-{name}"))
             .group(group.clone())
             .h(zpx(28.))
@@ -765,6 +791,7 @@ impl NexqlDesktopApp {
             .child(
                 div()
                     .id(("conn-unfold", idx))
+                    .mouse_only()
                     .w(zpx(14.))
                     .flex_shrink_0()
                     .when(expandable, |el| {
@@ -830,6 +857,7 @@ impl NexqlDesktopApp {
                             22.,
                             13.,
                         )
+                        .mouse_only()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.test_saved_profile(&test, cx);
@@ -844,6 +872,7 @@ impl NexqlDesktopApp {
                             22.,
                             13.,
                         )
+                        .mouse_only()
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -892,6 +921,24 @@ impl NexqlDesktopApp {
 
     /// A folder row: folds what is in it. `path` is its full path; the
     /// connections outside any folder use the empty path.
+    /// The state of a connection in a word, which the row shows as a colour.
+    fn connection_state(&self, name: &str) -> &'static str {
+        if self.ws.profile.as_deref() != Some(name) {
+            let parked = self
+                .open_connections()
+                .iter()
+                .any(|ws| ws.profile.as_deref() == Some(name));
+            return if parked { "open" } else { "not connected" };
+        }
+        match &self.ws.conn {
+            super::connect::ConnState::Live(_) => "connected",
+            super::connect::ConnState::Connecting => "connecting",
+            super::connect::ConnState::Disconnected(_) => "disconnected",
+            super::connect::ConnState::Failed(_) => "failed",
+            super::connect::ConnState::Offline => "not connected",
+        }
+    }
+
     fn render_connection_group_header(
         &self,
         idx: usize,
@@ -906,6 +953,8 @@ impl NexqlDesktopApp {
         let key = path.to_string();
         h_flex()
             .id(("conn-group", idx))
+            .control(Role::TreeItem, format!("Folder {title}, {count}"))
+            .aria_expanded(!folded)
             .debug_selector(|| format!("conn-folder-{path}"))
             .h(zpx(22.))
             .mx_1()
@@ -1332,7 +1381,7 @@ impl NexqlDesktopApp {
                             .child(title),
                     )
                     .child(div().text_small().child(prompt.key_path.clone()))
-                    .child(Input::new(&self.ssh_passphrase_input).small())
+                    .child(Input::new(&self.ssh_passphrase_input).aria_label("SSH key passphrase").small())
                     .child(self.muted(
                         "Kept in memory until NexQL quits, never saved. To skip this, add the key to ssh-agent with ssh-add.",
                     ))
@@ -1384,6 +1433,7 @@ impl NexqlDesktopApp {
         let group: SharedString = format!("{kind}-{idx}").into();
         h_flex()
             .id((kind, idx))
+            .control(Role::TreeItem, format!("Saved query {}", query.title))
             .group(group.clone())
             .h(zpx(24.))
             .pl(zpx(indent_px))
@@ -1421,6 +1471,7 @@ impl NexqlDesktopApp {
                             20.,
                             13.,
                         )
+                        .mouse_only()
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -1443,6 +1494,7 @@ impl NexqlDesktopApp {
                             20.,
                             13.,
                         )
+                        .mouse_only()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.delete_saved_query(&delete, cx);
@@ -1565,6 +1617,7 @@ impl NexqlDesktopApp {
             };
             templates = templates.child(
                 self.icon_button_sized(("new-object-dialog", idx), *icon, *tip, false, 22., 13.)
+                    .mouse_only()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_ddl_dialog(kind, &schema, &object, window, cx);
                     })),
@@ -1582,6 +1635,11 @@ impl NexqlDesktopApp {
             tree = tree.child(
                 h_flex()
                     .id("db-saved-folder")
+                    .control(Role::TreeItem, format!("Saved queries, {}", saved.len()))
+                    .folds(
+                        open,
+                        self.on_fold(cx, |this, _, cx| this.toggle_section("db-saved", cx)),
+                    )
                     .h(zpx(24.))
                     .pl(zpx(4.))
                     .pr_2()
@@ -1706,6 +1764,8 @@ impl NexqlDesktopApp {
                 let selector = format!("schema-{database}-{schema}");
                 let header = h_flex()
                     .id(("schema-row", schema_ix))
+                    .control(Role::TreeItem, format!("Schema {schema}"))
+                    .aria_expanded(expanded)
                     .debug_selector(move || selector.clone())
                     .group(schema_group.clone())
                     .h(zpx(24.))
@@ -1754,6 +1814,7 @@ impl NexqlDesktopApp {
                                         20.,
                                         12.,
                                     )
+                                    .mouse_only()
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -1799,6 +1860,8 @@ impl NexqlDesktopApp {
                     children = children.child(
                         h_flex()
                             .id(SharedString::from(format!("group-{schema_ix}-{group}")))
+                            .control(Role::TreeItem, format!("{group}, {}", members.len()))
+                            .aria_expanded(group_open)
                             .h(zpx(24.))
                             .pl(zpx(4.))
                             .pr_2()
@@ -1856,6 +1919,7 @@ impl NexqlDesktopApp {
                         let toggled = object.clone();
                         let chevron = div()
                             .id(("obj-open", object.oid as usize))
+                            .mouse_only()
                             .w(zpx(14.))
                             .flex_shrink_0()
                             .when(opens, |el| {
@@ -1878,6 +1942,20 @@ impl NexqlDesktopApp {
                         rows = rows.child(
                             h_flex()
                                 .id(("obj-row", object.oid as usize))
+                                .control(
+                                    Role::TreeItem,
+                                    format!("{}, {}", object.name, object.kind.label()),
+                                )
+                                .aria_selected(selected)
+                                .when(opens, |el| {
+                                    let table = object.clone();
+                                    el.folds(
+                                        is_open,
+                                        self.on_fold(cx, move |this, _, cx| {
+                                            this.toggle_table(&table, cx)
+                                        }),
+                                    )
+                                })
                                 .group(group.clone())
                                 .h(zpx(24.))
                                 .pl(zpx(4.))
@@ -1922,6 +2000,7 @@ impl NexqlDesktopApp {
                                                     20.,
                                                     12.,
                                                 )
+                                                .mouse_only()
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         cx.stop_propagation();

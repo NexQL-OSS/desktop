@@ -46,6 +46,20 @@ profile (identity validation by Microsoft takes a few days).
 | `TRUSTED_SIGNING_PROFILE` | The certificate profile name (Public Trust). |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Register an app in Entra ID, create a client secret, and give it the role "Trusted Signing Certificate Profile Signer" on the account. |
 
+Public trust is limited by country, for organisations and even more for
+individuals. Check that yours is listed before paying. Otherwise a certificate
+from another authority works too: its key is on a token or in a cloud key
+service, whose client has to be installed on the machine that signs.
+`sign.ps1` then takes `WINDOWS_CERT_SHA1` (the thumbprint) and
+`WINDOWS_TIMESTAMP_URL` instead. The workflow does not set these: add the steps
+of your provider and turn on the two signing steps with them.
+
+When the first signed release is out, add the repository **variable**
+`WINDOWS_SIGNING_REQUIRED` with the value `true`, as for macOS.
+
+A signature does not end the SmartScreen warning at once. It goes away as the
+file is downloaded more, and the count starts again with a new certificate.
+
 The exe is signed right after the build, so the .zip and the .msi both carry the
 signed exe; then the .msi is signed. Timestamps are SHA-256 from
 `timestamp.acs.microsoft.com`. The signing script is `packaging/windows/sign.ps1`.

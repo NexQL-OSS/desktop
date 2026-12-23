@@ -423,8 +423,11 @@ impl NexqlDesktopApp {
             self.icon_button_sized(id, icon, tip, on, 24., 14.)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_find_option(change, cx)))
         };
-        let field =
-            |input: &Entity<InputState>| div().w(zpx(260.)).child(Input::new(input).small());
+        let field = |input: &Entity<InputState>, name: &'static str| {
+            div()
+                .w(zpx(260.))
+                .child(Input::new(input).small().aria_label(name))
+        };
         let gutter = || div().w(zpx(24.)).flex_shrink_0();
         let label_color = if bar.error.is_some() {
             self.c(p.err)
@@ -454,7 +457,7 @@ impl NexqlDesktopApp {
                     this.open_find(replace, window, cx);
                 })),
             )
-            .child(field(&bar.query))
+            .child(field(&bar.query, "Find"))
             .child(toggle(
                 "find-case",
                 LucideIcon::CaseSensitive,
@@ -525,7 +528,7 @@ impl NexqlDesktopApp {
                 .gap_1()
                 .items_center()
                 .child(gutter())
-                .child(field(&bar.replacement))
+                .child(field(&bar.replacement, "Replace with"))
                 .child(
                     self.icon_button_sized(
                         "find-replace-one",

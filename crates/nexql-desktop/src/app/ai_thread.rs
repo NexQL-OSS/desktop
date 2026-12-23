@@ -1,6 +1,7 @@
 //! The conversation with NexQL Bot: messages, the steps it took, and cards
 //! for results, plans and approvals. `ai_view.rs` has the frame around it.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::ops::Range;
 use std::rc::Rc;
@@ -303,6 +304,7 @@ impl NexqlDesktopApp {
     ) -> gpui_kit::Stateful<Div> {
         h_flex()
             .id(id.into())
+            .control(Role::Button, label.clone())
             .h(zpx(22.))
             .max_w(zpx(220.))
             .px_1p5()
@@ -763,6 +765,8 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let header = h_flex()
             .id(("ai-steps", start))
+            .control(Role::Button, title.clone())
+            .aria_expanded(open)
             .w_full()
             .h(zpx(28.))
             .gap_2()
@@ -938,6 +942,7 @@ impl NexqlDesktopApp {
         let hover = self.hover_bg();
         let row = h_flex()
             .id(("ai-step", idx))
+            .control(Role::Button, format!("{title}, {gist}"))
             .w_full()
             .h(zpx(26.))
             .px_1p5()

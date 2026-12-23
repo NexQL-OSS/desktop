@@ -180,9 +180,11 @@ impl NexqlDesktopApp {
                     .text_color(muted),
             )
             .child(
-                div()
-                    .w(zpx(300.))
-                    .child(Input::new(&self.ws.dba.maint_table_input).small()),
+                div().w(zpx(300.)).child(
+                    Input::new(&self.ws.dba.maint_table_input)
+                        .aria_label("Table")
+                        .small(),
+                ),
             )
             .when_some(selected_table, |el, name| {
                 el.child(
@@ -513,9 +515,11 @@ impl NexqlDesktopApp {
                             .text_color(muted),
                     )
                     .child(
-                        div()
-                            .w(zpx(520.))
-                            .child(Input::new(&self.ws.dba.backup_path_input).small()),
+                        div().w(zpx(520.)).child(
+                            Input::new(&self.ws.dba.backup_path_input)
+                                .aria_label("File")
+                                .small(),
+                        ),
                     ),
             )
             .child(actions);

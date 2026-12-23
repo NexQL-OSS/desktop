@@ -353,7 +353,11 @@ impl NexqlDesktopApp {
                     .gap_2()
                     .items_center()
                     .child(self.label("Tables"))
-                    .child(div().w(zpx(240.)).child(Input::new(&form.filter).small()))
+                    .child(
+                        div()
+                            .w(zpx(240.))
+                            .child(Input::new(&form.filter).aria_label("Tables").small()),
+                    )
                     .child(
                         self.icon_label_button(
                             "bak-clear-pick",
@@ -623,9 +627,11 @@ impl NexqlDesktopApp {
                     .items_center()
                     .child(self.muted("File"))
                     .child(
-                        div()
-                            .w(zpx(520.))
-                            .child(Input::new(&form.roles_path_input).small()),
+                        div().w(zpx(520.)).child(
+                            Input::new(&form.roles_path_input)
+                                .aria_label("File for roles")
+                                .small(),
+                        ),
                     ),
             )
             .child(

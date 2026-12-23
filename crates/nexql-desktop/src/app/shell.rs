@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, LazyLock};
 
+use crate::access::{Control as _, Role, Toggled};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::input::{Escape as InputEscape, MoveDown, MoveUp};
@@ -129,9 +130,12 @@ impl NexqlDesktopApp {
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_open = false;
-            self.editor.update(cx, |editor, cx| {
-                editor.focus_handle(cx).focus(window, cx);
-            });
+            // At once: the chosen command may depend on where you are.
+            if !self.leave_dialogs(window, cx) {
+                self.editor.update(cx, |editor, cx| {
+                    editor.focus_handle(cx).focus(window, cx);
+                });
+            }
             cx.notify();
         } else {
             self.open_palette_with("", window, cx);
@@ -173,6 +177,7 @@ impl NexqlDesktopApp {
         };
         let notebook = self.active_rail == RailSection::Notebooks;
         match &command.action {
+            PaletteAction::RunQuery if self.save_edited_value(window, cx) => {}
             PaletteAction::RunQuery if notebook => self.run_notebook_from_key(window, cx),
             PaletteAction::SaveQuery if notebook => self.save_notebook(window, cx),
             PaletteAction::PressToast(index) => {
@@ -254,6 +259,9 @@ impl NexqlDesktopApp {
             PaletteAction::ZoomIn => self.zoom_app(Some(true), window, cx),
             PaletteAction::ZoomOut => self.zoom_app(Some(false), window, cx),
             PaletteAction::ZoomReset => self.zoom_app(None, window, cx),
+            PaletteAction::EditCell => self.edit_cell_with_keys(window, cx),
+            PaletteAction::NextArea => self.go_to_next_area(false, window, cx),
+            PaletteAction::PreviousArea => self.go_to_next_area(true, window, cx),
             PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
             PaletteAction::TogglePanel => self.toggle_panel(cx),
             PaletteAction::MaximizePanel => {
@@ -431,6 +439,7 @@ impl NexqlDesktopApp {
 
         let command_center = h_flex()
             .id("open-palette-btn")
+            .control(Role::Button, "Command palette")
             .w(zpx(520.))
             .max_w(relative(0.5))
             .px_2p5()
@@ -464,6 +473,10 @@ impl NexqlDesktopApp {
 
         let connection_pill = h_flex()
             .id("title-connection")
+            .control(
+                Role::Button,
+                format!("Connection {}, switch", self.short_connection()),
+            )
             .h(zpx(28.))
             .px_2p5()
             .gap_2()
@@ -478,6 +491,10 @@ impl NexqlDesktopApp {
 
         let mode_pill = div()
             .id("toggle-mode-btn")
+            .control(
+                Role::Button,
+                format!("Access mode {}, change", mode_label(self.ws.access_mode)),
+            )
             .h(zpx(22.))
             .px_2p5()
             .flex()
@@ -562,6 +579,8 @@ impl NexqlDesktopApp {
         let item = |id: &'static str, icon: LucideIcon, tip: &'static str, active: bool| {
             div()
                 .id(id)
+                .control(Role::Button, tip)
+                .when(active, |el| el.aria_toggled(Toggled::True))
                 .w(zpx(ACTIVITY_BAR_W))
                 .h(zpx(44.))
                 .relative()
@@ -695,11 +714,21 @@ impl NexqlDesktopApp {
             )
     }
 
+    /// A segment that only shows something.
+    fn status_text(&self) -> gpui_kit::Div {
+        h_flex().px_2().gap_1().items_center().whitespace_nowrap()
+    }
+
     /// One clickable segment of the status bar.
-    fn status_item(&self, id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    fn status_item(
+        &self,
+        id: &'static str,
+        name: impl Into<gpui_kit::SharedString>,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let hover = self.hover_bg();
         h_flex()
             .id(id)
+            .control(Role::Button, name)
             .h(zpx(STATUS_BAR_H - 4.))
             .rounded(zpx(10.))
             .px_2()
@@ -739,12 +768,45 @@ impl NexqlDesktopApp {
         };
         let accent_fg = self.c(self.palette.accent_fg);
 
+        let connection = match (&self.ws.conn, self.live()) {
+            (_, Some(live)) if live.session.is_tunneled() => {
+                format!(
+                    "{} · {}",
+                    self.short_connection(),
+                    live.session.tunnel_label().unwrap_or_default()
+                )
+            }
+            (ConnState::Connecting, _) => {
+                format!("{} · connecting…", self.short_connection())
+            }
+            (ConnState::Disconnected(_), _) => {
+                format!("{} · disconnected", self.short_connection())
+            }
+            (ConnState::Failed(_), _) => {
+                format!("{} · failed", self.short_connection())
+            }
+            (ConnState::Offline, _) if self.ws.profile.is_some() => {
+                format!("{} · not connected", self.short_connection())
+            }
+            _ => self.short_connection(),
+        };
+        let problem_text = match problems {
+            0 => "No problems".to_string(),
+            1 => "1 problem".to_string(),
+            n => format!("{n} problems"),
+        };
+        let row_text = match (truncated_at, self.ws.last_exec_ms) {
+            (Some(limit), Some(ms)) => format!("{rows} rows (limit {limit}) · {ms} ms"),
+            (Some(limit), None) => format!("{rows} rows (limit {limit})"),
+            (None, Some(ms)) => format!("{rows} rows · {ms} ms"),
+            (None, None) => format!("{rows} rows"),
+        };
         let left = h_flex()
             .h_full()
             .gap_1()
             .items_center()
             .child(
-                self.status_item("status-connection")
+                self.status_item("status-connection", connection.clone())
                     .px_2p5()
                     .bg(self.c(self.palette.accent))
                     .text_color(accent_fg)
@@ -756,32 +818,11 @@ impl NexqlDesktopApp {
                         move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
                     })
                     .child(Icon::new(LucideIcon::Plug).size(zpx(12.)))
-                    .child(match (&self.ws.conn, self.live()) {
-                        (_, Some(live)) if live.session.is_tunneled() => {
-                            format!(
-                                "{} · {}",
-                                self.short_connection(),
-                                live.session.tunnel_label().unwrap_or_default()
-                            )
-                        }
-                        (ConnState::Connecting, _) => {
-                            format!("{} · connecting…", self.short_connection())
-                        }
-                        (ConnState::Disconnected(_), _) => {
-                            format!("{} · disconnected", self.short_connection())
-                        }
-                        (ConnState::Failed(_), _) => {
-                            format!("{} · failed", self.short_connection())
-                        }
-                        (ConnState::Offline, _) if self.ws.profile.is_some() => {
-                            format!("{} · not connected", self.short_connection())
-                        }
-                        _ => self.short_connection(),
-                    }),
+                    .child(connection),
             )
             .when(offline, |el| {
                 el.child(
-                    self.status_item("status-connect")
+                    self.status_item("status-connect", "Connect")
                         .bg(self.c(self.palette.bg2))
                         .text_color(self.c(self.palette.fg0))
                         .on_click(cx.listener(|this, _, _, cx| this.connect_current(false, cx)))
@@ -791,7 +832,7 @@ impl NexqlDesktopApp {
             })
             .when(disconnected, |el| {
                 el.child(
-                    self.status_item("status-reconnect")
+                    self.status_item("status-reconnect", "Reconnect")
                         .bg(self.c(self.palette.warn))
                         .text_color(self.c(self.palette.bg0))
                         .on_click(cx.listener(|this, _, _, cx| this.reconnect(cx)))
@@ -800,53 +841,70 @@ impl NexqlDesktopApp {
                 )
             })
             .child(
-                self.status_item("status-mode")
-                    .when_some(mode_color, |el, color| {
-                        el.bg(self.c(color)).text_color(self.c(self.palette.bg0))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_access_mode(cx)))
-                    .child(Icon::new(LucideIcon::Shield).size(zpx(12.)))
-                    .child(mode_label(self.ws.access_mode)),
+                self.status_item(
+                    "status-mode",
+                    format!("Access mode {}, change", mode_label(self.ws.access_mode)),
+                )
+                .when_some(mode_color, |el, color| {
+                    el.bg(self.c(color)).text_color(self.c(self.palette.bg0))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.cycle_access_mode(cx)))
+                .child(Icon::new(LucideIcon::Shield).size(zpx(12.)))
+                .child(mode_label(self.ws.access_mode)),
             )
             .child(
-                self.status_item("status-commit-mode")
-                    .when(manual_commit, |el| {
-                        el.bg(self.ca(self.palette.warn, 0.2))
-                            .text_color(self.c(self.palette.warn))
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_commit_mode(cx)))
-                    .tooltip({
-                        let tip = self.tip("Toggle Auto / Manual commit", "toggle_commit_mode");
-                        move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
-                    })
-                    .child(Icon::new(LucideIcon::GitCommitHorizontal).size(zpx(12.)))
-                    .child(if manual_commit { "Manual" } else { "Auto" }),
+                self.status_item(
+                    "status-commit-mode",
+                    if manual_commit {
+                        "Commit mode manual, change"
+                    } else {
+                        "Commit mode auto, change"
+                    },
+                )
+                .when(manual_commit, |el| {
+                    el.bg(self.ca(self.palette.warn, 0.2))
+                        .text_color(self.c(self.palette.warn))
+                })
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_commit_mode(cx)))
+                .tooltip({
+                    let tip = self.tip("Toggle Auto / Manual commit", "toggle_commit_mode");
+                    move |window, cx| Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(Icon::new(LucideIcon::GitCommitHorizontal).size(zpx(12.)))
+                .child(if manual_commit { "Manual" } else { "Auto" }),
             )
             .when(in_tx, |el| {
                 el.child(
-                    self.status_item("status-tx")
-                        .bg(self.c(if tx_aborted {
-                            self.palette.err
+                    self.status_item(
+                        "status-tx",
+                        if tx_aborted {
+                            "Transaction aborted, roll back"
                         } else {
-                            self.palette.warn
-                        }))
-                        .text_color(self.c(self.palette.bg0))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if tx_aborted {
-                                this.rollback_transaction(cx);
-                            } else {
-                                this.commit_transaction(cx);
-                            }
-                        }))
-                        .child(if tx_aborted {
-                            "Tx aborted · Rollback"
+                            "In a transaction, commit"
+                        },
+                    )
+                    .bg(self.c(if tx_aborted {
+                        self.palette.err
+                    } else {
+                        self.palette.warn
+                    }))
+                    .text_color(self.c(self.palette.bg0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if tx_aborted {
+                            this.rollback_transaction(cx);
                         } else {
-                            "In tx"
-                        }),
+                            this.commit_transaction(cx);
+                        }
+                    }))
+                    .child(if tx_aborted {
+                        "Tx aborted · Rollback"
+                    } else {
+                        "In tx"
+                    }),
                 )
             })
             .child(
-                self.status_item("status-problems")
+                self.status_item("status-problems", problem_text.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_result_tab(ResultTab::Messages);
                         cx.notify();
@@ -859,21 +917,14 @@ impl NexqlDesktopApp {
                         })
                         .size(zpx(12.)),
                     )
-                    .child(match problems {
-                        0 => "No problems".to_string(),
-                        1 => "1 problem".to_string(),
-                        n => format!("{n} problems"),
-                    }),
+                    .child(problem_text),
             )
             .when_some(self.visible_vim_editor(), |el, which| {
-                el.child(
-                    self.status_item("status-vim")
-                        .child(self.vim.get(which).status()),
-                )
+                el.child(self.status_text().child(self.vim.get(which).status()))
             })
             .when(self.ws.running.is_some(), |el| {
                 el.child(
-                    self.status_item("status-running")
+                    self.status_item("status-running", "Running, cancel")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_running(cx)))
                         .child(Icon::new(LucideIcon::LoaderCircle).size(zpx(12.)))
                         .child("Running — click to cancel"),
@@ -885,33 +936,31 @@ impl NexqlDesktopApp {
             .gap_0p5()
             .items_center()
             .child(
-                self.status_item("status-rows")
+                self.status_item("status-rows", row_text.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_result_tab(ResultTab::Results);
                         cx.notify();
                     }))
-                    .child(match (truncated_at, self.ws.last_exec_ms) {
-                        (Some(limit), Some(ms)) => format!("{rows} rows (limit {limit}) · {ms} ms"),
-                        (Some(limit), None) => format!("{rows} rows (limit {limit})"),
-                        (None, Some(ms)) => format!("{rows} rows · {ms} ms"),
-                        (None, None) => format!("{rows} rows"),
-                    }),
+                    .child(row_text),
             )
             .child(
-                self.status_item("status-statements")
+                self.status_text()
                     .child(format!("{} stmt", self.statement_count)),
             )
-            .child(self.status_item("status-lang").child("PostgreSQL"))
+            .child(self.status_text().child("PostgreSQL"))
             .child(
-                self.status_item("status-theme")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_palette_with(":", window, cx)),
-                    )
-                    .child(Icon::new(LucideIcon::Palette).size(zpx(12.)))
-                    .child(self.palette.label.clone()),
+                self.status_item(
+                    "status-theme",
+                    format!("Theme {}, change", self.palette.label),
+                )
+                .on_click(
+                    cx.listener(|this, _, window, cx| this.open_palette_with(":", window, cx)),
+                )
+                .child(Icon::new(LucideIcon::Palette).size(zpx(12.)))
+                .child(self.palette.label.clone()),
             )
             .child(
-                self.status_item("status-mcp")
+                self.status_item("status-mcp", mcp.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_rail = RailSection::Settings;
                         this.settings_page = super::settings_view::SettingsPage::Integrations;
@@ -921,7 +970,7 @@ impl NexqlDesktopApp {
                     .child(mcp),
             )
             .child(
-                self.status_item("status-messages")
+                self.status_item("status-messages", "Messages")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.show_result_tab(ResultTab::Messages);
                         cx.notify();
@@ -1037,6 +1086,10 @@ impl NexqlDesktopApp {
             list = list.child(
                 h_flex()
                     .id(("pal-item", idx))
+                    .control(Role::ListBoxOption, item.label.clone())
+                    .aria_selected(is_selected)
+                    // The arrow keys choose while the cursor stays in the field.
+                    .mouse_only()
                     .h(zpx(30.))
                     .px_2()
                     .gap_2p5()
@@ -1143,9 +1196,11 @@ impl NexqlDesktopApp {
                                     .text_color(fg_muted),
                             )
                             .child(
-                                div()
-                                    .flex_1()
-                                    .child(Input::new(&self.palette_input).appearance(false)),
+                                div().flex_1().child(
+                                    Input::new(&self.palette_input)
+                                        .aria_label("Command")
+                                        .appearance(false),
+                                ),
                             ),
                     )
                     .child(

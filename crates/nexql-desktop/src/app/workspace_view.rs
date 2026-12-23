@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use crate::open_files::{self, SqlFile};
 use gpui_kit::assets::IconName as LucideIcon;
@@ -24,6 +25,7 @@ use nexql_policy::AccessMode;
 use uuid::Uuid;
 
 use super::bot_marks::BotSurface;
+use super::focus_areas::Area;
 use super::object_menu::{self, TabCommand};
 use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
@@ -307,7 +309,12 @@ impl NexqlDesktopApp {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.use_active_tab(cx)),
                         )
-                        .child(Editor::new(&self.editor).h(relative(1.0)).bordered(false)),
+                        .child(
+                            Editor::new(&self.editor)
+                                .aria_label("SQL editor")
+                                .h(relative(1.0))
+                                .bordered(false),
+                        ),
                 )
                 .into_any_element(),
         };
@@ -315,12 +322,14 @@ impl NexqlDesktopApp {
         let body = if !self.panel_open || self.panel_apart() {
             top_pane
         } else if self.panel_maximized {
-            self.render_results_panel(cx).into_any_element()
+            self.area(Area::Results, self.render_results_panel(cx))
+                .into_any_element()
         } else {
             let results = self
                 .render_results_panel(cx)
                 .border_t_1()
                 .border_color(self.c(self.palette.border));
+            let results = self.area(Area::Results, results);
             self.stack(top_pane, results.into_any_element(), cx)
         };
         div().size_full().bg(bg0).child(body).into_any_element()
@@ -361,6 +370,8 @@ impl NexqlDesktopApp {
             tabs = tabs.child(
                 h_flex()
                     .id(("tab-item", idx))
+                    .control(Role::Tab, format!("{}, {runs_on}", tab.title))
+                    .aria_selected(active)
                     .debug_selector(move || format!("tab-item-{idx}"))
                     .group(group.clone())
                     .relative()
@@ -417,6 +428,8 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .id(("tab-close", idx))
+                            .control(Role::Button, "Close tab")
+                            .mouse_only()
                             .size(zpx(18.))
                             .flex()
                             .items_center()
@@ -663,6 +676,14 @@ impl NexqlDesktopApp {
         let fg0 = self.c(self.palette.fg0);
         h_flex()
             .id(("res-tab-btn", tab as usize))
+            .control(
+                Role::Tab,
+                match badge {
+                    Some((count, _)) => format!("{label}, {count}"),
+                    None => label.to_string(),
+                },
+            )
+            .aria_selected(active)
             .relative()
             .h(zpx(26.))
             .px_3()
@@ -892,6 +913,7 @@ impl NexqlDesktopApp {
                         .child(
                             div().flex_1().min_w_0().h_full().child(
                                 DataTable::new(&self.ws.table)
+                                    .accessibility_label("Results")
                                     .stripe(true)
                                     .header_row_height(crate::kit::tpx(56.))
                                     // Rows are a fixed height, so they grow with the text.
@@ -950,6 +972,7 @@ impl NexqlDesktopApp {
                                 .child(
                                     div()
                                         .id(("msg-error-pos", orig_idx))
+                                        .control(Role::Link, format!("Go to {pos_label}"))
                                         .px_1()
                                         .rounded(zpx(4.))
                                         .cursor_pointer()

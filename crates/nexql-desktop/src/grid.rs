@@ -638,7 +638,7 @@ fn page_row_matches(page: &ResultPage, row: usize, filters: &[(usize, String, bo
 }
 
 /// Collapses a cell to one bounded line.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     let mut out: String = text
         .chars()
         .take(MAX_CELL_CHARS)
@@ -749,6 +749,7 @@ impl TableDelegate for ResultGridDelegate {
         cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         let label = self.column(col_ix, cx).name;
+        let name = label.clone();
         let source = self.layout.source(col_ix).unwrap_or(col_ix);
         let active = self.column_filter(source).is_some();
         let input = self.ensure_filter_input(source, window, cx);
@@ -764,7 +765,12 @@ impl TableDelegate for ResultGridDelegate {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .id(("col-filter", source))
             .on_click(|_, _, cx| cx.stop_propagation())
-            .child(Input::new(&input).xsmall().cleanable(true));
+            .child(
+                Input::new(&input)
+                    .aria_label(format!("Filter {name}"))
+                    .xsmall()
+                    .cleanable(true),
+            );
         if let Some(color) = highlight {
             input_el = input_el.border_l_2().border_color(color).pl_1();
         }

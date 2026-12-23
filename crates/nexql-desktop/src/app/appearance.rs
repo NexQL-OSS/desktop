@@ -13,6 +13,7 @@ use gpui_kit::{
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection};
+use crate::access::{Control as _, Role};
 use crate::kit::{tpx, zpx};
 use crate::settings::{
     EDITOR_FONT_SIZES, INDENT_WIDTHS, Settings, UI_FONT_SIZE, UI_FONT_SIZES, zoom_step,
@@ -452,6 +453,8 @@ impl NexqlDesktopApp {
             list = list.child(
                 div()
                     .id(("font-row", index))
+                    .control(Role::ListBoxOption, label.to_string())
+                    .aria_selected(&name == chosen)
                     .debug_selector(move || format!("font-row-{index}"))
                     .flex_shrink_0()
                     .px_2()
@@ -479,7 +482,11 @@ impl NexqlDesktopApp {
         }
         v_flex()
             .gap_1p5()
-            .child(Input::new(&self.settings_form.font_filter).small())
+            .child(
+                Input::new(&self.settings_form.font_filter)
+                    .aria_label("Search fonts")
+                    .small(),
+            )
             .child(list)
     }
 
@@ -622,6 +629,7 @@ impl NexqlDesktopApp {
             "Wrap long lines instead of scrolling sideways.",
             self.toggle(
                 "word-wrap-btn",
+                "Word wrap",
                 settings.word_wrap,
                 cx,
                 |this, on, window, cx| this.change_appearance(window, cx, |s| s.word_wrap = on),
@@ -632,6 +640,7 @@ impl NexqlDesktopApp {
             "Format SQL when a query or notebook is saved. Only white space and keyword case change.",
             self.toggle(
                 "format-on-save-btn",
+                "Format on save",
                 settings.format_on_save,
                 cx,
                 |this, on, window, cx| {
@@ -644,6 +653,7 @@ impl NexqlDesktopApp {
             "Ask for values of :name and $1 placeholders before running or explaining SQL.",
             self.toggle(
                 "ask-parameters-btn",
+                "Ask for parameters",
                 settings.ask_parameters,
                 cx,
                 |this, on, window, cx| {

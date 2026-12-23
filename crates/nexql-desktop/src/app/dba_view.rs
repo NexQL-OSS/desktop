@@ -1,5 +1,6 @@
 //! The DBA panel: dashboard, activity, lock tree, maintenance and backup.
 
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -578,6 +579,8 @@ impl NexqlDesktopApp {
             strip = strip.child(
                 div()
                     .id(("dba-tab", idx))
+                    .control(Role::Tab, *label)
+                    .aria_selected(active)
                     .relative()
                     .h_full()
                     .px_2p5()

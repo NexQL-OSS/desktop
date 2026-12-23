@@ -31,6 +31,17 @@ pub(super) struct WholeTablePrompt {
     focused: bool,
 }
 
+impl WholeTablePrompt {
+    fn title(&self) -> &'static str {
+        let truncates = |c: &WholeTableChange| c.kind == WholeTableKind::Truncate;
+        if self.changes.iter().all(truncates) {
+            "Empty the whole table?"
+        } else {
+            "Run without a condition?"
+        }
+    }
+}
+
 /// What one table loses, for the question and for approval cards.
 pub(super) fn describe(change: &WholeTableChange, rows: Option<i64>) -> String {
     let name = change.name();
@@ -224,16 +235,29 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// The dialog in words, for screen readers.
+    pub(super) fn whole_table_text(&self) -> (String, String) {
+        let Some(prompt) = self.ws.whole_table.as_ref() else {
+            return Default::default();
+        };
+        let mut text: Vec<String> = prompt
+            .changes
+            .iter()
+            .zip(&prompt.estimates)
+            .map(|(change, rows)| describe(change, *rows))
+            .collect();
+        text.push(format!("Connection: {}.", self.target_name(&self.ws.key())));
+        if self.on_production() {
+            text.push("This is production.".into());
+        }
+        (prompt.title().to_string(), text.join(" "))
+    }
+
     pub(super) fn render_whole_table_prompt(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(prompt) = self.ws.whole_table.as_ref() else {
             return div().into_any_element();
         };
-        let truncates = |c: &WholeTableChange| c.kind == WholeTableKind::Truncate;
-        let title = if prompt.changes.iter().all(truncates) {
-            "Empty the whole table?"
-        } else {
-            "Run without a condition?"
-        };
+        let title = prompt.title();
         let more = prompt.changes.len().saturating_sub(TABLES_LISTED);
         let production = self.on_production();
         div()

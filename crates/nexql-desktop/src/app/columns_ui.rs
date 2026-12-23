@@ -11,6 +11,7 @@ use gpui_kit::{
 use super::NexqlDesktopApp;
 use super::result_view::ViewTarget;
 use super::ui::TextScale as _;
+use crate::access::{Control as _, Role};
 use crate::column_layout::ColumnLayout;
 use crate::grid::change_columns;
 use crate::kit::zpx;
@@ -102,6 +103,7 @@ impl NexqlDesktopApp {
         Some(
             h_flex()
                 .id("hidden-columns-chip")
+                .control(Role::Button, format!("{label}, show every column"))
                 .gap_1()
                 .items_center()
                 .px_1p5()

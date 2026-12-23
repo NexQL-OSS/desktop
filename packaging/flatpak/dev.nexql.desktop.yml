@@ -27,8 +27,16 @@ finish-args:
   - --device=dri
   # Passwords live in the OS keyring (Secret Service).
   - --talk-name=org.freedesktop.secrets
-  # SSH tunnels use russh in process and read the agent from SSH_AUTH_SOCK.
+  # SSH tunnels: the agent, key files, and known_hosts, where an approved host
+  # key is written.
   - --socket=ssh-auth
+  - --filesystem=~/.ssh
+  # Passwords and certificates kept where psql keeps them.
+  - --filesystem=~/.pgpass:ro
+  - --filesystem=~/.postgresql:ro
+  # A server on this computer. One whose socket is in /tmp is reached over
+  # localhost: the sandbox has a /tmp of its own.
+  - --filesystem=/run/postgresql
   # The shared config and schema index (ADR-006), so VS Code and nexql-mcp see
   # the same profiles. Nothing else under $HOME is opened.
   - --filesystem=~/.config/nexql:create
@@ -42,7 +50,8 @@ modules:
   - name: nexql-desktop
     buildsystem: simple
     build-commands:
-      - install -Dm755 nexql-desktop /app/bin/nexql-desktop
+      - install -Dm755 nexql-desktop /app/libexec/nexql-desktop
+      - install -Dm755 nexql-desktop.sh /app/bin/nexql-desktop
       # Flatpak wants every exported file named after the app id.
       - sed -e 's/^Icon=.*/Icon=dev.nexql.desktop/' nexql-desktop.desktop > dev.nexql.desktop.desktop
       - install -Dm644 dev.nexql.desktop.desktop /app/share/applications/dev.nexql.desktop.desktop
@@ -73,3 +82,5 @@ modules:
         sha256: 9c826067ea1eb3b84959c87409ebb772111d445763c741b705d737be4c014dcf
       - type: file
         path: dev.nexql.desktop.metainfo.xml
+      - type: file
+        path: nexql-desktop.sh

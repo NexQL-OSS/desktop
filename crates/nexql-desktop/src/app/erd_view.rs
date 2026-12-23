@@ -15,6 +15,7 @@ use nexql_desktop_engine::{CatalogColumn, DbObject, ForeignKeyEdge, ObjectKind};
 use super::ddl_dialog::DialogKind;
 use super::ui::{Btn, PANEL_HEADER_H, RADIUS, TextScale as _};
 use super::{NexqlDesktopApp, RailSection};
+use crate::access::{Control as _, Role};
 use crate::erd_svg::{self, ErdSvgTheme};
 use crate::kit::zpx;
 
@@ -557,6 +558,7 @@ impl NexqlDesktopApp {
 
             let card = v_flex()
                 .id(("erd-card", idx))
+                .control(Role::Button, format!("Table {}", node.table.name))
                 .absolute()
                 .left(zpx(node.x))
                 .top(zpx(node.y))

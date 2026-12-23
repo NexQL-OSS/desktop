@@ -1,6 +1,7 @@
 //! NexQL Desktop as a library: [`run`] starts the app. The `nexql-desktop`
 //! binary calls it with no extensions; other builds pass theirs (see [`ext`]).
 
+pub mod access;
 mod access_memory;
 mod ai_keys;
 mod app;
@@ -436,10 +437,10 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         extensions,
     };
 
-    #[cfg(feature = "crash-at-start")]
-    std::process::abort();
+    if cfg!(feature = "crash-at-start") {
+        std::process::abort();
+    }
 
-    #[cfg_attr(feature = "crash-at-start", allow(unreachable_code))]
     gpui_kit::application()
         .with_assets(AllAssets)
         .run(move |cx| {

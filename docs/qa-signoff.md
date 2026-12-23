@@ -21,4 +21,6 @@ Steps and cell values: `docs/qa-matrix.md`. Every cell needs a value.
 | THEME-SYSTEM: follow the system, switch the system between light and dark while NexQL runs | | | | | |
 | COLUMNS: hide, pin, drag a header, restart, export | | | | | |
 | Shortcuts: Run, palette, find, sidebar from the editor | | | | | |
+| ROLLBACK: end the updated app hard three times, go back, find everything as it was | | | | | |
+| ACCESS: connect, run, read a cell, edit and commit with a screen reader and no mouse | | | | | |
 | Tester, date | | | | | |

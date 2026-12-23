@@ -21,6 +21,7 @@ use gpui_kit::{
 use super::dba_view::{DbaReply, DbaTab};
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
+use crate::access::{Control as _, Role};
 use crate::dashboard::fmt_bytes;
 use crate::kit::{Btn, zpx};
 use crate::server_log::{
@@ -342,7 +343,11 @@ impl NexqlDesktopApp {
             .gap_2()
             .items_center()
             .flex_wrap()
-            .child(div().w(zpx(300.)).child(Input::new(&s.search).small()))
+            .child(
+                div()
+                    .w(zpx(300.))
+                    .child(Input::new(&s.search).aria_label("Search the log").small()),
+            )
             .child(sev_filters)
             .child(div().flex_1())
             .child(
@@ -558,6 +563,7 @@ impl NexqlDesktopApp {
 
             let mut line = h_flex()
                 .id(("log-entry", entry_idx))
+                .control(Role::ListItem, format!("{}, {first_line}", entry.severity))
                 .py_1()
                 .items_center()
                 .text_ui()

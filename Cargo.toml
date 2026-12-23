@@ -93,6 +93,8 @@ russh = { version = "0.66.2", default-features = false, features = [
     "key-ecdsa", "key-rsa", "key-encryption",
 ] }
 async-trait = "0.1"
+syn = { version = "2", features = ["full", "visit"] }
+proc-macro2 = { version = "1", features = ["span-locations"] }
 thiserror = "2"
 tracing = "0.1"
 chrono = { version = "0.4", features = ["serde"] }

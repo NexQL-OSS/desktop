@@ -107,6 +107,16 @@ jobs:
           echo "Signing is required, but the signing secrets are missing" >&2
           exit 1
 
+      # The same for Windows, with WINDOWS_SIGNING_REQUIRED.
+      - name: Refuse an unsigned Windows release
+        if: >-
+          runner.os == 'Windows' && env.WIN_SIGN != 'true'
+          && startsWith(github.ref, 'refs/tags/v') && vars.WINDOWS_SIGNING_REQUIRED == 'true'
+        shell: bash
+        run: |
+          echo "Signing is required, but the signing secrets are missing" >&2
+          exit 1
+
       # Signing comes before every package, so the archive, the installer and
       # the checksums made later in `publish` all see the signed file.
       - name: Import macOS signing certificate

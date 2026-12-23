@@ -15,6 +15,7 @@ use gpui_kit::{
 
 use super::ui::{Btn, TextScale as _};
 use super::{NexqlDesktopApp, RailSection, ResultTab};
+use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 
 /// Most of a text export shown in the preview pane.
@@ -496,6 +497,8 @@ impl NexqlDesktopApp {
                 let hover = self.hover_bg();
                 let row = h_flex()
                     .id(("export-row", idx))
+                    .control(Role::ListItem, entry.name.clone())
+                    .aria_selected(selected)
                     .debug_selector(move || format!("export-row-{idx}"))
                     .px_2()
                     .py_1p5()

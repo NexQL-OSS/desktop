@@ -391,6 +391,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "edit_cell",
+        "Edit the selected cell",
+        "Opens its value for editing; Run keeps the change",
+        Group::Results,
+        "f2",
+        PaletteAction::EditCell,
+        true,
+    ),
+    c(
         "toggle_edit_mode",
         "Toggle row editing",
         "Edit rows of a single-table result",
@@ -533,6 +542,24 @@ pub static COMMANDS: &[Command] = &[
         "ctrl-shift-u",
         PaletteAction::DiscardEdits,
         true,
+    ),
+    c(
+        "next_area",
+        "Go to the next part of the window",
+        "Explorer, editor, results, assistant",
+        Group::Layout,
+        "f6",
+        PaletteAction::NextArea,
+        false,
+    ),
+    c(
+        "previous_area",
+        "Go to the previous part of the window",
+        "Assistant, results, editor, explorer",
+        Group::Layout,
+        "shift-f6",
+        PaletteAction::PreviousArea,
+        false,
     ),
     c(
         "zoom_in",
@@ -1392,5 +1419,27 @@ mod tests {
             );
         }
         assert!(seen > 30, "found only {seen} actions");
+    }
+
+    /// docs/stable.md.
+    #[test]
+    fn every_command_id_of_1_0_is_still_known() {
+        let listed: Vec<&str> = include_str!("../tests/stable-1.x/commands.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .collect();
+        for id in &listed {
+            assert!(
+                find(id).is_some() || RETIRED.contains(id),
+                "{id} is in people's keymap.json"
+            );
+        }
+        for command in COMMANDS {
+            assert!(
+                listed.contains(&command.id),
+                "add {} to tests/stable-1.x/commands.txt",
+                command.id
+            );
+        }
     }
 }
