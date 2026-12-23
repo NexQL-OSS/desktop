@@ -339,7 +339,7 @@ fn describable_select(root: Option<&NodeEnum>) -> bool {
 /// simple-query message runs on one server from start to end, so the statement
 /// exists exactly as long as it is needed. Nothing is executed: `PREPARE` only
 /// parses and plans. The result types are read through `to_jsonb` so servers
-/// before PostgreSQL 14 (no `result_types` column) return no rows instead of
+/// before PostgreSQL 16 (no `result_types` column) return no rows instead of
 /// failing and leaving the statement behind.
 fn describe_types_sql(name: &str, sql: &str) -> String {
     format!(

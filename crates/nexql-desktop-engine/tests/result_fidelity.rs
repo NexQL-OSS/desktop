@@ -70,6 +70,8 @@ async fn last_set(session: &PinnedSession, sql: &str) -> (Vec<ColumnSchema>, Vec
     (schema, pages)
 }
 
+const BOOL_EXPR: &str = "g % 3 = 0";
+
 /// Value expressions, each over `g` (1..=3000). Rows past the first page mix in
 /// NULL and the special values, so the first page can be stored compactly while
 /// later pages must fall back to text.
@@ -85,7 +87,7 @@ const EXPRS: &[&str] = &[
     "(g % 32000)::int2",
     "g * 700000 * CASE WHEN g % 2 = 0 THEN 1 ELSE -1 END",
     "(g::int8 * 3074457345618258) * CASE WHEN g % 2 = 0 THEN 1 ELSE -1 END",
-    "g % 3 = 0",
+    BOOL_EXPR,
     "CASE WHEN special THEN 'NaN'::numeric ELSE (g / 7.0)::numeric END",
     "CASE WHEN special THEN '-Infinity'::float8 ELSE g / 7.0::float8 END",
     "(g / 3.0)::float4",
@@ -137,7 +139,7 @@ fn compare(schema: &[ColumnSchema], page: &ResultPage, label: &str) {
             let shown = page.text_at(row, col).expect("cell in range");
             let mut sent = page.text_at(row, col + n).expect("cell in range");
             // `bool::text` spells out true/false; the wire form is t/f.
-            if schema[col].pg_type == "bool" {
+            if EXPRS[col] == BOOL_EXPR {
                 sent = sent.map(|s| if s == "true" { "t" } else { "f" }.to_string());
             }
             assert_eq!(
@@ -163,6 +165,9 @@ async fn displayed_text_equals_server_text_under_every_session_setting() {
         ("Pacific/Chatham", "German", "postgres", 1),
         ("America/Los_Angeles", "SQL, MDY", "iso_8601", 2),
     ];
+    // A server before 16 cannot tell them behind a transaction pooler.
+    let types_known = std::env::var("NEXQL_TEST_POOLER").as_deref() != Ok("transaction")
+        || session.server_major().expect("the server says its version") >= 16;
     let query = fidelity_query();
     let spill_dir = tempfile::tempdir().expect("temp dir");
     for (tz, datestyle, intervalstyle, float_digits) in settings {
@@ -174,6 +179,9 @@ async fn displayed_text_equals_server_text_under_every_session_setting() {
         );
         let (schema, pages) = last_set(&session, &script).await;
         assert_eq!(schema.len(), EXPRS.len() * 2, "{label}");
+        let bool_at = EXPRS.iter().position(|e| *e == BOOL_EXPR).unwrap();
+        let wanted = if types_known { "bool" } else { "" };
+        assert_eq!(schema[bool_at].pg_type, wanted, "{label}");
         assert_eq!(
             pages.iter().map(|p| p.row_count).sum::<usize>(),
             3000,
