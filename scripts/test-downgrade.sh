@@ -45,7 +45,18 @@ step new read back.db
 step old write forward.db
 step new read forward.db
 step old read forward.db
-# The copy made before the update is one the old version can use as well.
-cp "$SHARED"/forward.db.v*.bak "$SHARED/copy.db"
-step old read copy.db
+# The copy made before the update is one the old version can use as well. There
+# is one when this version changed the database.
+schema() {
+  sed -n 's/^pub const CURRENT_SCHEMA_VERSION: i64 = \([0-9]*\);$/\1/p' \
+    "$1/crates/nexql-state/src/migrations.rs" | grep .
+}
+before="$(schema "$OLD_DIR")"
+after="$(schema .)"
+if [ "$before" != "$after" ]; then
+  cp "$SHARED"/forward.db.v*.bak "$SHARED/copy.db"
+  step old read copy.db
+else
+  echo "== both use database version $after, so there is no copy to read"
+fi
 echo "Both versions read each other's database."
