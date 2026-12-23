@@ -1001,10 +1001,13 @@ impl NexqlDesktopApp {
         let (events, mut event_rx) = mpsc::unbounded_channel();
         cx.spawn_in(window, async move |this, cx| {
             while let Some(event) = event_rx.recv().await {
-                if this
-                    .update_in(cx, |app, window, cx| app.handle_event(event, window, cx))
-                    .is_err()
-                {
+                // Through this window, not the one the app was last touched
+                // from (`update_in`): that one may have closed, and nothing
+                // would be received here any more.
+                let handled = cx.update(|window, cx| {
+                    this.update(cx, |app, cx| app.handle_event(event, window, cx))
+                });
+                if !matches!(handled, Ok(Ok(()))) {
                     break;
                 }
             }

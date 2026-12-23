@@ -25,6 +25,7 @@ Updates are signed and can be undone, the main tasks work with a screen reader a
 ### Fixed
 
 - Closing the command palette goes back to where you were, not always to the editor.
+- With two windows open, closing one could leave the other without results, connections or messages until a restart.
 
 ## [0.4.0] - Unreleased
 

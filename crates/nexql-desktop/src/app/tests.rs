@@ -5142,6 +5142,34 @@ fn closing_and_restarting_ask_about_the_right_windows(cx: &mut TestAppContext) {
     });
 }
 
+/// Another window that shows the app, or did something in it, may close at any
+/// time.
+#[gpui_kit::test]
+fn results_still_arrive_after_another_window_closes(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    let shared = app.clone();
+    let other = cx.add_window(|window, cx| Root::new(shared, window, cx));
+    let mut second = VisualTestContext::from_window(other.into(), &cx);
+    draw(&mut second);
+    second.update(|window, _| window.remove_window());
+
+    app.update(&mut cx, |app, _| {
+        let failed = UiEvent::ConnectFailed {
+            workspace: app.ws.id,
+            error: crate::profiles::ConnectError::Failed("no such host".into()),
+        };
+        app.events.send(failed).unwrap();
+    });
+    cx.run_until_parked();
+    app.read_with(&cx, |app, _| {
+        assert!(matches!(
+            &app.ws.conn,
+            crate::app::connect::ConnState::Failed(_)
+        ));
+    });
+}
+
 #[gpui_kit::test]
 fn keys_pressed_in_one_window_stay_in_it(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
