@@ -61,13 +61,33 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           mkdir -p qa-out
-          # Bottle downloads fail now and then; brew keeps what it already has.
-          for attempt in 1 2 3; do
-            brew install postgresql@17 && break
-            [ "$attempt" -lt 3 ] || exit 1
-            sleep $((attempt * 20))
-          done
-          PGBIN="$(brew --prefix postgresql@17)/bin"
+          if [ "$(uname -m)" = arm64 ]; then
+            # Bottle downloads fail now and then; brew keeps what it already has.
+            for attempt in 1 2 3; do
+              brew install postgresql@17 && break
+              [ "$attempt" -lt 3 ] || exit 1
+              sleep $((attempt * 20))
+            done
+            PGBIN="$(brew --prefix postgresql@17)/bin"
+          else
+            # Homebrew has no Intel bottles any more: its PostgreSQL would build
+            # eleven packages from source, CMake among them, for 45 minutes and
+            # more. PostgreSQL itself only needs ICU for what the tests use.
+            brew install icu4c@79
+            PKG_CONFIG_PATH="$(brew --prefix icu4c@79)/lib/pkgconfig"
+            export PKG_CONFIG_PATH
+            name=postgresql-17.12
+            cd "$RUNNER_TEMP"
+            curl -fsSLO --retry 5 "https://ftp.postgresql.org/pub/source/v17.12/$name.tar.bz2"
+            echo "9cf136a703d8ee2f83465c43be4e9e8e7930c82b0bfba13be7e2537be769ac55  $name.tar.bz2" | shasum -a 256 -c -
+            tar xjf "$name.tar.bz2"
+            cd "$name"
+            ./configure --prefix="$RUNNER_TEMP/pg17" --with-icu >"$GITHUB_WORKSPACE/qa-out/postgres-build.log"
+            make -s -j"$(sysctl -n hw.ncpu)" world-bin >>"$GITHUB_WORKSPACE/qa-out/postgres-build.log"
+            make -s install-world-bin >>"$GITHUB_WORKSPACE/qa-out/postgres-build.log"
+            cd "$GITHUB_WORKSPACE"
+            PGBIN="$RUNNER_TEMP/pg17/bin"
+          fi
           echo "$PGBIN" >> "$GITHUB_PATH"
           "$PGBIN/initdb" -D "$RUNNER_TEMP/pgdata" -U postgres --auth=trust -E UTF8 >/dev/null
           "$PGBIN/pg_ctl" -D "$RUNNER_TEMP/pgdata" -l qa-out/postgres.log \
