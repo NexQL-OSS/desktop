@@ -165,6 +165,164 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 
 ![A notebook cell with its result drawn as a bar chart](docs/images/notebook.webp)
 
+## How it compares
+
+Measured against five other free PostgreSQL tools on one Linux laptop (Core i5-9300H, 16 GB) with PostgreSQL 17, in December 2026. Bold is the best in the row.
+
+| Startup and idle (NexQL 0.3.0) | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|---:|---:|---:|---:|---:|---:|
+| Ready to use | **0.53 s** | 5.16 s | 6.07 s | 3.47 s | 1.53 s | 1.77 s |
+| First window | **0.28 s** | 0.33 s | 3.32 s | 2.47 s | **0.28 s** | 0.77 s |
+| Idle memory | **175 MB** | 609 MB | 624 MB | 878 MB | 396 MB | 445 MB |
+| Idle CPU, one core | **0.23%** | 1.40% | 0.97% | 1.80% | 0.73% | 0.97% |
+| Size on disk | **81 MB** | 711 MB | 222 MB | 1,132 MB | 551 MB | 360 MB |
+
+| Large results (NexQL 0.2.3) | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|---:|---:|---:|---:|---:|---:|
+| 100,000 rows: time to show | **0.76 s** | 16.4 s | 48.4 s | 9.12 s | 2.20 s | 2.89 s |
+| 100,000 rows: peak memory | **279 MB** | 2,663 MB | 1,086 MB | 1,863 MB | 737 MB | 916 MB |
+| 1,000,000 rows: time to show | **4.20 s** | not reached | not reached | not reached | 12.9 s | 27.5 s |
+| 1,000,000 rows: peak memory | **726 MB** | not reached | not reached | not reached | 815 MB | 3,446 MB |
+| Most rows shown | **1,000,000** | 250,000 | 250,000 | 500,000 | **1,000,000** | **1,000,000** |
+| Scrolling 10 s: CPU time | **1.79 s** | 13.9 s | 3.33 s | 12.8 s | 4.42 s | 3.56 s |
+| 30 queries in a row: CPU time | **0.89 s** | 14.3 s | 33.3 s | 6.65 s | 8.91 s | 12.8 s |
+| 30 queries in a row: total time | 8.37 s | 19.0 s | 25.6 s | **5.19 s** | 12.1 s | 11.7 s |
+
+- **What was measured.** Medians of 5 starts and of 3 runs with large results. No app connects at startup. Each step had a limit of 2 minutes and 6 GB of memory; "not reached" means the tool hit a limit or stopped responding at a smaller size.
+- **Versions.** pgAdmin 9.20, DBeaver 26.3.1, Beekeeper Studio 6.3.5, DbGate 7.4.0, Antares 1.0.0. They were measured on 21 and 22 December, NexQL 0.3.0 on 24 December. The large results have not been measured again with 0.3.0.
+- **Row limits were lifted.** By default DBeaver fetches 200 rows at a time and pgAdmin shows 1,000 per page, so everyday use of both is quicker than this table suggests.
+- **Where NexQL does not lead.** DbGate opens its window as fast and needs hardly more memory for a million rows than for 10,000. Beekeeper finishes 30 queries sooner.
+
+Charts, raw data and how to repeat it: [benchmark page](bench/public/README.md).
+
+### Features
+
+NexQL 0.3.0 was checked against its source and tests. The other tools were checked against their own documentation, not by hand, in December 2026. "Paid" means a paid edition has it, and "?" that the documentation does not say. The last 7 rows are everything on the list that NexQL lacks and another free edition has.
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Graphical EXPLAIN / execution plan viewer | Yes | Yes | Yes | Partly | No | No |
+| SQL notebooks (cell-based, .pgsql) | Yes | No | No | No | No | No |
+| AI assistant / chat | Yes | Yes | Partly | Paid | Paid | Yes |
+| Directly edit query results | Yes | Yes | ? | Paid | Paid | ? |
+| Table data comparison | Yes | No | Paid | No | Paid | No |
+| Schema diff / compare | Yes | Yes | Paid | Partly | Paid | No |
+| ER diagram viewer | Yes | Yes | Yes | Paid | Yes | Yes |
+| Native backup/restore UI (pg_dump/pg_restore) | Yes | Yes | Yes | Paid | Partly | Partly |
+| Job scheduling (pgAgent / pg_cron) | Yes | Yes | Paid | No | No | Partly |
+| Role/user and permission management | Yes | Yes | Yes | No | No | Yes |
+| Monitoring dashboard and result charts | Yes | Yes | Partly | No | Paid | No |
+| Import from other tools (connections/settings) | Yes | No | Yes | No | Partly | Partly |
+| Vim keybindings mode | Yes | No | No | Yes | Yes | No |
+| Command palette | Yes | No | No | No | No | Yes |
+| PHI redaction and encrypted audit log | Yes | No | No | No | No | No |
+| Localization / translated UI | No | Yes | Yes | Yes | Yes | Yes |
+| Multiple database engines (beyond PostgreSQL) | No | No | Yes | Yes | Yes | Yes |
+| PostGIS geometry / spatial viewer | No | Yes | Yes | Partly | No | No |
+| Mock / fake data generation | No | No | Paid | Partly | No | Yes |
+| Web / server deployment mode | No | Yes | No | No | Yes | No |
+| Grouping rows in result grid | No | No | Yes | No | Paid | No |
+| PL/pgSQL procedural debugger | No | Yes | Paid | No | No | No |
+
+<details>
+<summary><b>All 57 features</b></summary>
+
+**Editor and queries**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Multi-tab SQL editor with syntax highlighting | Yes | Yes | Yes | Yes | Yes | Yes |
+| Schema-aware SQL autocomplete | Yes | Yes | Yes | Yes | Yes | Yes |
+| Graphical EXPLAIN / execution plan viewer | Yes | Yes | Yes | Partly | No | No |
+| Searchable query history | Yes | Yes | Yes | Yes | Yes | Yes |
+| Saved snippets / SQL templates | Yes | Yes | Yes | Partly | Partly | Partly |
+| Visual query builder / query designer | No | No | Paid | No | Paid | No |
+| Grouping rows in result grid | No | No | Yes | No | Paid | No |
+| Scripting / macros (recorded macros or script automation) | Partly | Yes | Yes | No | Yes | No |
+| SQL formatter | Yes | Partly | Yes | ? | Yes | Yes |
+| Open/save .sql files and restore tabs | Yes | Yes | Yes | Yes | Yes | Yes |
+| SQL notebooks (cell-based, .pgsql) | Yes | No | No | No | No | No |
+
+**AI**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| AI assistant / chat | Yes | Yes | Partly | Paid | Paid | Yes |
+
+**Data**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Inline table data editing | Yes | Yes | Yes | Yes | Yes | Yes |
+| Directly edit query results | Yes | Yes | ? | Paid | Paid | ? |
+| Import data from files (CSV/JSON/SQL) | Yes | Yes | Yes | Paid | Yes | Partly |
+| Export results (CSV/JSON and more) | Yes | Partly | Yes | Partly | Yes | Yes |
+| Native backup/restore UI (pg_dump/pg_restore) | Yes | Yes | Yes | Paid | Partly | Partly |
+| Table data comparison | Yes | No | Paid | No | Paid | No |
+| Mock / fake data generation | No | No | Paid | Partly | No | Yes |
+| PostGIS geometry / spatial viewer | No | Yes | Yes | Partly | No | No |
+| Filter and sort data grid | Yes | Yes | Yes | Yes | Yes | Yes |
+| Manual commit / transaction control | Yes | Yes | Yes | Yes | Yes | Yes |
+| Foreign-key / master-detail navigation | Yes | ? | Yes | Yes | Paid | Yes |
+| Import from other tools (connections/settings) | Yes | No | Yes | No | Partly | Partly |
+
+**Schema**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Database object browser / tree | Yes | Yes | Yes | Yes | Yes | Yes |
+| ER diagram viewer | Yes | Yes | Yes | Paid | Yes | Yes |
+| ERD design with DDL generation | Yes | Yes | Paid | No | ? | No |
+| Schema diff / compare | Yes | Yes | Paid | Partly | Paid | No |
+| No-code table creator / editor | Yes | Yes | Yes | Yes | Yes | Yes |
+| Create/edit indexes, foreign keys and constraints | Yes | Yes | Yes | Yes | Yes | Yes |
+| Partition management | Partly | Yes | Yes | ? | No | No |
+| Tablespace management | Partly | Yes | Yes | No | No | No |
+| Foreign data wrappers / foreign tables UI | Yes | Yes | Yes | No | No | No |
+| Event trigger management | Yes | Yes | Yes | No | No | No |
+| Extensions management UI | Yes | Yes | Yes | No | No | No |
+| Maintenance dialogs (VACUUM/ANALYZE/REINDEX) | Yes | Yes | Yes | No | No | No |
+| View/generate DDL scripts for objects | Yes | Yes | Yes | Partly | ? | ? |
+| Role/user and permission management | Yes | Yes | Yes | No | No | Yes |
+| Bulk grant wizard | Partly | Yes | No | No | No | No |
+| PL/pgSQL procedural debugger | No | Yes | Paid | No | No | No |
+| Persisted/offline schema index | Partly | No | No | No | No | No |
+
+**Server**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Server activity / session monitor with kill | Yes | Yes | Yes | No | Yes | Yes |
+| Monitoring dashboard and result charts | Yes | Yes | Partly | No | Paid | No |
+| Job scheduling (pgAgent / pg_cron) | Yes | Yes | Paid | No | No | Partly |
+
+**Connections**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| SSH tunnel connections | Yes | Yes | Yes | Yes | Yes | Yes |
+| SSL/TLS connections | Yes | Yes | Yes | Yes | Yes | Yes |
+| Organize connections in folders | Yes | Yes | Yes | Yes | ? | Yes |
+| Read-only connection mode | Yes | ? | Yes | Yes | Yes | Yes |
+| PHI redaction and encrypted audit log | Yes | No | No | No | No | No |
+
+**Platform**
+
+| Feature | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+|---|:---:|:---:|:---:|:---:|:---:|:---:|
+| Multiple database engines (beyond PostgreSQL) | No | No | Yes | Yes | Yes | Yes |
+| Web / server deployment mode | No | Yes | No | No | Yes | No |
+| Plugin / extension system | Partly | ? | Partly | Partly | No | No |
+| Multi-window / split workspace | Yes | ? | ? | Yes | ? | Partly |
+| Localization / translated UI | No | Yes | Yes | Yes | Yes | Yes |
+| Keyboard and screen-reader accessibility | Yes | ? | ? | ? | ? | Yes |
+| Vim keybindings mode | Yes | No | No | Yes | Yes | No |
+| Command palette | Yes | No | No | No | No | Yes |
+
+</details>
+
+The source for every cell is in [`bench/features.json`](bench/features.json). Something wrong or out of date? [Tell us](https://github.com/NexQL-OSS/desktop/issues).
+
 ## Keys
 
 On macOS, read `Ctrl` as `Cmd`. The chords that start with `Ctrl+G` and `Ctrl+L`, and `Ctrl+Tab`, stay on `Ctrl`; replace is `Cmd+Alt+F`. **Settings › Editor & keys** can switch all of them back to `Ctrl`.

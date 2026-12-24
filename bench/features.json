@@ -145,8 +145,8 @@
       "from": "pgadmin4, dbeaver, beekeeper, dbgate, antares",
       "tools": {
         "nexql": {
-          "value": "partial",
-          "source": "crates/nexql-desktop/src/app/explorer.rs:652 (saved queries); docs/migrating-from-dbeaver.md (snippets/templates planned)"
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/snippets.rs (0.3.0: snippets with placeholders, reads VS Code *.code-snippets files)"
         },
         "pgadmin4": {
           "value": "yes",
@@ -753,8 +753,8 @@
       "from": "dbeaver, dbgate, antares",
       "tools": {
         "nexql": {
-          "value": "no",
-          "source": "not in the official feature list or docs: README.md"
+          "value": "yes",
+          "source": "crates/nexql-hub/src/importers.rs (pgAdmin, DBeaver, pg_service.conf, .pgpass, .env, VS Code settings); settings_view.rs (Settings > Connections)"
         },
         "pgadmin4": {
           "value": "no",
@@ -1457,8 +1457,8 @@
       "from": "pgadmin4, dbeaver, beekeeper, antares",
       "tools": {
         "nexql": {
-          "value": "partial",
-          "source": "crates/nexql-desktop/src/app/explorer.rs:1061-1073 (indent by config profile_groups); connection_editor.rs:50; no folder/color UI"
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/connection_form.rs (Folder field); explorer.rs (FolderNode, nested folders)"
         },
         "pgadmin4": {
           "value": "yes",
@@ -1713,8 +1713,8 @@
       "from": "antares, beekeeper",
       "tools": {
         "nexql": {
-          "value": "partial",
-          "source": "crates/nexql-desktop/src/app/shortcuts_view.rs:1 (rebindable shortcuts); shell.rs:23 (command palette); no screen-reader support documented"
+          "value": "yes",
+          "source": "crates/nexql-desktop/src/app/focus_areas.rs (0.3.0: names for screen readers, F6 between areas, arrow keys); docs/qa-matrix.md"
         },
         "pgadmin4": {
           "value": "unknown",
