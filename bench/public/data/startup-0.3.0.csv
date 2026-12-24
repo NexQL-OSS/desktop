@@ -1,2 +1,0 @@
-key,tool,version,ready_ms,first_window_ms,idle_pss_mb,idle_cpu_pct,install_mb,ok_runs
-nexql,NexQL Desktop,0.3.0,530,277,175.0,0.23,81.3,5

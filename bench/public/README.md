@@ -1,12 +1,12 @@
 # NexQL Desktop performance benchmark
 
-Runs: 2026-12-21 (startup), 2026-12-22 (stress). NexQL Desktop 0.2.3 (see [NexQL version](#nexql-version)). Machine: Intel Core i5-9300H (8 threads, 15.4 GB RAM), CachyOS Linux (kernel 7.3.9-1-cachyos), NVIDIA GTX 1660 Ti (not used by the headless displays).
+Runs: 2026-12-21 (startup) and 2026-12-22 (stress) for the other tools, 2026-12-24 for NexQL Desktop 0.3.0 (see [NexQL version](#nexql-version)). Machine: Intel Core i5-9300H (8 threads, 15.4 GB RAM), CachyOS Linux (kernel 7.3.9-1-cachyos), NVIDIA GTX 1660 Ti (not used by the headless displays).
 
 ## Summary
 
 | Tool | Ready (s) | First window (ms) | Idle RAM (MB) | Idle CPU (%) | Install (MB) | Max rows loaded | Peak RAM at 100k rows (MB) | Time at 100k rows (s) | 1M-row query, default settings: time (s) / rows received | Scroll CPU (s) | 30-query burst CPU (s) | Feature score |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| NexQL Desktop 0.2.3 | **0.53** | 281 | **180.9** | **0.23** | **76.1** | **1,000,000** | **279.1** | **0.76** | 4.15 / 1,000,000 | **1.79** | **0.89** | **46.0** |
+| NexQL Desktop 0.3.0 | **0.53** | **277** | **175.0** | **0.23** | **81.3** | **1,000,000** | **214.4** | **0.56** | 3.97 / 1,000,000 | **1.36** | **0.84** | **46.0** |
 | [DbGate CE 7.4.0](https://dbgate.org) | 1.53 | **277** | 396.4 | 0.73 | 551.4 | **1,000,000** | 737.0 | 2.20 | 12.77 / 1,000,000 | 4.42 | 8.91 | 24.5 |
 | [Antares SQL 1.0.0](https://antares-sql.app) | 1.77 | 770 | 445.4 | 0.97 | 360.2 | **1,000,000** | 916.3 | 2.89 | 4.66 / 102,000 | 3.56 | 12.80 | 29.0 |
 | [Beekeeper Studio CE 6.3.5](https://www.beekeeperstudio.io) | 3.47 | 2,471 | 877.7 | 1.80 | 1,131.5 | 500,000 | 1,863.4 | 9.12 | 9.82 / 1,000,000 | 12.77 | 6.65 | 23.0 |
@@ -19,18 +19,19 @@ Medians: 5 warm runs (startup) / 3 runs (stress). Bold = lowest in each column (
 
 ![Horizontal bars of startup ready time: NexQL Desktop reaches a usable screen in 0.53 s, 2.9× faster than DbGate CE at 1.53 s.](charts/startup-ready.svg)
 
-![Horizontal bars of idle memory: NexQL Desktop idles at 180.9 MB, 2.2× less than DbGate CE at 396.4 MB.](charts/startup-idle.svg)
+![Horizontal bars of idle memory: NexQL Desktop idles at 175.0 MB, 2.3× less than DbGate CE at 396.4 MB.](charts/startup-idle.svg)
 
-![Line chart of peak memory vs rows loaded on a log scale: at 100,000 rows NexQL Desktop peaks at 279.1 MB, 2.6× lower than DbGate CE at 737.0 MB.](charts/ladder-peak.svg)
+![Line chart of peak memory vs rows loaded on a log scale: at 100,000 rows NexQL Desktop peaks at 214.4 MB, 3.4× lower than DbGate CE at 737.0 MB.](charts/ladder-peak.svg)
 
-![Line chart of time to show rows vs rows loaded on a log scale: at 100,000 rows NexQL Desktop shows the rows in 0.76 s, 2.9× faster than DbGate CE at 2.20 s.](charts/ladder-time.svg)
+![Line chart of time to show rows vs rows loaded on a log scale: at 100,000 rows NexQL Desktop shows the rows in 0.56 s, 3.9× faster than DbGate CE at 2.20 s.](charts/ladder-time.svg)
 
-![Scatter plot of feature score vs idle memory: NexQL Desktop scores 46.0 at 180.9 MB idle; pgAdmin 4 scores 40.0 (up to 45.0) at 608.8 MB.](charts/features-vs-idle.svg)
+![Scatter plot of feature score vs idle memory: NexQL Desktop scores 46.0 at 175.0 MB idle; pgAdmin 4 scores 40.0 (up to 45.0) at 608.8 MB.](charts/features-vs-idle.svg)
 
 ## Where NexQL does not lead
 
-- DbGate draws its first window about as fast as NexQL (277 ms vs 281 ms); NexQL leads only on a usable screen.
-- DbGate's memory stays flat as rows grow (760.5 MB at 10k rows, 815.1 MB at 1M rows); NexQL grows with the result and is close to DbGate at 1M rows (725.6 MB).
+- DbGate draws its first window as fast as NexQL (277 ms each); NexQL leads only on a usable screen.
+- Beekeeper Studio finishes the 30-query burst sooner (5.19 s vs 6.84 s), with more CPU time.
+- At 500,000 rows NexQL 0.3.0 is slower than 0.2.3 was (2.03 s vs 1.71 s).
 - Feature score is close to pgAdmin 4 (46.0 vs 40.0–45.0).
 - NexQL lacks 7 features that at least one rival has:
 
@@ -52,6 +53,7 @@ Medians: 5 warm runs (startup) / 3 runs (stress). Bold = lowest in each column (
 - Burst time includes the harness's clicking, so compare CPU.
 - Connect is not compared: the work differs. NexQL runs no schema queries when connecting, while the others load the schema.
 - A background app used about 7% CPU during the stress runs.
+- NexQL keeps part of a large result in encrypted files on disk (about 490 pages at 1M rows). That is part of why its memory stays low.
 - One machine, Linux only.
 
 ## Method
@@ -77,6 +79,6 @@ python3 bench/dashboard.py publish --stress <raw.json files>
 
 ## NexQL version
 
-Tested build: 0.2.3 plus the "Connect at startup" setting (default off), which is not yet released.
+NexQL Desktop 0.3.0, the published Linux build, measured on 2026-12-24 with kernel 7.4.0. The other tools were measured on the same machine with kernel 7.3.9. Install size is the program file.
 
-Startup and idle use were measured again with the published 0.3.0 Linux build on 2026-12-24, on the same machine (kernel 7.4.0): ready in 0.53 s, first window after 277 ms, 175.0 MB idle, 0.23% CPU, 81.3 MB on disk (`data/startup-0.3.0.csv`). The row loading, scroll and burst tests have not been repeated with 0.3.0.
+Before 0.3.0 this page showed 0.2.3 (measured 2026-12-21 and 2026-12-22): 725.6 MB peak and 4.20 s at 1M rows, 279.1 MB and 0.76 s at 100k rows, 180.9 MB idle. The full data is in the history of this folder.

@@ -169,7 +169,7 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 
 Measured against five other free PostgreSQL tools on one Linux laptop (Core i5-9300H, 16 GB) with PostgreSQL 17, in December 2026. Bold is the best in the row.
 
-| Startup and idle (NexQL 0.3.0) | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+| Startup and idle | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
 |---|---:|---:|---:|---:|---:|---:|
 | Ready to use | **0.53 s** | 5.16 s | 6.07 s | 3.47 s | 1.53 s | 1.77 s |
 | First window | **0.28 s** | 0.33 s | 3.32 s | 2.47 s | **0.28 s** | 0.77 s |
@@ -177,21 +177,21 @@ Measured against five other free PostgreSQL tools on one Linux laptop (Core i5-9
 | Idle CPU, one core | **0.23%** | 1.40% | 0.97% | 1.80% | 0.73% | 0.97% |
 | Size on disk | **81 MB** | 711 MB | 222 MB | 1,132 MB | 551 MB | 360 MB |
 
-| Large results (NexQL 0.2.3) | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
+| Large results | NexQL | pgAdmin 4 | DBeaver CE | Beekeeper CE | DbGate CE | Antares SQL |
 |---|---:|---:|---:|---:|---:|---:|
-| 100,000 rows: time to show | **0.76 s** | 16.4 s | 48.4 s | 9.12 s | 2.20 s | 2.89 s |
-| 100,000 rows: peak memory | **279 MB** | 2,663 MB | 1,086 MB | 1,863 MB | 737 MB | 916 MB |
-| 1,000,000 rows: time to show | **4.20 s** | not reached | not reached | not reached | 12.9 s | 27.5 s |
-| 1,000,000 rows: peak memory | **726 MB** | not reached | not reached | not reached | 815 MB | 3,446 MB |
+| 100,000 rows: time to show | **0.56 s** | 16.4 s | 48.4 s | 9.12 s | 2.20 s | 2.89 s |
+| 100,000 rows: peak memory | **214 MB** | 2,663 MB | 1,086 MB | 1,863 MB | 737 MB | 916 MB |
+| 1,000,000 rows: time to show | **3.90 s** | not reached | not reached | not reached | 12.9 s | 27.5 s |
+| 1,000,000 rows: peak memory | **328 MB** | not reached | not reached | not reached | 815 MB | 3,446 MB |
 | Most rows shown | **1,000,000** | 250,000 | 250,000 | 500,000 | **1,000,000** | **1,000,000** |
-| Scrolling 10 s: CPU time | **1.79 s** | 13.9 s | 3.33 s | 12.8 s | 4.42 s | 3.56 s |
-| 30 queries in a row: CPU time | **0.89 s** | 14.3 s | 33.3 s | 6.65 s | 8.91 s | 12.8 s |
-| 30 queries in a row: total time | 8.37 s | 19.0 s | 25.6 s | **5.19 s** | 12.1 s | 11.7 s |
+| Scrolling 10 s: CPU time | **1.36 s** | 13.9 s | 3.33 s | 12.8 s | 4.42 s | 3.56 s |
+| 30 queries in a row: CPU time | **0.84 s** | 14.3 s | 33.3 s | 6.65 s | 8.91 s | 12.8 s |
+| 30 queries in a row: total time | 6.84 s | 19.0 s | 25.6 s | **5.19 s** | 12.1 s | 11.7 s |
 
 - **What was measured.** Medians of 5 starts and of 3 runs with large results. No app connects at startup. Each step had a limit of 2 minutes and 6 GB of memory; "not reached" means the tool hit a limit or stopped responding at a smaller size.
-- **Versions.** pgAdmin 9.20, DBeaver 26.3.1, Beekeeper Studio 6.3.5, DbGate 7.4.0, Antares 1.0.0. They were measured on 21 and 22 December, NexQL 0.3.0 on 24 December. The large results have not been measured again with 0.3.0.
+- **Versions.** NexQL 0.3.0, pgAdmin 9.20, DBeaver 26.3.1, Beekeeper Studio 6.3.5, DbGate 7.4.0, Antares 1.0.0. NexQL was measured on 24 December, the others on 21 and 22 December.
 - **Row limits were lifted.** By default DBeaver fetches 200 rows at a time and pgAdmin shows 1,000 per page, so everyday use of both is quicker than this table suggests.
-- **Where NexQL does not lead.** DbGate opens its window as fast and needs hardly more memory for a million rows than for 10,000. Beekeeper finishes 30 queries sooner.
+- **Where NexQL does not lead.** DbGate opens its window as fast, and Beekeeper finishes 30 queries sooner. NexQL also keeps part of a large result in encrypted files on disk, which is part of why its memory stays low.
 
 Charts, raw data and how to repeat it: [benchmark page](bench/public/README.md).
 

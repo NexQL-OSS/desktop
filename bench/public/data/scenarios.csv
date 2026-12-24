@@ -1,23 +1,23 @@
 key,tool,scenario,ok_runs,runs,time_s,cpu_s,peak_mb,rows,extra
-nexql,NexQL Desktop,connect,3,3,2.454,0.005,156.1,,
+nexql,NexQL Desktop,connect,3,3,2.482,0.006,174.5,,
 pgadmin4,pgAdmin 4 Desktop,connect,3,3,12.019,0.745,619.2,,
 dbeaver,DBeaver CE,connect,3,3,8.897,1.121,671.7,,
 beekeeper,Beekeeper Studio CE,connect,3,3,13.037,0.844,934.2,,
 dbgate,DbGate CE,connect,3,3,4.902,1.599,593.5,,
 antares,Antares SQL,connect,3,3,8.927,0.457,450.1,,
-nexql,NexQL Desktop,shipped_1m,3,3,4.147,7.342,548.1,1000000,1000000 rows sent
+nexql,NexQL Desktop,shipped_1m,3,3,3.966,5.503,330.8,1000000,1000000 rows sent
 pgadmin4,pgAdmin 4 Desktop,shipped_1m,3,3,3.263,5.672,1490.2,1000000,1000000 rows sent
 dbeaver,DBeaver CE,shipped_1m,3,3,2.481,2.180,738.1,200,200 rows sent
 beekeeper,Beekeeper Studio CE,shipped_1m,3,3,9.822,16.011,2500.2,1000000,1000000 rows sent
 dbgate,DbGate CE,shipped_1m,3,3,12.766,18.231,903.1,1000000,1000000 rows sent
 antares,Antares SQL,shipped_1m,3,3,4.658,5.853,868.1,102000,102000 rows sent
-nexql,NexQL Desktop,scroll,3,3,10.290,1.793,282.1,100000,moved
+nexql,NexQL Desktop,scroll,3,3,10.230,1.357,225.6,100000,moved
 pgadmin4,pgAdmin 4 Desktop,scroll,3,3,10.150,13.911,2196.7,100000,moved
 dbeaver,DBeaver CE,scroll,3,3,10.280,3.325,976.9,100000,moved
 beekeeper,Beekeeper Studio CE,scroll,3,3,10.070,12.770,2906.9,100000,moved
 dbgate,DbGate CE,scroll,3,3,10.170,4.416,1024.4,100000,moved
 antares,Antares SQL,scroll,3,3,10.240,3.555,916.5,100000,moved
-nexql,NexQL Desktop,burst,3,3,8.367,0.886,199.6,30000,"30 queries, 33 presses"
+nexql,NexQL Desktop,burst,3,3,6.837,0.838,197.8,30000,"30 queries, 30 presses"
 pgadmin4,pgAdmin 4 Desktop,burst,3,3,19.013,14.318,1174.0,30000,"30 queries, 45 presses"
 dbeaver,DBeaver CE,burst,3,3,25.631,33.273,740.5,30000,"30 queries, 30 presses"
 beekeeper,Beekeeper Studio CE,burst,3,3,5.189,6.653,1270.5,30000,"30 queries, 39 presses"

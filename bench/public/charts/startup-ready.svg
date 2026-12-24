@@ -13,9 +13,9 @@
 <line x1="810.0" y1="48.0" x2="810.0" y2="318.0" stroke="#d8dee4" stroke-width="1"/>
 <text x="810.0" y="336.0" font-size="11" fill="#57606a" text-anchor="middle">8</text>
 <line x1="165.4" y1="318.0" x2="810.0" y2="318.0" stroke="#8c959f" stroke-width="1"/>
-<rect x="165.4" y="65.0" width="42.9" height="22" fill="#0b6bcb"/>
+<rect x="165.4" y="65.0" width="42.7" height="22" fill="#0b6bcb"/>
 <text x="155.4" y="76.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">NexQL Desktop</text>
-<text x="216.3" y="76.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">0.53 s</text>
+<text x="216.1" y="76.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">0.53 s</text>
 <rect x="165.4" y="109.0" width="123.2" height="22" fill="#94a3b8"/>
 <text x="155.4" y="120.0" font-size="12" fill="#1f2328" text-anchor="end" dominant-baseline="middle">DbGate CE</text>
 <text x="296.6" y="120.0" font-size="12" fill="#1f2328" text-anchor="start" dominant-baseline="middle">1.53 s</text>
