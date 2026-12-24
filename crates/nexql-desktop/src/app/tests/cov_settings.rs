@@ -431,7 +431,7 @@ fn custom_themes_load_filter_and_fonts_are_picked_from_the_list(cx: &mut TestApp
 fn editor_page_controls_change_editing_behaviour(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
-    let seen = sweep_page(&mut cx, &app, SettingsPage::Editor, 900.);
+    let seen = sweep_page(&mut cx, &app, SettingsPage::Editor, 1100.);
     for what in [
         "keymap=vim",
         "ac=false",
@@ -661,8 +661,6 @@ fn a_waiting_mcp_client_is_approved_or_dismissed(cx: &mut TestAppContext) {
 
 #[cfg(unix)]
 #[gpui_kit::test]
-#[ignore = "BUG: the waiting-client row in settings_view.rs render_mcp_section lacks min_w_0, \
-            so a long command line pushes Approve and Dismiss out of reach"]
 fn a_client_with_a_long_path_can_still_be_approved(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx, socket) = open_hub(cx, dir.path());

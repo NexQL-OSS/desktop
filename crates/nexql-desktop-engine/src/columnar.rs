@@ -758,6 +758,7 @@ impl Drop for SpillStore {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
@@ -817,8 +818,11 @@ mod tests {
         let spilled_path = store.spill_dir().join("page_00000001.bin");
         let raw_bytes = fs::read(&spilled_path).expect("read spill file");
         assert!(!String::from_utf8_lossy(&raw_bytes).contains("SECRET_SSN_123_45_6789"));
-        let mode = fs::metadata(&spilled_path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(&spilled_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         assert_eq!(store.load_page(0).unwrap().expect("page 0"), p0);
         assert_eq!(store.page(1).unwrap().expect("page 1"), &p1);

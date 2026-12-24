@@ -52,6 +52,7 @@ NexQL checks a write before it runs, works with PostgreSQL 15 to 19 and with a s
 - Reading a foreign table whose server cannot be reached no longer closes your connection, and an open transaction with it.
 - An AI program that cancels a request through the app also stops its query in PostgreSQL.
 - A connection with NexQL MCP's own SSH settings (`ssh_host`) goes through that SSH server. Settings made in this app come first, and turning SSH off for the connection removes both.
+- Settings, Integrations: a waiting AI program with a long path pushed **Approve** and **Dismiss** out of reach. Most paths on macOS were long enough.
 - A very long expression in a query no longer closes the app.
 - macOS: Run, the command palette, Find and the sidebar shortcut work from the editor.
 - An open database no longer disappears from the explorer while the server's list of databases is older than it.

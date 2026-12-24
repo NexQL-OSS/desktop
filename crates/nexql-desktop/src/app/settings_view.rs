@@ -1167,6 +1167,7 @@ impl NexqlDesktopApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .text_ui()
                             .text_color(self.c(self.palette.warn))
                             .child(format!("Waiting: {} ({})", client.key, client.command)),

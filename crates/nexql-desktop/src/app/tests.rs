@@ -4761,6 +4761,8 @@ fn fonts_and_editor_settings_apply_from_the_settings_page(cx: &mut TestAppContex
         app.settings_page = super::settings_view::SettingsPage::Editor;
         cx.notify();
     });
+    // The page has one row more on macOS: keep its last button on screen.
+    cx.simulate_resize(gpui_kit::size(gpui_kit::px(1300.), gpui_kit::px(1100.)));
     click(&mut cx, "indent-width-up");
     assert_eq!(
         app.read_with(&cx, |app, _| app.env.settings.indent_width),

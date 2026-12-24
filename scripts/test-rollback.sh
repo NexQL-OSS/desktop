@@ -42,7 +42,11 @@ trap stop EXIT
 cp "$BAD" "$exe"
 cp "$GOOD" "$exe.old"
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/config" XDG_DATA_HOME="$work/home/data"
-export APPDATA="$work/home/config" LOCALAPPDATA="$work/home/data"
+# The app keeps its files under the user profile, which Windows names itself.
+if [ -n "$ext" ]; then
+  USERPROFILE="$(cygpath -w "$work/home")"
+  export USERPROFILE
+fi
 export NEXQL_GO_BACK=yes
 
 

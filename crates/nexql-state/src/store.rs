@@ -832,8 +832,11 @@ mod tests {
         let bytes = std::fs::read(&path).unwrap();
         assert!(!is_plaintext_database(&path));
         assert!(!bytes.windows(6).any(|w| w == b"MARKER"));
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         assert!(matches!(
             StateStore::open(&path, PrivacyMode::HipaaStrict, &"22".repeat(32)),
             Err(StateError::BadKey)
