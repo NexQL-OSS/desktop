@@ -495,10 +495,13 @@ mod tests {
         }
         let ten_days_ago = SystemTime::now() - Duration::from_secs(10 * 24 * 3600);
         for path in [&old, &other] {
-            std::fs::File::open(path)
-                .unwrap()
-                .set_modified(ten_days_ago)
-                .unwrap();
+            let mut open = std::fs::OpenOptions::new();
+            #[cfg(unix)]
+            open.read(true);
+            // FILE_FLAG_BACKUP_SEMANTICS: Windows opens a folder only with it.
+            #[cfg(windows)]
+            std::os::windows::fs::OpenOptionsExt::custom_flags(open.write(true), 0x0200_0000);
+            open.open(path).unwrap().set_modified(ten_days_ago).unwrap();
         }
 
         clean_old_spill(dir.path());

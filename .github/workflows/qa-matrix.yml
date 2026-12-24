@@ -122,7 +122,10 @@ jobs:
 
       - name: Test (unit, headless UI, live PostgreSQL)
         working-directory: desktop
-        run: cargo test --locked --workspace --no-fail-fast 2>&1 | tee "../qa-out/cargo-test.txt"
+        run: |
+          # The Windows image sets these for a server of its own.
+          unset PGUSER PGPASSWORD
+          cargo test --locked --workspace --no-fail-fast 2>&1 | tee "../qa-out/cargo-test.txt"
 
       # scripts/test-ssh.sh starts a user-owned sshd and ssh-agent. macOS ships
       # both; the Windows image has no sshd to start, so the tunnel is a manual

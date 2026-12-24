@@ -332,6 +332,8 @@ mod tests {
         print_gpu_info();
     }
 
+    // The tools are shell scripts.
+    #[cfg(unix)]
     #[test]
     fn bundle_reports_user_tools_and_settings_problems_without_paths_or_secrets() {
         let tmp = tempfile::tempdir().unwrap();
@@ -344,11 +346,8 @@ mod tests {
                 format!("#!/bin/sh\necho \"{tool} (PostgreSQL) 18.1\"\n"),
             )
             .unwrap();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         let cfg_dir = tmp.path().join("cfg");
         std::fs::create_dir_all(&cfg_dir).unwrap();

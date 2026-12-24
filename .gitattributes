@@ -1,1 +1,3 @@
+# The same bytes on every system: tests compare files with what the app writes.
+* text=auto eol=lf
 crates/nexql-desktop/tests/signed-update/* -text

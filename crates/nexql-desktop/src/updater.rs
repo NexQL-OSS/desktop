@@ -1609,10 +1609,10 @@ mod tests {
     fn cleanup_and_relaunch_do_not_fail() {
         // Cleanup only removes `<exe>.old` / `<exe>.new`, which the test binary never has.
         cleanup_after_update();
-        // The relaunch helper spawns a shell that waits and then tries the path;
-        // spawning itself succeeds.
         // The build an update kept is not removed here.
+        // On Unix a shell is started that waits and then tries the path, which
+        // succeeds. Windows starts the program itself and reports it missing.
         let missing = Path::new("/nonexistent/nexql-desktop");
-        assert!(relaunch(missing).is_ok());
+        assert_eq!(relaunch(missing).is_ok(), cfg!(unix));
     }
 }

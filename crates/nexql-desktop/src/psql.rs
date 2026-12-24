@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 use std::num::NonZeroU16;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use nexql_conn::ConnectionParams;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
@@ -13,6 +14,33 @@ use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system}
 use crate::dba::{PgPassTempFile, libpq_env};
 
 const SCROLLBACK_LINES: usize = 2000;
+
+/// How long output may still arrive on Windows after the program has ended.
+const LAST_OUTPUT: Duration = Duration::from_millis(300);
+
+/// Questions of the program that a terminal answers.
+#[derive(Default)]
+struct Questions {
+    /// Replies to "where is the cursor", not yet sent.
+    replies: Vec<u8>,
+}
+
+impl vt100::Callbacks for Questions {
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        _i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        if c == 'n' && i1.is_none() && params == [&[6][..]] {
+            let (row, col) = screen.cursor_position();
+            let reply = format!("\x1b[{};{}R", row + 1, col + 1);
+            self.replies.extend_from_slice(reply.as_bytes());
+        }
+    }
+}
 
 /// A terminal always has at least one row and one column.
 fn dimension(n: u16) -> NonZeroU16 {
@@ -97,9 +125,11 @@ pub struct PsqlTerminal {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     child: Box<dyn Child + Send + Sync>,
-    parser: vt100::Parser,
+    parser: vt100::Parser<Questions>,
     output: mpsc::Receiver<Vec<u8>>,
     exited: bool,
+    /// Windows only: when the program was seen to have ended.
+    ended: Option<Instant>,
     _pgpass: Option<PgPassTempFile>,
 }
 
@@ -193,9 +223,15 @@ impl PsqlTerminal {
             master: pty.master,
             writer,
             child,
-            parser: vt100::Parser::new(dimension(rows), dimension(cols), SCROLLBACK_LINES),
+            parser: vt100::Parser::new_with_callbacks(
+                dimension(rows),
+                dimension(cols),
+                SCROLLBACK_LINES,
+                Questions::default(),
+            ),
             output,
             exited: false,
+            ended: None,
             _pgpass: pgpass,
         })
     }
@@ -207,9 +243,20 @@ impl PsqlTerminal {
             match self.output.try_recv() {
                 Ok(bytes) => {
                     self.parser.process(&bytes);
+                    // Windows shows nothing at all until it has this answer.
+                    let replies = std::mem::take(&mut self.parser.callbacks_mut().replies);
+                    if !replies.is_empty() {
+                        let _ = self
+                            .writer
+                            .write_all(&replies)
+                            .and_then(|()| self.writer.flush());
+                    }
                     changed = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Empty) => {
+                    changed |= self.notice_exit_on_windows();
+                    break;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     changed |= !self.exited;
                     self.exited = true;
@@ -218,6 +265,23 @@ impl PsqlTerminal {
             }
         }
         changed
+    }
+
+    /// Windows keeps the output open after the program has ended, so its end
+    /// has to be asked for. Returns true when the terminal is now over.
+    fn notice_exit_on_windows(&mut self) -> bool {
+        if !cfg!(windows) || self.exited {
+            return false;
+        }
+        match self.ended {
+            None => {
+                if matches!(self.child.try_wait(), Ok(Some(_))) {
+                    self.ended = Some(Instant::now());
+                }
+            }
+            Some(at) => self.exited = at.elapsed() > LAST_OUTPUT,
+        }
+        self.exited
     }
 
     pub fn is_running(&self) -> bool {
@@ -290,9 +354,10 @@ impl Drop for PsqlTerminal {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
+
+    /// Git's `sh` on Windows takes a while to start.
+    const PATIENCE: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
 
     #[test]
     fn env_carries_tls_settings_and_never_the_password() {
@@ -381,7 +446,7 @@ mod tests {
         )
         .unwrap();
         let wait_for = |term: &mut PsqlTerminal, needle: &str| {
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + PATIENCE;
             loop {
                 term.poll();
                 if term.lines().iter().any(|l| l.contains(needle)) {
@@ -440,9 +505,20 @@ mod tests {
         assert_eq!(encode_key("f13", None, false, false), None);
     }
 
-    /// Polls the terminal until `done` holds, failing after five seconds.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_that_asks_for_the_cursor_gets_an_answer() {
+        let ask = "stty raw -echo; printf 'ab\\033[6n'; head -c 6 | tr '\\033' E; cat";
+        let mut term =
+            PsqlTerminal::spawn_program(OsStr::new("sh"), &["-c", ask], &[], 5, 40, None).unwrap();
+        settle(&mut term, |t| {
+            t.lines().iter().any(|l| l.contains("E[1;3R"))
+        });
+    }
+
+    /// Polls the terminal until `done` holds, failing when it takes too long.
     fn settle(term: &mut PsqlTerminal, done: impl Fn(&PsqlTerminal) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + PATIENCE;
         while !done(term) {
             term.poll();
             assert!(Instant::now() < deadline, "timed out: {:?}", term.lines());
@@ -478,7 +554,7 @@ mod tests {
             ..Default::default()
         };
         // `sh` rejects the `--no-psqlrc` argument and exits at once.
-        let mut term = PsqlTerminal::spawn(Path::new("/bin/sh"), &params, options, 24, 80).unwrap();
+        let mut term = PsqlTerminal::spawn(Path::new("sh"), &params, options, 24, 80).unwrap();
         assert!(term.is_running());
         settle(&mut term, |t| !t.is_running());
     }

@@ -749,7 +749,11 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let files: Vec<(String, Vec<u8>)> = tool_files("pg")
             .into_iter()
-            .filter(|(p, _)| !p.ends_with("/psql") && !p.ends_with("/pg_restore"))
+            .filter(|(p, _)| {
+                !["psql", "pg_restore"]
+                    .iter()
+                    .any(|t| p.ends_with(&format!("/{}", exe_name(t))))
+            })
             .collect();
         let (file, sha) = write_archive(tmp.path(), &files);
         let mut pinned = entry(18, "t");
@@ -790,9 +794,10 @@ mod tests {
             !out.join("bin").exists(),
             "a directory entry is not unpacked"
         );
-        let link = out.join("lib").join("libpq.so.5");
+        // Windows tools need no links, so none are made there.
+        #[cfg(unix)]
         assert_eq!(
-            fs::read_link(&link).unwrap(),
+            fs::read_link(out.join("lib/libpq.so.5")).unwrap(),
             PathBuf::from("libpq.so.5.17")
         );
         assert_eq!(fs::read(out.join("lib/libpq.so.5.17")).unwrap(), b"libp");

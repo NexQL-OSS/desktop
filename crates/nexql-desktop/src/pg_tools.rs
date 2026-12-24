@@ -301,25 +301,26 @@ mod tests {
 
     #[test]
     fn resolves_user_dir_before_cached_major_before_path() {
+        let name = exe_name("pg_dump");
         let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         let cache_16 = data_dir.join("pg-tools/16/bin");
         let cache_18 = data_dir.join("pg-tools/18/bin");
         std::fs::create_dir_all(&cache_16).unwrap();
         std::fs::create_dir_all(&cache_18).unwrap();
-        std::fs::write(cache_16.join("pg_dump"), b"").unwrap();
-        std::fs::write(cache_18.join("pg_dump"), b"").unwrap();
+        std::fs::write(cache_16.join(&name), b"").unwrap();
+        std::fs::write(cache_18.join(&name), b"").unwrap();
 
         let from_cache = resolve_tool("pg_dump", None, &data_dir, None).unwrap();
         assert_eq!(from_cache.source, ToolSource::CachedMajor(18));
-        assert_eq!(from_cache.binary, cache_18.join("pg_dump"));
+        assert_eq!(from_cache.binary, cache_18.join(&name));
 
         let user_dir = tmp.path().join("user_bin");
         std::fs::create_dir_all(&user_dir).unwrap();
-        std::fs::write(user_dir.join("pg_dump"), b"").unwrap();
+        std::fs::write(user_dir.join(&name), b"").unwrap();
         let from_user = resolve_tool("pg_dump", Some(&user_dir), &data_dir, None).unwrap();
         assert_eq!(from_user.source, ToolSource::UserDir);
-        assert_eq!(from_user.binary, user_dir.join("pg_dump"));
+        assert_eq!(from_user.binary, user_dir.join(&name));
     }
 
     #[test]
