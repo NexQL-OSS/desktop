@@ -17,7 +17,7 @@ It opens every connection in READ mode, keeps your history encrypted, and shares
 
 ![NexQL Desktop: explorer, SQL editor, results and NexQL Bot in one window](docs/images/workbench.webp)
 
-<sub>Screenshots show a demo database. The bot conversations in the still pictures are staged samples, with figures taken from that database.</sub>
+<sub>Screenshots are from 0.3.0 and show a made-up shop; only the small approval card further down is older. The bot conversations are real, recorded with Claude Sonnet through Claude Code.</sub>
 
 ## Download the beta
 
@@ -63,11 +63,13 @@ In WRITE, an `UPDATE` or `DELETE` without `WHERE` asks first and says how many r
 
 ![READ mode blocks an UPDATE and offers Run once in WRITE](docs/images/read-mode.webp)
 
+![Dry run of an UPDATE: 517 rows affected, everything rolled back](docs/images/dry-run.webp)
+
 ## See why it's slow
 
 Visual EXPLAIN draws the plan as a tree and marks the steps worth looking at. Pin a baseline and compare the next plan with it, or test an index with [`hypopg`](https://github.com/HypoPG/hypopg): the index is hypothetical, so nothing is built on disk.
 
-![Visual EXPLAIN of a join, with the sequential scan marked](docs/images/explain.webp)
+![Visual EXPLAIN of a join, with the share of time each step takes](docs/images/explain.webp)
 
 ## Ask the bot. Keep the data.
 
@@ -79,12 +81,12 @@ NexQL Bot reads your schema, runs read-only queries, explains plans and errors, 
 
 <table>
 <tr>
-<th width="50%">Ask a question, get the query and a chart</th>
-<th width="50%">Find the cause, approve the fix</th>
+<th width="50%">Ask a question, get the cause and the cost</th>
+<th width="50%">See the SQL, then allow it or not</th>
 </tr>
 <tr>
-<td valign="top"><img src="docs/images/bot-answer.webp" alt="Sample chat: the bot queries paid revenue by country and answers with a bar chart"></td>
-<td valign="top"><img src="docs/images/bot-approval.webp" alt="Sample chat: the bot finds a missing index and waits for approval to create it"></td>
+<td valign="top"><img src="docs/images/bot-answer.webp" alt="The bot explains that refunds were recorded more than once: 262 refunds, 517 extra rows, 207,105.21"></td>
+<td valign="top"><img src="docs/images/bot-approval.webp" alt="The bot wants to update the extra refunds; a card shows the SQL with Decline and Allow once"></td>
 </tr>
 </table>
 
@@ -163,11 +165,11 @@ Import from **pgAdmin**, **DBeaver**, **`pg_service.conf`**, **`.pgpass`**, **VS
 
 **Server dashboard**
 
-![Server dashboard with live sessions, transactions and table sizes](docs/images/dashboard.webp)
+![Server dashboard with live sessions, transactions, cache and locks](docs/images/dashboard.webp)
 
 **Notebooks with charts**
 
-![A notebook cell with its result drawn as a bar chart](docs/images/notebook.webp)
+![A notebook with a query result drawn as a bar chart](docs/images/notebook.webp)
 
 ## How it compares
 
