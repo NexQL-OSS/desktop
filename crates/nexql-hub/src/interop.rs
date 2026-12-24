@@ -88,6 +88,15 @@ pub fn parse_tags(raw: &str) -> Vec<String> {
     tags
 }
 
+/// nexql-mcp's tunnel settings, kept in the profile itself.
+const SHARED_SSH_KEYS: [&str; 5] = [
+    "ssh_host",
+    "ssh_port",
+    "ssh_user",
+    "ssh_key",
+    "ssh_known_hosts",
+];
+
 /// `[profiles.<name>.desktop.ssh]`: how to reach the database through SSH.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SshProfile {
@@ -136,11 +145,7 @@ pub fn read_desktop_profile(
         return Ok(DesktopProfile::default());
     }
     let doc = fs::read_to_string(config_path)?.parse::<DocumentMut>()?;
-    let Some(desktop) = doc
-        .get("profiles")
-        .and_then(|p| p.get(profile_name))
-        .and_then(|p| p.get("desktop"))
-    else {
+    let Some(profile) = doc.get("profiles").and_then(|p| p.get(profile_name)) else {
         return Ok(DesktopProfile::default());
     };
     let string = |item: &Item, key: &str| {
@@ -155,6 +160,30 @@ pub fn read_desktop_profile(
             .map_err(|_| HubError::Config(format!("desktop.{table}.port {p} is out of range"))),
         None => Ok(None),
     };
+    // nexql-mcp's own tunnel settings. They count unless the profile has
+    // `desktop.ssh`: connecting without them would go around the tunnel.
+    let shared_ssh = match string(profile, "ssh_host") {
+        Some(host) => Some(SshProfile {
+            host,
+            port: match profile.get("ssh_port").and_then(Item::as_integer) {
+                Some(p) => Some(
+                    u16::try_from(p)
+                        .map_err(|_| HubError::Config(format!("ssh_port {p} is out of range")))?,
+                ),
+                None => None,
+            },
+            user: string(profile, "ssh_user"),
+            identity_file: string(profile, "ssh_key"),
+            jump: None,
+        }),
+        None => None,
+    };
+    let Some(desktop) = profile.get("desktop") else {
+        return Ok(DesktopProfile {
+            ssh: shared_ssh,
+            ..Default::default()
+        });
+    };
     let ssh = match desktop.get("ssh") {
         Some(ssh) => {
             let host = string(ssh, "host")
@@ -167,7 +196,7 @@ pub fn read_desktop_profile(
                 jump: string(ssh, "jump"),
             })
         }
-        None => None,
+        None => shared_ssh,
     };
     // A proxy that cannot be read is an error: connecting without it would go
     // around what the profile asks for.
@@ -329,10 +358,14 @@ pub fn load_and_update_profile_lossless(
         {
             desktop.remove("environment");
         }
-        if update.clear_desktop_ssh
-            && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
-        {
-            desktop.remove("ssh");
+        if update.clear_desktop_ssh {
+            if let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut) {
+                desktop.remove("ssh");
+            }
+            // Read back as the tunnel when `desktop.ssh` is not there.
+            for key in SHARED_SSH_KEYS {
+                prof.remove(key);
+            }
         }
         if update.clear_desktop_proxy
             && let Some(desktop) = prof.get_mut("desktop").and_then(Item::as_table_mut)
@@ -1169,6 +1202,47 @@ mod tests {
         .unwrap();
         let d = read_desktop_profile(&path, "p").unwrap();
         assert!(d.ssh.is_none() && d.proxy.is_none());
+    }
+
+    #[test]
+    fn the_tunnel_of_an_mcp_profile_is_used_and_can_be_turned_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let shared = "[profiles.p]\nhost = \"db\"\nssh_host = \"gate\"\nssh_port = 2200\n\
+                      ssh_user = \"ada\"\nssh_key = \"~/.ssh/id\"\nssh_known_hosts = \"~/kh\"\n";
+        fs::write(&path, shared).unwrap();
+        let expected = SshProfile {
+            host: "gate".into(),
+            port: Some(2200),
+            user: Some("ada".into()),
+            identity_file: Some("~/.ssh/id".into()),
+            jump: None,
+        };
+        let read = || read_desktop_profile(&path, "p").unwrap().ssh;
+        assert_eq!(read(), Some(expected.clone()));
+
+        fs::write(
+            &path,
+            format!("{shared}[profiles.p.desktop]\ngroup = \"g\"\n"),
+        )
+        .unwrap();
+        assert_eq!(read(), Some(expected));
+
+        // Desktop's own settings win.
+        let own = format!("{shared}[profiles.p.desktop.ssh]\nhost = \"mine\"\n");
+        fs::write(&path, own).unwrap();
+        assert_eq!(read().unwrap().host, "mine");
+
+        let update = SharedProfileUpdate {
+            clear_desktop_ssh: true,
+            ..Default::default()
+        };
+        load_and_update_profile_lossless(&path, "p", &update).unwrap();
+        assert_eq!(read(), None);
+        assert!(!fs::read_to_string(&path).unwrap().contains("ssh_"));
+
+        fs::write(&path, "[profiles.p]\nssh_host = \"g\"\nssh_port = 70000\n").unwrap();
+        assert!(read_desktop_profile(&path, "p").is_err());
     }
 
     #[test]

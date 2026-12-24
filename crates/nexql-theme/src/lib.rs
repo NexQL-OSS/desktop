@@ -1,4 +1,4 @@
-//! Build-time 39-theme VS Code compiler, runtime custom JSON loader, and
+//! Build-time VS Code theme compiler, runtime custom JSON loader, and
 //! GPUI theme synchronization for NexQL Desktop.
 
 pub mod contrast;

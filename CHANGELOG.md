@@ -2,102 +2,62 @@
 
 ## [Unreleased]
 
-## [1.0.0] - Unreleased
+## [0.3.0] - Unreleased
 
-Updates are signed and can be undone, the main tasks work with a screen reader and without a mouse, and what 1.x keeps the same is written down.
+NexQL checks a write before it runs, works with PostgreSQL 15 to 19 and with a screen reader, follows macOS shortcuts, and installs only signed updates that can be undone. Updating is recommended for everyone: READ mode and the AI tools get the security fixes of NexQL MCP 0.8.
 
-### New
+### Security
 
-- **Screen reader and keyboard support** for connecting, the explorer, the editor, results, dialogs and settings. `F6` goes to the next part of the window, the arrow keys go through the explorer and the results, and `F2` edits a cell. New results, errors and changes are read out. Diagrams and charts can be read as lists.
-- **Back to the previous version.** If NexQL fails to start three times in a row after an update, it offers the version you had, and does not offer the failed one again. `nexql-desktop --rollback` does it by hand.
-- **Lock forecast** before a schema change: which lock it takes, whether the table is rewritten and who would wait. Measured on PostgreSQL 15 to 19; a statement without a measured answer says "not known".
-- **Health page** (`Ctrl+G I`): bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate, each with a statement to review. It works without superuser rights and names what it could not read.
-- **Notifications** (`Ctrl+G Shift+N`): subscribe to channels, filter what arrives, and send. Does not work through a transaction pooler.
-- **winget and Flatpak** packages are ready to publish.
-
-### Changed
-
+- **READ mode uses the stricter SQL check of NexQL MCP 0.8.** It covers the editor, NexQL Bot and AI tools that attach to the app. Outside agents that start the MCP server through `npx` get 0.8.0 too. HIPAA strict mode uses the same check to tell catalog look-ups from queries that read your data.
 - **Updates install only with a valid signature.** A release without one is shown, not installed. The new program also has to run on your computer before it replaces the old one.
-- **What stays the same in 1.x** is in [docs/stable.md](docs/stable.md): command ids, settings, profiles, notebooks and local data.
-- `Tab` now reaches every button. A click on a button leaves the cursor in the editor.
-- An installation from the .msi is updated by its installer or winget, also when NexQL runs as an administrator.
-
-### Fixed
-
-- Closing the command palette goes back to where you were, not always to the editor.
-- With two windows open, closing one could leave the other without results, connections or messages until a restart.
-
-## [0.4.0] - Unreleased
-
-NexQL checks a write before it runs, works with PostgreSQL 15 to 19, and moves to version 1 of its UI toolkit.
+- An approval for an AI tool does not count when the connection changed while the question was open.
 
 ### New
 
 - **PostgreSQL 18 and 19.** PostgreSQL 18 syntax is understood in the editor and in READ mode. NexQL is tested on 15 to 19. Syntax that is new in 19 is not marked as an error when you are connected to a 19 server, but READ mode cannot check it: run it in WRITE.
 - **A question before a whole table changes.** `UPDATE` or `DELETE` without `WHERE`, and `TRUNCATE`, name the table and about how many rows it has before they run. You can turn it off per connection, but not on a production one.
 - **Dry run** (`Ctrl+E D`) runs a change, shows the rows it touched and rolls it back. Sequences still advance and triggers still run; the dialog says so first.
-- **Hide, pin and reorder columns** in results: right-click a cell, or drag a header. The choice stays with the tab. Copy and export write the columns you see, or all of them if you ask.
-- **Follow the system theme:** Settings › Appearance takes one theme for light and one for dark.
-- **Snippets.** Give a saved query a short word and complete it in the editor. `$1` and `${1:text}` are places `Tab` stops at. `*.code-snippets` files from VS Code work in `~/.config/nexql/snippets`.
-- **Homebrew:** the macOS cask is ready for a tap. An app that Homebrew installed is updated by Homebrew, and `--zap` leaves the files shared with NexQL MCP and the VS Code extension.
-
-### Changed
-
-- `SHOW` works in READ mode.
-- NexQL runs on version 1 of its UI toolkit.
-- **An update can carry a signature, and one that does not match is refused.** Updates without a signature are still accepted.
-- Agent tools use NexQL MCP 0.8: in tools that only read, they can call only functions known to change nothing. SQL you type yourself is not affected.
-- The least readable colors of the built-in themes have more contrast.
-- PostgreSQL 14 and older still connect, but are no longer tested. NexQL says so once per connection.
-
-### Fixed
-
-- An AI program that cancels a request through the app also stops its query in PostgreSQL.
-- Reading a foreign table whose server cannot be reached no longer closes your connection, and an open transaction with it.
-
-## [0.3.0] - Unreleased
-
-macOS gets its own shortcuts and complete updates, and a release is only made when the tests pass on Linux, macOS and Windows.
-
-### New
-
+- **Lock forecast** before a schema change: which lock it takes, whether the table is rewritten and who would wait. Measured on PostgreSQL 15 to 19; a statement without a measured answer says "not known".
+- **Health page** (`Ctrl+G I`): bloat, unused and duplicate indexes, vacuum age, replication lag and cache hit rate, each with a statement to review. It works without superuser rights and names what it could not read.
+- **Notifications** (`Ctrl+G Shift+N`): subscribe to channels, filter what arrives, and send. Does not work through a transaction pooler.
+- **Screen reader and keyboard support** for connecting, the explorer, the editor, results, dialogs and settings. `F6` goes to the next part of the window, the arrow keys go through the explorer and the results, and `F2` edits a cell. New results, errors and changes are read out. Diagrams and charts can be read as lists.
 - **Cmd shortcuts on macOS.** Cmd+Enter runs, Cmd+K opens the command palette, and Cmd+G finds the next match. Prefer the old keys? Choose Ctrl in Settings › Editor & keys. Your own entries in `keymap.json` still win.
+- **Hide, pin and reorder columns** in results: right-click a cell, or drag a header. The choice stays with the tab. Copy and export write the columns you see, or all of them if you ask.
+- **Snippets.** Give a saved query a short word and complete it in the editor. `$1` and `${1:text}` are places `Tab` stops at. `*.code-snippets` files from VS Code work in `~/.config/nexql/snippets`.
+- **Back to the previous version.** If NexQL fails to start three times in a row after an update, it offers the version you had, and does not offer the failed one again. `nexql-desktop --rollback` does it by hand.
+- **Follow the system theme:** Settings › Appearance takes one theme for light and one for dark. Two colorblind-friendly themes are new.
 - **Connect at startup** is a setting (Settings › Connections), off by default. NexQL opens with your last connection selected and waits for you.
 - On Windows, passwords are also read from `%APPDATA%\postgresql\pgpass.conf`, where PostgreSQL keeps them.
+- **Homebrew, winget and Flatpak** packages are ready to publish. An app that a package manager installed is updated by it.
 
 ### Changed
 
 - **Large results use less memory.**
+- **14 built-in themes are gone.** If you used one, the closest theme that stays is used. The least readable colors of the others have more contrast.
+- **What stays the same from here on** is in [docs/stable.md](docs/stable.md): command ids, settings, profiles, notebooks and local data.
 - **Settings are read key by key.** One bad value no longer resets the rest, and it stays in the file for you to fix.
+- Some functions that run SQL given to them as text, such as `crosstab` and `ts_stat`, are refused in READ mode. The message names WRITE as the way on, and the notice offers to run the statement there. `SHOW` works in READ mode.
+- In tools that only read, AI agents can call only functions known to change nothing. SQL you type yourself is not affected.
 - The local database is copied (encrypted) before an update changes it, and a database from a much newer version is left alone instead of being changed.
 - SSH tunnels use a current SSH library. RSA keys always sign with SHA-2. Very old servers may need newer algorithms turned on; the error names what is missing.
-- The spreadsheet import and the encrypted local database use current libraries.
-- On macOS, updating from inside the app replaces the whole app, not only the program in it. If you came from 0.2 that way, NexQL asks you once to install the .dmg over it.
-- The Account page is gone. It never did anything.
-- New app icon.
+- `Tab` now reaches every button. A click on a button leaves the cursor in the editor.
+- On macOS, updating from inside the app replaces the whole app, not only the program in it. If you came from 0.2 that way, NexQL asks you once to install the .dmg over it. An installation from the .msi is updated by its installer or winget, also when NexQL runs as an administrator.
+- PostgreSQL 14 and older still connect, but are no longer tested. NexQL says so once per connection.
+- NexQL runs on version 1 of its UI toolkit. The spreadsheet import and the encrypted local database use current libraries.
+- The Account page is gone. It never did anything. New app icon.
 
 ### Fixed
 
+- With two windows open, closing one could leave the other without results, connections or messages until a restart.
+- Reading a foreign table whose server cannot be reached no longer closes your connection, and an open transaction with it.
+- An AI program that cancels a request through the app also stops its query in PostgreSQL.
+- A connection with NexQL MCP's own SSH settings (`ssh_host`) goes through that SSH server. Settings made in this app come first, and turning SSH off for the connection removes both.
+- A very long expression in a query no longer closes the app.
 - macOS: Run, the command palette, Find and the sidebar shortcut work from the editor.
 - An open database no longer disappears from the explorer while the server's list of databases is older than it.
 - A local database that is only locked by another program is no longer treated as one with a wrong key and moved aside.
-
-## [0.2.4] - Unreleased
-
-### Security
-
-- **READ mode uses the SQL safety check fix from NexQL MCP 0.7.7.** It covers the editor, NexQL Bot and AI tools that attach to the app. Outside agents that start the MCP server through `npx` get 0.7.7 too. Updating is recommended for everyone.
-- HIPAA strict mode uses the same check to tell catalog look-ups from queries that read your data.
-
-### Changed
-
-- Some functions that run SQL given to them as text, such as `crosstab` and `ts_stat`, are now refused in READ mode. The message names WRITE as the way on, and the notice offers to run the statement there.
-
-### Fixed
-
-- A very long expression in a query no longer closes the app.
-- The table menu no longer lists "Export data…" twice.
-- Opening the Dashboard from the explorer's menu switches the sidebar to it.
+- The table menu no longer lists "Export data…" twice, and opening the Dashboard from the explorer's menu switches the sidebar to it.
+- Closing the command palette goes back to where you were, not always to the editor.
 - Checking for an agent CLI no longer waits for a program that reads input.
 
 ## [0.2.3] - 2026-12-21

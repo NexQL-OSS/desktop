@@ -113,6 +113,7 @@ fn split_url(params: ConnectionParams) -> Result<ConnectionParams, String> {
         sslcert: params.sslcert.or(parsed.sslcert),
         sslkey: params.sslkey.or(parsed.sslkey),
         sslrootcert: params.sslrootcert.or(parsed.sslrootcert),
+        ssh: params.ssh,
         url: None,
     })
 }
@@ -344,10 +345,41 @@ struct Target {
     params: ConnectionParams,
     pooler: PoolerMode,
     ssh: Option<SshProfile>,
+    /// Instead of `~/.ssh/known_hosts`.
+    known_hosts: Option<PathBuf>,
     proxy: Option<ProxyConfig>,
     confirmed_fingerprints: Vec<String>,
     ssh_passphrase: Option<SshPassphrase>,
     statement_timeout_ms: Option<u32>,
+}
+
+/// The tunnel to open for `params`, and its own `known_hosts` file if it has
+/// one. nexql-mcp's settings are taken out of `params`: this app opens the
+/// tunnel itself, and a pool that is given `params` later must not add a second.
+fn take_tunnel(
+    params: &mut ConnectionParams,
+    own: Option<SshProfile>,
+) -> (Option<SshProfile>, Option<PathBuf>) {
+    let Some(shared) = params.ssh.take() else {
+        return (own, None);
+    };
+    let key = shared.key.map(|key| key.to_string_lossy().into_owned());
+    let ssh = match own {
+        // Read from the same settings, where the path may hold a `${VAR}`.
+        Some(own) if own.identity_file.as_ref().is_some_and(|k| k.contains("${")) => SshProfile {
+            identity_file: key,
+            ..own
+        },
+        Some(own) => own,
+        None => SshProfile {
+            host: shared.host,
+            port: Some(shared.port),
+            user: Some(shared.user),
+            identity_file: key,
+            jump: None,
+        },
+    };
+    (Some(ssh), shared.known_hosts)
 }
 
 impl Target {
@@ -389,10 +421,13 @@ impl Target {
             },
             None => params,
         };
+        let mut params = params;
+        let (ssh, known_hosts) = take_tunnel(&mut params, desktop.ssh);
         Ok(Self {
             params,
             pooler: pooler_mode(desktop.pooler_mode.as_deref()),
-            ssh: desktop.ssh,
+            ssh,
+            known_hosts,
             proxy,
             confirmed_fingerprints,
             ssh_passphrase,
@@ -404,7 +439,9 @@ impl Target {
         let session = open_one(
             &self.params,
             self.pooler,
-            self.ssh.as_ref(),
+            self.ssh
+                .as_ref()
+                .map(|ssh| (ssh, self.known_hosts.as_deref())),
             self.proxy.as_ref(),
             &self.confirmed_fingerprints,
             self.ssh_passphrase.as_ref(),
@@ -443,7 +480,7 @@ pub async fn test_connection(
 async fn open_one(
     params: &ConnectionParams,
     pooler: PoolerMode,
-    ssh: Option<&SshProfile>,
+    ssh: Option<(&SshProfile, Option<&Path>)>,
     proxy: Option<&ProxyConfig>,
     confirmed: &[String],
     passphrase: Option<&SshPassphrase>,
@@ -453,7 +490,7 @@ async fn open_one(
         return Ok(PinnedSession::connect(params.clone(), pooler, registry).await?);
     }
     let params = split_url(params.clone()).map_err(ConnectError::Failed)?;
-    let Some(ssh) = ssh else {
+    let Some((ssh, known_hosts)) = ssh else {
         let forward = match proxy {
             Some(proxy) => {
                 let host = params.host.clone().unwrap_or_else(|| "127.0.0.1".into());
@@ -466,7 +503,7 @@ async fn open_one(
     };
     let home = nexql_hub::paths::home_dir().unwrap_or_default();
     let user = nexql_hub::paths::os_user().unwrap_or_default();
-    let config = tunnel_config(
+    let mut config = tunnel_config(
         ssh,
         &params,
         &home,
@@ -475,6 +512,9 @@ async fn open_one(
         passphrase.cloned(),
     )
     .map_err(ConnectError::Failed)?;
+    if let Some(known_hosts) = known_hosts {
+        config.known_hosts_path = known_hosts.to_path_buf();
+    }
     // With both, the proxy carries the SSH connection.
     let tunnel = open_ssh_tunnel_via(config, proxy).await?;
     Ok(PinnedSession::connect_with_tunnel(params, pooler, registry, Some(tunnel)).await?)
@@ -655,6 +695,43 @@ mod tests {
         let same = split_url(params.clone()).unwrap();
         assert_eq!(same.host, params.host);
         assert!(same.url.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_mcp_profile_with_ssh_settings_never_connects_directly() {
+        let request = |ssh: Option<SshProfile>| ConnectRequest {
+            name: "tunnel-test".into(),
+            profile: ProfileConfig {
+                host: Some("db.internal".into()),
+                user: Some("app".into()),
+                password: Some("x".into()),
+                ssh_host: Some("gate".into()),
+                ssh_port: Some(2200),
+                ssh_user: Some("ada".into()),
+                ssh_known_hosts: Some("/keys/known_hosts".into()),
+                ..Default::default()
+            },
+            desktop: DesktopProfile {
+                ssh,
+                ..Default::default()
+            },
+            confirmed_fingerprints: vec![],
+            ssh_passphrase: None,
+            database: Some("other".into()),
+        };
+        let target = Target::resolve(request(None)).await.unwrap();
+        let ssh = target.ssh.unwrap();
+        assert_eq!((ssh.host.as_str(), ssh.port), ("gate", Some(2200)));
+        assert_eq!(ssh.user.as_deref(), Some("ada"));
+        assert_eq!(target.known_hosts, Some("/keys/known_hosts".into()));
+        assert_eq!(target.params.ssh, None, "no second tunnel later");
+
+        let own = SshProfile {
+            host: "mine".into(),
+            ..Default::default()
+        };
+        let target = Target::resolve(request(Some(own))).await.unwrap();
+        assert_eq!(target.ssh.unwrap().host, "mine");
     }
 
     #[test]
@@ -870,7 +947,7 @@ mod tests {
                 open_one(
                     &params,
                     PoolerMode::Auto,
-                    Some(&ssh),
+                    Some((&ssh, None)),
                     None,
                     &[],
                     None,

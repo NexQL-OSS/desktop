@@ -11,7 +11,7 @@
 //! Whoever can publish a release on GitHub can also publish checksums that
 //! match it, so those are not enough: a release without a valid signature is
 //! shown, but not installed. `SHA256SUMS.txt` is still published for versions
-//! before 1.0, which know nothing else, and for people who check by hand.
+//! before 0.3, which know nothing else, and for people who check by hand.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};

@@ -75,15 +75,15 @@ fn tool_words(name: &str, running: bool) -> String {
         "run_select" | "run_readonly_sql" | "run_sql" | "execute_sql" => {
             ("Running a query", "Ran a query")
         }
-        "explain_query" | "deep_plan_analysis" => ("Reading the plan", "Read the plan"),
-        "search_schema" | "search_all_databases" | "inspect_or_search" => {
+        "explain_query" => ("Reading the plan", "Read the plan"),
+        "search_all_databases" | "inspect_or_search" => {
             ("Searching the schema", "Searched the schema")
         }
         "describe_object" | "get_ddl" => ("Reading a definition", "Read a definition"),
         "get_join_path" => ("Finding a join", "Found a join"),
         "orient" => ("Looking around", "Looked around"),
         "sample_values" => ("Sampling values", "Sampled values"),
-        "rebuild_index" | "refresh_index" => ("Indexing the schema", "Indexed the schema"),
+        "refresh_index" => ("Indexing the schema", "Indexed the schema"),
         "open_connection_form" => ("Opening the connection form", "Opened the connection form"),
         "edit_connection_form" => ("Opening a connection", "Opened a connection"),
         "open_ddl_dialog" => ("Opening a dialog", "Opened a dialog"),

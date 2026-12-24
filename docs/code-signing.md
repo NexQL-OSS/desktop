@@ -81,7 +81,7 @@ Once, before the first signed release:
 The `publish` job stops when there are fewer than two keys
 (`scripts/check-update-keys.sh`): such a version could never update itself.
 
-**For every release, without exception.** Versions from 1.0 do not install a
+**For every release, without exception.** Versions from 0.3 do not install a
 release that has no `update.json.sig`; they only show it.
 
 1. Download every file of the draft into one folder:
@@ -94,9 +94,8 @@ What the app does:
 
 | People have | A valid signature | A wrong one, or an unknown key | No signature |
 |---|---|---|---|
-| 0.2, 0.3 | not looked at | not looked at | installed, checked with `SHA256SUMS.txt` |
-| 0.4 | installed | refused | installed, checked with `SHA256SUMS.txt` |
-| 1.0 and later | installed | refused | shown, not installed |
+| 0.2 | not looked at | not looked at | installed, checked with `SHA256SUMS.txt` |
+| 0.3 and later | installed | refused | shown, not installed |
 
 So keep `SHA256SUMS.txt`, `update.json` and the archive names as they are, for
 good. Sign only with a key that the versions people update from have.

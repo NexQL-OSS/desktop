@@ -26,9 +26,9 @@ pub fn tool_returns_rows(name: ToolName) -> bool {
 ///
 /// Building the schema index reads the catalog and writes only the local index
 /// cache, never the database, so it needs no approval. Without it
-/// search_schema finds nothing.
+/// inspect_or_search finds nothing.
 pub fn tool_is_read_only(name: ToolName) -> bool {
-    name.hints().read_only || matches!(name, ToolName::RebuildIndex | ToolName::RefreshIndex)
+    name.hints().read_only || name == ToolName::RefreshIndex
 }
 
 pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {

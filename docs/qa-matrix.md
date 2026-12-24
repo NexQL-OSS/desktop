@@ -368,7 +368,7 @@ install that updates itself (.tar.gz, .zip, or the .dmg):
    **Go back**.
 
 Expected: the last release opens with the same tabs, connections and history.
-From 1.0 on it also says which version did not start, and **Check now** in
+From 0.3 on it also says which version did not start, and **Check now** in
 Settings does not offer that version. **Not now** in step 3 opens the new
 version, and the question comes back after three more failures.
 

@@ -200,14 +200,8 @@ jobs:
         with:
           workspaces: desktop
           key: downgrade
-      - name: Use one database with 0.2.4 and this version
+      - name: Use one database with 0.2.3 and this version
         run: scripts/test-downgrade.sh
-        working-directory: desktop
-      # What a failed update to this version goes back to.
-      - name: Use one database with 0.4.0 and this version
-        run: scripts/test-downgrade.sh
-        env:
-          OLD_REF: 8ccc440277259e1091cb7779b4421cbe708d9992 # the tag v0.4.0 once it exists
         working-directory: desktop
 
   # Line coverage of the whole workspace, live PostgreSQL included. Two gates:

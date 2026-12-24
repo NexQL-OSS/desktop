@@ -1456,8 +1456,8 @@ mod tests {
 
     /// docs/stable.md.
     #[test]
-    fn every_command_id_of_1_0_is_still_known() {
-        let listed: Vec<&str> = include_str!("../tests/stable-1.x/commands.txt")
+    fn every_command_id_of_0_3_is_still_known() {
+        let listed: Vec<&str> = include_str!("../tests/stable-0.3.x/commands.txt")
             .lines()
             .filter(|l| !l.starts_with('#'))
             .collect();
@@ -1470,7 +1470,7 @@ mod tests {
         for command in COMMANDS {
             assert!(
                 listed.contains(&command.id),
-                "add {} to tests/stable-1.x/commands.txt",
+                "add {} to tests/stable-0.3.x/commands.txt",
                 command.id
             );
         }

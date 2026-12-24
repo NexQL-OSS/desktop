@@ -2137,7 +2137,7 @@ struct ExternalTurn<'a> {
     notes: &'a mut Vec<String>,
 }
 
-/// search_schema and describe_object read a local index of the catalog. Builds
+/// inspect_or_search and describe_object read a local index of the catalog. Builds
 /// it the first time this database is used so the assistant does not start
 /// with nothing.
 async fn ensure_index(
@@ -2155,7 +2155,7 @@ async fn ensure_index(
     }
     let built = tokio::time::timeout(
         std::time::Duration::from_secs(60),
-        backend.call("rebuild_index", serde_json::json!({})),
+        backend.call("refresh_index", serde_json::json!({ "full": true })),
     )
     .await;
     match built {

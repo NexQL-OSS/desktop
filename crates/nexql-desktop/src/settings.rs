@@ -609,7 +609,7 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("sealed"));
     }
 
-    /// Every key 0.2.4 wrote, none at its default, and one only 0.2.0 had.
+    /// Every key 0.2.3 wrote, none at its default, and one only 0.2.0 had.
     const FROM_0_2: &str = r#"{
   "theme": "dracula",
   "collapse_other_databases": true,
@@ -968,7 +968,7 @@ mod privacy_tests {
     /// docs/stable.md. The type counts too: a file with another one would
     /// lose that setting in the version before.
     #[test]
-    fn every_setting_of_1_0_keeps_its_name_and_type() {
+    fn every_setting_of_0_3_keeps_its_name_and_type() {
         fn kinds(prefix: &str, value: &serde_json::Value, out: &mut Vec<String>) {
             use serde_json::Value;
             let kind = match value {
@@ -989,7 +989,7 @@ mod privacy_tests {
         let mut now = Vec::new();
         let defaults = serde_json::to_value(Settings::default()).unwrap();
         kinds("", &defaults, &mut now);
-        let listed: Vec<&str> = include_str!("../tests/stable-1.x/settings.txt")
+        let listed: Vec<&str> = include_str!("../tests/stable-0.3.x/settings.txt")
             .lines()
             .filter(|l| !l.starts_with('#'))
             .collect();
@@ -1002,7 +1002,7 @@ mod privacy_tests {
             .collect();
         assert!(
             missing.is_empty(),
-            "add to tests/stable-1.x/settings.txt: {missing:#?}"
+            "add to tests/stable-0.3.x/settings.txt: {missing:#?}"
         );
     }
 }

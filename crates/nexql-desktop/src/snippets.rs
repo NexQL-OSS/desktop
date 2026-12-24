@@ -8,7 +8,7 @@ use std::path::Path;
 use nexql_hub::strip_jsonc;
 use nexql_state::SavedQuery;
 
-/// The tag of a saved query that holds its word. Versions before 0.4 leave
+/// The tag of a saved query that holds its word. Versions before 0.3 leave
 /// tags they do not know alone.
 const WORD_TAG: &str = "snippet:";
 const MAX_FILE_BYTES: u64 = 1024 * 1024;

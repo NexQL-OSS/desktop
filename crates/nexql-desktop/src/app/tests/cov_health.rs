@@ -169,10 +169,6 @@ fn every_finding_comes_from_a_real_situation(cx: &mut TestAppContext) {
          INSERT INTO \"Sch\".used SELECT generate_series(1, 1000); \
          CREATE INDEX used_a ON \"Sch\".used (a)",
     );
-    side.run("SET enable_seqscan = off");
-    side.run("SELECT * FROM \"Sch\".used WHERE a = 1");
-    side.run("RESET enable_seqscan");
-
     // A table far bigger than the ring a sequential scan reads it through,
     // rewritten so that none of it is in shared buffers.
     side.run(
@@ -183,6 +179,10 @@ fn every_finding_comes_from_a_real_situation(cx: &mut TestAppContext) {
     for _ in 0..40 {
         side.run("SELECT count(*) FROM \"Sch\".cold");
     }
+    // After the reset, which would forget this scan.
+    side.run("SET enable_seqscan = off");
+    side.run("SELECT * FROM \"Sch\".used WHERE a = 1");
+    side.run("RESET enable_seqscan");
 
     side.run(
         "CREATE TABLE \"Sch\".dead (id int) WITH (autovacuum_enabled = false); \

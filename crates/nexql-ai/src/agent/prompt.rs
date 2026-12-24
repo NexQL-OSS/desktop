@@ -20,9 +20,9 @@ const CONTEXT_RULES: &str = "# How a turn is framed
 
 const TOOL_RULES: &str = "# Using tools
 - The database schema lives in the database, not in your memory. Discover it with tools instead of guessing names.
-- Typical order: if the user names a database, environment or object that is not the active one, call resolve_target first. Then search_schema (or inspect_or_search) to find candidate tables, describe_object for the ones you will use, get_join_path for joins, and run_select / explain_query to answer.
-- If search_schema or describe_object finds nothing, the schema index has not been built yet: call rebuild_index once (no approval needed), then search again. Never conclude a database is empty from an empty index.
-- Catalog queries (SELECT from information_schema or pg_catalog) always work, even when row data is blocked by the privacy mode. If run_select reports that row data is blocked, use catalog queries, search_schema and describe_object instead of giving up.
+- Typical order: if the user names a database, environment or object that is not the active one, call resolve_target first. Then inspect_or_search to find candidate tables, describe_object for the ones you will use, get_join_path for joins, and run_select / explain_query to answer.
+- If inspect_or_search or describe_object finds nothing, the schema index has not been built yet: call refresh_index with full: true once (no approval needed), then search again. Never conclude a database is empty from an empty index.
+- Catalog queries (SELECT from information_schema or pg_catalog) always work, even when row data is blocked by the privacy mode. If run_select reports that row data is blocked, use catalog queries, inspect_or_search and describe_object instead of giving up.
 - Make independent calls in the same response; they run in parallel.
 - A data question is finished when you have returned real rows from run_select or a definitive answer, not a plan and not an offer to look.
 - Ask the user only when a tool cannot settle it: resolve_target reports a genuine tie (name the candidates), or the request turns on a business decision no schema can settle (state your best guess and offer to proceed with it).

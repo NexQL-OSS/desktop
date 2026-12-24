@@ -44,11 +44,11 @@ result was wrong, or NexQL closed by itself. The release waits for these.
 
 ## For the maintainer
 
-- One round is one beta (`1.0.0-beta.1`, tagged and signed like a release and
+- One round is one beta (`0.3.0-beta.1`, tagged and signed like a release and
   marked as a pre-release) with at least one tester on each of Linux, macOS and
   Windows who did not work on NexQL.
 - Label reports `crash`, `data loss` or `wrong result` where they are one.
-- 1.0.0 can go out when none of those three is open, each fix was tried by the
+- 0.3.0 can go out when none of those three is open, each fix was tried by the
   person who reported it, and the last beta was reached through an in-app
   update on every platform. After a fix for one of the three, make another beta.
 - Write down who tested what, on which system, in the release's sign-off table.

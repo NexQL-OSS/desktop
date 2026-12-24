@@ -192,15 +192,15 @@ mod tests {
         let tools2: Value =
             serde_json::from_str(&lines2.next_line().await.unwrap().unwrap()).unwrap();
         let tool_list = tools2["result"]["tools"].as_array().unwrap();
-        assert!(tool_list.iter().any(|t| t["name"] == "search_schema"));
+        assert!(tool_list.iter().any(|t| t["name"] == "inspect_or_search"));
         assert!(json!(tool_list).to_string().contains("run_select"));
         let listed = |name: &str| tool_list.iter().any(|t| t["name"] == name);
-        for name in ["save_profile", "import_profile", "export_profile"] {
+        for name in ["save_profile", "test_profile", "add_database"] {
             assert!(!listed(name), "{name}");
         }
         // Not listed is not enough: the router runs what it is asked for.
         w2.write_all(
-            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"import_profile","arguments":{"content":""}}}
+            br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"save_profile","arguments":{}}}
 "#,
         )
         .await

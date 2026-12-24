@@ -5455,7 +5455,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexql-account"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -5472,7 +5472,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-ai"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5497,15 +5497,19 @@ dependencies = [
 [[package]]
 name = "nexql-conn"
 version = "0.8.0"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=ea846fdef711da38010f384c38e3159db7cc19df#ea846fdef711da38010f384c38e3159db7cc19df"
 dependencies = [
  "chacha20poly1305",
+ "data-encoding",
  "deadpool-postgres",
  "getrandom 0.3.4",
+ "hmac 0.12.1",
  "keyring",
+ "russh",
  "rustls",
  "rustls-native-certs",
  "serde",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
@@ -5514,11 +5518,13 @@ dependencies = [
  "toml 0.8.23",
  "tracing",
  "url",
+ "whoami",
+ "zeroize",
 ]
 
 [[package]]
 name = "nexql-desktop"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5572,7 +5578,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-desktop-engine"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "bytes",
  "chacha20poly1305",
@@ -5601,7 +5607,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-hub"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5627,7 +5633,7 @@ dependencies = [
 [[package]]
 name = "nexql-index"
 version = "0.8.0"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=ea846fdef711da38010f384c38e3159db7cc19df#ea846fdef711da38010f384c38e3159db7cc19df"
 dependencies = [
  "async-trait",
  "fs2",
@@ -5642,7 +5648,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-planner"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "nexql-desktop-engine",
  "nexql-policy",
@@ -5657,7 +5663,7 @@ dependencies = [
 [[package]]
 name = "nexql-policy"
 version = "0.8.0"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=ea846fdef711da38010f384c38e3159db7cc19df#ea846fdef711da38010f384c38e3159db7cc19df"
 dependencies = [
  "pg_query",
  "serde",
@@ -5669,12 +5675,17 @@ dependencies = [
 [[package]]
 name = "nexql-proto"
 version = "0.8.0"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=ea846fdef711da38010f384c38e3159db7cc19df#ea846fdef711da38010f384c38e3159db7cc19df"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.22.1",
+ "futures-util",
+ "getrandom 0.3.4",
+ "hmac 0.12.1",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
@@ -5683,7 +5694,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-spike"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "nexql-conn",
@@ -5694,7 +5705,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-state"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "pg_query",
@@ -5707,7 +5718,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-theme"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "gpui-kit",
  "serde",
@@ -5718,7 +5729,7 @@ dependencies = [
 [[package]]
 name = "nexql-tools"
 version = "0.8.0"
-source = "git+https://github.com/NexQL-OSS/mcp?rev=772ef76e0829b6990f35c2f407b8f5adf741f30c#772ef76e0829b6990f35c2f407b8f5adf741f30c"
+source = "git+https://github.com/NexQL-OSS/mcp?rev=ea846fdef711da38010f384c38e3159db7cc19df#ea846fdef711da38010f384c38e3159db7cc19df"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5741,7 +5752,7 @@ dependencies = [
 
 [[package]]
 name = "nexql-viz"
-version = "1.0.0"
+version = "0.3.0"
 dependencies = [
  "serde_json",
 ]

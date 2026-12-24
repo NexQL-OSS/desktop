@@ -1,4 +1,4 @@
-# Command ids that 1.0 shipped, as used in keymap.json. Every 1.x version knows
+# Command ids that 0.3.0 shipped, as used in keymap.json. Every later version knows
 # all of them, or lists them in RETIRED. Add new ids; never remove one.
 palette
 shortcuts

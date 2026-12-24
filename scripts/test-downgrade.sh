@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Going back one version must not lose anything: 0.2.4 has to read the state
-# database this version writes, and this version what 0.2.4 wrote.
+# Going back one version must not lose anything: 0.2.3 has to read the state
+# database this version writes, and this version what 0.2.3 wrote.
 # Runs a small test inside an old checkout and inside this one, by turns, on
 # the same files. The old version is built from its own source and lock file.
 #
@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-OLD_REF="${OLD_REF:-fd7123aa90456286280c6d884f8a983c3359d86d}" # 0.2.4; use the tag v0.2.4 once it exists
+OLD_REF="${OLD_REF:-v0.2.3}"
 OLD_DIR="${OLD_DIR:-$PWD/target/downgrade/desktop}"
 SHARED="$(mktemp -d)"
 trap 'rm -rf "$SHARED"' EXIT
@@ -21,7 +21,7 @@ if [ ! -d "$OLD_DIR/.git" ]; then
   git clone --quiet --shared --no-checkout . "$OLD_DIR"
 fi
 git -C "$OLD_DIR" checkout --quiet --force "$OLD_REF"
-# 0.2.4 took mcp from a sibling folder; its git pin is the same commit.
+# 0.2.3 took mcp from a sibling folder. Its git pin does for this test.
 if grep -q '^\[patch' "$OLD_DIR/Cargo.toml"; then
   sed -i.bak '/^# Co-development override (ADR-002)/,$d' "$OLD_DIR/Cargo.toml"
 fi

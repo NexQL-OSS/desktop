@@ -6,9 +6,9 @@ use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use nexql_proto::{McpHandler, PromptBackend, ResourceBackend, StdioServer, ToolBackend};
 #[cfg(unix)]
-use nexql_proto::{ToolCallResult, ToolDescriptor};
+use nexql_proto::{CallHandle, ToolCallResult, ToolDescriptor};
+use nexql_proto::{McpHandler, PromptBackend, ResourceBackend, StdioServer, ToolBackend};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
@@ -533,6 +533,15 @@ fn parse_auth_notification(line: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[cfg(unix)]
+fn revoked() -> ToolCallResult {
+    ToolCallResult {
+        text: "the person revoked this program's approval.".into(),
+        structured: None,
+        is_error: true,
+    }
+}
+
 /// Ends a connection's use of the hub when its program's approval is revoked.
 #[cfg(unix)]
 struct Revocable {
@@ -553,13 +562,29 @@ impl ToolBackend for Revocable {
 
     async fn call_tool(&self, name: &str, arguments: serde_json::Value) -> ToolCallResult {
         if !self.allowlist.is_approved(&self.key) {
-            return ToolCallResult {
-                text: "the person revoked this program's approval.".into(),
-                structured: None,
-                is_error: true,
-            };
+            return revoked();
         }
         self.inner.call_tool(name, arguments).await
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        self.inner.has_tool(name)
+    }
+
+    /// Passed on, so that a cancelled request reaches the backend that can
+    /// stop its query.
+    async fn call_tool_cancellable(
+        &self,
+        name: &str,
+        arguments: serde_json::Value,
+        handle: CallHandle,
+    ) -> ToolCallResult {
+        if !self.allowlist.is_approved(&self.key) {
+            return revoked();
+        }
+        self.inner
+            .call_tool_cancellable(name, arguments, handle)
+            .await
     }
 }
 
@@ -1203,6 +1228,71 @@ mod tests {
         assert!(!rev.call_tool("x", serde_json::json!({})).await.is_error);
         allowlist.revoke("/bin/agent");
         assert!(rev.call_tool("x", serde_json::json!({})).await.is_error);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_request_reaches_the_backend_behind_the_approval() {
+        use tokio::io::AsyncWriteExt as _;
+
+        /// Runs until the client cancels, and says so.
+        struct Endless(tokio::sync::mpsc::UnboundedSender<&'static str>);
+        #[async_trait::async_trait]
+        impl ToolBackend for Endless {
+            async fn list_tools(&self) -> Vec<ToolDescriptor> {
+                Vec::new()
+            }
+            async fn call_tool(&self, _: &str, _: serde_json::Value) -> ToolCallResult {
+                self.0.send("not cancellable").unwrap();
+                std::future::pending().await
+            }
+            async fn call_tool_cancellable(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+                handle: CallHandle,
+            ) -> ToolCallResult {
+                self.0.send("started").unwrap();
+                handle.cancelled().await;
+                self.0.send("cancelled").unwrap();
+                revoked()
+            }
+        }
+
+        let (said, mut heard) = tokio::sync::mpsc::unbounded_channel();
+        let allowlist = ClientAllowlist::new();
+        allowlist.approve("/bin/agent");
+        let backend = Arc::new(Revocable {
+            inner: Arc::new(Endless(said)),
+            allowlist,
+            key: "/bin/agent".into(),
+        });
+        let (client, server) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(server);
+        let serving = tokio::spawn(async move { serve_client(reader, writer, backend, "t").await });
+        let (_answers, mut requests) = tokio::io::split(client);
+        requests
+            .write_all(
+                br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"x","arguments":{}}}
+"#,
+            )
+            .await
+            .unwrap();
+        let mut next = async || {
+            tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+                .await
+                .expect("the backend hears of it")
+        };
+        assert_eq!(next().await, Some("started"));
+        requests
+            .write_all(
+                br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}
+"#,
+            )
+            .await
+            .unwrap();
+        assert_eq!(next().await, Some("cancelled"));
+        serving.abort();
     }
 
     #[tokio::test]

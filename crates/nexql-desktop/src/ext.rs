@@ -199,6 +199,13 @@ impl ToolScope {
         profile.password_file = None;
         profile.credential_provider = None;
         profile.access_mode = Some("read".into());
+        // `host` and `port` above are what this session dials; a tunnel is
+        // already in place there and must not be opened a second time.
+        profile.ssh_host = None;
+        profile.ssh_port = None;
+        profile.ssh_user = None;
+        profile.ssh_key = None;
+        profile.ssh_known_hosts = None;
         if let Some(password) = &p.password {
             let file = dir.join("pgpass");
             write_private(&file, password)?;
@@ -209,6 +216,7 @@ impl ToolScope {
             update_check: Some(false),
             // The app keeps its own audit log.
             audit_log: None,
+            tools: Vec::new(),
             profiles: [(self.profile.clone(), profile)].into_iter().collect(),
         };
         let path = dir.join("config.toml");

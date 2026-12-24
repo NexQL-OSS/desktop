@@ -1116,7 +1116,7 @@ mod tests {
         let (parser, ev) = events(
             AiProviderKind::ClaudeCode,
             &[
-                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__nexql__search_schema","input":{"query":"x"}}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"mcp__nexql__inspect_or_search","input":{"query":"x"}}]}}"#,
                 r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"found"}]}]}}"#,
                 r#"{"type":"stream_event","event":{"delta":{"type":"text_delta","text":"ok"}}}"#,
                 r#"{"type":"assistant","message":{"content":[{"type":"text","text":"ok"}]}}"#,
@@ -1125,7 +1125,7 @@ mod tests {
         );
         assert_eq!(parser.text, "ok");
         assert_eq!(parser.usage.input_tokens, 3);
-        assert_eq!(tool_names(&ev), ["search_schema", "search_schema"]);
+        assert_eq!(tool_names(&ev), ["inspect_or_search", "inspect_or_search"]);
     }
 
     #[test]

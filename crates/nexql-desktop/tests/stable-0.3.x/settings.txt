@@ -1,4 +1,4 @@
-# Keys of settings.json that 1.0 shipped and what they hold. Every 1.x version
+# Keys of settings.json that 0.3.0 shipped and what they hold. Every later version
 # reads all of them. Add new keys; never remove or change one.
 schema_version number
 theme text

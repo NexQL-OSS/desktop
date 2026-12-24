@@ -35,14 +35,7 @@ impl McpSessionContext {
 fn manages_profiles(name: &str) -> bool {
     matches!(
         ToolName::parse(name),
-        Some(
-            ToolName::AddDatabase
-                | ToolName::SetupConnection
-                | ToolName::SaveProfile
-                | ToolName::TestProfile
-                | ToolName::ExportProfile
-                | ToolName::ImportProfile
-        )
+        Some(ToolName::AddDatabase | ToolName::SaveProfile | ToolName::TestProfile)
     )
 }
 

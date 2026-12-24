@@ -781,7 +781,7 @@ fn an_agent_cli_answers_through_its_stream(cx: &mut TestAppContext) {
     let (dir, app, mut cx) = start(cx);
     let lines = [
         json!({"type": "assistant", "message": {"content": [
-            {"type": "tool_use", "id": "t1", "name": "mcp__nexql__search_schema",
+            {"type": "tool_use", "id": "t1", "name": "mcp__nexql__inspect_or_search",
              "input": {"query": "orders"}}]}}),
         json!({"type": "user", "message": {"content": [
             {"type": "tool_result", "tool_use_id": "t1",
@@ -804,7 +804,7 @@ fn an_agent_cli_answers_through_its_stream(cx: &mut TestAppContext) {
     idle(&mut cx, &app);
     let shown = chat(&cx, &app);
     assert!(shown.contains("From the CLI."), "{shown}");
-    assert!(shown.contains("search_schema"), "{shown}");
+    assert!(shown.contains("inspect_or_search"), "{shown}");
     app.read_with(&cx, |app, _| {
         assert_eq!(app.ai.session.as_ref().unwrap().messages.len(), 2);
     });
