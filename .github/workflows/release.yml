@@ -325,14 +325,16 @@ jobs:
           # The checks a person still has to do on this draft.
           printf '\n' >> release-notes.md
           cat source/docs/qa-signoff.md >> release-notes.md
+      # Only the packages: the run also holds test evidence and screenshots.
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          pattern: "{installers-*,nexql-desktop-*}"
           merge-multiple: true
-      # The Windows shaders and WiX debug files are build by-products, not downloads.
+      # WiX debug files are build by-products, not downloads.
       - name: Drop build by-products
         working-directory: artifacts
-        run: rm -f *.cso *.wixpdb
+        run: rm -f *.wixpdb
       - name: Generate checksums
         working-directory: artifacts
         run: sha256sum * > SHA256SUMS.txt
