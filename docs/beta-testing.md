@@ -44,7 +44,7 @@ result was wrong, or NexQL closed by itself. The release waits for these.
 
 ## For the maintainer
 
-- One round is one beta (`0.3.0-beta.1`, tagged and signed like a release and
+- One round is one beta (`0.3.0-beta.1`, tagged like a release and
   marked as a pre-release) with at least one tester on each of Linux, macOS and
   Windows who did not work on NexQL.
 - Label reports `crash`, `data loss` or `wrong result` where they are one.

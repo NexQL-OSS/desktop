@@ -66,12 +66,16 @@ signed exe; then the .msi is signed. Timestamps are SHA-256 from
 
 ## In-app updates (`update.json`)
 
+**Starts with 1.0.0.** Until the app has keys, it checks an update against
+`SHA256SUMS.txt` only. That finds a damaged download, not a forged release.
+The `publish` job skips the steps below for 0.x tags.
+
 The `publish` job adds `update.json` to the draft: the version, the channel and
 the SHA-256 of every file. Its signature is made on the maintainer's own
 machine, never in CI, so a stolen GitHub account cannot ship an update that the
 app accepts as signed.
 
-Once, before the first signed release:
+Once, before 1.0.0:
 
 1. `scripts/sign-update.sh new-key active-1 active-1.pem`, and the same for
    `spare-1`. Each prints one line.
@@ -81,8 +85,8 @@ Once, before the first signed release:
 The `publish` job stops when there are fewer than two keys
 (`scripts/check-update-keys.sh`): such a version could never update itself.
 
-**For every release, without exception.** Versions from 0.3 do not install a
-release that has no `update.json.sig`; they only show it.
+**For every release from 1.0.0 on, without exception.** Versions with keys do not
+install a release that has no `update.json.sig`; they only show it.
 
 1. Download every file of the draft into one folder:
    `gh release download vX.Y.Z --dir release`.
@@ -94,8 +98,8 @@ What the app does:
 
 | People have | A valid signature | A wrong one, or an unknown key | No signature |
 |---|---|---|---|
-| 0.2 | not looked at | not looked at | installed, checked with `SHA256SUMS.txt` |
-| 0.3 and later | installed | refused | shown, not installed |
+| 0.x, without keys | not looked at | not looked at | installed, checked with `SHA256SUMS.txt` |
+| 1.0.0 and later, with keys | installed | refused | shown, not installed |
 
 So keep `SHA256SUMS.txt`, `update.json` and the archive names as they are, for
 good. Sign only with a key that the versions people update from have.

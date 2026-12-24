@@ -1,9 +1,10 @@
 //! The signed list of a release's files: `update.json` and `update.json.sig`.
 //!
 //! The list is signed on the maintainer's own machine, so whoever can publish
-//! a release on GitHub cannot also make the app accept it. A release without a
-//! signature is still installed, checked against `SHA256SUMS.txt` only; one
-//! whose signature is wrong is refused. See docs/code-signing.md.
+//! a release on GitHub cannot also make the app accept it. A build with keys in
+//! `update_keys.txt` installs only what they signed. A build without any does
+//! not look at signatures and checks `SHA256SUMS.txt` only, as 0.2 did. See
+//! docs/code-signing.md.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +44,17 @@ fn parse_keys(text: &str) -> Result<BTreeMap<String, VerifyingKey>, String> {
             Ok((name.to_string(), key))
         })
         .collect()
+}
+
+/// Whether this build installs only signed releases: it has keys to check with.
+pub fn required() -> bool {
+    has_keys(KEYS)
+}
+
+fn has_keys(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .any(|line| !line.is_empty() && !line.starts_with('#'))
 }
 
 /// Checks `list` against `signature` (`<key name> <base64 signature>`) with
@@ -204,6 +216,9 @@ mod tests {
         assert!(parse_keys("active").is_err());
         assert!(parse_keys("active AAAA").is_err());
         assert!(parse_keys("# only a comment\n\n").unwrap().is_empty());
+        // A damaged key must not turn the check off.
+        assert!(has_keys("# note\nactive AAAA\n"));
+        assert!(!has_keys("# only a comment\n\n"));
     }
 
     /// Made with `scripts/sign-update.sh` and a key that was thrown away.

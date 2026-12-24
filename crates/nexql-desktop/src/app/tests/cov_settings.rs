@@ -270,6 +270,7 @@ fn release(version: &str) -> UpdateInfo {
         asset: None,
         notes: String::new(),
         signed_list: None,
+        sums_url: None,
         channel: UpdateChannel::Stable,
     }
 }

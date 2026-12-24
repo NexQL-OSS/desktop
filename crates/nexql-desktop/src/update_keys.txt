@@ -3,4 +3,5 @@
 # Two are meant to be here: the active key and a spare that is kept elsewhere.
 # scripts/sign-update.sh makes keys and signs. See docs/code-signing.md.
 #
-# While there is none, a release that carries a signature is refused.
+# While there is none, updates are checked with SHA256SUMS.txt only and
+# signatures are not looked at. 1.0.0 is planned to be the first with keys.

@@ -5019,6 +5019,7 @@ fn what_is_shared_changes_in_every_window(cx: &mut TestAppContext) {
             asset: None,
             notes: String::new(),
             signed_list: None,
+            sums_url: None,
             channel: UpdateChannel::Stable,
         };
         app.on_update_event(

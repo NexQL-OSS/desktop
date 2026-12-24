@@ -1,6 +1,5 @@
 //! Self-update: finds a newer GitHub release, downloads the build for this
-//! platform, checks it against the release's signed list (see
-//! `update_signature`), swaps the running binary (on macOS the whole app, see
+//! platform, checks it against the release's checksums, swaps the running binary (on macOS the whole app, see
 //! `mac_bundle`) and restarts. The replaced build is kept until the new one
 //! has run well (see `previous_build`).
 //!
@@ -9,9 +8,10 @@
 //! release exists and shown its page instead.
 //!
 //! Whoever can publish a release on GitHub can also publish checksums that
-//! match it, so those are not enough: a release without a valid signature is
-//! shown, but not installed. `SHA256SUMS.txt` is still published for versions
-//! before 0.3, which know nothing else, and for people who check by hand.
+//! match it. A build that has update keys therefore wants a signed list (see
+//! `update_signature`) and shows a release without one, but does not install
+//! it. A build without keys checks `SHA256SUMS.txt`, which finds a damaged
+//! download but not a forged release.
 
 use std::cmp::Ordering;
 use std::path::{Path, PathBuf};
@@ -35,6 +35,7 @@ const API_TIMEOUT: Duration = Duration::from_secs(15);
 const DOWNLOAD_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_REDIRECTS: usize = 6;
 const MAX_API_BYTES: usize = 4 * 1024 * 1024;
+const SUMS_NAME: &str = "SHA256SUMS.txt";
 const MAX_LIST_BYTES: usize = 256 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// A binary smaller than this is a truncated or wrong file.
@@ -52,6 +53,8 @@ pub struct UpdateInfo {
     pub asset: Option<Asset>,
     /// `update.json` and its signature, when the release has both.
     pub signed_list: Option<SignedListUrls>,
+    /// `SHA256SUMS.txt`, for builds without update keys.
+    pub sums_url: Option<String>,
     /// The channel it was found on.
     pub channel: UpdateChannel,
 }
@@ -259,6 +262,7 @@ fn to_info(release: GhRelease, asset_name: &str, channel: UpdateChannel) -> Upda
     let signed_list = url_of(update_signature::LIST_NAME)
         .zip(url_of(update_signature::SIGNATURE_NAME))
         .map(|(list, signature)| SignedListUrls { list, signature });
+    let sums_url = url_of(SUMS_NAME);
     let mut notes = release.body.unwrap_or_default();
     if notes.chars().count() > 1500 {
         notes = notes.chars().take(1500).collect::<String>() + "…";
@@ -269,6 +273,7 @@ fn to_info(release: GhRelease, asset_name: &str, channel: UpdateChannel) -> Upda
         page_url: release.html_url,
         asset,
         signed_list,
+        sums_url,
         channel,
     }
 }
@@ -407,25 +412,59 @@ fn signed_checksum(
     )
 }
 
+/// The checksum of `file` in a `SHA256SUMS.txt`.
+fn checksum_in(sums: &str, file: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, name) = line.split_once(char::is_whitespace)?;
+        let name = name.trim().trim_start_matches('*');
+        (name == file && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
+}
+
+/// The checksum the release promises for `file`: from its signed list when
+/// `signed`, from `SHA256SUMS.txt` otherwise.
+async fn expected_checksum(info: &UpdateInfo, file: &str, signed: bool) -> Result<String, String> {
+    if signed {
+        let urls = info
+            .signed_list
+            .as_ref()
+            .ok_or("this release is not signed, so it was not installed")?;
+        let list = fetch_bytes(&urls.list, MAX_LIST_BYTES).await?;
+        let signature = fetch_bytes(&urls.signature, MAX_LIST_BYTES).await?;
+        return signed_checksum(info, file, &list, &signature);
+    }
+    let url = info
+        .sums_url
+        .as_ref()
+        .ok_or("this release has no SHA256SUMS.txt, so the download cannot be checked")?;
+    let sums = fetch_bytes(url, MAX_LIST_BYTES).await?;
+    checksum_in(&String::from_utf8_lossy(&sums), file)
+        .ok_or_else(|| format!("SHA256SUMS.txt has no entry for {file}"))
+}
+
 /// Downloads the archive into `dir`, reporting `(received, total)`, and
-/// returns its path once the SHA-256 matches the release's signed list. A
-/// release without one is refused.
+/// returns its path once the SHA-256 is the one the release promises. A build
+/// with update keys refuses a release without a signed list.
 pub async fn download(
     info: &UpdateInfo,
     dir: &Path,
+    progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    download_with(info, dir, update_signature::required(), progress).await
+}
+
+async fn download_with(
+    info: &UpdateInfo,
+    dir: &Path,
+    signed: bool,
     mut progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     let asset = info
         .asset
         .as_ref()
         .ok_or_else(|| format!("this release has no build for {}", platform_asset_name()))?;
-    let urls = info
-        .signed_list
-        .as_ref()
-        .ok_or("this release is not signed, so it was not installed")?;
-    let list = fetch_bytes(&urls.list, MAX_LIST_BYTES).await?;
-    let signature = fetch_bytes(&urls.signature, MAX_LIST_BYTES).await?;
-    let expected = signed_checksum(info, &asset.name, &list, &signature)?;
+    let expected = expected_checksum(info, &asset.name, signed).await?;
 
     std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let target = dir.join(&asset.name);
@@ -509,8 +548,12 @@ async fn write_download(
 
 /// Whether the app may replace `exe` with this release itself.
 pub fn support_for(info: &UpdateInfo, exe: &Path) -> InstallSupport {
+    support_with(info, exe, update_signature::required())
+}
+
+fn support_with(info: &UpdateInfo, exe: &Path, signed: bool) -> InstallSupport {
     match install_support(exe) {
-        InstallSupport::Yes if info.signed_list.is_none() => InstallSupport::Unsigned,
+        InstallSupport::Yes if signed && info.signed_list.is_none() => InstallSupport::Unsigned,
         support => support,
     }
 }
@@ -874,6 +917,19 @@ mod tests {
     }
 
     #[test]
+    fn checksums_are_found_by_file_name() {
+        let hash = "Ab".repeat(32);
+        let sums = format!(
+            "{}  other.zip\n{hash}  a.tar.gz\n{hash} *b.zip\n",
+            "c".repeat(64)
+        );
+        assert_eq!(checksum_in(&sums, "a.tar.gz"), Some("ab".repeat(32)));
+        assert_eq!(checksum_in(&sums, "b.zip"), Some("ab".repeat(32)));
+        assert_eq!(checksum_in(&sums, "missing"), None);
+        assert_eq!(checksum_in("short  a.tar.gz", "a.tar.gz"), None);
+    }
+
+    #[test]
     fn a_signed_list_is_used_when_the_release_has_both_files() {
         let release = |names: &[&str]| GhRelease {
             tag_name: "v9.1.0".into(),
@@ -897,6 +953,10 @@ mod tests {
             "update.json",
             "update.json.sig",
         ]);
+        assert_eq!(
+            signed.sums_url.as_deref(),
+            Some("https://example.test/SHA256SUMS.txt")
+        );
         let urls = signed.signed_list.clone().expect("a signed list");
         assert_eq!(urls.list, "https://example.test/update.json");
         assert_eq!(urls.signature, "https://example.test/update.json.sig");
@@ -1232,6 +1292,7 @@ mod tests {
                 page_url: String::new(),
                 asset: None,
                 signed_list: None,
+                sums_url: None,
                 channel: UpdateChannel::Stable,
             };
             let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
@@ -1242,14 +1303,27 @@ mod tests {
                 url: unused_local_url("/a.tar.gz"),
                 size: 10,
             });
-            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            let refused = async |info: &UpdateInfo, signed| {
+                download_with(info, dir.path(), signed, |_, _| {})
+                    .await
+                    .unwrap_err()
+            };
+            let err = refused(&info, true).await;
+            assert!(err.contains("not signed"), "{err}");
+            let err = refused(&info, false).await;
+            assert!(err.contains("no SHA256SUMS.txt"), "{err}");
+            info.sums_url = Some(unused_local_url("/SHA256SUMS.txt"));
+            let err = refused(&info, false).await;
+            assert!(err.starts_with("could not reach"), "{err}");
+            // The plain checksums do not stand in for a signature.
+            let err = refused(&info, true).await;
             assert!(err.contains("not signed"), "{err}");
 
             info.signed_list = Some(SignedListUrls {
                 list: unused_local_url("/update.json"),
                 signature: unused_local_url("/update.json.sig"),
             });
-            let err = download(&info, dir.path(), |_, _| {}).await.unwrap_err();
+            let err = refused(&info, true).await;
             assert!(err.starts_with("could not reach"), "{err}");
         });
         // Nothing was written before the checksum was known.
@@ -1420,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn a_release_without_a_signature_is_shown_but_not_installed() {
+    fn a_build_with_keys_shows_an_unsigned_release_but_does_not_install_it() {
         if std::env::var_os("APPIMAGE").is_some() {
             return;
         }
@@ -1437,11 +1511,15 @@ mod tests {
         let list = (update_signature::LIST_NAME, 1);
         let signature = (update_signature::SIGNATURE_NAME, 1);
         let bare = info(vec![(&archive, 9), ("SHA256SUMS.txt", 1), list]);
-        assert_eq!(support_for(&bare, &exe), InstallSupport::Unsigned);
+        assert_eq!(support_with(&bare, &exe, true), InstallSupport::Unsigned);
         let signed = info(vec![(&archive, 9), list, signature]);
-        assert_eq!(support_for(&signed, &exe), InstallSupport::Yes);
+        assert_eq!(support_with(&signed, &exe, true), InstallSupport::Yes);
+        // Without keys both can be installed, also a release that is signed
+        // for later versions.
+        assert_eq!(support_with(&bare, &exe, false), InstallSupport::Yes);
+        assert_eq!(support_with(&signed, &exe, false), InstallSupport::Yes);
         // Who installed it matters more.
-        let packaged = support_for(&bare, Path::new("/usr/bin/nexql-desktop"));
+        let packaged = support_with(&bare, Path::new("/usr/bin/nexql-desktop"), true);
         assert!(matches!(packaged, InstallSupport::No(_)));
     }
 

@@ -310,8 +310,10 @@ jobs:
             scripts/check-update-keys.sh
             crates/nexql-desktop/src/update_keys.txt
           sparse-checkout-cone-mode: false
-      # Without them, this version would refuse every later one.
+      # Signed updates start with 1.0.0 (docs/code-signing.md). Versions before
+      # it check SHA256SUMS.txt.
       - name: The app has its update keys
+        if: ${{ !startsWith(github.ref, 'refs/tags/v0.') }}
         run: source/scripts/check-update-keys.sh
       # The CHANGELOG.md section for the tag, e.g. "## [0.2.0] - ..." for
       # v0.2.0. Empty when there is none: the generated notes still apply.
@@ -337,6 +339,7 @@ jobs:
       # Unsigned here on purpose: the maintainer signs it before publishing
       # the draft (docs/code-signing.md), so no key is ever in CI.
       - name: List the files for in-app updates
+        if: ${{ !startsWith(github.ref, 'refs/tags/v0.') }}
         run: source/scripts/make-update-list.sh "$GITHUB_REF_NAME" artifacts
       - uses: softprops/action-gh-release@v2
         with:

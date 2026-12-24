@@ -2,14 +2,14 @@
 
 ## [Unreleased]
 
-## [0.3.0] - Unreleased
+## [0.3.0] - 2026-12-24
 
-NexQL checks a write before it runs, works with PostgreSQL 15 to 19 and with a screen reader, follows macOS shortcuts, and installs only signed updates that can be undone. Updating is recommended for everyone: READ mode and the AI tools get the security fixes of NexQL MCP 0.8.
+NexQL checks a write before it runs, works with PostgreSQL 15 to 19 and with a screen reader, follows macOS shortcuts, and can go back to the version before an update. Updating is recommended for everyone: READ mode and the AI tools get the security fixes of NexQL MCP 0.8.
 
 ### Security
 
 - **READ mode uses the stricter SQL check of NexQL MCP 0.8.** It covers the editor, NexQL Bot and AI tools that attach to the app. Outside agents that start the MCP server through `npx` get 0.8.0 too. HIPAA strict mode uses the same check to tell catalog look-ups from queries that read your data.
-- **Updates install only with a valid signature.** A release without one is shown, not installed. The new program also has to run on your computer before it replaces the old one.
+- An update has to run on your computer before it replaces the old version.
 - An approval for an AI tool does not count when the connection changed while the question was open.
 
 ### New
