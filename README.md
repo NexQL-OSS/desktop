@@ -17,7 +17,7 @@ It opens every connection in READ mode, keeps your history encrypted, and shares
 
 ![NexQL Desktop: explorer, SQL editor, results and NexQL Bot in one window](docs/images/workbench.webp)
 
-<sub>Screenshots show a demo database. The bot conversations are staged samples, with figures taken from that database.</sub>
+<sub>Screenshots show a demo database. The bot conversations in the still pictures are staged samples, with figures taken from that database.</sub>
 
 ## Download the beta
 
@@ -70,6 +70,10 @@ Visual EXPLAIN draws the plan as a tree and marks the steps worth looking at. Pi
 ![Visual EXPLAIN of a join, with the sequential scan marked](docs/images/explain.webp)
 
 ## Ask the bot. Keep the data.
+
+![Recorded session: NexQL Bot finds out why refunds were paid more than once, then marks 517 rows after approval](docs/images/refund-case.gif)
+
+<sub>A real session, recorded in 0.3.0 with Claude Sonnet through Claude Code. The shop and its data are made up, with a planted bug so the answer could be checked. Waiting times are shortened. [Watch it as a video](https://nexql.astrx.dev/desktop#case).</sub>
 
 NexQL Bot reads your schema, runs read-only queries, explains plans and errors, and draws charts. SQL that changes something waits for your approval, and then still goes through READ mode, the access ceiling, the policy and the audit log.
 
