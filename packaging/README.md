@@ -38,9 +38,11 @@ folder to the new version. Set `RELEASE_DATE=YYYY-MM-DD` to override the date
   Gatekeeper, and winget runs the installer without the person seeing who made
   it. In-app updates are off for both, so a bad package is only fixed by a new
   one.
-- **Licence files** are `LICENSE-APACHE` and `LICENSE-GPL` in the repo root. The
-  built program contains GPL-3.0-only crates (`nexql-*` from nexql-oss/mcp), so
-  confirm the `license` fields of the manifests before the first submission.
+- **Licence.** The crates here are `Apache-2.0 OR GPL-3.0-only`, but every
+  build links the GPL-3.0-only `nexql-*` crates from nexql-oss/mcp, and the
+  release build has no other licence in play (`deny.toml`). So the program the
+  packages ship is `GPL-3.0-only`, and that is what the AUR, winget and Flatpak
+  manifests say (`LICENSE-GPL`). The Homebrew cask has no licence field.
 
 ## Homebrew cask
 

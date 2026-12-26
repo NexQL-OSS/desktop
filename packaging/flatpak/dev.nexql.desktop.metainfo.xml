@@ -5,7 +5,7 @@
   <name>NexQL Desktop</name>
   <summary>Native PostgreSQL workbench, read-only by default</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>Apache-2.0 OR GPL-3.0-only</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <developer id="dev.nexql">
     <name>NexQL-OSS</name><!-- TODO confirm the developer name -->
   </developer>
