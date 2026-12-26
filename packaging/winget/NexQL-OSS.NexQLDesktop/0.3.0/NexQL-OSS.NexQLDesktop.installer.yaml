@@ -1,0 +1,24 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Hashes are rewritten by packaging/update-manifests.sh.
+PackageIdentifier: NexQL-OSS.NexQLDesktop
+PackageVersion: 0.3.0
+InstallerType: wix # packaging/windows/nexql-desktop.wxs (WiX 4 MSI)
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ReleaseDate: 2026-12-24
+FileExtensions:
+  - pgsql
+  - sql
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/NexQL-OSS/desktop/releases/download/v0.3.0/nexql-desktop-windows-x86_64.msi
+    InstallerSha256: 55FA839F0DC573A156A3BB09B252342DF56B1C4D31419F91ABA5DAB9351AF6CD
+  - Architecture: arm64
+    InstallerUrl: https://github.com/NexQL-OSS/desktop/releases/download/v0.3.0/nexql-desktop-windows-arm64.msi
+    InstallerSha256: 15DAEC23F330F7933FB50EE25902B2A39DC5F0B6B55F2151766928D74209CF1F
+ManifestType: installer
+ManifestVersion: 1.6.0

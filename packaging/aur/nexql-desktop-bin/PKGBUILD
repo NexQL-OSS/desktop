@@ -4,12 +4,12 @@
 # Checksums are rewritten by packaging/update-manifests.sh.
 pkgname=nexql-desktop-bin
 _name=nexql-desktop
-pkgver=0.2.3
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI (prebuilt binary)"
 arch=('x86_64' 'aarch64')
 url="https://github.com/NexQL-OSS/desktop"
-license=('Apache-2.0 OR GPL-3.0-only')
+license=('GPL-3.0-only')
 depends=('vulkan-icd-loader' 'wayland' 'libxkbcommon' 'libxkbcommon-x11' 'libxcb' 'dbus' 'fontconfig' 'freetype2' 'openssl' 'gcc-libs' 'glibc')
 optdepends=('postgresql: local psql, pg_dump, and pg_restore binaries')
 provides=("${_name}=${pkgver}")
@@ -24,9 +24,9 @@ source_x86_64=("${_name}-${pkgver}-x86_64.tar.gz::${_base}/releases/download/v${
 source_aarch64=("${_name}-${pkgver}-aarch64.tar.gz::${_base}/releases/download/v${pkgver}/nexql-desktop-linux-aarch64.tar.gz")
 sha256sums=('a43a8b8fcac31d8d1f4bc925e567f2db45726d408dd9058cff76d68999b4e32c'
             '3b9ec56c842478ce1ee68701b12c9d0e4bbaa9877301e4226e160e48ecb5c8e1'
-            '9c826067ea1eb3b84959c87409ebb772111d445763c741b705d737be4c014dcf')
-sha256sums_x86_64=('044d2abe0f3e699314172ee74c99b2977cfce2fe65c9f4b9e78f73f0e345d73c')
-sha256sums_aarch64=('3dc10d3124c6a35e7442a06a0ea8554fec68e90ca0e445087d38fc27be220b22')
+            '876f0859cced7fbd0461da2e6d2b52943767a9f05f588f2d3e3c7b71896cee09')
+sha256sums_x86_64=('909de2b5126d486a78736ad3f2a8bd263d246af2c5dd48fe48f4e643a4c9bc6a')
+sha256sums_aarch64=('e7449489a4bcf07aeaf3306545550ec00bc7b4641e4a273a206638727dd51917')
 
 package() {
   install -Dm755 "$srcdir/nexql-desktop" "$pkgdir/usr/bin/nexql-desktop"

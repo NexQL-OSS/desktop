@@ -5,7 +5,7 @@
   <name>NexQL Desktop</name>
   <summary>Native PostgreSQL workbench, read-only by default</summary>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>Apache-2.0 OR GPL-3.0-only</project_license>
+  <project_license>GPL-3.0-only</project_license>
   <developer id="dev.nexql">
     <name>NexQL-OSS</name><!-- TODO confirm the developer name -->
   </developer>
@@ -33,7 +33,7 @@
   <screenshots>
     <screenshot type="default">
       <!-- Flathub takes PNG or JPEG, not the WebP of the README. -->
-      <image>https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.3/docs/images/workbench.png</image>
+      <image>https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.3.0/docs/images/workbench.png</image>
       <caption>Explorer, SQL editor, results and NexQL Bot in one window</caption>
     </screenshot>
   </screenshots>
@@ -43,6 +43,9 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <url>https://github.com/NexQL-OSS/desktop/blob/main/CHANGELOG.md</url>
+    </release>
     <release version="0.2.3" date="2026-12-21">
       <url>https://github.com/NexQL-OSS/desktop/blob/main/CHANGELOG.md</url>
     </release>
