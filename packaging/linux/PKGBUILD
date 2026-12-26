@@ -6,7 +6,7 @@
 # mcp commit in Cargo.lock. Most people want the
 # nexql-desktop-bin package instead (packaging/aur/nexql-desktop-bin).
 pkgname=nexql-desktop
-pkgver=0.2.3
+pkgver=0.3.0
 pkgrel=1
 _themes_rev=e820c35fc4264bd185bb01b8e119b711e42fd95e # same as vsc-themes.ref
 pkgdesc="Fast native PostgreSQL workbench built in Rust + GPUI"

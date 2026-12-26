@@ -60,26 +60,26 @@ modules:
       - install -Dm644 dev.nexql.desktop.metainfo.xml /app/share/metainfo/dev.nexql.desktop.metainfo.xml
     sources:
       - type: archive
-        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.2.3/nexql-desktop-linux-x86_64.tar.gz
-        sha256: 044d2abe0f3e699314172ee74c99b2977cfce2fe65c9f4b9e78f73f0e345d73c
+        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.3.0/nexql-desktop-linux-x86_64.tar.gz
+        sha256: 909de2b5126d486a78736ad3f2a8bd263d246af2c5dd48fe48f4e643a4c9bc6a
         strip-components: 0
         only-arches: [x86_64]
       - type: archive
-        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.2.3/nexql-desktop-linux-aarch64.tar.gz
-        sha256: 3dc10d3124c6a35e7442a06a0ea8554fec68e90ca0e445087d38fc27be220b22
+        url: https://github.com/NexQL-OSS/desktop/releases/download/v0.3.0/nexql-desktop-linux-aarch64.tar.gz
+        sha256: e7449489a4bcf07aeaf3306545550ec00bc7b4641e4a273a206638727dd51917
         strip-components: 0
         only-arches: [aarch64]
       # Desktop entry, MIME types and icon are not in the tarball: take them
       # from the same tag.
       - type: file
-        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.3/packaging/linux/nexql-desktop.desktop
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.3.0/packaging/linux/nexql-desktop.desktop
         sha256: a43a8b8fcac31d8d1f4bc925e567f2db45726d408dd9058cff76d68999b4e32c
       - type: file
-        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.3/packaging/linux/nexql-mime.xml
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.3.0/packaging/linux/nexql-mime.xml
         sha256: 3b9ec56c842478ce1ee68701b12c9d0e4bbaa9877301e4226e160e48ecb5c8e1
       - type: file
-        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.2.3/packaging/icons/nexql-desktop.png
-        sha256: 9c826067ea1eb3b84959c87409ebb772111d445763c741b705d737be4c014dcf
+        url: https://raw.githubusercontent.com/NexQL-OSS/desktop/v0.3.0/packaging/icons/nexql-desktop.png
+        sha256: 876f0859cced7fbd0461da2e6d2b52943767a9f05f588f2d3e3c7b71896cee09
       - type: file
         path: dev.nexql.desktop.metainfo.xml
       - type: file
