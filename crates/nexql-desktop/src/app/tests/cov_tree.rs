@@ -352,8 +352,12 @@ fn check_object_menu(f: &mut Fixture, name: &str) {
     if routine {
         top.push(script(Script::Call));
     }
-    // Properties and Dependencies both open the Object tab.
-    top.extend([format!("select:{name}"), format!("select:{name}")]);
+    // Properties, Pin / unpin favorite, and Dependencies.
+    top.extend([
+        format!("select:{name}"),
+        "none".into(),
+        format!("select:{name}"),
+    ]);
 
     let mut scripts = vec![tab(format!("{name}_create.sql"))];
     let mut templates = vec![
@@ -517,6 +521,7 @@ fn view_matview_foreign_sequence_and_routine_menus(cx: &mut TestAppContext) {
             dialog(DialogKind::FilterRows),
             tab(Script::Count.tab_title(&target)),
             "select:pg_class".into(),
+            "none".into(),
             "select:pg_class".into(),
             "sub".into(),
             "sub".into(),
@@ -533,11 +538,11 @@ fn a_table_menu_lists_export_once(cx: &mut TestAppContext) {
     let mut f = fixture(cx, &url, "zz_cov_tree_bug");
     let o = f.object("cov_items");
     let weak = f.weak();
-    // Entries: rows, filtered, count, properties, dependencies, four
-    // submenus, then "Export data…" at 9. Import should come right after it.
+    // Entries: rows, filtered, count, properties, favorite, dependencies, four
+    // submenus, then "Export data…" at 10. Import should come right after it.
     f.expect(
         boxed(object_menu::object_menu(weak, o)),
-        &[10],
+        &[11],
         &dialog(DialogKind::ImportData),
     );
 }

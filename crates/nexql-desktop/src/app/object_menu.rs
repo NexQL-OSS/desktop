@@ -1232,12 +1232,12 @@ pub(super) fn tab_menu(
         if index + 1 < count {
             menu = menu.item(tab("Close to the right", None, TabCommand::CloseRight));
         }
-        menu = menu.item(tab(
-            "Reopen closed tab",
-            Some(LucideIcon::Undo2),
-            TabCommand::ReopenClosed,
-        ));
         menu.item(tab("Close all", None, TabCommand::CloseAll))
+            .item(tab(
+                "Reopen closed tab",
+                Some(LucideIcon::Undo2),
+                TabCommand::ReopenClosed,
+            ))
     }
 }
 
