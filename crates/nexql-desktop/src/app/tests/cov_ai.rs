@@ -1104,6 +1104,7 @@ fn the_index_test_result_joins_the_thread_beside_the_reply(cx: &mut TestAppConte
             candidate_index: None,
             conn: None,
             links: Vec::new(),
+            actions: Vec::new(),
         });
         app.on_what_if_done(Ok(what_if.clone()), cx);
         assert!(!app.ai.busy);

@@ -4078,6 +4078,7 @@ fn a_chat_keeps_where_its_links_go(cx: &mut TestAppContext) {
                 candidate_index: None,
                 conn: Some(there.clone()),
                 links: Vec::new(),
+                actions: Vec::new(),
             },
         ];
         app.save_chat();

@@ -28,7 +28,11 @@ pub fn tool_returns_rows(name: ToolName) -> bool {
 /// cache, never the database, so it needs no approval. Without it
 /// inspect_or_search finds nothing.
 pub fn tool_is_read_only(name: ToolName) -> bool {
-    name.hints().read_only || name == ToolName::RefreshIndex
+    name.hints().read_only
+        || matches!(
+            name,
+            ToolName::RefreshIndex | ToolName::ResolveTarget | ToolName::SwitchConnection
+        )
 }
 
 pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
@@ -46,12 +50,26 @@ pub fn spec_to_tool_def(spec: &ToolSpec) -> ToolDef {
 pub struct NexqlToolsBackend {
     router: Arc<NexqlToolRouter>,
     tools: Vec<ToolDef>,
+    /// Set by hosts (like NexQL Desktop's built-in assistant) whose own
+    /// permission policy + approval card already gates every write call before
+    /// it reaches [`ToolBackend::call`]. Keeps `critical` and read-only
+    /// connection checks enforced inside `nexql-tools`.
+    host_approved_writes: bool,
 }
 
 impl NexqlToolsBackend {
     pub fn new(router: Arc<NexqlToolRouter>) -> Self {
         let tools = router.specs().iter().map(spec_to_tool_def).collect();
-        Self { router, tools }
+        Self {
+            router,
+            tools,
+            host_approved_writes: false,
+        }
+    }
+
+    pub fn with_host_approved_writes(mut self, enabled: bool) -> Self {
+        self.host_approved_writes = enabled;
+        self
     }
 
     /// Estimates the schema token cost of a `ToolProfile` (4 chars/token heuristic).
@@ -69,7 +87,13 @@ impl ToolBackend for NexqlToolsBackend {
         self.tools.clone()
     }
 
-    async fn call(&self, name: &str, args: Value) -> ToolResult {
+    async fn call(&self, name: &str, mut args: Value) -> ToolResult {
+        if self.host_approved_writes
+            && ToolName::parse(name).is_some_and(|t| !tool_is_read_only(t))
+            && let Some(obj) = args.as_object_mut()
+        {
+            obj.insert("approved_by_user".to_string(), Value::Bool(true));
+        }
         let outcome = self.router.call(name, args).await;
         if outcome.is_error {
             ToolResult::err(outcome.text)

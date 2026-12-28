@@ -496,6 +496,7 @@ impl NexqlDesktopApp {
                 Menu::Model => self.render_model_panel(cx).into_any_element(),
                 Menu::History => self.render_history_panel(cx).into_any_element(),
                 Menu::Tools => self.render_tools_panel(cx).into_any_element(),
+                Menu::Databases => self.render_databases_panel(cx).into_any_element(),
             };
         }
         let Some((trigger, entries)) = self.composer_popup(cx) else {
@@ -1010,6 +1011,246 @@ impl NexqlDesktopApp {
             .child(mcp)
     }
 
+    fn render_databases_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let attached = self.effective_chat_conns();
+        let hover = self.hover_bg();
+        let mut list = v_flex()
+            .id("ai-db-list")
+            .gap_0p5()
+            .scrolls("ai-db-list")
+            .max_h(zpx(240.));
+
+        let open_ws = self.open_connections();
+        let mut open_keys: std::collections::BTreeSet<super::conn_workspace::WorkspaceKey> =
+            std::collections::BTreeSet::new();
+
+        if !open_ws.is_empty() {
+            list = list.child(div().px_2().pt_1().child(self.label("OPEN")));
+            for (idx, ws) in open_ws.iter().enumerate() {
+                let key = ws.key();
+                open_keys.insert(key.clone());
+                let is_in = attached.contains(&key);
+                let is_connecting = matches!(ws.conn, super::connect::ConnState::Connecting);
+                let is_live = matches!(ws.conn, super::connect::ConnState::Live(_));
+                let title = self.target_name(&key);
+                let env_prod = key
+                    .profile
+                    .as_deref()
+                    .and_then(|p| self.conn_environment(p))
+                    .as_deref()
+                    == Some("production");
+                let toggle_key = key.clone();
+                let row = h_flex()
+                    .id(("ai-db-open", idx))
+                    .control(Role::CheckBox, title.clone())
+                    .aria_toggled(is_in.into())
+                    .px_2()
+                    .py_1()
+                    .gap_2()
+                    .items_center()
+                    .rounded(zpx(RADIUS))
+                    .cursor_pointer()
+                    .when(is_in, |el| el.bg(self.selected_bg()))
+                    .when(!is_in, |el| el.hover(move |s| s.bg(hover)))
+                    .child(if is_connecting {
+                        self.step_spinner()
+                    } else {
+                        self.dot(
+                            self.c(if is_live {
+                                self.palette.ok
+                            } else {
+                                self.palette.fg_muted
+                            }),
+                            6.,
+                        )
+                        .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_small()
+                            .text_color(self.c(self.palette.fg0))
+                            .child(title),
+                    )
+                    .when(env_prod, |el| {
+                        el.child(self.kit().chip("prod", self.palette.err))
+                    })
+                    .when(is_live, |el| {
+                        el.child(self.muted(crate::profiles::mode_label(ws.access_mode)))
+                    })
+                    .when(is_in, |el| {
+                        el.child(
+                            Icon::new(LucideIcon::Check)
+                                .size(zpx(13.))
+                                .text_color(self.c(self.palette.accent)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.effective_chat_conns().contains(&toggle_key) {
+                            this.detach_chat_connection(&toggle_key, cx);
+                        } else {
+                            this.attach_chat_connection(toggle_key.clone(), window, cx);
+                        }
+                    }));
+                list = list.child(row);
+
+                // Additional databases discovered on this server.
+                if let Some(Ok(dbs)) = &ws.server_tree.databases
+                    && dbs.len() > 1
+                    && let Some(profile) = &key.profile
+                {
+                    let own = self.profile_database(profile);
+                    for (db_idx, db) in dbs.iter().enumerate() {
+                        if db.name == own {
+                            continue;
+                        }
+                        let sub_key = super::conn_workspace::WorkspaceKey {
+                            profile: Some(profile.clone()),
+                            database: Some(db.name.clone()),
+                        };
+                        if open_keys.contains(&sub_key) {
+                            continue;
+                        }
+                        let sub_in = attached.contains(&sub_key);
+                        let sub_toggle = sub_key.clone();
+                        list = list.child(
+                            h_flex()
+                                .id(("ai-db-sub", idx * 1000 + db_idx))
+                                .pl_6()
+                                .pr_2()
+                                .py_0p5()
+                                .gap_1p5()
+                                .items_center()
+                                .rounded(zpx(RADIUS))
+                                .cursor_pointer()
+                                .when(sub_in, |el| el.bg(self.selected_bg()))
+                                .when(!sub_in, |el| el.hover(move |s| s.bg(hover)))
+                                .child(
+                                    Icon::new(LucideIcon::Database)
+                                        .size(zpx(11.))
+                                        .text_color(self.c(self.palette.fg_muted)),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_small()
+                                        .text_color(self.c(self.palette.fg1))
+                                        .child(db.name.clone()),
+                                )
+                                .when(sub_in, |el| {
+                                    el.child(
+                                        Icon::new(LucideIcon::Check)
+                                            .size(zpx(12.))
+                                            .text_color(self.c(self.palette.accent)),
+                                    )
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.effective_chat_conns().contains(&sub_toggle) {
+                                        this.detach_chat_connection(&sub_toggle, cx);
+                                    } else {
+                                        this.attach_chat_connection(sub_toggle.clone(), window, cx);
+                                    }
+                                })),
+                        );
+                    }
+                }
+            }
+        }
+
+        let saved: Vec<String> = self
+            .profile_names
+            .iter()
+            .filter(|name| {
+                let key = super::conn_workspace::WorkspaceKey {
+                    profile: Some((*name).clone()),
+                    database: None,
+                };
+                !open_keys.contains(&key)
+            })
+            .cloned()
+            .collect();
+        if !saved.is_empty() {
+            list = list.child(div().px_2().pt_1p5().child(self.label("SAVED")));
+            for (idx, name) in saved.into_iter().enumerate() {
+                let key = super::conn_workspace::WorkspaceKey {
+                    profile: Some(name.clone()),
+                    database: None,
+                };
+                let is_in = attached.contains(&key);
+                let env_prod = self.conn_environment(&name).as_deref() == Some("production");
+                let toggle_key = key.clone();
+                let title = self.target_name(&key);
+                list = list.child(
+                    h_flex()
+                        .id(("ai-db-saved", idx))
+                        .control(Role::CheckBox, title.clone())
+                        .aria_toggled(is_in.into())
+                        .px_2()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .rounded(zpx(RADIUS))
+                        .cursor_pointer()
+                        .when(is_in, |el| el.bg(self.selected_bg()))
+                        .when(!is_in, |el| el.hover(move |s| s.bg(hover)))
+                        .child(
+                            Icon::new(LucideIcon::Database)
+                                .size(zpx(12.))
+                                .text_color(self.c(self.palette.fg_muted)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_small()
+                                .text_color(self.c(self.palette.fg0))
+                                .child(title),
+                        )
+                        .when(env_prod, |el| {
+                            el.child(self.kit().chip("prod", self.palette.err))
+                        })
+                        .when(is_in, |el| {
+                            el.child(
+                                Icon::new(LucideIcon::Check)
+                                    .size(zpx(13.))
+                                    .text_color(self.c(self.palette.accent)),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if this.effective_chat_conns().contains(&toggle_key) {
+                                this.detach_chat_connection(&toggle_key, cx);
+                            } else {
+                                this.attach_chat_connection(toggle_key.clone(), window, cx);
+                            }
+                        })),
+                );
+            }
+        }
+
+        if open_ws.is_empty() && self.profile_names.is_empty() {
+            list = list.child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .child(self.muted("No saved connections yet.")),
+            );
+        }
+
+        self.panel_shell("DATABASES IN CHAT", None, cx)
+            .child(
+                div()
+                    .px_2()
+                    .pb_1()
+                    .child(self.muted("Attach one or more databases to query or compare in this chat. Disconnected profiles connect in the background.")),
+            )
+            .child(list)
+    }
+
     // ----- Composer -------------------------------------------------------
 
     fn render_ai_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1182,12 +1423,95 @@ impl NexqlDesktopApp {
             parts.join(" · ")
         });
 
+        // Non-intrusive switch suggestion pill when the workbench moved to
+        // another connection than the one(s) pinned to this chat.
+        let active_key = self.ws.key();
+        let show_switch_pill = self.ws.profile.is_some()
+            && !self.ai.chat_conns.is_empty()
+            && !self.ai.chat_conns.contains(&active_key)
+            && self.ai.switch_pill_dismissed.as_ref() != Some(&active_key);
+        let switch_pill = show_switch_pill.then(|| {
+            let target = self.target_name(&active_key);
+            let add_key = active_key.clone();
+            let dismiss_key = active_key.clone();
+            let hover = self.hover_bg();
+            h_flex()
+                .w_full()
+                .px_1()
+                .pb_0p5()
+                .items_center()
+                .justify_center()
+                .child(
+                    h_flex()
+                        .id("ai-switch-pill")
+                        .h(zpx(24.))
+                        .px_2()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded(zpx(12.))
+                        .border_1()
+                        .border_color(self.ca(self.palette.accent, 0.35))
+                        .bg(self.ca(self.palette.accent, 0.08))
+                        .text_small()
+                        .text_color(self.c(self.palette.fg1))
+                        .child(
+                            h_flex()
+                                .id("ai-switch-pill-go")
+                                .control(Role::Button, format!("Switch chat to {target}"))
+                                .gap_1()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(gpui_kit::white()))
+                                .child(
+                                    Icon::new(LucideIcon::ArrowLeftRight)
+                                        .size(zpx(11.))
+                                        .text_color(self.c(self.palette.accent)),
+                                )
+                                .child(format!("Switch chat to {target}"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.switch_chat_to_active(cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("ai-switch-pill-add")
+                                .control(Role::Button, format!("Add {target} to chat"))
+                                .px_1()
+                                .rounded(zpx(8.))
+                                .cursor_pointer()
+                                .text_color(self.c(self.palette.accent))
+                                .hover(move |s| s.bg(hover))
+                                .child("+ Add")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.attach_chat_connection(add_key.clone(), window, cx);
+                                })),
+                        )
+                        .child(
+                            self.icon_button_sized(
+                                "ai-switch-pill-x",
+                                LucideIcon::X,
+                                "Dismiss",
+                                false,
+                                16.,
+                                10.,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.ai.switch_pill_dismissed = Some(dismiss_key.clone());
+                                    cx.notify();
+                                },
+                            )),
+                        ),
+                )
+        });
+
         v_flex()
             .flex_shrink_0()
             .px_2p5()
             .pt_1()
             .pb_2()
             .gap_1()
+            .children(switch_pill)
             .child(
                 v_flex()
                     .id("ai-composer")
@@ -1252,34 +1576,126 @@ impl NexqlDesktopApp {
             )
     }
 
-    /// What the next message takes along: the connection, the editor's SQL,
+    /// What the next message takes along: attached database(s), the editor's SQL,
     /// `@` references and files.
     fn render_composer_context(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
-        let connected = self.live().is_some();
-        let (target, icon) = match (&self.ws.profile, connected) {
-            (Some(p), true) => (
-                format!("{p} · {}", self.database_name()),
-                LucideIcon::Database,
-            ),
-            (Some(p), false) => (format!("{p} · not connected"), LucideIcon::Unplug),
-            (None, _) => ("No connection".into(), LucideIcon::Unplug),
-        };
-        let mode_color = match self.ws.access_mode {
-            nexql_policy::AccessMode::Read => self.palette.ok,
-            nexql_policy::AccessMode::Write => self.palette.warn,
-            nexql_policy::AccessMode::Admin => self.palette.err,
-        };
-        let mut chips = h_flex().flex_wrap().gap_1().px_2p5().pt_2p5().child(
-            self.context_chip("ai-ctx-connection", icon, target)
-                .when(connected, |el| {
-                    el.child(
-                        div()
-                            .text_label()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(self.c(mode_color))
-                            .child(crate::profiles::mode_label(self.ws.access_mode)),
+        let mut chips = h_flex().flex_wrap().gap_1().px_2p5().pt_2p5();
+        let conns = self.effective_chat_conns();
+        let pinned = !self.ai.chat_conns.is_empty();
+        if conns.is_empty() {
+            chips = chips.child(self.context_chip(
+                "ai-ctx-connection",
+                LucideIcon::Unplug,
+                "No connection".into(),
+            ));
+        } else {
+            for (idx, key) in conns.iter().enumerate() {
+                let ws = self.workspace_for(key);
+                let name = self.target_name(key);
+                let env_prod = key
+                    .profile
+                    .as_deref()
+                    .and_then(|p| self.conn_environment(p))
+                    .as_deref()
+                    == Some("production");
+                let chip_id = ("ai-ctx-conn", idx);
+                let rm_key = key.clone();
+                let retry_key = key.clone();
+                let chip = match ws.map(|w| &w.conn) {
+                    Some(super::connect::ConnState::Connecting) => h_flex()
+                        .id(chip_id)
+                        .control(Role::Button, format!("{name}, connecting"))
+                        .h(zpx(22.))
+                        .max_w(zpx(260.))
+                        .px_1p5()
+                        .gap_1()
+                        .items_center()
+                        .rounded(zpx(7.))
+                        .bg(self.ca(self.palette.accent, 0.1))
+                        .text_small()
+                        .text_color(self.c(self.palette.fg1))
+                        .child(self.step_spinner())
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(format!("{name} · connecting…")),
+                        ),
+                    Some(super::connect::ConnState::Live(_)) => {
+                        let access = ws.map_or(nexql_policy::AccessMode::Read, |w| w.access_mode);
+                        let mode_color = match access {
+                            nexql_policy::AccessMode::Read => self.palette.ok,
+                            nexql_policy::AccessMode::Write => self.palette.warn,
+                            nexql_policy::AccessMode::Admin => self.palette.err,
+                        };
+                        self.context_chip(chip_id, LucideIcon::Database, name)
+                            .when(env_prod, |el| {
+                                el.child(self.dot(self.c(self.palette.err), 6.))
+                            })
+                            .child(
+                                div()
+                                    .text_label()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(self.c(mode_color))
+                                    .child(crate::profiles::mode_label(access)),
+                            )
+                    }
+                    _ => self
+                        .context_chip(chip_id, LucideIcon::Unplug, format!("{name} · offline"))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.attach_chat_connection(retry_key.clone(), window, cx);
+                        })),
+                };
+                let show_remove = pinned && conns.len() > 1;
+                chips = chips.child(chip.when(show_remove, |el| {
+                    el.pr_0p5().child(
+                        self.icon_button_sized(
+                            ("ai-conn-x", idx),
+                            LucideIcon::X,
+                            "Remove database from chat",
+                            false,
+                            18.,
+                            10.,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.detach_chat_connection(&rm_key, cx);
+                        })),
                     )
-                }),
+                }));
+            }
+        }
+        let db_open = self.ai.menu == Some(Menu::Databases);
+        let hover = self.hover_bg();
+        chips = chips.child(
+            h_flex()
+                .id("ai-add-db")
+                .control(Role::Button, "Add database to chat")
+                .aria_expanded(db_open)
+                .h(zpx(22.))
+                .px_1p5()
+                .gap_0p5()
+                .items_center()
+                .rounded(zpx(7.))
+                .border_1()
+                .border_color(self.ca(self.palette.border_strong, 0.7))
+                .cursor_pointer()
+                .when(db_open, |el| el.bg(self.selected_bg()))
+                .when(!db_open, |el| el.hover(move |s| s.bg(hover)))
+                .text_small()
+                .text_color(self.c(self.palette.fg_muted))
+                .child(Icon::new(LucideIcon::Plus).size(zpx(11.)))
+                .child("DB")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.ai.menu = if this.ai.menu == Some(Menu::Databases) {
+                        None
+                    } else {
+                        Some(Menu::Databases)
+                    };
+                    cx.notify();
+                })),
         );
         let text = self.ai.prompt_input.read(cx).value().to_string();
         let labels: Vec<String> = self.ai.mentions.iter().map(|m| m.label.clone()).collect();

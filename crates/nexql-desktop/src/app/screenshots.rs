@@ -962,6 +962,7 @@ fn screenshots() {
                 status: ToolStatus::Done,
                 output: "20 rows".into(),
                 ms: Some(84),
+                target: None,
             },
             ChatItem::Tool {
                 call_id: "1".into(),
@@ -972,6 +973,7 @@ fn screenshots() {
                 status: ToolStatus::Done,
                 output: "Seq Scan on orders (cost=0.00..2400.00 rows=10)".into(),
                 ms: Some(640),
+                target: None,
             },
             ChatItem::Assistant {
                 text: "The plan scans `orders` sequentially and filters **98%** of rows on `customer_id`. An index on that column turns the scan into an index lookup:\n\n```sql\nCREATE INDEX CONCURRENTLY orders_customer_id_idx ON orders (customer_id);\n```\n- Test it with hypopg before creating it.\n- Then re-run `EXPLAIN` to confirm.".into(),
@@ -980,6 +982,7 @@ fn screenshots() {
                 candidate_index: Some("CREATE INDEX orders_customer_id_idx ON orders (customer_id)".into()),
                 conn: None,
                 links: Vec::new(),
+                actions: Vec::new(),
             },
             ChatItem::Tool {
                 call_id: "2".into(),
@@ -990,6 +993,7 @@ fn screenshots() {
                 status: ToolStatus::Waiting,
                 output: String::new(),
                 ms: None,
+                target: None,
             },
         ];
         app.ai.mode = nexql_ai::agent::AgentMode::Agent;
@@ -1054,6 +1058,7 @@ fn screenshots() {
             candidate_index: None,
             conn: None,
             links: Vec::new(),
+            actions: Vec::new(),
         });
         cx.notify();
     });
@@ -1239,6 +1244,7 @@ fn screenshots() {
         candidate_index: None,
         conn: None,
         links: Vec::new(),
+        actions: Vec::new(),
     };
     s.update(|app, _, _| {
         app.ai_drawer_open = true;

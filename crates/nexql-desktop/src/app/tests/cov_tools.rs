@@ -1548,6 +1548,7 @@ fn answer(app: &mut NexqlDesktopApp, text: String, streaming: bool) {
         candidate_index: None,
         conn: None,
         links: Vec::new(),
+        actions: Vec::new(),
     });
 }
 

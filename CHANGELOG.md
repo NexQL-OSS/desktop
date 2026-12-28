@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-28
+
+### New
+- **Multi-database chat.** Attach multiple open or saved connections and databases to one conversation using the `+ DB` picker and composer chips. Disconnected saved profiles connect in the background with a loader spinner on the chip. `@` mentions span all attached databases, tool steps and approval cards badge the target database (highlighting production targets), and writes are gated and audited per target connection and access mode.
+- **Pinned chat scope with switch suggestion.** Conversations stay pinned to their attached database(s) when you switch connections in the workbench. A small, dismissible suggestion pill above the composer offers to switch or add the active connection.
+- **Follow-up suggestions.** Completed assistant replies include clickable model-generated follow-up question pills grounded in the conversation's tables, columns, and databases.
+
+### Changed
+- Uses NexQL MCP `0.8.1` with per-call `connection_id` / `database` scoping across read, DBA, and write tools and cross-connection `schema_diff`.
+
 ## [0.3.0] - 2026-12-24
 
 NexQL checks a write before it runs, works with PostgreSQL 15 to 19 and with a screen reader, follows macOS shortcuts, and can go back to the version before an update. Updating is recommended for everyone: READ mode and the AI tools get the security fixes of NexQL MCP 0.8.

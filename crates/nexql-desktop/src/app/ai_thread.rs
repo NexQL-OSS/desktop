@@ -17,7 +17,7 @@ use gpui_kit::{
     Styled as _, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
     relative,
 };
-use nexql_ai::agent::Decision;
+use nexql_ai::agent::{Decision, SuggestedAction, strip_actions_for_display};
 use nexql_planner::ApprovalCard;
 
 use super::ai_chat::{ChatItem, ResultPreview, THOUGHT, ToolStatus, truncate_chars};
@@ -147,7 +147,7 @@ impl NexqlDesktopApp {
             )
     }
 
-    fn step_spinner(&self) -> AnyElement {
+    pub(super) fn step_spinner(&self) -> AnyElement {
         if reduce_motion() {
             return Icon::new(LucideIcon::LoaderCircle)
                 .size(zpx(13.))
@@ -382,13 +382,14 @@ impl NexqlDesktopApp {
                 candidate_index,
                 conn,
                 links,
+                actions,
             } => self.render_answer(
                 idx,
                 text,
                 *streaming,
                 meta.as_deref(),
                 candidate_index.clone(),
-                (conn.as_ref(), links),
+                (conn.as_ref(), links, actions),
                 cx,
             ),
             // Only a step that waits for an answer gets here.
@@ -593,14 +594,29 @@ impl NexqlDesktopApp {
         streaming: bool,
         meta: Option<&str>,
         candidate_index: Option<String>,
-        (conn, links): (Option<&WorkspaceKey>, &[(String, String)]),
+        (conn, links, actions): (
+            Option<&WorkspaceKey>,
+            &[(String, String)],
+            &[SuggestedAction],
+        ),
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Without a connection there is nothing a name could safely open.
         let index = conn
             .filter(|_| links.is_empty())
             .and_then(|c| self.link_index(c));
-        let parts = split_fenced_blocks(text);
+        let display_text = if streaming {
+            strip_actions_for_display(text)
+        } else {
+            text
+        };
+        let parts = split_fenced_blocks(display_text);
+        let is_last_assistant = self
+            .ai
+            .items
+            .iter()
+            .rposition(|i| matches!(i, ChatItem::Assistant { .. }))
+            == Some(idx);
         let last = parts.len().saturating_sub(1);
         let mut body = v_flex().gap_2p5();
         for (part, block) in parts.into_iter().enumerate() {
@@ -674,6 +690,41 @@ impl NexqlDesktopApp {
                             ),
                         )
                     })
+                    .when(
+                        !streaming && !self.ai.busy && is_last_assistant && !actions.is_empty(),
+                        |el| {
+                            let hover = self.ca(self.palette.accent, 0.16);
+                            el.child(h_flex().flex_wrap().gap_1p5().pt_0p5().children(
+                                actions.iter().enumerate().map(|(a_idx, action)| {
+                                    let prompt = action.prompt.clone();
+                                    h_flex()
+                                        .id(("ai-followup", idx * 100 + a_idx))
+                                        .control(Role::Button, action.label.clone())
+                                        .h(zpx(24.))
+                                        .px_2()
+                                        .gap_1()
+                                        .items_center()
+                                        .rounded(zpx(12.))
+                                        .border_1()
+                                        .border_color(self.ca(self.palette.accent, 0.3))
+                                        .bg(self.ca(self.palette.accent, 0.06))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(hover))
+                                        .text_small()
+                                        .text_color(self.c(self.palette.fg1))
+                                        .child(
+                                            Icon::new(LucideIcon::CornerDownRight)
+                                                .size(zpx(11.))
+                                                .text_color(self.c(self.palette.accent)),
+                                        )
+                                        .child(action.label.clone())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.send_ai_prompt(prompt.clone(), cx);
+                                        }))
+                                }),
+                            ))
+                        },
+                    )
                     .when(!streaming, |el| {
                         el.child(
                             h_flex()
@@ -898,13 +949,14 @@ impl NexqlDesktopApp {
         let mono = cx.theme().mono_font_family.clone();
         let key = format!("step:{idx}");
         let open = self.ai.expanded.contains(&key);
-        let (icon, color, title, gist, ms, running) = match &self.ai.items[idx] {
+        let (icon, color, title, gist, ms, running, target) = match &self.ai.items[idx] {
             ChatItem::Tool {
                 call_id,
                 name,
                 summary,
                 status,
                 ms,
+                target,
                 ..
             } => {
                 let running = *status == ToolStatus::Running;
@@ -919,6 +971,7 @@ impl NexqlDesktopApp {
                     summary.clone(),
                     ms.or_else(|| self.step_elapsed(call_id)),
                     running,
+                    target.clone(),
                 )
             }
             ChatItem::Reasoning {
@@ -938,9 +991,11 @@ impl NexqlDesktopApp {
                 },
                 ms.or_else(|| self.step_elapsed(THOUGHT)),
                 *streaming,
+                None,
             ),
             _ => return div().into_any_element(),
         };
+        let multi_chat = self.effective_chat_conns().len() > 1;
         let hover = self.hover_bg();
         let row = h_flex()
             .id(("ai-step", idx))
@@ -968,6 +1023,19 @@ impl NexqlDesktopApp {
                     .text_color(self.c(self.palette.fg1))
                     .child(title),
             )
+            .when(multi_chat, |el| {
+                el.when_some(target, |el, t| {
+                    let is_prod = t.to_lowercase().contains("prod");
+                    el.child(self.kit().chip(
+                        t,
+                        if is_prod {
+                            self.palette.err
+                        } else {
+                            self.palette.accent
+                        },
+                    ))
+                })
+            })
             .child(
                 div()
                     .flex_1()
@@ -1348,6 +1416,7 @@ impl NexqlDesktopApp {
             name,
             input,
             sql,
+            target,
             ..
         } = &self.ai.items[idx]
         else {
@@ -1365,13 +1434,34 @@ impl NexqlDesktopApp {
         } else {
             format!("Allow “{}”?", tool_words(name, true))
         };
+        let subtitle = match target {
+            Some(t) => format!("Target: {t} — NexQL Bot waits for your answer."),
+            None => "NexQL Bot waits for your answer.".into(),
+        };
+        let is_prod = target
+            .as_deref()
+            .is_some_and(|t| t.to_lowercase().contains("prod"));
         self.ask_card(
             what,
-            "NexQL Bot waits for your answer.".into(),
+            subtitle,
             sql.clone().unwrap_or_else(|| input.clone()),
             sql.is_some(),
             cx,
         )
+        .when_some(target.clone(), |el, t| {
+            el.child(h_flex().gap_1().items_center().child(self.kit().chip(
+                if is_prod {
+                    format!("PRODUCTION · {t}")
+                } else {
+                    t
+                },
+                if is_prod {
+                    self.palette.err
+                } else {
+                    self.palette.warn
+                },
+            )))
+        })
         .child(
             h_flex()
                 .gap_1p5()
@@ -1455,6 +1545,7 @@ mod tests {
             status,
             output: String::new(),
             ms: None,
+            target: None,
         }
     }
 

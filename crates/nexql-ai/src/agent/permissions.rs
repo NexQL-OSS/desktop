@@ -93,16 +93,23 @@ impl PermissionPolicy {
     }
 
     pub fn allow_for_session(&mut self, tool: &ToolDef) {
-        let key = self.allow_key(tool);
+        let key = self.allow_key(tool, None);
         self.session_allowed.insert(key);
     }
 
-    fn allow_key(&self, tool: &ToolDef) -> (String, String) {
+    pub fn allow_for_session_for(&mut self, tool: &ToolDef, target_scope: &str) {
+        let key = self.allow_key(tool, Some(target_scope));
+        self.session_allowed.insert(key);
+    }
+
+    fn allow_key(&self, tool: &ToolDef, target_scope: Option<&str>) -> (String, String) {
         let scope = if tool.server == APP_SERVER {
             self.app_scope
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        } else if let Some(target) = target_scope {
+            target.to_string()
         } else {
             self.scope.clone()
         };
@@ -119,6 +126,19 @@ impl PermissionPolicy {
     }
 
     pub fn decide(&self, tool: &ToolDef, mode: AgentMode) -> Verdict {
+        self.decide_with_scope(tool, mode, None)
+    }
+
+    pub fn decide_for(&self, tool: &ToolDef, mode: AgentMode, target_scope: &str) -> Verdict {
+        self.decide_with_scope(tool, mode, Some(target_scope))
+    }
+
+    fn decide_with_scope(
+        &self,
+        tool: &ToolDef,
+        mode: AgentMode,
+        target_scope: Option<&str>,
+    ) -> Verdict {
         let mode = self.effective_mode(mode);
         match self.rules.get(&tool.name) {
             Some(Rule::Deny) => return Verdict::Deny("denied by permission rule".into()),
@@ -141,7 +161,10 @@ impl PermissionPolicy {
                 }
             ));
         }
-        if self.session_allowed.contains(&self.allow_key(tool)) {
+        if self
+            .session_allowed
+            .contains(&self.allow_key(tool, target_scope))
+        {
             return Verdict::Allow;
         }
         Verdict::Ask
@@ -223,6 +246,21 @@ mod tests {
         assert_eq!(p.decide(&tool, AgentMode::Agent), Verdict::Ask);
         p.scope = "a".into();
         assert_eq!(p.decide(&tool, AgentMode::Agent), Verdict::Allow);
+    }
+
+    #[test]
+    fn explicit_target_scope_isolates_session_allows_per_db() {
+        let mut p = PermissionPolicy::new(BTreeMap::new());
+        let write = def("execute_sql", false);
+        p.allow_for_session_for(&write, "staging/app");
+        assert_eq!(
+            p.decide_for(&write, AgentMode::Agent, "staging/app"),
+            Verdict::Allow
+        );
+        assert_eq!(
+            p.decide_for(&write, AgentMode::Agent, "prod/app"),
+            Verdict::Ask
+        );
     }
 
     #[test]

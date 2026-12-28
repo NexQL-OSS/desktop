@@ -419,7 +419,7 @@ impl NexqlDesktopApp {
             return;
         };
         self.drop_connection(same_server, cx);
-        if !same_server {
+        if !same_server && !self.background {
             // A new connection opens unfolded.
             self.folded_conns.remove(&name);
         }

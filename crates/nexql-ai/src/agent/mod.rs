@@ -1,6 +1,7 @@
 //! Agentic tool-calling loop, permission policy, in-process `nexql-tools`,
 //! SSE streaming, and MCP stdio hub.
 
+pub mod actions;
 pub mod app_control;
 pub mod backend;
 pub mod catalog;
@@ -17,6 +18,7 @@ pub mod sse;
 pub mod types;
 pub mod wire;
 
+pub use actions::{SuggestedAction, extract_actions, strip_actions_for_display};
 pub use app_control::{APP_SERVER, AppControlBackend, AppRequest};
 pub use backend::{ToolBackend, ToolRouter};
 pub use commands::{

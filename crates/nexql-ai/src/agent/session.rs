@@ -295,6 +295,26 @@ pub struct AgentSession {
     pub usage: Usage,
 }
 
+fn target_scope_for_call(default_scope: &str, args: &Value) -> String {
+    let conn = args
+        .get("connection_id")
+        .or_else(|| args.get("connectionId"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let db = args
+        .get("database")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (conn, db) {
+        (Some(c), Some(d)) => format!("{c}/{d}"),
+        (Some(c), None) => c.to_string(),
+        (None, Some(d)) => format!("{default_scope}/{d}"),
+        (None, None) => default_scope.to_string(),
+    }
+}
+
 impl AgentSession {
     pub fn new(config: AgentConfig, policy: PermissionPolicy) -> Self {
         Self {
@@ -419,63 +439,67 @@ impl AgentSession {
                              conversation.",
                             call.name
                         )),
-                        Some(d) => match self.policy.decide(d, self.mode) {
-                            Verdict::Deny(why) => local(format!("blocked: {why}")),
-                            verdict => {
-                                let decision = if verdict == Verdict::Ask {
-                                    tokio::select! {
-                                        _ = cancel.cancelled() => Decision::Deny,
-                                        d = approver.approve(&call, d) => d,
-                                    }
-                                } else {
-                                    Decision::Allow
-                                };
-                                // The mode may have changed while the card waited.
-                                let revoked = match self.policy.decide(d, self.mode) {
-                                    Verdict::Deny(why) => Some(why),
-                                    _ => None,
-                                };
-                                match decision {
-                                    _ if let Some(why) = revoked => {
-                                        local(format!("blocked: {why}"))
-                                    }
-                                    Decision::Deny => local(if cancel.is_cancelled() {
-                                        "cancelled by user".into()
-                                    } else {
-                                        "the user declined to run this tool".into()
-                                    }),
-                                    other => {
-                                        if other == Decision::AllowSession {
-                                            self.policy.allow_for_session(d);
+                        Some(d) => {
+                            let call_scope = target_scope_for_call(&self.policy.scope, &call.input);
+                            match self.policy.decide_for(d, self.mode, &call_scope) {
+                                Verdict::Deny(why) => local(format!("blocked: {why}")),
+                                verdict => {
+                                    let decision = if verdict == Verdict::Ask {
+                                        tokio::select! {
+                                            _ = cancel.cancelled() => Decision::Deny,
+                                            d = approver.approve(&call, d) => d,
                                         }
-                                        if let Some(prev) = failed.get(&key) {
-                                            // Same call, same arguments: it would fail the same
-                                            // way. Saying so ends retry loops.
-                                            local(format!(
-                                                "Not run again: this exact call already failed in \
-                                                 this answer ({prev}). Change the arguments, use \
-                                                 another tool, or tell the user what went wrong."
-                                            ))
+                                    } else {
+                                        Decision::Allow
+                                    };
+                                    // The mode may have changed while the card waited.
+                                    let revoked =
+                                        match self.policy.decide_for(d, self.mode, &call_scope) {
+                                            Verdict::Deny(why) => Some(why),
+                                            _ => None,
+                                        };
+                                    match decision {
+                                        _ if let Some(why) = revoked => {
+                                            local(format!("blocked: {why}"))
+                                        }
+                                        Decision::Deny => local(if cancel.is_cancelled() {
+                                            "cancelled by user".into()
                                         } else {
-                                            let limit = self.config.tool_timeout;
-                                            tokio::select! {
-                                                _ = cancel.cancelled() => local("cancelled by user".into()),
-                                                r = tokio::time::timeout(limit, router.call(&call.name, call.input.clone())) => match r {
-                                                    Ok(r) => self.sanitize(Some(d), &call.input, r),
-                                                    Err(_) => local(format!(
-                                                        "`{}` did not finish within {}s and was abandoned. \
-                                                         The database or server may be slow or unreachable; \
-                                                         try a narrower request or tell the user.",
-                                                        call.name,
-                                                        limit.as_secs()
-                                                    )),
-                                                },
+                                            "the user declined to run this tool".into()
+                                        }),
+                                        other => {
+                                            if other == Decision::AllowSession {
+                                                self.policy.allow_for_session_for(d, &call_scope);
+                                            }
+                                            if let Some(prev) = failed.get(&key) {
+                                                // Same call, same arguments: it would fail the same
+                                                // way. Saying so ends retry loops.
+                                                local(format!(
+                                                    "Not run again: this exact call already failed in \
+                                                     this answer ({prev}). Change the arguments, use \
+                                                     another tool, or tell the user what went wrong."
+                                                ))
+                                            } else {
+                                                let limit = self.config.tool_timeout;
+                                                tokio::select! {
+                                                    _ = cancel.cancelled() => local("cancelled by user".into()),
+                                                    r = tokio::time::timeout(limit, router.call(&call.name, call.input.clone())) => match r {
+                                                        Ok(r) => self.sanitize(Some(d), &call.input, r),
+                                                        Err(_) => local(format!(
+                                                            "`{}` did not finish within {}s and was abandoned. \
+                                                             The database or server may be slow or unreachable; \
+                                                             try a narrower request or tell the user.",
+                                                            call.name,
+                                                            limit.as_secs()
+                                                        )),
+                                                    },
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                        },
+                        }
                     }
                 };
                 if cancel.is_cancelled() {

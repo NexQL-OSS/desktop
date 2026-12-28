@@ -182,6 +182,7 @@ impl ToolScope {
     /// allows, because nothing could ask for approval there. The password
     /// goes in its own file; both are private to this user and are removed
     /// with `dir`.
+    #[cfg(test)]
     pub(crate) fn write_mcp_config(&self, dir: &std::path::Path) -> std::io::Result<PathBuf> {
         let p = &self.params;
         let mut profile = self.profile_config.clone().unwrap_or_default();
@@ -224,6 +225,63 @@ impl ToolScope {
         write_private(&path, &text)?;
         Ok(path)
     }
+
+    /// Writes a `nexql-mcp` config containing multiple read-only targets into
+    /// `dir`, for an agent that runs its own tools. Passwords go in separate
+    /// private files removed with `dir`.
+    pub(crate) fn write_multi_mcp_config(
+        scopes: &[ToolScope],
+        dir: &std::path::Path,
+    ) -> std::io::Result<PathBuf> {
+        let mut profiles = std::collections::HashMap::new();
+        let mut default_profile = None;
+        for (idx, scope) in scopes.iter().enumerate() {
+            if profiles.contains_key(&scope.profile) {
+                continue;
+            }
+            if default_profile.is_none() {
+                default_profile = Some(scope.profile.clone());
+            }
+            let p = &scope.params;
+            let mut profile = scope.profile_config.clone().unwrap_or_default();
+            profile.url = None;
+            profile.host = p.host.clone();
+            profile.port = p.port;
+            profile.dbname = Some(scope.database.clone());
+            profile.user = p.user.clone();
+            profile.sslmode = p.sslmode.clone();
+            profile.sslcert = p.sslcert.clone();
+            profile.sslkey = p.sslkey.clone();
+            profile.sslrootcert = p.sslrootcert.clone();
+            profile.password = None;
+            profile.password_command = None;
+            profile.password_file = None;
+            profile.credential_provider = None;
+            profile.access_mode = Some("read".into());
+            profile.ssh_host = None;
+            profile.ssh_port = None;
+            profile.ssh_user = None;
+            profile.ssh_key = None;
+            profile.ssh_known_hosts = None;
+            if let Some(password) = &p.password {
+                let file = dir.join(format!("pgpass_{idx}"));
+                write_private(&file, password)?;
+                profile.password_file = Some(file.to_string_lossy().into_owned());
+            }
+            profiles.insert(scope.profile.clone(), profile);
+        }
+        let config = nexql_conn::ConfigFile {
+            default_profile,
+            update_check: Some(false),
+            audit_log: None,
+            tools: Vec::new(),
+            profiles,
+        };
+        let path = dir.join("config.toml");
+        let text = toml::to_string(&config).map_err(std::io::Error::other)?;
+        write_private(&path, &text)?;
+        Ok(path)
+    }
 }
 
 /// Creates `path` readable by this user only.
@@ -251,6 +309,79 @@ fn agent_policy(profile: Option<&nexql_conn::ProfileConfig>) -> nexql_tools::Con
         .statement_timeout_ms
         .min(AGENT_STATEMENT_TIMEOUT_MS);
     policy
+}
+
+/// Policy for an in-process built-in assistant connection, honoring the
+/// connection's own `access_mode` ceiling while capping statement timeout at
+/// [`AGENT_STATEMENT_TIMEOUT_MS`].
+fn chat_agent_policy(
+    profile: Option<&nexql_conn::ProfileConfig>,
+    access_mode: AccessMode,
+    environment: Option<String>,
+) -> nexql_tools::ConnectionPolicy {
+    let mut policy = policy_from_profile(
+        profile,
+        access_mode,
+        PolicyCaps::default().with_statement_timeout_ms(AGENT_STATEMENT_TIMEOUT_MS),
+    );
+    policy.access_mode = access_mode;
+    policy.caps.statement_timeout_ms = policy
+        .caps
+        .statement_timeout_ms
+        .min(AGENT_STATEMENT_TIMEOUT_MS);
+    policy.environment = environment;
+    policy
+}
+
+fn stricter_mode(a: AccessMode, b: AccessMode) -> AccessMode {
+    match (a, b) {
+        (AccessMode::Read, _) | (_, AccessMode::Read) => AccessMode::Read,
+        (AccessMode::Write, _) | (_, AccessMode::Write) => AccessMode::Write,
+        (AccessMode::Admin, AccessMode::Admin) => AccessMode::Admin,
+    }
+}
+
+/// Opens a multi-connection [`ToolSession`] for the built-in assistant.
+/// Each attached connection keeps its own `AccessMode` ceiling so reads and
+/// approved writes run against the right pool and policy.
+pub async fn multi_tool_session(
+    scopes: Vec<(ToolScope, AccessMode, Option<String>)>,
+    active_profile: Option<String>,
+) -> Result<Arc<ToolSession>, String> {
+    let mut by_profile: Vec<(ToolScope, AccessMode, Option<String>)> = Vec::new();
+    for (scope, mode, env) in scopes {
+        if let Some((_, existing_mode, _)) = by_profile
+            .iter_mut()
+            .find(|(s, _, _)| s.profile == scope.profile)
+        {
+            // Keep the stricter mode when the same profile is attached on
+            // multiple databases.
+            *existing_mode = stricter_mode(*existing_mode, mode);
+            continue;
+        }
+        by_profile.push((scope, mode, env));
+    }
+    let mut infos = Vec::with_capacity(by_profile.len());
+    for (scope, mode, env) in by_profile {
+        let params = crate::profiles::refresh_login(
+            &scope.profile,
+            scope.profile_config.as_ref(),
+            scope.params,
+        )
+        .await?;
+        infos.push(ConnectionInfo {
+            id: scope.profile.clone(),
+            name: scope.profile.clone(),
+            host: params.host.clone(),
+            port: params.port,
+            database: Some(scope.database.clone()),
+            params,
+            policy: chat_agent_policy(scope.profile_config.as_ref(), mode, env),
+        });
+    }
+    ToolSession::from_connections(infos, active_profile)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 /// Opens a [`ToolSession`] for `scope`. Its connections are always read-only,
@@ -637,5 +768,60 @@ mod tests {
         let policy = read.connection_policy("prod").expect("profile registered");
         assert_eq!(policy.access_mode, AccessMode::Read);
         assert!(policy.caps.statement_timeout_ms <= AGENT_STATEMENT_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn multi_tool_session_preserves_per_connection_access_modes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let make_scope = |profile: &str, db: &str| {
+            ToolScope::new(
+                profile,
+                db,
+                ConnectionParams {
+                    host: Some("127.0.0.1".into()),
+                    port: Some(1),
+                    user: Some("app".into()),
+                    dbname: Some(db.into()),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        let session = rt
+            .block_on(multi_tool_session(
+                vec![
+                    (
+                        make_scope("staging", "app"),
+                        AccessMode::Write,
+                        Some("staging".into()),
+                    ),
+                    (
+                        make_scope("prod", "app"),
+                        AccessMode::Read,
+                        Some("production".into()),
+                    ),
+                ],
+                Some("staging".into()),
+            ))
+            .expect("multi session opens without live servers");
+        assert_eq!(
+            session.connection_policy("staging").unwrap().access_mode,
+            AccessMode::Write
+        );
+        assert_eq!(
+            session.connection_policy("prod").unwrap().access_mode,
+            AccessMode::Read
+        );
+        assert_eq!(
+            session
+                .connection_policy("prod")
+                .unwrap()
+                .environment
+                .as_deref(),
+            Some("production")
+        );
     }
 }

@@ -27,7 +27,7 @@ default-members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 license = "Apache-2.0 OR GPL-3.0-only"
 repository = "https://github.com/NexQL-OSS/desktop"
@@ -49,15 +49,15 @@ panic = "abort"
 
 [workspace.dependencies]
 gpui-kit = { version = "1.1.0", features = ["tree-sitter-sql"] }
-# Shared crates from nexql-mcp 0.8.0 (ADR-002). To move the pin, change the five
+# Shared crates from nexql-mcp 0.8.1 (ADR-002). To move the pin, change the five
 # lines here and set `MCP_PACKAGE` in crates/nexql-ai/src/agent/external.rs, then
 # run `cargo check` to update Cargo.lock and scripts/check-pins.sh to check it.
 # To build from a sibling ../mcp checkout, see dev/sibling-mcp.toml.
-nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "ea846fdef711da38010f384c38e3159db7cc19df" }
-nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "ea846fdef711da38010f384c38e3159db7cc19df" }
-nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "ea846fdef711da38010f384c38e3159db7cc19df" }
-nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "ea846fdef711da38010f384c38e3159db7cc19df" }
-nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "ea846fdef711da38010f384c38e3159db7cc19df" }
+nexql-conn = { git = "https://github.com/NexQL-OSS/mcp", rev = "c7f580e42e218130b9f4408a537987d5317d1097" }
+nexql-policy = { git = "https://github.com/NexQL-OSS/mcp", rev = "c7f580e42e218130b9f4408a537987d5317d1097" }
+nexql-index = { git = "https://github.com/NexQL-OSS/mcp", rev = "c7f580e42e218130b9f4408a537987d5317d1097" }
+nexql-tools = { git = "https://github.com/NexQL-OSS/mcp", rev = "c7f580e42e218130b9f4408a537987d5317d1097" }
+nexql-proto = { git = "https://github.com/NexQL-OSS/mcp", rev = "c7f580e42e218130b9f4408a537987d5317d1097" }
 nexql-theme = { path = "crates/nexql-theme" }
 nexql-state = { path = "crates/nexql-state" }
 nexql-desktop-engine = { path = "crates/nexql-desktop-engine" }

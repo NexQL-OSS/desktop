@@ -21,6 +21,7 @@ const CONTEXT_RULES: &str = "# How a turn is framed
 const TOOL_RULES: &str = "# Using tools
 - The database schema lives in the database, not in your memory. Discover it with tools instead of guessing names.
 - Typical order: if the user names a database, environment or object that is not the active one, call resolve_target first. Then inspect_or_search to find candidate tables, describe_object for the ones you will use, get_join_path for joins, and run_select / explain_query to answer.
+- Multi-database work: when multiple connections or databases are listed in <context>, ALWAYS pass explicit `connection_id` and `database` arguments on every tool call (including parallel cross-database queries, writes, and `schema_diff` using `source_connection_id`/`source_database` and `target_connection_id`/`target_database`). Never assume the active connection when targeting a secondary database, and never claim PostgreSQL prevents comparing databases.
 - If inspect_or_search or describe_object finds nothing, the schema index has not been built yet: call refresh_index with full: true once (no approval needed), then search again. Never conclude a database is empty from an empty index.
 - Catalog queries (SELECT from information_schema or pg_catalog) always work, even when row data is blocked by the privacy mode. If run_select reports that row data is blocked, use catalog queries, inspect_or_search and describe_object instead of giving up.
 - Make independent calls in the same response; they run in parallel.
@@ -56,6 +57,14 @@ const ANSWER_RULES: &str = "# Answers
 - Only present rows as real data if they came from a tool result or attachment in this conversation. Label invented rows with: **Example output — illustrative, not from your database.**
 - Plain markdown only, no HTML.";
 
+const ACTIONS_CONTRACT: &str = "# Suggested follow-ups (optional)
+When you have 2–3 genuinely useful next questions, end your answer with a fenced block tagged `nexql-actions` containing JSON:
+{\"actions\": [{\"kind\": \"ask\", \"label\": \"...\", \"prompt\": \"...\"}]}
+Omit the block otherwise — fewer is better than filler.
+- Ground every suggestion in the actual tables, columns, values, or databases from this turn. Never invent names.
+- Keep labels concise (≤ 50 characters). Never repeat or reword a question already asked.
+- Prefer a genuinely new angle: a breakdown not yet shown, a foreign-key join, a comparison against another attached database, an anomaly to inspect, or a follow-up check on a filter or index.";
+
 /// The system prompt. `tools` is false for grounded, tool-free answers.
 pub fn system_prompt(tools: bool, project_rules: Option<&str>) -> String {
     let mut sections = vec![
@@ -68,6 +77,7 @@ pub fn system_prompt(tools: bool, project_rules: Option<&str>) -> String {
     }
     sections.push(VIZ_RULES);
     sections.push(ANSWER_RULES);
+    sections.push(ACTIONS_CONTRACT);
     let mut out = String::new();
     for (i, s) in sections.drain(..).enumerate() {
         if i > 0 {
@@ -107,7 +117,9 @@ pub struct ContextItem {
 pub struct TurnContext {
     pub mode: AgentMode,
     pub tools: bool,
-    pub connection: Option<TurnConnection>,
+    /// Attached connections for this turn. The first is the primary (default)
+    /// connection when a tool call omits `connection_id`.
+    pub connections: Vec<TurnConnection>,
     pub items: Vec<ContextItem>,
 }
 
@@ -148,8 +160,12 @@ pub fn render_turn_context(ctx: &TurnContext) -> String {
         "<context source=\"nexql\">".to_string(),
         mode_line(ctx.mode, ctx.tools).to_string(),
     ];
-    match &ctx.connection {
-        Some(conn) => {
+    match ctx.connections.as_slice() {
+        [] => lines.push(
+            "connection: none selected — answer generally, or ask the user to connect if the question needs their data."
+                .into(),
+        ),
+        [conn] => {
             let access = if conn.read_only {
                 "read-only"
             } else {
@@ -172,10 +188,61 @@ pub fn render_turn_context(ctx: &TurnContext) -> String {
                 lines.push("</safety>".into());
             }
         }
-        None => lines.push(
-            "connection: none selected — answer generally, or ask the user to connect if the question needs their data."
-                .into(),
-        ),
+        many => {
+            lines.push(
+                "connections (multiple attached — pass explicit connection_id and database on every tool call):"
+                    .into(),
+            );
+            for (i, conn) in many.iter().enumerate() {
+                let access = if conn.read_only {
+                    "read-only"
+                } else {
+                    "read/write"
+                };
+                let env = conn
+                    .environment
+                    .as_deref()
+                    .map(|e| format!(", environment: {e}"))
+                    .unwrap_or_default();
+                let primary = if i == 0 { ", primary" } else { "" };
+                lines.push(format!(
+                    "- {} → database {} ({access}{env}{primary})",
+                    conn.name, conn.database
+                ));
+            }
+            let prod_names: Vec<&str> = many
+                .iter()
+                .filter(|c| c.environment.as_deref() == Some("production"))
+                .map(|c| c.name.as_str())
+                .collect();
+            let ro_names: Vec<&str> = many
+                .iter()
+                .filter(|c| c.read_only)
+                .map(|c| c.name.as_str())
+                .collect();
+            if !prod_names.is_empty() || !ro_names.is_empty() {
+                lines.push(String::new());
+                lines.push("<safety>".into());
+                if !prod_names.is_empty() {
+                    let prod_conn = many
+                        .iter()
+                        .find(|c| c.environment.as_deref() == Some("production"))
+                        .unwrap();
+                    lines.push(format!(
+                        "⚠️ Production connection(s) attached: {}. Apply production guardrails to every statement targeting them.",
+                        prod_names.join(", ")
+                    ));
+                    lines.push(safety_block(prod_conn));
+                }
+                if !ro_names.is_empty() {
+                    lines.push(format!(
+                        "ℹ️ Read-only connection(s): {}. Do not propose or run writes against them.",
+                        ro_names.join(", ")
+                    ));
+                }
+                lines.push("</safety>".into());
+            }
+        }
     }
     if !ctx.items.is_empty() {
         lines.push(String::new());
@@ -213,12 +280,12 @@ mod tests {
         let ctx = TurnContext {
             mode: AgentMode::Plan,
             tools: true,
-            connection: Some(TurnConnection {
+            connections: vec![TurnConnection {
                 name: "prod".into(),
                 database: "shop".into(),
                 read_only: false,
                 environment: Some("production".into()),
-            }),
+            }],
             items: vec![ContextItem {
                 kind: "table".into(),
                 label: "public.orders".into(),
@@ -231,5 +298,31 @@ mod tests {
         assert!(text.contains("PRODUCTION CONNECTION ACTIVE"));
         assert!(text.contains("TABLE: public.orders"));
         assert!(render_turn_context(&TurnContext::default()).contains("connection: none"));
+
+        let multi = TurnContext {
+            mode: AgentMode::Agent,
+            tools: true,
+            connections: vec![
+                TurnConnection {
+                    name: "staging".into(),
+                    database: "app".into(),
+                    read_only: false,
+                    environment: Some("staging".into()),
+                },
+                TurnConnection {
+                    name: "prod".into(),
+                    database: "app".into(),
+                    read_only: true,
+                    environment: Some("production".into()),
+                },
+            ],
+            items: vec![],
+        };
+        let multi_text = render_turn_context(&multi);
+        assert!(multi_text.contains("connections (multiple attached"));
+        assert!(multi_text.contains("staging → database app"));
+        assert!(multi_text.contains("prod → database app"));
+        assert!(multi_text.contains("Production connection(s) attached: prod"));
+        assert!(multi_text.contains("Read-only connection(s): prod"));
     }
 }
