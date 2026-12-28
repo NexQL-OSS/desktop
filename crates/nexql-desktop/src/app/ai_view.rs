@@ -1118,6 +1118,8 @@ impl NexqlDesktopApp {
                         list = list.child(
                             h_flex()
                                 .id(("ai-db-sub", idx * 1000 + db_idx))
+                                .control(Role::CheckBox, db.name.clone())
+                                .aria_toggled(sub_in.into())
                                 .pl_6()
                                 .pr_2()
                                 .py_0p5()
