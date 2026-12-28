@@ -811,9 +811,18 @@ impl NexqlDesktopApp {
             );
 
         let body = if text_view {
+            let accent = self.c(self.palette.accent);
             div()
                 .flex_1()
                 .min_h_0()
+                .drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                    s.border_2().border_color(accent)
+                })
+                .on_drop(
+                    cx.listener(|this, drag: &crate::drag_drop::ExplorerDrag, window, cx| {
+                        this.drop_into_notebook_editor(drag, true, window, cx);
+                    }),
+                )
                 .child(
                     Editor::new(&self.notebook_text_editor)
                         .aria_label("Notebook as text")
@@ -981,8 +990,19 @@ impl NexqlDesktopApp {
             let line = state.line_height().map_or(20., f32::from);
             let lines = state.value().split('\n').count() + usize::from(md);
             let rows = lines.clamp(1, EDITOR_MAX_ROWS) as f32;
+            let accent = self.c(self.palette.accent);
             div()
                 .py_0p5()
+                .when(!md, |el| {
+                    el.drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                        s.border_2().border_color(accent)
+                    })
+                    .on_drop(cx.listener(
+                        |this, drag: &crate::drag_drop::ExplorerDrag, window, cx| {
+                            this.drop_into_notebook_editor(drag, false, window, cx);
+                        },
+                    ))
+                })
                 .child(
                     Editor::new(editor)
                         .aria_label("Cell")

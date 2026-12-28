@@ -286,6 +286,17 @@ impl NexqlDesktopApp {
         }
         self.ws.selected_object = Some(object.clone());
         self.ws.object_detail = None;
+        let recent_key = (object.schema.clone(), object.name.clone());
+        self.ws.recent_objects.retain(|k| k != &recent_key);
+        self.ws.recent_objects.insert(0, recent_key);
+        self.ws.recent_objects.truncate(20);
+        if let Some(pk) = self.ws.persist_key() {
+            let _ = crate::connection_marks::save_recents(
+                &self.env.state_store,
+                &pk,
+                &self.ws.recent_objects,
+            );
+        }
         self.show_result_tab(ResultTab::Object);
         if self.active_rail == RailSection::Settings {
             self.active_rail = RailSection::Sql;
@@ -1431,6 +1442,11 @@ impl NexqlDesktopApp {
         let delete = query.id.clone();
         let name = query.id.clone();
         let word = crate::snippets::word_of(query);
+        let saved_drag_palette = self.palette.clone();
+        let saved_drag = crate::drag_drop::ExplorerDrag::SavedQuery {
+            title: query.title.clone(),
+            sql: query.sql_text.clone(),
+        };
         let group: SharedString = format!("{kind}-{idx}").into();
         h_flex()
             .id((kind, idx))
@@ -1446,6 +1462,9 @@ impl NexqlDesktopApp {
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.open_saved_query(&open, window, cx);
             }))
+            .on_drag(saved_drag, move |drag, _, _, cx| {
+                super::drag_drop::drag_preview(drag, LucideIcon::Bookmark, &saved_drag_palette, cx)
+            })
             .child(
                 Icon::new(LucideIcon::FileCode)
                     .size(zpx(14.))
@@ -1761,6 +1780,10 @@ impl NexqlDesktopApp {
                     !filter.is_empty() || self.ws.expanded_schemas.contains(&key_of(schema));
                 let name = key_of(schema);
                 let alter_name = schema.to_string();
+                let schema_drag_palette = self.palette.clone();
+                let schema_drag = crate::drag_drop::ExplorerDrag::Schema {
+                    name: schema.to_string(),
+                };
                 let schema_group: SharedString = format!("schema-{schema_ix}").into();
                 let selector = format!("schema-{database}-{schema}");
                 let header = h_flex()
@@ -1782,6 +1805,14 @@ impl NexqlDesktopApp {
                         }
                         cx.notify();
                     }))
+                    .on_drag(schema_drag, move |drag, _, _, cx| {
+                        super::drag_drop::drag_preview(
+                            drag,
+                            LucideIcon::Folder,
+                            &schema_drag_palette,
+                            cx,
+                        )
+                    })
                     .child(
                         Icon::new(if expanded {
                             LucideIcon::ChevronDown
@@ -1910,6 +1941,8 @@ impl NexqlDesktopApp {
                             .as_ref()
                             .is_some_and(|s| s.oid == object.oid && s.kind == object.kind);
                         let (icon, color) = self.kind_icon(object.kind);
+                        let drag_palette = self.palette.clone();
+                        let drag_item = crate::drag_drop::ExplorerDrag::Object((*object).clone());
                         let target = object.clone();
                         let preview = object.clone();
                         let previewable =
@@ -1974,6 +2007,9 @@ impl NexqlDesktopApp {
                                         this.click_object(&target, event.click_count(), window, cx);
                                     },
                                 ))
+                                .on_drag(drag_item, move |drag, _, _, cx| {
+                                    super::drag_drop::drag_preview(drag, icon, &drag_palette, cx)
+                                })
                                 .child(chevron)
                                 .child(Icon::new(icon).size(zpx(14.)).text_color(color))
                                 .child(row_name(object.name.clone()).text_ui())
@@ -2056,9 +2092,93 @@ impl NexqlDesktopApp {
             let built = std::mem::replace(&mut tree, v_flex());
             match bucket {
                 Bucket::User => {
+                    let mut group = v_flex();
+                    if !self.ws.favorites.is_empty() {
+                        let fav_objects: Vec<DbObject> = self
+                            .ws
+                            .schema_index
+                            .borrow()
+                            .objects
+                            .iter()
+                            .filter(|o| {
+                                self.ws
+                                    .favorites
+                                    .contains(&(o.schema.clone(), o.name.clone()))
+                            })
+                            .cloned()
+                            .collect();
+                        if !fav_objects.is_empty() {
+                            let fav_open = !filter.is_empty() || self.section_open("db-favorites");
+                            group = group.child(self.group_fold_row(
+                                "db-favorites",
+                                LucideIcon::Star,
+                                "Favorites",
+                                fav_objects.len(),
+                                cx,
+                            ));
+                            if fav_open {
+                                let mut fav_list = self.nest();
+                                for obj in fav_objects {
+                                    let (icon, color) = self.kind_icon(obj.kind);
+                                    let drag_palette = self.palette.clone();
+                                    let drag_item =
+                                        crate::drag_drop::ExplorerDrag::Object(obj.clone());
+                                    let target = obj.clone();
+                                    fav_list = fav_list.child(
+                                        h_flex()
+                                            .id(("fav-row", obj.oid as usize))
+                                            .control(
+                                                Role::TreeItem,
+                                                format!(
+                                                    "Favorite {}.{}, {}",
+                                                    obj.schema,
+                                                    obj.name,
+                                                    obj.kind.label()
+                                                ),
+                                            )
+                                            .h(zpx(24.))
+                                            .pl(zpx(12.))
+                                            .pr_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(hover))
+                                            .on_click(cx.listener(
+                                                move |this, event: &ClickEvent, window, cx| {
+                                                    this.click_object(
+                                                        &target,
+                                                        event.click_count(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            ))
+                                            .on_drag(drag_item, move |drag, _, _, cx| {
+                                                super::drag_drop::drag_preview(
+                                                    drag,
+                                                    icon,
+                                                    &drag_palette,
+                                                    cx,
+                                                )
+                                            })
+                                            .child(Icon::new(icon).size(zpx(14.)).text_color(color))
+                                            .child(
+                                                row_name(format!("{}.{}", obj.schema, obj.name))
+                                                    .text_ui(),
+                                            )
+                                            .context_menu(object_menu::object_menu(
+                                                weak.clone(),
+                                                obj,
+                                            )),
+                                    );
+                                }
+                                group = group.child(fav_list);
+                            }
+                        }
+                    }
                     let show = !filter.is_empty() || self.section_open("db-schemas");
                     let count = built_schemas;
-                    let mut group = v_flex().child(self.group_fold_row(
+                    group = group.child(self.group_fold_row(
                         "db-schemas",
                         LucideIcon::Folders,
                         "Schemas",

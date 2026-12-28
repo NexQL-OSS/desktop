@@ -290,6 +290,13 @@ impl NexqlDesktopApp {
                     .filter(|f| f.oid == oid && f.part.as_ref() == Some(&part));
                 let (picked, by_bot) = (focus.is_some(), focus.is_some_and(|f| f.by_bot));
                 let clicked = (object.clone(), part.clone());
+                let drag_palette = self.palette.clone();
+                let drag_item = crate::drag_drop::ExplorerDrag::Part {
+                    object: object.clone(),
+                    kind,
+                    name: name.clone(),
+                    detail: detail.clone(),
+                };
                 let row = h_flex()
                     .id((
                         gpui_kit::SharedString::from(format!("tbl-part-{oid}-{}", kind as usize)),
@@ -313,6 +320,9 @@ impl NexqlDesktopApp {
                             by_bot: false,
                         });
                     }))
+                    .on_drag(drag_item, move |drag, _, _, cx| {
+                        super::drag_drop::drag_preview(drag, icon, &drag_palette, cx)
+                    })
                     .when(picked, |el| el.bg(self.selected_bg()))
                     .when(!enabled, |el| el.opacity(0.5))
                     .child(Icon::new(icon).size(zpx(14.)).text_color(muted))

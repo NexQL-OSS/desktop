@@ -227,6 +227,10 @@ impl NexqlDesktopApp {
     /// Ctrl+W: closes the page that is open (back to the editor area), or the
     /// active tab. Closing the last tab leaves the welcome page.
     pub(super) fn close_current(&mut self, window: &mut gpui_kit::Window, cx: &mut Context<Self>) {
+        if self.changelog_open {
+            self.close_changelog(cx);
+            return;
+        }
         if self.active_rail != super::RailSection::Sql {
             self.active_rail = super::RailSection::Sql;
             cx.notify();

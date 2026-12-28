@@ -33,6 +33,7 @@ pub(super) enum MenuCommand {
     /// The filtered rows dialog.
     Filter(DbObject),
     Properties(DbObject),
+    ToggleFavorite(DbObject),
     Script(DbObject, Script),
     /// A script for a column, index, constraint or trigger of a table:
     /// its name and definition (a column's type).
@@ -131,6 +132,10 @@ pub(super) enum CellCommand {
     CopyJson,
     CopyInsert,
     CopyColumn,
+    /// Copies up to 1,000 distinct non-null values from this column as a SQL `IN (...)` list.
+    CopyColumnInList,
+    /// Opens NexQL Bot with this row attached as context.
+    AskBot,
     /// Opens the cell value panel on the cell.
     ShowValue,
     FilterEqual,
@@ -158,6 +163,7 @@ pub(super) enum TabCommand {
     CloseOthers,
     CloseRight,
     CloseAll,
+    ReopenClosed,
 }
 
 type Weak = WeakEntity<NexqlDesktopApp>;
@@ -246,6 +252,12 @@ pub(super) fn object_menu(
                 "Properties",
                 Some(LucideIcon::Info),
                 MenuCommand::Properties(o.clone()),
+            ))
+            .item(entry(
+                &weak,
+                "Pin / unpin favorite",
+                Some(LucideIcon::Star),
+                MenuCommand::ToggleFavorite(o.clone()),
             ))
             // The Object tab lists them, both ways.
             .item(entry(
@@ -839,6 +851,29 @@ impl NexqlDesktopApp {
                 self.panel_open = true;
                 self.select_object(object, window, cx);
             }
+            MenuCommand::ToggleFavorite(object) => {
+                let key = (object.schema.clone(), object.name.clone());
+                if !self.ws.favorites.remove(&key) {
+                    self.ws.favorites.insert(key);
+                    self.log(format!(
+                        "Pinned {}.{} to favorites",
+                        object.schema, object.name
+                    ));
+                } else {
+                    self.log(format!(
+                        "Unpinned {}.{} from favorites",
+                        object.schema, object.name
+                    ));
+                }
+                if let Some(pk) = self.ws.persist_key() {
+                    let _ = crate::connection_marks::save_favorites(
+                        &self.env.state_store,
+                        &pk,
+                        &self.ws.favorites,
+                    );
+                }
+                cx.notify();
+            }
             MenuCommand::Script(object, s) => self.open_object_script(object, s, window, cx),
             MenuCommand::Definition(object) => self.open_definition(object, window, cx),
             MenuCommand::Child(table, kind, name, definition, s) => {
@@ -1197,6 +1232,11 @@ pub(super) fn tab_menu(
         if index + 1 < count {
             menu = menu.item(tab("Close to the right", None, TabCommand::CloseRight));
         }
+        menu = menu.item(tab(
+            "Reopen closed tab",
+            Some(LucideIcon::Undo2),
+            TabCommand::ReopenClosed,
+        ));
         menu.item(tab("Close all", None, TabCommand::CloseAll))
     }
 }
@@ -1269,6 +1309,16 @@ pub(super) fn cell_menu(
     menu = menu
         .item(cell("Copy column name", None, CellCommand::CopyColumn))
         .item(cell(
+            "Copy column as IN (...)",
+            Some(LucideIcon::ListFilter),
+            CellCommand::CopyColumnInList,
+        ))
+        .item(cell(
+            "Ask NexQL Bot about this row",
+            Some(LucideIcon::Bot),
+            CellCommand::AskBot,
+        ))
+        .item(cell(
             "Open in value panel",
             Some(LucideIcon::PanelRight),
             CellCommand::ShowValue,
@@ -1330,6 +1380,17 @@ pub(super) fn cell_menu(
             },
         );
     }
+    menu = menu
+        .item(column(
+            "Auto-fit column width",
+            Some(LucideIcon::MoveHorizontal),
+            ColumnCommand::AutoFit,
+        ))
+        .item(column(
+            "Auto-fit all columns",
+            Some(LucideIcon::Columns3),
+            ColumnCommand::AutoFitAll,
+        ));
     if changed {
         menu = menu.item(column("Reset columns", None, ColumnCommand::Reset));
     }
@@ -1489,6 +1550,63 @@ impl NexqlDesktopApp {
                 copy(self, text, "the row as INSERT", cx);
             }
             CellCommand::CopyColumn => copy(self, name, "the column name", cx),
+            CellCommand::CopyColumnInList => {
+                let mut seen = std::collections::BTreeSet::new();
+                let mut vals = Vec::new();
+                let delegate = self.ws.table.read(cx).delegate();
+                let total = delegate.total_rows();
+                for r in 0..total {
+                    if let Some(src) = delegate.source_row(r)
+                        && let Some(Some(v)) = delegate.value(src, col)
+                        && seen.insert(v.clone())
+                    {
+                        vals.push(v);
+                        if vals.len() >= 1000 {
+                            break;
+                        }
+                    }
+                }
+                if let Some(formatted) = crate::editor_ops::format_as_sql_in_list(&vals.join("\n"))
+                {
+                    let n = vals.len();
+                    copy(self, formatted, &format!("{n} values as IN (...)"), cx);
+                } else {
+                    self.warn("No non-null values in this column to copy.", cx);
+                }
+            }
+            CellCommand::AskBot => {
+                let wanted = self.columns_to_write(None, columns.len(), cx);
+                let col_meta: Vec<_> = wanted.iter().map(|&c| columns[c].clone()).collect();
+                let row_vals: Vec<_> = wanted.iter().map(|&c| values[c].clone()).collect();
+                let json = row_text::row_json(&col_meta, &row_vals);
+                let label = format!("row-{}", row + 1);
+                self.ai_drawer_open = true;
+                self.ai.mentions.retain(|m| m.label != label);
+                self.ai.mentions.push(nexql_ai::agent::ContextItem {
+                    kind: "row".into(),
+                    label: label.clone(),
+                    content: json,
+                });
+                let prompt = self.ai.prompt_input.read(cx).value().to_string();
+                if !nexql_ai::agent::referenced(&prompt, std::slice::from_ref(&label))
+                    .contains(&&label)
+                {
+                    let lead = if prompt
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| !c.is_whitespace())
+                    {
+                        " "
+                    } else {
+                        ""
+                    };
+                    self.ai.prompt_input.update(cx, |input, cx| {
+                        input.insert(format!("{lead}@{label} "), window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                cx.notify();
+            }
             CellCommand::ShowValue => {
                 self.ws
                     .table

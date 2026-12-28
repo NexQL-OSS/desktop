@@ -11,11 +11,13 @@ use crate::kit::{tpx, zpx};
 use std::path::{Path, PathBuf};
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, input::InputState, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 use nexql_state::PrivacyMode;
 use nexql_theme::{ThemeKind, builtin_themes, load_custom_themes};
@@ -420,16 +422,111 @@ impl NexqlDesktopApp {
                     ),
             )
             .child(self.setting_row(
-                "Follow the system",
+                "Auto theme switcher (follow system)",
                 if following {
-                    "Uses one theme while the system is light and another while it is dark. Pick one of each below."
+                    "Automatically switches between your chosen light and dark themes to match the OS."
                 } else {
-                    "Switches between a light and a dark theme together with the system."
+                    "Automatically switch between a light and a dark theme to match the OS."
                 },
                 self.toggle("follow-system-theme-btn", "Follow the system theme", following, cx, |this, on, _, cx| {
                     this.set_follow_system_theme(on, cx);
                 }),
             ));
+        if following {
+            let light_options: Vec<(String, String)> = self
+                .custom_themes
+                .iter()
+                .filter(|t| !t.kind.is_dark())
+                .map(|t| (t.id.clone(), t.label.clone()))
+                .chain(
+                    builtin_themes()
+                        .iter()
+                        .filter(|t| !t.kind.is_dark())
+                        .map(|t| (t.id.to_string(), t.label.to_string())),
+                )
+                .collect();
+            let dark_options: Vec<(String, String)> = self
+                .custom_themes
+                .iter()
+                .filter(|t| t.kind.is_dark())
+                .map(|t| (t.id.clone(), t.label.clone()))
+                .chain(
+                    builtin_themes()
+                        .iter()
+                        .filter(|t| t.kind.is_dark())
+                        .map(|t| (t.id.to_string(), t.label.to_string())),
+                )
+                .collect();
+            let light_current = light.0.clone();
+            let dark_current = dark.0.clone();
+            let weak_light = cx.weak_entity();
+            let weak_dark = cx.weak_entity();
+            let light_picker = Button::new("theme-light-picker")
+                .outline()
+                .small()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Icon::new(LucideIcon::Sun).size(zpx(13.)))
+                        .child(light.1.clone())
+                        .child(Icon::new(LucideIcon::ChevronDown).size(zpx(13.))),
+                )
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    for (id, label) in &light_options {
+                        let weak = weak_light.clone();
+                        let picked_id = id.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(id == &light_current)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |app, cx| {
+                                        app.set_light_theme(&picked_id, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
+            let dark_picker = Button::new("theme-dark-picker")
+                .outline()
+                .small()
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(Icon::new(LucideIcon::Moon).size(zpx(13.)))
+                        .child(dark.1.clone())
+                        .child(Icon::new(LucideIcon::ChevronDown).size(zpx(13.))),
+                )
+                .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                    for (id, label) in &dark_options {
+                        let weak = weak_dark.clone();
+                        let picked_id = id.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(label.clone())
+                                .checked(id == &dark_current)
+                                .on_click(move |_, _, cx| {
+                                    let _ = weak.update(cx, |app, cx| {
+                                        app.set_dark_theme(&picked_id, cx);
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                });
+            section = section
+                .child(self.setting_row(
+                    "Light mode theme",
+                    "Color theme used when the system is in light mode.",
+                    light_picker,
+                ))
+                .child(self.setting_row(
+                    "Dark mode theme",
+                    "Color theme used when the system is in dark mode.",
+                    dark_picker,
+                ));
+        }
         if swatches.is_empty() {
             section = section.child(self.muted("No theme matches that filter."));
         }
@@ -523,6 +620,12 @@ impl NexqlDesktopApp {
                                         .child(swatch.label.clone()),
                                 )
                                 .when(swatch.custom, |el| el.child(self.kbd("custom")))
+                                .when(following && swatch.id == light.0, |el| {
+                                    el.child(self.kbd("Light"))
+                                })
+                                .when(following && swatch.id == dark.0, |el| {
+                                    el.child(self.kbd("Dark"))
+                                })
                                 .when(selected, |el| {
                                     el.child(
                                         Icon::new(LucideIcon::Check)
@@ -531,7 +634,17 @@ impl NexqlDesktopApp {
                                     )
                                 }),
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| this.switch_theme(&id, cx))),
+                        .on_click(cx.listener(move |this, _, _, cx| this.switch_theme(&id, cx)))
+                        .on_hover(cx.listener({
+                            let hover_id = swatch.id.clone();
+                            move |this, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    this.preview_theme(&hover_id, cx);
+                                } else {
+                                    this.clear_theme_preview(cx);
+                                }
+                            }
+                        })),
                 );
                 idx += 1;
             }

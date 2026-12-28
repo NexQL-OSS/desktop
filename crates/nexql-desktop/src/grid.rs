@@ -152,6 +152,8 @@ pub struct ResultGridDelegate {
     visible_rows: Option<Vec<usize>>,
     /// Inline filter inputs, created lazily while the grid header renders.
     filter_inputs: HashMap<usize, FilterInput>,
+    /// Auto-fitted or custom column widths, keyed by source column index.
+    col_widths: HashMap<usize, f32>,
     /// Client-side sort: result column and whether it is descending.
     sort: Option<(usize, bool)>,
     ok_color: Hsla,
@@ -191,6 +193,7 @@ impl ResultGridDelegate {
             column_filters: HashMap::new(),
             visible_rows: None,
             filter_inputs: HashMap::new(),
+            col_widths: HashMap::new(),
             sort: None,
             ok_color: rgba_to_hsla(palette.ok),
             warn_color: rgba_to_hsla(palette.warn),
@@ -216,6 +219,7 @@ impl ResultGridDelegate {
         crate::heap::trim();
         self.active = 0;
         self.layout = ColumnLayout::default();
+        self.col_widths.clear();
         self.sort = None;
         self.reset_column_filters();
         self.clear_staging();
@@ -319,6 +323,39 @@ impl ResultGridDelegate {
     /// Which columns are shown, and where.
     pub fn layout(&self) -> &ColumnLayout {
         &self.layout
+    }
+
+    /// Measures header and up to 200 visible rows to size `source_col`.
+    pub fn auto_fit_column(&mut self, source_col: usize) {
+        let header_len = self
+            .schema()
+            .get(source_col)
+            .map(|c| c.name.chars().count() + c.pg_type.chars().count() + 2)
+            .unwrap_or(8);
+        let mut max_chars = header_len;
+        let sample = self.visible_rows_count().min(200);
+        for r in 0..sample {
+            if let Some(src) = self.source_row(r)
+                && let Some((s, _)) = self.cell_display(src, source_col)
+            {
+                max_chars = max_chars.max(s.chars().count().min(60));
+            }
+        }
+        let width = (max_chars as f32 * 8.2 + 28.).clamp(80., 480.);
+        self.col_widths.insert(source_col, width);
+    }
+
+    /// Auto-fits every column in the active result set.
+    pub fn auto_fit_all_columns(&mut self) {
+        let count = self.schema().len();
+        for col in 0..count {
+            self.auto_fit_column(col);
+        }
+    }
+
+    /// Resets all auto-fitted column widths back to the default.
+    pub fn reset_column_widths(&mut self) {
+        self.col_widths.clear();
     }
 
     /// Takes on the column choices of a tab, for its results.
@@ -673,7 +710,8 @@ impl TableDelegate for ResultGridDelegate {
             Some((c, true)) if c == source => ColumnSort::Descending,
             _ => ColumnSort::Default,
         };
-        let mut c = Column::new(key, label).width(zpx(170.)).sort(sort);
+        let width = self.col_widths.get(&source).copied().unwrap_or(170.);
+        let mut c = Column::new(key, label).width(zpx(width)).sort(sort);
         if matches!(
             col.pg_type.as_str(),
             "int2" | "int4" | "int8" | "float4" | "float8" | "numeric"
@@ -822,18 +860,201 @@ impl TableDelegate for ResultGridDelegate {
             .text_size(tpx(13.))
             .child(self.cell(row_ix, col, col_ix == 0))
             .into_any_element();
-        match self.cell_menu.clone() {
-            // The table claims right-clicks on selectable cells, so the menu
-            // sits on the cell's content, which sees the click first.
-            Some(menu) => div()
-                .id(SharedString::from(format!("cell-{row_ix}-{col}")))
-                .size_full()
-                .child(cell)
+        let drag_cell = self.source_row(row_ix).and_then(|src| {
+            let schema = self.schema();
+            let col_name = schema.get(col)?.name.clone();
+            let value = self
+                .value(src, col)
+                .flatten()
+                .unwrap_or_else(|| "NULL".into());
+            let columns: Vec<(String, String)> = schema
+                .iter()
+                .map(|c| (c.name.clone(), c.pg_type.clone()))
+                .collect();
+            let values: Vec<Option<String>> = (0..schema.len())
+                .map(|c| self.value(src, c).flatten())
+                .collect();
+            let row_json = crate::row_text::row_json(&columns, &values);
+            Some(crate::drag_drop::ExplorerDrag::ResultCell {
+                column: col_name,
+                value,
+                row_json,
+                row_num: row_ix + 1,
+            })
+        });
+        let preview = self.source_row(row_ix).and_then(|src| {
+            let pg_type = self
+                .active()
+                .and_then(|r| r.schema.get(col).map(|c| c.pg_type.as_str()))?;
+            let raw = self.value(src, col)??;
+            cell_hover_preview(&raw, pg_type)
+        });
+        let accent = self.accent_color;
+        let muted = self.muted_color;
+        let make_drag_pill = move |drag: &crate::drag_drop::ExplorerDrag,
+                                   _: gpui_kit::Point<gpui_kit::Pixels>,
+                                   _: &mut Window,
+                                   cx: &mut App| {
+            let label: SharedString = drag.label().into();
+            cx.new(|_| CellDragPreview {
+                label,
+                accent,
+                border: muted,
+            })
+        };
+        let mut wrap = div()
+            .id(SharedString::from(format!("cell-{row_ix}-{col}")))
+            .size_full()
+            .child(cell);
+        if let Some(drag) = drag_cell {
+            wrap = wrap.on_drag(drag, make_drag_pill);
+        }
+        if let Some(tip) = preview {
+            wrap = wrap.tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            });
+        }
+        if let Some(menu) = self.cell_menu.clone() {
+            return wrap
                 .context_menu(move |m, window, cx| menu(row_ix, col, m, window, cx))
-                .into_any_element(),
-            None => cell,
+                .into_any_element();
+        }
+        wrap.into_any_element()
+    }
+}
+
+struct CellDragPreview {
+    label: SharedString,
+    accent: Hsla,
+    border: Hsla,
+}
+
+impl gpui_kit::Render for CellDragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(zpx(6.))
+            .bg(self.accent)
+            .border_1()
+            .border_color(self.border)
+            .text_size(tpx(12.))
+            .text_color(gpui_kit::white())
+            .child(self.label.clone())
+    }
+}
+
+/// Computes compact summary stats for a column's visible values (numeric:
+/// count/sum/avg/min/max/nulls; non-numeric: count/unique/nulls).
+pub fn column_quick_stats(values: &[Option<String>]) -> Option<String> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut nulls = 0usize;
+    let mut non_null = Vec::with_capacity(values.len());
+    for v in values {
+        match v {
+            Some(s) => non_null.push(s.as_str()),
+            None => nulls += 1,
         }
     }
+    if non_null.is_empty() {
+        return Some(format!("{nulls} nulls"));
+    }
+    let mut sum = 0.0f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    let mut all_numeric = true;
+    for s in &non_null {
+        if let Ok(n) = s.trim().parse::<f64>()
+            && n.is_finite()
+        {
+            sum += n;
+            min = min.min(n);
+            max = max.max(n);
+        } else {
+            all_numeric = false;
+            break;
+        }
+    }
+    let null_suffix = if nulls > 0 {
+        format!(" · {nulls} nulls")
+    } else {
+        String::new()
+    };
+    if all_numeric {
+        let count = non_null.len();
+        let avg = sum / count as f64;
+        let fmt = |x: f64| {
+            if (x - x.round()).abs() < 1e-9 && x.abs() < 1e15 {
+                format!("{}", x.round() as i64)
+            } else {
+                format!("{x:.2}")
+            }
+        };
+        Some(format!(
+            "{count} vals · Sum {} · Avg {} · Min {} · Max {}{null_suffix}",
+            fmt(sum),
+            fmt(avg),
+            fmt(min),
+            fmt(max)
+        ))
+    } else {
+        let unique: std::collections::BTreeSet<&str> = non_null.iter().copied().collect();
+        Some(format!(
+            "{} vals · {} unique{null_suffix}",
+            non_null.len(),
+            unique.len()
+        ))
+    }
+}
+
+/// Builds an inline hover preview for JSON/JSONB, timestamps (UTC + Local),
+/// and UUID cells.
+pub fn cell_hover_preview(raw: &str, pg_type: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let ty = pg_type.to_ascii_lowercase();
+    if (ty.contains("json") || trimmed.starts_with('{') || trimmed.starts_with('['))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && let Ok(pretty) = serde_json::to_string_pretty(&val)
+    {
+        let truncated = if pretty.chars().count() > 400 {
+            let s: String = pretty.chars().take(400).collect();
+            format!("{s}…")
+        } else {
+            pretty
+        };
+        return Some(truncated);
+    }
+    if ty.contains("timestamp")
+        && let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed)
+    {
+        let utc = dt.with_timezone(&chrono::Utc);
+        let local = dt.with_timezone(&chrono::Local);
+        return Some(format!(
+            "UTC: {}\nLocal: {}",
+            utc.format("%Y-%m-%d %H:%M:%S UTC"),
+            local.format("%Y-%m-%d %H:%M:%S %Z")
+        ));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        let utc = dt.with_timezone(&chrono::Utc);
+        let local = dt.with_timezone(&chrono::Local);
+        return Some(format!(
+            "UTC: {}\nLocal: {}",
+            utc.format("%Y-%m-%d %H:%M:%S UTC"),
+            local.format("%Y-%m-%d %H:%M:%S %Z")
+        ));
+    }
+    if ty == "uuid"
+        && let Ok(id) = uuid::Uuid::parse_str(trimmed)
+    {
+        return Some(format!("UUID v{}: {id}", id.get_version_num()));
+    }
+    None
 }
 
 impl ResultGridDelegate {

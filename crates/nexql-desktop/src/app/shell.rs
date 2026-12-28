@@ -42,9 +42,40 @@ pub(super) fn find_palette(id: &str, custom: &[ThemePalette]) -> Option<ThemePal
 }
 
 impl NexqlDesktopApp {
+    /// Temporarily applies a theme for live hover preview without saving it.
+    pub(super) fn preview_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(palette) = find_palette(id, &self.custom_themes) else {
+            return;
+        };
+        if self.preview_origin.is_none() {
+            self.preview_origin = Some(self.palette.clone());
+        }
+        if palette == self.palette {
+            return;
+        }
+        apply_palette_to_gpui(&palette, cx);
+        self.apply_fonts(cx);
+        self.use_palette(palette, cx);
+        cx.notify();
+    }
+
+    /// Reverts any active live theme preview back to the saved palette.
+    pub(super) fn clear_theme_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.preview_origin.take() else {
+            return;
+        };
+        if origin != self.palette {
+            apply_palette_to_gpui(&origin, cx);
+            self.apply_fonts(cx);
+            self.use_palette(origin, cx);
+            cx.notify();
+        }
+    }
+
     /// Picks a theme. While NexQL follows the system, a dark theme becomes the
     /// one for dark and a light one the one for light.
     pub(super) fn switch_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.preview_origin = None;
         let Some(palette) = find_palette(id, &self.custom_themes) else {
             return;
         };
@@ -71,6 +102,7 @@ impl NexqlDesktopApp {
     /// Turns following the system's light or dark mode on or off. Turned off,
     /// the theme on screen stays.
     pub(super) fn set_follow_system_theme(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.preview_origin = None;
         if on {
             self.env.settings.theme_mode = "system".into();
         } else {
@@ -80,6 +112,61 @@ impl NexqlDesktopApp {
         self.show_wanted_theme(cx);
         self.save_settings();
         cx.notify();
+    }
+
+    /// Sets the light-mode theme used when following the system.
+    pub(super) fn set_light_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.preview_origin = None;
+        let Some(palette) = find_palette(id, &self.custom_themes) else {
+            return;
+        };
+        self.env.settings.theme_light = palette.id.clone();
+        if self.env.settings.follows_system_theme() && self.system_dark {
+            self.settings_note = format!("{} is used while the system is light.", palette.label);
+        }
+        self.show_wanted_theme(cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Sets the dark-mode theme used when following the system.
+    pub(super) fn set_dark_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.preview_origin = None;
+        let Some(palette) = find_palette(id, &self.custom_themes) else {
+            return;
+        };
+        self.env.settings.theme_dark = palette.id.clone();
+        if self.env.settings.follows_system_theme() && !self.system_dark {
+            self.settings_note = format!("{} is used while the system is dark.", palette.label);
+        }
+        self.show_wanted_theme(cx);
+        self.save_settings();
+        cx.notify();
+    }
+
+    /// Cycles the theme mode: Auto → opposite fixed (Light/Dark) → other fixed → Auto.
+    pub(super) fn cycle_theme_mode(&mut self, cx: &mut Context<Self>) {
+        if self.env.settings.follows_system_theme() {
+            let currently_dark = self.palette.kind.is_dark();
+            let next_id = if currently_dark {
+                self.env.settings.theme_light.clone()
+            } else {
+                self.env.settings.theme_dark.clone()
+            };
+            self.env.settings.theme_mode = "fixed".into();
+            self.env.settings.theme = next_id;
+            self.show_wanted_theme(cx);
+            self.save_settings();
+            cx.notify();
+        } else if !self.palette.kind.is_dark() {
+            let next_id = self.env.settings.theme_dark.clone();
+            self.env.settings.theme = next_id;
+            self.show_wanted_theme(cx);
+            self.save_settings();
+            cx.notify();
+        } else {
+            self.set_follow_system_theme(true, cx);
+        }
     }
 
     /// The system switched between light and dark.
@@ -130,6 +217,7 @@ impl NexqlDesktopApp {
     pub(super) fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette_open {
             self.palette_open = false;
+            self.clear_theme_preview(cx);
             // At once: the chosen command may depend on where you are.
             if !self.leave_dialogs(window, cx) {
                 self.editor.update(cx, |editor, cx| {
@@ -191,6 +279,10 @@ impl NexqlDesktopApp {
 
     /// Escape: closes whatever is on top.
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changelog_open {
+            self.close_changelog(cx);
+            return;
+        }
         if self.quit_prompt.is_some() {
             self.keep_working(cx);
             return;
@@ -380,6 +472,16 @@ impl NexqlDesktopApp {
             PaletteAction::CommitEdits => self.commit_staging(cx),
             PaletteAction::DiscardEdits => self.discard_staging(cx),
             PaletteAction::SwitchTheme(id) => self.switch_theme(&id, cx),
+            PaletteAction::OpenChangelog => self.open_changelog(cx),
+            PaletteAction::ToggleAutoTheme => {
+                let next = !self.env.settings.follows_system_theme();
+                self.set_follow_system_theme(next, cx);
+                self.log(if next {
+                    "Auto theme switcher enabled (following system)."
+                } else {
+                    "Auto theme switcher disabled."
+                });
+            }
             PaletteAction::SelectConnection(name) => self.open_profile(&name, window, cx),
             PaletteAction::OpenHit(hit) => self.open_hit(&hit, window, cx),
             PaletteAction::OpenObject(oid) => {
@@ -808,6 +910,17 @@ impl NexqlDesktopApp {
             (None, Some(ms)) => format!("{rows} rows · {ms} ms"),
             (None, None) => format!("{rows} rows"),
         };
+        let quick_stats = self.ws.selected_cell.and_then(|(_, col)| {
+            let delegate = self.ws.table.read(cx).delegate();
+            let count = delegate.total_rows().min(10_000);
+            if count == 0 {
+                return None;
+            }
+            let vals: Vec<Option<String>> = (0..count)
+                .filter_map(|r| delegate.source_row(r).map(|src| delegate.value(src, col)?))
+                .collect();
+            crate::grid::column_quick_stats(&vals)
+        });
         let left = h_flex()
             .h_full()
             .gap_1()
@@ -942,6 +1055,9 @@ impl NexqlDesktopApp {
             .h_full()
             .gap_0p5()
             .items_center()
+            .when_some(quick_stats, |el, stats| {
+                el.child(self.status_text().child(stats))
+            })
             .child(
                 self.status_item("status-rows", row_text.clone())
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -955,6 +1071,21 @@ impl NexqlDesktopApp {
                     .child(format!("{} stmt", self.statement_count)),
             )
             .child(self.status_text().child("PostgreSQL"))
+            .child({
+                let auto = self.env.settings.follows_system_theme();
+                let dark = self.palette.kind.is_dark();
+                let (icon, tip) = if auto {
+                    (LucideIcon::SunMoon, "Theme mode: Auto (click to switch)")
+                } else if dark {
+                    (LucideIcon::Moon, "Theme mode: Dark (click to switch)")
+                } else {
+                    (LucideIcon::Sun, "Theme mode: Light (click to switch)")
+                };
+                self.status_item("status-theme-mode", tip)
+                    .on_click(cx.listener(|this, _, _, cx| this.cycle_theme_mode(cx)))
+                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                    .child(Icon::new(icon).size(zpx(12.)))
+            })
             .child(
                 self.status_item(
                     "status-theme",
@@ -1038,6 +1169,27 @@ impl NexqlDesktopApp {
                     }),
             );
         }
+        // Boost recently visited objects to the top of SchemaObject matches.
+        if !self.ws.recent_objects.is_empty() {
+            let recent = &self.ws.recent_objects;
+            let idx = self.ws.schema_index.borrow();
+            let rank = |item: &PaletteItem| -> usize {
+                match &item.action {
+                    PaletteAction::OpenObject(oid) => idx
+                        .objects
+                        .iter()
+                        .find(|o| o.oid == *oid)
+                        .and_then(|o| {
+                            recent
+                                .iter()
+                                .position(|(s, n)| s == &o.schema && n == &o.name)
+                        })
+                        .unwrap_or(usize::MAX),
+                    _ => usize::MAX,
+                }
+            };
+            found.sort_by_key(|item| (item.category != PaletteCategory::SchemaObject, rank(item)));
+        }
         found
     }
 
@@ -1050,6 +1202,11 @@ impl NexqlDesktopApp {
         let next = (self.palette_selected as isize + delta).rem_euclid(count as isize) as usize;
         self.palette_selected = next;
         self.palette_scroll.scroll_to_item(next);
+        let picked = self.palette_matches().get(next).cloned();
+        match picked.map(|p| p.action) {
+            Some(PaletteAction::SwitchTheme(id)) => self.preview_theme(&id, cx),
+            _ => self.clear_theme_preview(cx),
+        }
         cx.notify();
     }
 
@@ -1108,6 +1265,17 @@ impl NexqlDesktopApp {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.execute_palette_action(action.clone(), window, cx);
                     }))
+                    .when(matches!(item.action, PaletteAction::SwitchTheme(_)), |el| {
+                        let preview_id = match &item.action {
+                            PaletteAction::SwitchTheme(id) => id.clone(),
+                            _ => String::new(),
+                        };
+                        el.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.preview_theme(&preview_id, cx);
+                            }
+                        }))
+                    })
                     .child(Icon::new(icon).size(zpx(14.)).text_color(if is_selected {
                         self.c(self.palette.accent)
                     } else {

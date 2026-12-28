@@ -19,6 +19,7 @@ const ID: &str = "first-run-hints";
 struct Hints {
     read_mode_explained: bool,
     mac_keys_noticed: bool,
+    last_seen_version: Option<String>,
 }
 
 fn load(store: &StateStore) -> Hints {
@@ -52,6 +53,18 @@ pub fn mark_mac_keys_noticed(store: &StateStore) -> Result<(), String> {
     save(store, &hints)
 }
 
+/// The last app version whose changelog / What's New page was shown.
+pub fn last_seen_version(store: &StateStore) -> Option<String> {
+    load(store).last_seen_version
+}
+
+/// Records `version` as having been seen so its changelog does not auto-open again.
+pub fn mark_changelog_seen(store: &StateStore, version: &str) -> Result<(), String> {
+    let mut hints = load(store);
+    hints.last_seen_version = Some(version.to_string());
+    save(store, &hints)
+}
+
 /// Whether to say that shortcuts now use `Cmd`: only on a Mac, once, to
 /// someone whose `settings.json` (its text here) shows they used NexQL before
 /// there was a choice.
@@ -80,6 +93,7 @@ fn save(store: &StateStore, hints: &Hints) -> Result<(), String> {
 #[cfg(any(test, feature = "test-support"))]
 pub fn tips_seen(store: StateStore) -> StateStore {
     let _ = mark_read_mode_explained(&store);
+    let _ = mark_changelog_seen(&store, crate::updater::CURRENT_VERSION);
     store
 }
 

@@ -25,6 +25,8 @@ pub(super) enum ColumnCommand {
     /// Brings back one hidden column, by its place in the result.
     Show(usize),
     ShowAll,
+    AutoFit,
+    AutoFitAll,
     Reset,
 }
 
@@ -35,6 +37,25 @@ impl NexqlDesktopApp {
         command: ColumnCommand,
         cx: &mut Context<Self>,
     ) {
+        match command {
+            ColumnCommand::AutoFit => {
+                self.ws.table.update(cx, |table, cx| {
+                    table.delegate_mut().auto_fit_column(col);
+                    table.refresh(cx);
+                });
+                cx.notify();
+                return;
+            }
+            ColumnCommand::AutoFitAll => {
+                self.ws.table.update(cx, |table, cx| {
+                    table.delegate_mut().auto_fit_all_columns();
+                    table.refresh(cx);
+                });
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let change = |layout: &mut ColumnLayout| match command {
             ColumnCommand::Hide => {
                 layout.hide(col);
@@ -44,10 +65,14 @@ impl NexqlDesktopApp {
             ColumnCommand::Show(source) => layout.show(source),
             ColumnCommand::ShowAll => layout.show_all(),
             ColumnCommand::Reset => layout.reset(),
+            ColumnCommand::AutoFit | ColumnCommand::AutoFitAll => {}
         };
-        self.ws
-            .table
-            .update(cx, |table, cx| change_columns(table, change, cx));
+        self.ws.table.update(cx, |table, cx| {
+            if command == ColumnCommand::Reset {
+                table.delegate_mut().reset_column_widths();
+            }
+            change_columns(table, change, cx);
+        });
         self.keep_columns(cx);
     }
 

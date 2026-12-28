@@ -421,6 +421,51 @@ fn the_theme_follows_the_system_when_asked_to(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn auto_theme_pickers_and_palette_toggle(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+
+    // Toggle auto theme on via PaletteAction.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.execute_palette_action(crate::palette::PaletteAction::ToggleAutoTheme, window, cx);
+        assert!(app.env.settings.follows_system_theme());
+        app.on_system_theme(false, cx);
+        assert_eq!(app.palette.id, crate::settings::DEFAULT_LIGHT_THEME);
+    });
+
+    // Explicitly pick light and dark themes.
+    app.update(&mut cx, |app, cx| {
+        app.set_light_theme("nexql-ember-day", cx);
+        assert_eq!(app.env.settings.theme_light, "nexql-ember-day");
+        assert_eq!(app.palette.id, "nexql-ember-day");
+
+        app.set_dark_theme("nexql-ember-dark", cx);
+        assert_eq!(app.env.settings.theme_dark, "nexql-ember-dark");
+        assert!(app.settings_note.contains("while the system is dark"));
+        assert_eq!(app.palette.id, "nexql-ember-day");
+
+        app.on_system_theme(true, cx);
+        assert_eq!(app.palette.id, "nexql-ember-dark");
+
+        app.active_rail = RailSection::Settings;
+        app.settings_page = super::super::settings_view::SettingsPage::Appearance;
+        cx.notify();
+    });
+    draw(&mut cx);
+
+    let saved = crate::settings::Settings::load(&dir.path().join("config/settings.json")).0;
+    assert_eq!(saved.theme_mode, "system");
+    assert_eq!(saved.theme_light, "nexql-ember-day");
+    assert_eq!(saved.theme_dark, "nexql-ember-dark");
+
+    // Toggle auto theme back off via PaletteAction.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.execute_palette_action(crate::palette::PaletteAction::ToggleAutoTheme, window, cx);
+        assert!(!app.env.settings.follows_system_theme());
+    });
+}
+
+#[gpui_kit::test]
 fn a_saved_query_completes_from_its_word(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("config/snippets")).unwrap();

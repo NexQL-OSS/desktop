@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-28
+
+### New
+- **Explorer & grid drag-and-drop.** Drag tables, views, columns, schemas, saved queries, query errors, and result cells into the SQL/Notebook editors or NexQL Bot to insert SQL or attach context. Hold `Shift` while dropping a table to insert a foreign-key-aware `JOIN ... ON ...` (when linked to a table in the query) or an explicit-column `SELECT ... LIMIT 100;` snippet.
+- **VS Code editor shortcuts & Tab autocomplete.** Press `Tab` to accept open SQL completion suggestions. Added surround selection (`'`, `"`, `` ` ``, `(`, `[`, `{`), first/last-line `Up`/`Down` edge jumps, `Ctrl+D`/`Cmd+D` next occurrence, `Ctrl+Shift+L` all occurrences, `Alt+Up`/`Down` move lines, `Shift+Alt+Up`/`Down` duplicate lines, `Shift+Alt+A` block comment, `Shift+Alt+U`/`L` case transform, `Shift+Alt+S`/`D` sort/deduplicate lines, `Shift+Alt+V` paste clipboard as SQL `IN (...)`, `Shift+Alt+Right`/`Left` AST expand/shrink selection, `Ctrl+Shift+\` matching bracket, Smart Home, and `Ctrl+Shift+Z` redo. All built-in shortcuts are searchable in `F1`.
+- **Auto theme switcher & live preview.** Added explicit Light and Dark mode theme dropdown pickers in Settings › Appearance, `Light`/`Dark` swatch badges, **Toggle auto theme (follow system)** (`Ctrl+G Shift+T`), a status bar quick mode cycle (`Auto`/`Light`/`Dark`), and live hover preview in Settings and the Command Palette (`:`).
+- **Tabs, grid & explorer quality of life.** Added a statement-level Run/Explain CodeLens strip for multi-statement tabs, double-click tab rename, drag-to-reorder tabs, reopen closed tab stack, dirty indicator (`•`) on modified file tabs, `Ctrl+1..9` tab quick-jump, column quick stats (`Count`/`Sum`/`Avg`/`Min`/`Max`/`Nulls`) in the status bar, JSON/timestamp/UUID hover preview tooltips, **Copy column as `IN (...)`**, **Ask NexQL Bot about this row**, **Auto-fit column width** / **Auto-fit all columns**, a per-connection color stripe on the editor toolbar, and persisted per-connection Favorites plus Recent Objects MRU boost in `Ctrl+P`.
+- **What's New (Changelog) page.** Opens automatically after upgrading to a new version (like VS Code) and is always available from `Ctrl+K` (`Ctrl+G Shift+C`). Features a searchable two-pane layout across all releases including `Unreleased`, category filter chips, inline code/bold formatting, and clickable links to features and settings.
+
 ## [0.3.1] - 2026-12-28
 
 ### New

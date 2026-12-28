@@ -63,6 +63,8 @@ pub enum PaletteAction {
     ExportMarkdown,
     ExportHtml,
     SwitchTheme(String),
+    ToggleAutoTheme,
+    OpenChangelog,
     SelectConnection(String),
     OpenObject(u32),
     /// A search result on any connection.

@@ -7408,3 +7408,627 @@ fn the_shortcut_keys_row_is_for_macs_and_rebinds_at_once(cx: &mut TestAppContext
         cx.update(|_, cx| assert_eq!(other.read(cx).keymap["run"], run));
     }
 }
+
+#[gpui_kit::test]
+fn explorer_drag_and_drop_into_sql_editor_and_chat(cx: &mut TestAppContext) {
+    use crate::drag_drop::ExplorerDrag;
+    use crate::scripts::ChildKind;
+    use nexql_desktop_engine::{DbObject, ObjectKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    draw(&mut cx);
+
+    let orders = DbObject {
+        oid: 101,
+        schema: "public".into(),
+        name: "orders".into(),
+        kind: ObjectKind::Table,
+        row_estimate: Some(50),
+        arguments: None,
+        from_extension: false,
+    };
+
+    // Drop a table into an empty SQL workspace -> opens a new tab.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.tabs.clear();
+        app.drop_into_sql_editor(&ExplorerDrag::Object(orders.clone()), window, cx);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].sql, r#""public"."orders""#);
+        assert_eq!(app.editor.read(cx).value().as_ref(), r#""public"."orders""#);
+    });
+
+    // Drop a column after an identifier -> inserts with smart leading space.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("SELECT", window, cx);
+            e.set_selected_range(6..6, cx);
+        });
+        app.drop_into_sql_editor(
+            &ExplorerDrag::Part {
+                object: orders.clone(),
+                kind: ChildKind::Column,
+                name: "user_id".into(),
+                detail: "bigint".into(),
+            },
+            window,
+            cx,
+        );
+        assert_eq!(app.editor.read(cx).value().as_ref(), r#"SELECT "user_id""#);
+        assert_eq!(app.tabs[0].sql, r#"SELECT "user_id""#);
+    });
+
+    // Drop a schema and saved query into SQL editor.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("SET search_path TO ", window, cx);
+            let len = e.value().len();
+            e.set_selected_range(len..len, cx);
+        });
+        app.drop_into_sql_editor(
+            &ExplorerDrag::Schema {
+                name: "sales".into(),
+            },
+            window,
+            cx,
+        );
+        assert_eq!(
+            app.editor.read(cx).value().as_ref(),
+            r#"SET search_path TO "sales""#
+        );
+    });
+
+    // Drop a table and column into AI chat -> attaches mention and inserts @label.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.ai_drawer_open = true;
+        app.ai.prompt_input.update(cx, |input, cx| {
+            input.set_value("explain", window, cx);
+            let len = input.value().len();
+            input.set_selected_range(len..len, cx);
+        });
+        app.drop_into_chat(&ExplorerDrag::Object(orders.clone()), window, cx);
+        assert!(app.ai.mentions.iter().any(|m| m.label == "public.orders"));
+        let prompt = app.ai.prompt_input.read(cx).value().to_string();
+        assert!(prompt.contains("@public.orders"), "prompt was: {prompt}");
+        let (ctx_items, kept) = app.chat_context(&prompt, "");
+        assert!(kept.contains(&"public.orders".to_string()));
+        assert!(ctx_items.iter().any(|i| i.label == "public.orders"));
+
+        // Dropping the same object again does not duplicate the mention.
+        let count_before = app.ai.mentions.len();
+        app.drop_into_chat(&ExplorerDrag::Object(orders), window, cx);
+        assert_eq!(app.ai.mentions.len(), count_before);
+    });
+}
+
+#[gpui_kit::test]
+fn vscode_editor_keystrokes_in_sql_editor(cx: &mut TestAppContext) {
+    use gpui_kit::{Keystroke, Modifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    draw(&mut cx);
+
+    // Focus SQL editor.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_tab(
+            None,
+            "SELECT name FROM users\nWHERE id = 1".into(),
+            window,
+            cx,
+        );
+    });
+    draw(&mut cx);
+
+    // Up on first line -> offset 0; Down on last line -> len.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(10..10, cx));
+        let up = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "up".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&up, window, cx));
+        assert_eq!(app.editor.read(cx).cursor(), 0);
+
+        let len = app.editor.read(cx).value().len();
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(len - 3..len - 3, cx));
+        let down = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "down".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&down, window, cx));
+        assert_eq!(app.editor.read(cx).cursor(), len);
+    });
+
+    // Surround selection with single quotes keeps inner text selected.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(7..11, cx)); // `name`
+        let quote = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "'".into(),
+            key_char: Some("'".into()),
+        };
+        assert!(app.editor_vscode_keystroke(&quote, window, cx));
+        let text = app.editor.read(cx).value().to_string();
+        assert_eq!(text, "SELECT 'name' FROM users\nWHERE id = 1");
+        assert_eq!(app.editor.read(cx).selected_range(), 8..12);
+    });
+
+    // Surround with parentheses.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(7..13, cx)); // `'name'`
+        let paren = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "(".into(),
+            key_char: Some("(".into()),
+        };
+        assert!(app.editor_vscode_keystroke(&paren, window, cx));
+        let text = app.editor.read(cx).value().to_string();
+        assert_eq!(text, "SELECT ('name') FROM users\nWHERE id = 1");
+        assert_eq!(app.editor.read(cx).selected_range(), 8..14);
+    });
+
+    // Smart Home toggles between first non-whitespace and col 0.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("    SELECT 1", window, cx);
+            e.set_selected_range(12..12, cx);
+        });
+        let home = Keystroke {
+            modifiers: Modifiers::none(),
+            key: "home".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&home, window, cx));
+        assert_eq!(app.editor.read(cx).cursor(), 4);
+        assert!(app.editor_vscode_keystroke(&home, window, cx));
+        assert_eq!(app.editor.read(cx).cursor(), 0);
+    });
+
+    // Alt+Down moves line down, Shift+Alt+Down duplicates line, Shift+Alt+A toggles block comment.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("one\ntwo", window, cx);
+            e.set_selected_range(0..3, cx);
+        });
+        let alt_down = Keystroke {
+            modifiers: Modifiers::alt(),
+            key: "down".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&alt_down, window, cx));
+        assert_eq!(app.editor.read(cx).value().as_ref(), "two\none");
+
+        let dup_down = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "down".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&dup_down, window, cx));
+        assert_eq!(app.editor.read(cx).value().as_ref(), "two\none\none");
+
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(0..3, cx));
+        let block = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "a".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&block, window, cx));
+        assert_eq!(app.editor.read(cx).value().as_ref(), "/* two */\none\none");
+    });
+
+    // Ctrl+D adds next occurrence; Ctrl+Shift+L selects all occurrences.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("id, id, id", window, cx);
+            e.set_selected_range(1..1, cx);
+        });
+        let ctrl_d = Keystroke {
+            modifiers: if cfg!(target_os = "macos") {
+                Modifiers::command()
+            } else {
+                Modifiers::control()
+            },
+            key: "d".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&ctrl_d, window, cx));
+        assert_eq!(app.editor.read(cx).selections().len(), 1);
+        assert_eq!(app.editor.read(cx).selected_range(), 0..2);
+
+        assert!(app.editor_vscode_keystroke(&ctrl_d, window, cx));
+        assert_eq!(app.editor.read(cx).selections().len(), 2);
+
+        let select_all_occ = Keystroke {
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                platform: cfg!(target_os = "macos"),
+                shift: true,
+                ..Default::default()
+            },
+            key: "l".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&select_all_occ, window, cx));
+        assert_eq!(app.editor.read(cx).selections().len(), 3);
+    });
+}
+
+#[gpui_kit::test]
+fn qol_tabs_editor_shortcuts_and_theme_cycle(cx: &mut TestAppContext) {
+    use gpui_kit::{ClipboardItem, Keystroke, Modifiers};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    draw(&mut cx);
+
+    // Quick-jump tabs with Ctrl+1 / Ctrl+2 / Ctrl+9 and reopen closed tab.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.tabs.clear();
+        app.open_tab(Some("one.sql".into()), "SELECT 1".into(), window, cx);
+        app.open_tab(Some("two.sql".into()), "SELECT 2".into(), window, cx);
+        app.open_tab(Some("three.sql".into()), "SELECT 3".into(), window, cx);
+        assert_eq!(app.active_tab, 2);
+
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::command()
+        } else {
+            Modifiers::control()
+        };
+        let jump_1 = Keystroke {
+            modifiers: primary,
+            key: "1".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&jump_1, window, cx));
+        assert_eq!(app.active_tab, 0);
+
+        let jump_9 = Keystroke {
+            modifiers: primary,
+            key: "9".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&jump_9, window, cx));
+        assert_eq!(app.active_tab, 2);
+
+        app.close_tab(2, window, cx);
+        assert_eq!(app.tabs.len(), 2);
+        app.reopen_closed_tab(window, cx);
+        assert_eq!(app.tabs.len(), 3);
+        assert_eq!(app.tabs[2].title, "three.sql");
+    });
+
+    // Matching bracket (Ctrl+Shift+\), Transform Case (Shift+Alt+U/L), Paste as IN list (Shift+Alt+V).
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("select coalesce(a, ')') from t", window, cx);
+            e.set_selected_range(15..15, cx);
+        });
+        let bracket = Keystroke {
+            modifiers: Modifiers {
+                control: !cfg!(target_os = "macos"),
+                platform: cfg!(target_os = "macos"),
+                shift: true,
+                ..Default::default()
+            },
+            key: "\\".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&bracket, window, cx));
+        assert_eq!(app.editor.read(cx).cursor(), 22);
+
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(0..6, cx));
+        let upper = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "u".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&upper, window, cx));
+        assert_eq!(
+            app.editor.read(cx).value().as_ref(),
+            "SELECT coalesce(a, ')') from t"
+        );
+
+        let lower = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "l".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&lower, window, cx));
+        assert_eq!(
+            app.editor.read(cx).value().as_ref(),
+            "select coalesce(a, ')') from t"
+        );
+
+        cx.write_to_clipboard(ClipboardItem::new_string("alice\nbob\nO'Brien".into()));
+        app.editor
+            .update(cx, |e, cx| e.set_value("WHERE name IN ", window, cx));
+        let len = app.editor.read(cx).value().len();
+        app.editor
+            .update(cx, |e, cx| e.set_selected_range(len..len, cx));
+        let paste_in = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "v".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&paste_in, window, cx));
+        assert_eq!(
+            app.editor.read(cx).value().as_ref(),
+            "WHERE name IN ('alice', 'bob', 'O''Brien')"
+        );
+    });
+
+    // Quick theme mode cycle: Auto -> opposite fixed -> other fixed -> Auto.
+    app.update(&mut cx, |app, cx| {
+        app.set_follow_system_theme(true, cx);
+        assert!(app.env.settings.follows_system_theme());
+        let was_dark = app.palette.kind.is_dark();
+
+        app.cycle_theme_mode(cx);
+        assert!(!app.env.settings.follows_system_theme());
+        assert_ne!(app.palette.kind.is_dark(), was_dark);
+
+        // Cycle again until back in Auto (at most 2 steps).
+        if !app.env.settings.follows_system_theme() {
+            app.cycle_theme_mode(cx);
+        }
+        if !app.env.settings.follows_system_theme() {
+            app.cycle_theme_mode(cx);
+        }
+        assert!(app.env.settings.follows_system_theme());
+    });
+}
+
+#[gpui_kit::test]
+fn qol_batch_two(cx: &mut TestAppContext) {
+    use crate::drag_drop::ExplorerDrag;
+    use crate::grid::{cell_hover_preview, column_quick_stats};
+    use gpui_kit::{Keystroke, Modifiers};
+
+    // Pure grid helpers.
+    assert_eq!(
+        column_quick_stats(&[Some("10".into()), Some("20".into()), None]).as_deref(),
+        Some("2 vals · Sum 30 · Avg 15 · Min 10 · Max 20 · 1 nulls")
+    );
+    assert_eq!(
+        column_quick_stats(&[Some("a".into()), Some("b".into()), Some("a".into())]).as_deref(),
+        Some("3 vals · 2 unique")
+    );
+    assert!(
+        cell_hover_preview(r#"{"a":1}"#, "jsonb")
+            .unwrap()
+            .contains('\n')
+    );
+    assert!(
+        cell_hover_preview("2026-01-01T12:00:00Z", "timestamptz")
+            .unwrap()
+            .contains("UTC:")
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, store());
+    draw(&mut cx);
+
+    // Tab rename & reorder.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.tabs.clear();
+        app.open_tab(Some("first.sql".into()), "SELECT 1".into(), window, cx);
+        app.open_tab(Some("second.sql".into()), "SELECT 2".into(), window, cx);
+        app.open_tab(Some("third.sql".into()), "SELECT 3".into(), window, cx);
+        assert_eq!(app.active_tab, 2);
+
+        app.start_tab_rename(1, window, cx);
+        app.tab_rename_input
+            .update(cx, |input, cx| input.set_value("renamed.sql", window, cx));
+        app.commit_tab_rename(cx);
+        assert_eq!(app.tabs[1].title, "renamed.sql");
+
+        app.reorder_tab(2, 0, cx);
+        assert_eq!(app.tabs[0].title, "third.sql");
+        assert_eq!(app.active_tab, 0);
+    });
+
+    // Sort/dedup lines & expand/shrink selection.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.editor.update(cx, |e, cx| {
+            e.set_value("c\na\nb\na", window, cx);
+            e.set_selected_range(0..7, cx);
+            e.focus(window, cx);
+        });
+        let sort_dedup = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "d".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&sort_dedup, window, cx));
+        assert_eq!(app.editor.read(cx).value().as_ref(), "a\nb\nc");
+
+        app.editor.update(cx, |e, cx| {
+            e.set_value("SELECT (foo + bar) FROM t", window, cx);
+            e.set_selected_range(9..9, cx);
+        });
+        let expand = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "right".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&expand, window, cx));
+        assert_eq!(app.editor.read(cx).selected_range(), 8..11); // `foo`
+        let shrink = Keystroke {
+            modifiers: Modifiers {
+                alt: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "left".into(),
+            key_char: None,
+        };
+        assert!(app.editor_vscode_keystroke(&shrink, window, cx));
+        assert_eq!(app.editor.read(cx).selected_range(), 9..9);
+    });
+
+    // Live theme preview reverts cleanly without modifying settings.
+    app.update(&mut cx, |app, cx| {
+        let original = app.palette.id.clone();
+        app.preview_theme("nexql-ember-day", cx);
+        assert_eq!(app.palette.id, "nexql-ember-day");
+        app.clear_theme_preview(cx);
+        assert_eq!(app.palette.id, original);
+    });
+
+    // QueryError drop into NexQL Bot attaches context.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.drop_into_chat(
+            &ExplorerDrag::QueryError {
+                message: "relation does not exist".into(),
+                sql: "SELECT * FROM nope".into(),
+            },
+            window,
+            cx,
+        );
+        assert!(app.ai.mentions.iter().any(|m| m.label == "query-error"));
+    });
+}
+
+#[gpui_kit::test]
+fn qol_batch_three(cx: &mut TestAppContext) {
+    use crate::drag_drop::ExplorerDrag;
+
+    let dir = tempfile::tempdir().unwrap();
+    let st = store();
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, st.clone());
+    draw(&mut cx);
+
+    // Persisted favorites and recents round-trip via Workspace.
+    app.update_in(&mut cx, |app, _, _| {
+        app.ws.profile = Some("local".into());
+        app.ws.favorites.insert(("public".into(), "orders".into()));
+        let pk = app.ws.persist_key().unwrap();
+        crate::connection_marks::save_favorites(&st, &pk, &app.ws.favorites).unwrap();
+        app.ws
+            .recent_objects
+            .push(("public".into(), "users".into()));
+        crate::connection_marks::save_recents(&st, &pk, &app.ws.recent_objects).unwrap();
+
+        app.ws.favorites.clear();
+        app.ws.recent_objects.clear();
+        app.ws.load_explorer_prefs(&st);
+        assert!(
+            app.ws
+                .favorites
+                .contains(&("public".into(), "orders".into()))
+        );
+        assert_eq!(
+            app.ws.recent_objects,
+            vec![("public".into(), "users".into())]
+        );
+    });
+
+    // ResultCell drop into NexQL Bot attaches row context.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.drop_into_chat(
+            &ExplorerDrag::ResultCell {
+                column: "email".into(),
+                value: "a@b.com".into(),
+                row_json: r#"{"email":"a@b.com"}"#.into(),
+                row_num: 2,
+            },
+            window,
+            cx,
+        );
+        assert!(app.ai.mentions.iter().any(|m| m.label == "row-2.email"));
+    });
+
+    // Opening Shortcuts (F1) renders built-in editor shortcuts without panicking.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.open_shortcuts(window, cx);
+    });
+    draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn changelog_auto_opens_on_new_version_and_opens_from_palette(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let st = Arc::new(StateStore::open_in_memory(PrivacyMode::Standard).unwrap());
+    let _ = crate::first_run::mark_read_mode_explained(&st);
+    crate::first_run::mark_changelog_seen(&st, "0.3.0").unwrap();
+
+    let (app, mut cx) = open_app(cx, dir.path(), "", true, st.clone());
+    app.read_with(&cx, |app, _| {
+        assert!(app.changelog_open, "should auto-open after upgrade");
+    });
+    assert_eq!(
+        crate::first_run::last_seen_version(&st).as_deref(),
+        Some(crate::updater::CURRENT_VERSION)
+    );
+    draw(&mut cx);
+
+    // Closing hides it.
+    app.update(&mut cx, |app, cx| app.close_changelog(cx));
+    app.read_with(&cx, |app, _| assert!(!app.changelog_open));
+
+    // Reopening from palette works on demand, and CloseOverlay closes it.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.execute_palette_action(crate::palette::PaletteAction::OpenChangelog, window, cx);
+        assert!(app.changelog_open);
+        app.changelog_search_input
+            .update(cx, |input, cx| input.set_value("dry run", window, cx));
+        app.changelog_category = crate::changelog::CategoryFilter::New;
+        cx.notify();
+    });
+    draw(&mut cx);
+
+    // Jumping to a linked feature closes What's New and opens the target page.
+    app.update_in(&mut cx, |app, window, cx| {
+        app.jump_to_changelog_link(
+            crate::palette::PaletteAction::OpenSettingsPage("appearance"),
+            window,
+            cx,
+        );
+        assert!(!app.changelog_open);
+        assert_eq!(app.active_rail, RailSection::Settings);
+    });
+
+    app.update_in(&mut cx, |app, window, cx| {
+        app.execute_palette_action(crate::palette::PaletteAction::OpenChangelog, window, cx);
+        assert!(app.changelog_open);
+        app.execute_palette_action(crate::palette::PaletteAction::CloseOverlay, window, cx);
+        assert!(!app.changelog_open);
+    });
+}

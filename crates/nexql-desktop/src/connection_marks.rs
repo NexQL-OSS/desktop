@@ -84,10 +84,97 @@ pub fn forget(store: &StateStore, profile: &str) -> Result<(), String> {
     Ok(())
 }
 
+const FAVORITES_ID: &str = "explorer-favorites";
+const RECENTS_ID: &str = "explorer-recents";
+
+fn load_map(
+    store: &StateStore,
+    id: &str,
+) -> std::collections::BTreeMap<String, Vec<(String, String)>> {
+    store
+        .load_workspace(id)
+        .ok()
+        .flatten()
+        .and_then(|row| serde_json::from_str(&row.layout_json).ok())
+        .unwrap_or_default()
+}
+
+fn save_map(
+    store: &StateStore,
+    id: &str,
+    map: &std::collections::BTreeMap<String, Vec<(String, String)>>,
+) -> Result<(), String> {
+    let layout_json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+    store
+        .save_workspace(&WorkspaceLayout {
+            id: id.into(),
+            layout_json,
+            updated_at: chrono::Utc::now().timestamp(),
+        })
+        .map_err(|e| e.to_string())
+}
+
+pub fn load_favorites(store: &StateStore, key: &str) -> BTreeSet<(String, String)> {
+    load_map(store, FAVORITES_ID)
+        .remove(key)
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
+pub fn save_favorites(
+    store: &StateStore,
+    key: &str,
+    favs: &BTreeSet<(String, String)>,
+) -> Result<(), String> {
+    let mut map = load_map(store, FAVORITES_ID);
+    if favs.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), favs.iter().cloned().collect());
+    }
+    save_map(store, FAVORITES_ID, &map)
+}
+
+pub fn load_recents(store: &StateStore, key: &str) -> Vec<(String, String)> {
+    load_map(store, RECENTS_ID).remove(key).unwrap_or_default()
+}
+
+pub fn save_recents(
+    store: &StateStore,
+    key: &str,
+    recents: &[(String, String)],
+) -> Result<(), String> {
+    let mut map = load_map(store, RECENTS_ID);
+    if recents.is_empty() {
+        map.remove(key);
+    } else {
+        map.insert(key.to_string(), recents.to_vec());
+    }
+    save_map(store, RECENTS_ID, &map)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use nexql_state::PrivacyMode;
+
+    #[test]
+    fn favorites_and_recents_round_trip() {
+        let store = StateStore::open_in_memory(PrivacyMode::Standard).unwrap();
+        let mut favs = BTreeSet::new();
+        favs.insert(("public".to_string(), "orders".to_string()));
+        save_favorites(&store, "prod", &favs).unwrap();
+        assert_eq!(load_favorites(&store, "prod"), favs);
+        assert!(load_favorites(&store, "dev").is_empty());
+
+        let recents = vec![
+            ("public".to_string(), "users".to_string()),
+            ("sales".to_string(), "invoices".to_string()),
+        ];
+        save_recents(&store, "prod", &recents).unwrap();
+        assert_eq!(load_recents(&store, "prod"), recents);
+        assert!(load_recents(&store, "dev").is_empty());
+    }
 
     #[test]
     fn marks_belong_to_one_connection_and_one_kind() {

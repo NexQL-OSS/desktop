@@ -210,8 +210,17 @@ impl NexqlDesktopApp {
             );
 
         let empty = self.ai.items.is_empty() && self.ai.pending_approval.is_none();
+        let accent = self.c(self.palette.accent);
         v_flex()
             .size_full()
+            .drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                s.border_1().border_color(accent)
+            })
+            .on_drop(
+                cx.listener(|this, drag: &crate::drag_drop::ExplorerDrag, window, cx| {
+                    this.drop_into_chat(drag, window, cx);
+                }),
+            )
             .child(header)
             .child(
                 div()
@@ -1514,7 +1523,8 @@ impl NexqlDesktopApp {
             .pb_2()
             .gap_1()
             .children(switch_pill)
-            .child(
+            .child({
+                let accent = self.c(self.palette.accent);
                 v_flex()
                     .id("ai-composer")
                     .rounded(zpx(18.))
@@ -1523,6 +1533,9 @@ impl NexqlDesktopApp {
                     .bg(self.c(self.palette.bg1))
                     .shadow_sm()
                     .drag_over::<ExternalPaths>(|s, _, _, _| s.border_color(gpui_kit::blue()))
+                    .drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                        s.border_color(accent)
+                    })
                     .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                         this.attach_paths(paths.paths(), cx);
                     }))
@@ -1564,8 +1577,8 @@ impl NexqlDesktopApp {
                                     .child(model_chip),
                             )
                             .child(send),
-                    ),
-            )
+                    )
+            })
             .child(
                 div()
                     .w_full()

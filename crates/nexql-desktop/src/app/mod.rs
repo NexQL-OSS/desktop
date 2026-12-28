@@ -10,6 +10,7 @@ mod ai_view;
 mod appearance;
 mod backup_view;
 mod bot_marks;
+mod changelog_view;
 mod chat_links;
 mod chat_sql;
 mod columns_ui;
@@ -29,7 +30,9 @@ mod dba_view;
 mod ddl_dialog;
 mod ddl_more_dialog;
 mod dep_trail;
+mod drag_drop;
 mod dry_run_view;
+mod editor_keys;
 mod erd_view;
 mod explain_view;
 mod explorer;
@@ -456,6 +459,16 @@ pub struct NexqlDesktopApp {
     shortcuts_input: Entity<InputState>,
 
     tabs: Vec<QueryTab>,
+    closed_tabs: Vec<QueryTab>,
+    renaming_tab: Option<usize>,
+    tab_rename_input: Entity<InputState>,
+    selection_history: Vec<std::ops::Range<usize>>,
+    preview_origin: Option<ThemePalette>,
+    changelog_open: bool,
+    changelog_version: Option<String>,
+    changelog_category: crate::changelog::CategoryFilter,
+    changelog_search_input: Entity<InputState>,
+    changelog_scroll: ScrollHandle,
     active_tab: usize,
     editor: Entity<EditorState>,
     /// Find and replace over the SQL or notebook editor; made on first use.
@@ -738,6 +751,8 @@ impl NexqlDesktopApp {
         };
         let table = new_result_table(&palette, spill, window, cx);
         let mut ws = Workspace::new(last_workspace_id, first_key.profile, dba, table);
+        ws.database_override = first_key.database.clone();
+        ws.load_explorer_prefs(&env.state_store);
         ws.database_override = first_key.database;
         ws.expanded_schemas = ui.expanded_schemas.iter().cloned().collect();
         ws.collapsed_sections = collapsed
@@ -777,6 +792,8 @@ impl NexqlDesktopApp {
             cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
         };
         let filter_input = input("Filter objects, or tag:prod", cx);
+        let tab_rename_input = input("Tab name", cx);
+        let changelog_search_input = input("Search releases, features, shortcuts…", cx);
         let shortcuts_input = input("Search commands or keys", cx);
         let result_filter_input = input("Filter rows", cx);
         let where_clause_input =
@@ -949,6 +966,16 @@ impl NexqlDesktopApp {
         // character before the editor or the workbench does. Interceptors see
         // the keys of every window, so each takes only its own.
         let own_window = window.window_handle();
+        subs.push(cx.subscribe(&tab_rename_input, |this, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_tab_rename(cx);
+            }
+        }));
+        subs.push(cx.subscribe(&changelog_search_input, |this, _, event, cx| {
+            if matches!(event, InputEvent::Change) && this.changelog_open {
+                cx.notify();
+            }
+        }));
         let vim_target = cx.weak_entity();
         // Settings shows Save / Apply only once a field changes, so redraw on input.
         for input in settings_form
@@ -990,7 +1017,8 @@ impl NexqlDesktopApp {
                 .update(cx, |app, cx| {
                     !window.has_pending_keystrokes()
                         && (app.notebook_edit_keystroke(&event.keystroke, window, cx)
-                            || app.vim_keystroke(&event.keystroke, window, cx))
+                            || app.vim_keystroke(&event.keystroke, window, cx)
+                            || app.editor_vscode_keystroke(&event.keystroke, window, cx))
                 })
                 .unwrap_or(false);
             if consumed {
@@ -1040,6 +1068,19 @@ impl NexqlDesktopApp {
         let saved_queries = env.state_store.list_saved_queries().unwrap_or_default();
         let onboarding = !env.settings.onboarding_done;
         let smoke_mode = env.smoke_mode;
+        let seen_version = crate::first_run::last_seen_version(&env.state_store);
+        let changelog_open = !smoke_mode
+            && crate::changelog::should_auto_open(
+                seen_version.as_deref(),
+                crate::updater::CURRENT_VERSION,
+                onboarding,
+            );
+        if !onboarding && seen_version.as_deref() != Some(crate::updater::CURRENT_VERSION) {
+            let _ = crate::first_run::mark_changelog_seen(
+                &env.state_store,
+                crate::updater::CURRENT_VERSION,
+            );
+        }
         let startup_connect = !primary || env.settings.connect_at_startup;
         if !primary {
             messages.push(
@@ -1097,6 +1138,16 @@ impl NexqlDesktopApp {
             shortcuts: Default::default(),
             shortcuts_input,
             tabs,
+            closed_tabs: Vec::new(),
+            renaming_tab: None,
+            tab_rename_input,
+            selection_history: Vec::new(),
+            preview_origin: None,
+            changelog_open,
+            changelog_version: None,
+            changelog_category: crate::changelog::CategoryFilter::All,
+            changelog_search_input,
+            changelog_scroll: ScrollHandle::new(),
             active_tab,
             editor,
             filter_input,

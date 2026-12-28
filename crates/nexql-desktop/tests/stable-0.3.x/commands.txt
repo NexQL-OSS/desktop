@@ -7,6 +7,8 @@ close_overlay
 toast_primary
 toast_secondary
 switch_theme
+toggle_auto_theme
+whats_new
 run
 explain
 explain_analyze

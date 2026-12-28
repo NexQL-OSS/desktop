@@ -124,6 +124,8 @@ pub(super) struct Workspace {
     /// Reading the schema was started on this connection.
     pub schema_read: bool,
     pub expanded_schemas: BTreeSet<String>,
+    pub favorites: BTreeSet<(String, String)>,
+    pub recent_objects: Vec<(String, String)>,
     /// Folded sections of this database's part of the tree, kept apart from
     /// the other open databases.
     pub collapsed_sections: BTreeSet<&'static str>,
@@ -201,6 +203,24 @@ pub(super) struct Workspace {
 }
 
 impl Workspace {
+    /// Persistence key for per-connection Explorer preferences (favorites, recents).
+    pub(super) fn persist_key(&self) -> Option<String> {
+        self.profile
+            .as_ref()
+            .map(|p| match &self.database_override {
+                Some(db) => format!("{p}/{db}"),
+                None => p.clone(),
+            })
+    }
+
+    /// Loads persisted Explorer favorites and recent objects for this workspace.
+    pub(super) fn load_explorer_prefs(&mut self, store: &nexql_state::StateStore) {
+        if let Some(key) = self.persist_key() {
+            self.favorites = crate::connection_marks::load_favorites(store, &key);
+            self.recent_objects = crate::connection_marks::load_recents(store, &key);
+        }
+    }
+
     /// A workspace with nothing connected yet.
     pub(super) fn new(
         id: WorkspaceId,
@@ -240,6 +260,8 @@ impl Workspace {
             schema_wanted: false,
             schema_read: false,
             expanded_schemas: BTreeSet::new(),
+            favorites: BTreeSet::new(),
+            recent_objects: Vec::new(),
             collapsed_sections: BTreeSet::new(),
             table_tree: Default::default(),
             server_tree: Default::default(),
@@ -501,6 +523,8 @@ impl NexqlDesktopApp {
         };
         let table = new_result_table(&self.palette, spill, window, cx);
         let mut ws = Workspace::new(id, key.profile.clone(), dba, table);
+        ws.database_override = key.database.clone();
+        ws.load_explorer_prefs(&self.env.state_store);
         ws.database_override = key.database.clone();
         ws
     }

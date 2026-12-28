@@ -17,9 +17,10 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, relative,
+    Anchor, AppContext as _, ClickEvent, Context, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
+    relative,
 };
 use nexql_policy::AccessMode;
 use uuid::Uuid;
@@ -32,6 +33,33 @@ use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
 use crate::result_analysis::CopyFormat;
 use crate::row_export::RowFormat;
+
+/// Payload carried when dragging a SQL tab to reorder it.
+#[derive(Clone, Copy)]
+struct TabDrag(usize);
+
+struct TabDragPreview {
+    title: SharedString,
+    bg: gpui_kit::Hsla,
+    border: gpui_kit::Hsla,
+    fg: gpui_kit::Hsla,
+}
+
+impl Render for TabDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2p5()
+            .py_1()
+            .rounded(zpx(6.))
+            .bg(self.bg)
+            .border_1()
+            .border_color(self.border)
+            .shadow_md()
+            .text_ui()
+            .text_color(self.fg)
+            .child(self.title.clone())
+    }
+}
 
 /// Element ids of the results panel's own result view.
 const PANEL_VIEW_SLOT: usize = 1_000_000;
@@ -183,6 +211,12 @@ impl NexqlDesktopApp {
             return;
         }
         let removed = self.tabs.remove(index);
+        if !removed.sql.trim().is_empty() || removed.file.is_some() {
+            self.closed_tabs.push(removed.clone());
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
         self.tab_params.remove(&removed.id);
         if self
             .query_error
@@ -207,6 +241,175 @@ impl NexqlDesktopApp {
             self.active_tab.min(self.tabs.len() - 1)
         };
         self.select_tab(next, window, cx);
+    }
+
+    /// Reopens the most recently closed SQL tab.
+    pub(super) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.closed_tabs.pop() else {
+            return;
+        };
+        self.tabs.push(tab);
+        self.select_tab(self.tabs.len() - 1, window, cx);
+    }
+
+    /// Starts inline renaming for the tab at `index`.
+    pub(super) fn start_tab_rename(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(title) = self.tabs.get(index).map(|t| t.title.clone()) else {
+            return;
+        };
+        self.renaming_tab = Some(index);
+        self.tab_rename_input.update(cx, |input, cx| {
+            input.set_value(title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    /// Commits the active inline tab rename, if any.
+    pub(super) fn commit_tab_rename(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.renaming_tab.take() else {
+            return;
+        };
+        let next = self.tab_rename_input.read(cx).value().trim().to_string();
+        if !next.is_empty()
+            && let Some(tab) = self.tabs.get_mut(idx)
+            && tab.title != next
+        {
+            tab.title = next;
+            self.workspace_dirty = true;
+        }
+        cx.notify();
+    }
+
+    /// Moves the tab at `from` to index `to`, keeping `active_tab` tracking
+    /// the same tab.
+    pub(super) fn reorder_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() || to >= self.tabs.len() {
+            return;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(|t| t.id);
+        let moved = self.tabs.remove(from);
+        self.tabs.insert(to, moved);
+        if let Some(id) = active_id
+            && let Some(new_idx) = self.tabs.iter().position(|t| t.id == id)
+        {
+            self.active_tab = new_idx;
+        }
+        self.workspace_dirty = true;
+        cx.notify();
+    }
+
+    /// Horizontal Run / Explain CodeLens strip shown when the active SQL tab
+    /// contains 2 or more statements.
+    fn render_statement_codelens(&self, cx: &mut Context<Self>) -> Option<gpui_kit::AnyElement> {
+        let sql = self.tabs.get(self.active_tab)?.sql.as_str();
+        let stmts = nexql_desktop_engine::split_statements(sql).ok()?;
+        if stmts.len() < 2 {
+            return None;
+        }
+        let border = self.c(self.palette.border);
+        let bg1 = self.c(self.palette.bg1);
+        let hover = self.hover_bg();
+        let accent = self.c(self.palette.accent);
+        let fg_muted = self.c(self.palette.fg_muted);
+
+        let mut bar = h_flex()
+            .id("stmt-codelens-bar")
+            .h(zpx(24.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .overflow_x_scroll()
+            .bg(bg1)
+            .border_b_1()
+            .border_color(border);
+
+        for (idx, stmt) in stmts.into_iter().take(20).enumerate() {
+            let preview: String = stmt
+                .sql
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(26)
+                .collect();
+            let range = stmt.start_byte..stmt.end_byte;
+            let run_sql = stmt.sql.clone();
+            let explain_range = stmt.start_byte..stmt.end_byte;
+            bar = bar.child(
+                h_flex()
+                    .id(("stmt-lens", idx))
+                    .control(
+                        Role::Button,
+                        format!("Select statement {}: {preview}", idx + 1),
+                    )
+                    .h(zpx(18.))
+                    .px_1p5()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .items_center()
+                    .rounded(zpx(4.))
+                    .border_1()
+                    .border_color(border)
+                    .text_small()
+                    .text_color(fg_muted)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hover))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.editor.update(cx, |e, cx| {
+                            e.set_selected_range(range.clone(), cx);
+                            e.focus(window, cx);
+                        });
+                    }))
+                    .child(format!("#{} {preview}", idx + 1))
+                    .child(
+                        div()
+                            .id(("stmt-lens-run", idx))
+                            .control(Role::Button, format!("Run statement {}", idx + 1))
+                            .px_0p5()
+                            .rounded(zpx(3.))
+                            .text_color(accent)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .tooltip(|w, cx| Tooltip::new("Run this statement").build(w, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.run(
+                                    run_sql.clone(),
+                                    this.ws.access_mode,
+                                    super::query::Origin::Editor,
+                                    cx,
+                                );
+                            }))
+                            .child(Icon::new(LucideIcon::Play).size(zpx(10.))),
+                    )
+                    .child(
+                        div()
+                            .id(("stmt-lens-explain", idx))
+                            .control(Role::Button, format!("Explain statement {}", idx + 1))
+                            .px_0p5()
+                            .rounded(zpx(3.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover))
+                            .tooltip(|w, cx| Tooltip::new("Explain this statement").build(w, cx))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.editor.update(cx, |e, cx| {
+                                    e.set_selected_range(explain_range.clone(), cx);
+                                });
+                                this.explain_active_sql(false, cx);
+                            }))
+                            .child(Icon::new(LucideIcon::ListTree).size(zpx(10.))),
+                    ),
+            );
+        }
+        Some(bar.into_any_element())
     }
 
     /// Runs an entry of an editor tab's right-click menu.
@@ -275,6 +478,7 @@ impl NexqlDesktopApp {
                 self.tabs.clear();
                 self.open_tab(None, String::new(), window, cx);
             }
+            TabCommand::ReopenClosed => self.reopen_closed_tab(window, cx),
         }
         self.workspace_dirty = true;
     }
@@ -282,10 +486,23 @@ impl NexqlDesktopApp {
     pub(super) fn render_center(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let bg0 = self.c(self.palette.bg0);
 
+        if self.changelog_open && self.active_rail == RailSection::Sql {
+            return self.render_changelog_page(cx).into_any_element();
+        }
+
         if self.active_rail == RailSection::Sql && self.tabs.is_empty() {
+            let accent = self.c(self.palette.accent);
             return div()
                 .size_full()
                 .bg(bg0)
+                .drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                    s.border_2().border_color(accent)
+                })
+                .on_drop(
+                    cx.listener(|this, drag: &crate::drag_drop::ExplorerDrag, window, cx| {
+                        this.drop_into_sql_editor(drag, window, cx);
+                    }),
+                )
                 .child(self.render_welcome(cx))
                 .into_any_element();
         }
@@ -299,8 +516,10 @@ impl NexqlDesktopApp {
                 .bg(bg0)
                 .child(self.render_tab_bar(cx))
                 .child(self.render_toolbar(cx))
+                .children(self.render_statement_codelens(cx))
                 .children(self.render_find_bar(true, cx))
-                .child(
+                .child({
+                    let accent = self.c(self.palette.accent);
                     div()
                         .flex_1()
                         .min_h_0()
@@ -309,13 +528,21 @@ impl NexqlDesktopApp {
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| this.use_active_tab(cx)),
                         )
+                        .drag_over::<crate::drag_drop::ExplorerDrag>(move |s, _, _, _| {
+                            s.border_2().border_color(accent)
+                        })
+                        .on_drop(cx.listener(
+                            |this, drag: &crate::drag_drop::ExplorerDrag, window, cx| {
+                                this.drop_into_sql_editor(drag, window, cx);
+                            },
+                        ))
                         .child(
                             Editor::new(&self.editor)
                                 .aria_label("SQL editor")
                                 .h(relative(1.0))
                                 .bordered(false),
-                        ),
-                )
+                        )
+                })
                 .into_any_element(),
         };
 
@@ -400,9 +627,30 @@ impl NexqlDesktopApp {
                             .border_b_1()
                             .hover(move |s| s.bg(hover))
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                         this.select_tab(idx, window, cx);
                         this.use_bot_surface(BotSurface::Tab(tab_id), cx);
+                        if event.click_count() >= 2 {
+                            this.start_tab_rename(idx, window, cx);
+                        }
+                    }))
+                    .on_drag(TabDrag(idx), {
+                        let title: SharedString = tab.title.clone().into();
+                        let bg = self.c(self.palette.bg2);
+                        let border = self.c(self.palette.border_strong);
+                        let fg = self.c(self.palette.fg0);
+                        move |_, _, _, cx| {
+                            cx.new(|_| TabDragPreview {
+                                title: title.clone(),
+                                bg,
+                                border,
+                                fg,
+                            })
+                        }
+                    })
+                    .drag_over::<TabDrag>(move |s, _, _, _| s.border_l_2().border_color(conn_color))
+                    .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
+                        this.reorder_tab(drag.0, idx, cx);
                     }))
                     // Middle click closes the tab, as in a browser.
                     .on_mouse_up(
@@ -417,7 +665,31 @@ impl NexqlDesktopApp {
                             .size(zpx(14.))
                             .text_color(conn_color),
                     )
-                    .child(div().text_ui().whitespace_nowrap().child(tab.title.clone()))
+                    .child(if self.renaming_tab == Some(idx) {
+                        div()
+                            .w(zpx(110.))
+                            .child(
+                                gpui_kit::component::input::Input::new(&self.tab_rename_input)
+                                    .aria_label("Rename tab")
+                                    .small(),
+                            )
+                            .into_any_element()
+                    } else {
+                        let dirty = tab.file.as_ref().is_some_and(|f| !f.matches(&tab.sql));
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_ui().whitespace_nowrap().child(tab.title.clone()))
+                            .when(dirty, |el| {
+                                el.child(
+                                    div()
+                                        .text_ui()
+                                        .text_color(self.c(self.palette.warn))
+                                        .child("•"),
+                                )
+                            })
+                            .into_any_element()
+                    })
                     .when(bot_tab, |el| {
                         el.child(
                             Icon::new(LucideIcon::Bot)
@@ -466,6 +738,21 @@ impl NexqlDesktopApp {
                     .items_center()
                     .border_b_1()
                     .border_color(border)
+                    .when(!self.closed_tabs.is_empty(), |el| {
+                        el.child(
+                            self.icon_button(
+                                "reopen-tab-btn",
+                                LucideIcon::Undo2,
+                                "Reopen closed tab",
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.reopen_closed_tab(window, cx);
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         self.icon_button(
                             "new-tab-btn",
@@ -535,7 +822,9 @@ impl NexqlDesktopApp {
         let disconnected = matches!(self.ws.conn, super::connect::ConnState::Disconnected(_));
         let in_tx = self.live().is_some_and(|l| l.session.in_transaction());
         let tx_aborted = self.live().is_some_and(|l| l.session.tx_aborted());
+        let conn_stripe = self.connection_color(&self.ws.key());
         h_flex()
+            .relative()
             .h(zpx(TOOLBAR_H))
             .flex_shrink_0()
             .pl_3()
@@ -544,6 +833,15 @@ impl NexqlDesktopApp {
             .items_center()
             .border_b_1()
             .border_color(self.c(self.palette.border))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(zpx(3.))
+                    .bg(conn_stripe),
+            )
             .child(crumbs)
             .when(disconnected, |el| {
                 el.child(
@@ -1034,7 +1332,13 @@ impl NexqlDesktopApp {
                     .filter(|m| self.error_mark_valid(m))
                     .cloned();
                 let error_actions = failed.then(|| {
+                    let drag_error = crate::drag_drop::ExplorerDrag::QueryError {
+                        message: self.ws.last_error.clone().unwrap_or_default(),
+                        sql: self.editor.read(cx).value().to_string(),
+                    };
+                    let drag_palette = self.palette.clone();
                     h_flex()
+                        .id("query-error-bar")
                         .px_3()
                         .py_1p5()
                         .gap_1p5()
@@ -1042,6 +1346,15 @@ impl NexqlDesktopApp {
                         .border_b_1()
                         .border_color(self.c(self.palette.border))
                         .bg(self.ca(self.palette.err, 0.05))
+                        .cursor_grab()
+                        .on_drag(drag_error, move |drag, _, _, cx| {
+                            super::drag_drop::drag_preview(
+                                drag,
+                                LucideIcon::CircleX,
+                                &drag_palette,
+                                cx,
+                            )
+                        })
                         .child(
                             Icon::new(LucideIcon::CircleX)
                                 .size(zpx(13.))

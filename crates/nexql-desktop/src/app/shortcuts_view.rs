@@ -19,6 +19,85 @@ use crate::commands::{
 };
 use crate::settings::{load_keymap, set_keymap_entries};
 
+/// Built-in VS Code editor & tab shortcuts (not stored in `keymap.json`).
+const EDITOR_SHORTCUTS: &[(&str, &str, &str)] = &[
+    (
+        "Accept autocomplete",
+        "Insert the highlighted SQL completion",
+        "tab",
+    ),
+    (
+        "Select word / next occurrence",
+        "Select word at caret, then add next match",
+        "ctrl-d",
+    ),
+    (
+        "Select all occurrences",
+        "Multi-cursor select every match in buffer",
+        "ctrl-shift-l",
+    ),
+    (
+        "Move line up / down",
+        "Move current or selected lines up or down",
+        "alt-up",
+    ),
+    (
+        "Duplicate line up / down",
+        "Copy current or selected lines above or below",
+        "shift-alt-down",
+    ),
+    (
+        "Add cursor above / below",
+        "Place an extra caret on the adjacent line",
+        "ctrl-shift-up",
+    ),
+    (
+        "Toggle block comment",
+        "Wrap or unwrap selection in /* ... */",
+        "shift-alt-a",
+    ),
+    (
+        "Transform to uppercase / lowercase",
+        "Change case of selection or word at caret",
+        "shift-alt-u",
+    ),
+    (
+        "Sort / deduplicate lines",
+        "Sort selected lines (Shift+Alt+D also deduplicates)",
+        "shift-alt-s",
+    ),
+    (
+        "Paste as SQL IN (...) list",
+        "Format clipboard lines/CSV as ('a', 'b') or (1, 2)",
+        "shift-alt-v",
+    ),
+    (
+        "Expand / shrink selection",
+        "Grow or shrink selection by word, parens, statement",
+        "shift-alt-right",
+    ),
+    (
+        "Jump to matching bracket",
+        "Jump between matching (), [] or {}",
+        "ctrl-shift-\\",
+    ),
+    (
+        "Jump to SQL tab 1–9",
+        "Switch directly to tab 1–8, or last tab with 9",
+        "ctrl-1",
+    ),
+    (
+        "Smart Home",
+        "Toggle caret between first non-whitespace and column 0",
+        "home",
+    ),
+    (
+        "Surround selection",
+        "Type ' \" ` ( [ or { to wrap selected text",
+        "'",
+    ),
+];
+
 /// A chord is two strokes; a third starts over.
 const MAX_STROKES: usize = 2;
 
@@ -532,6 +611,54 @@ impl NexqlDesktopApp {
             } else {
                 "No command matches."
             })));
+        }
+        if !ui.by_keys {
+            let query = self
+                .shortcuts_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_ascii_lowercase();
+            let builtins: Vec<&(&str, &str, &str)> = EDITOR_SHORTCUTS
+                .iter()
+                .filter(|(label, about, keys)| {
+                    query.is_empty()
+                        || label.to_ascii_lowercase().contains(&query)
+                        || about.to_ascii_lowercase().contains(&query)
+                        || keys.to_ascii_lowercase().contains(&query)
+                })
+                .collect();
+            if !builtins.is_empty() {
+                list = list.child(
+                    div()
+                        .px_2()
+                        .pt_3()
+                        .pb_1()
+                        .text_small()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(self.c(self.palette.accent))
+                        .child("Built-in editor & tab shortcuts"),
+                );
+                for (label, about, keys) in builtins {
+                    list = list.child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1p5()
+                            .gap_2()
+                            .items_center()
+                            .rounded(zpx(RADIUS))
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(div().text_ui().child(*label))
+                                    .child(self.muted(*about)),
+                            )
+                            .child(self.kbd(self.pretty(keys))),
+                    );
+                }
+            }
         }
 
         let search = if ui.by_keys && ui.recording.is_none() {
