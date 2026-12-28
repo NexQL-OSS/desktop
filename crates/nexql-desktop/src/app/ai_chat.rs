@@ -1678,15 +1678,19 @@ impl NexqlDesktopApp {
         let target_key = self.ai.approvals.get(call_id).and_then(|(_, t)| t.clone());
         if decision != Decision::Deny
             && let Some(target) = &target_key
-            && let Some(ws) = self.workspace_for(target)
-            && !matches!(ws.conn, super::connect::ConnState::Live(_))
         {
-            let why = format!(
-                "{} is no longer connected. Reconnect it to allow.",
-                self.target_name(target)
-            );
-            self.warn(why, cx);
-            return;
+            let attached_and_live = self.effective_chat_conns().contains(target)
+                && self
+                    .workspace_for(target)
+                    .is_some_and(|ws| matches!(ws.conn, super::connect::ConnState::Live(_)));
+            if !attached_and_live {
+                let why = format!(
+                    "This runs on {}. Switch to it to allow.",
+                    self.target_name(target)
+                );
+                self.warn(why, cx);
+                return;
+            }
         }
         let Some((reply, _)) = self.ai.approvals.remove(call_id) else {
             return;

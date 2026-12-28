@@ -6264,6 +6264,7 @@ fn a_session_allow_does_not_follow_the_chat_to_another_connection(cx: &mut TestA
     let ask = |cx: &mut VisualTestContext, profile: &str| {
         app.update(cx, |app, cx| {
             app.ws.profile = Some(profile.into());
+            app.switch_chat_to_active(cx);
             assert!(app.send_ai_prompt("hello".into(), cx));
         });
         wait_until(cx, &app, "the answer", |app, _| app.ai.session.is_some());

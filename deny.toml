@@ -13,6 +13,7 @@ yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2023-0071", reason = "rsa timing side channel (RSA keys for SSH tunnels, via russh); no fixed release exists. The signature is made on this machine and only its result is sent" },
     { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; no drop-in replacement yet (jiff/time)" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.x D-Bus unknown header field (via accesskit_unix / ashpd / atspi in gpui_platform_linux); zbus 6.x updated to 6.9.0, 5.x awaits upstream major bump. Local session D-Bus only" },
 ]
 
 [licenses]
