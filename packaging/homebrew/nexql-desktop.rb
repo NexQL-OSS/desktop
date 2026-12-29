@@ -4,9 +4,9 @@
 cask "nexql-desktop" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.3.0"
-  sha256 arm:   "7e962bed5b272a458a14b2b532c39716c94da538d34750bd6894b0caf004d7be",
-         intel: "d00e6c40491f738a0b9f2e960784698d5851856b5a1867df97dfb95d704ad9ad"
+  version "0.3.2"
+  sha256 arm:   "29fc14cdbe230bf04813e4b26d60288bd6442b7984b0102e8bf8e93f6323334f",
+         intel: "095d83e5554a8d067e59dac2b2a4818b1ca4688e3025f733a2e14b0415377c14"
 
   url "https://github.com/NexQL-OSS/desktop/releases/download/v#{version}/nexql-desktop-macos-#{arch}.dmg",
       verified: "github.com/NexQL-OSS/desktop/"
