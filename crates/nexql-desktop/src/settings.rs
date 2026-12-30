@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use nexql_account::UpdateChannel;
-use nexql_ai::AiProviderConfig;
+use nexql_ai::{AiProviderConfig, AiProviderKind};
 use nexql_hub::{patch_jsonc, strip_jsonc, write_atomic_keeping_mode};
 use nexql_state::PrivacyMode;
 use serde::{Deserialize, Serialize};
@@ -149,6 +149,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// What a first run starts with: the defaults, on NexQL AI's free models.
+    /// Nothing leaves the machine until the person signs in there. Anyone who
+    /// already has a settings file keeps the provider they chose.
+    pub fn fresh_install() -> Self {
+        Self {
+            ai: AiProviderConfig::default().switched_to(AiProviderKind::NexqlFree),
+            ..Self::default()
+        }
+    }
+
     /// Reads the settings file, each key on its own: a value this version
     /// cannot use falls back to its default, with a warning, and the rest
     /// stays. A file that is not JSON gives the defaults. The file itself is
@@ -156,7 +166,9 @@ impl Settings {
     pub fn load(path: &Path) -> (Self, Option<String>) {
         let raw = match std::fs::read_to_string(path) {
             Ok(raw) => raw,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Self::default(), None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return (Self::fresh_install(), None);
+            }
             Err(e) => {
                 return (
                     Self::default(),
@@ -828,6 +840,24 @@ mod tests {
         assert!(saved.contains("\"theme\""));
         assert!(saved.ends_with("}\n"));
         assert_eq!(Settings::load(&path), (Settings::default(), None));
+    }
+
+    #[test]
+    fn a_first_run_starts_on_nexql_ai_and_an_existing_file_keeps_its_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+
+        // No file yet: NexQL AI's free models, and the choice survives a save.
+        let (fresh, problem) = Settings::load(&path);
+        assert!(problem.is_none());
+        assert_eq!(fresh.ai.kind, AiProviderKind::NexqlFree);
+        assert_eq!(fresh.ai.model, "smart");
+        fresh.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).0.ai.kind, AiProviderKind::NexqlFree);
+
+        // A file from before NexQL AI existed keeps the offline advisor.
+        std::fs::write(&path, "{\"theme\": \"dark\"}").unwrap();
+        assert_eq!(Settings::load(&path).0.ai.kind, AiProviderKind::Offline);
     }
 
     // Unix modes and `std::os::unix::fs::symlink`; neither exists on Windows.

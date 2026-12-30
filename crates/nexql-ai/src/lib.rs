@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod cost;
 pub mod error;
+pub mod gateway;
 pub mod privacy;
 pub mod provider;
 

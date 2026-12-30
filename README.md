@@ -96,6 +96,7 @@ NexQL Bot reads your schema, runs read-only queries, explains plans and errors, 
 
 | Where | Models |
 |---|---|
+| NexQL AI | Free models to start, then low-cost ones. No API key: sign in with GitHub, or with a Sponsor or Singularity license key |
 | On your machine | Ollama, LM Studio, or the built-in offline advisor |
 | Cloud | Anthropic, OpenAI, Gemini, DeepSeek, Moonshot, Mistral, OpenRouter |
 | Your own endpoint | Any OpenAI-compatible server |

@@ -65,6 +65,10 @@ jobs:
     # there; the secrets themselves go to the one step that needs them. Without
     # them every flag is false and the build is unsigned, as before.
     env:
+      # The public id of the GitHub OAuth app (device flow on) behind NexQL AI's
+      # free sign-in. A repository variable, not a secret. Empty: the GitHub
+      # button explains it is not set up and the license sign-in still works.
+      NEXQL_GITHUB_CLIENT_ID: ${{ vars.NEXQL_GITHUB_CLIENT_ID }}
       MAC_SIGN: ${{ github.event_name != 'pull_request' && secrets.MACOS_CERTIFICATE_P12 != '' && secrets.MACOS_NOTARY_KEY_P8 != '' }}
       WIN_SIGN: ${{ github.event_name != 'pull_request' && secrets.AZURE_CLIENT_SECRET != '' && secrets.TRUSTED_SIGNING_ACCOUNT != '' }}
     steps:

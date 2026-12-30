@@ -358,6 +358,8 @@ enum UiEvent {
         kind: nexql_ai::AiProviderKind,
         result: Result<String, String>,
     },
+    /// Progress of the NexQL AI sign-in.
+    NexqlAi(ai_setup::NexqlAiEvent),
 }
 
 impl UiEvent {
@@ -398,6 +400,7 @@ impl UiEvent {
             | Self::AiKeys(_)
             | Self::AiKeySaved { .. }
             | Self::AiModels { .. }
+            | Self::NexqlAi(_)
             | Self::SearchIndexed
             | Self::AiTest { .. } => None,
         }
@@ -1292,6 +1295,9 @@ impl NexqlDesktopApp {
                 app.offer_whole_app(&exe, cx);
             }
             app.scan_ai_keys(cx);
+            if app.env.settings.ai.kind.needs_sign_in() {
+                app.scan_nexql_session(cx);
+            }
             app.start_dashboard_ticker(cx);
             if startup_connect {
                 app.connect_current(false, cx);
@@ -1471,6 +1477,7 @@ impl NexqlDesktopApp {
             UiEvent::AiKeySaved { kind, result } => self.on_ai_key_saved(kind, result, window, cx),
             UiEvent::AiModels { kind, result } => self.on_ai_models(kind, result, cx),
             UiEvent::AiTest { kind, result } => self.on_ai_test(kind, result, cx),
+            UiEvent::NexqlAi(event) => self.on_nexql_ai(event, window, cx),
         }
     }
 
