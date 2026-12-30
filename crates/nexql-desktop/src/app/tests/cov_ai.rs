@@ -2371,8 +2371,288 @@ fn the_assistant_on_a_live_server(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(index.join("cov_ai_live"));
 }
 
+// ----- NexQL AI ---------------------------------------------------------------
+
+/// Points the gateway and GitHub at a local server for one test.
+struct GatewayEnv(Vec<&'static str>);
+
+impl GatewayEnv {
+    fn set(vars: &[(&'static str, &str)]) -> Self {
+        for (name, value) in vars {
+            // SAFETY: the tests that read these variables take `TEST_LOCK`.
+            unsafe { std::env::set_var(name, value) };
+        }
+        Self(vars.iter().map(|(name, _)| *name).collect())
+    }
+}
+
+impl Drop for GatewayEnv {
+    fn drop(&mut self) {
+        for name in &self.0 {
+            // SAFETY: as in `set`.
+            unsafe { std::env::remove_var(name) };
+        }
+    }
+}
+
+const SESSION_REPLY: &str = r#"{"access_token":"acc-1","refresh_token":"ref-1","expires_in":3600,"email":"ada@example.com","tier":"sponsor"}"#;
+const USAGE_REPLY: &str = r#"{"tier":"sponsor","used":188000,"limit":3000000,"remaining":2812000,"resetAt":"2027-01-01T00:00:00.000Z"}"#;
+
+fn raw_json(status: u16, body: &str) -> Canned {
+    Canned {
+        status,
+        content_type: "application/json",
+        body: body.into(),
+        stall: false,
+    }
+}
+
+fn nexql_note(cx: &mut VisualTestContext, app: &App) -> Option<(bool, String)> {
+    app.read_with(cx, |a, _| a.ai_setup.nexql.note.clone())
+}
+
+fn type_license(cx: &mut VisualTestContext, app: &App, text: &str) {
+    app.update_in(cx, |app, window, cx| {
+        app.ai_setup.key_input.update(cx, |input, cx| {
+            input.set_value(text.to_string(), window, cx)
+        });
+        cx.notify();
+    });
+    draw(cx);
+}
+
+#[gpui_kit::test]
+fn a_license_key_signs_in_to_nexql_ai_and_out_again(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
+    let fake = Fake::start(vec![
+        raw_json(200, SESSION_REPLY),
+        raw_json(200, USAGE_REPLY),
+    ]);
+    let _env = GatewayEnv::set(&[("NEXQL_API_BASE", &fake.url)]);
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    draw(&mut cx);
+
+    // Nothing typed: it says so and sends nothing.
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_license(cx));
+    assert_eq!(
+        nexql_note(&mut cx, &app),
+        Some((false, "Paste your NexQL license key first.".into()))
+    );
+    assert!(fake.requests().is_empty());
+
+    type_license(&mut cx, &app, "NXQL-TEST-KEY");
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_license(cx));
+    // A second press while it works does nothing.
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_license(cx));
+    wait_until(&mut cx, &app, "the sign-in", |a, _| {
+        !a.ai_setup.nexql.busy && a.ai_setup.nexql.allowance.is_some()
+    });
+    app.read_with(&cx, |a, cx| {
+        assert_eq!(
+            a.ai_setup.nexql.who.as_deref(),
+            Some("ada@example.com (Sponsor)")
+        );
+        assert_eq!(
+            a.ai_setup.nexql.allowance.as_deref(),
+            Some("2.8M of 3.0M tokens left this month")
+        );
+        assert!(
+            a.ai_setup
+                .saved_keys
+                .contains_key(&AiProviderKind::NexqlFree)
+        );
+        assert!(a.ai_setup.key_input.read(cx).value().is_empty());
+        assert!(a.ai_ready());
+    });
+    assert!(fake.requests()[0].contains("NXQL-TEST-KEY"));
+    assert!(fake.requests()[1].to_lowercase().contains("bearer acc-1"));
+    draw(&mut cx);
+
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_out(cx));
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.ai_setup.nexql.who, None);
+        assert_eq!(a.ai_setup.nexql.note, Some((true, "Signed out.".into())));
+        assert!(a.ai_setup.saved_keys.is_empty());
+        assert!(!a.ai_ready());
+    });
+    crate::ai_session::delete();
+}
+
+#[gpui_kit::test]
+fn a_refused_license_says_why_and_leaves_nothing_saved(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
+    let fake = Fake::start(vec![raw_json(400, r#"{"error":"License not found"}"#)]);
+    let _env = GatewayEnv::set(&[("NEXQL_API_BASE", &fake.url)]);
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    type_license(&mut cx, &app, "NXQL-NOPE");
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_license(cx));
+    wait_until(&mut cx, &app, "the answer", |a, _| !a.ai_setup.nexql.busy);
+    let (good, why) = nexql_note(&mut cx, &app).unwrap();
+    assert!(!good && why.contains("License not found"), "{why}");
+    app.read_with(&cx, |a, _| {
+        assert!(a.ai_setup.nexql.who.is_none() && a.ai_setup.saved_keys.is_empty());
+    });
+    assert!(crate::ai_session::load().is_none());
+}
+
+#[gpui_kit::test]
+fn github_signs_a_free_user_in_through_the_device_code(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
+    let device = r#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#;
+    let fake = Fake::start(vec![
+        raw_json(200, device),
+        raw_json(200, r#"{"error":"authorization_pending"}"#),
+        raw_json(200, r#"{"access_token":"gho_test"}"#),
+        raw_json(
+            200,
+            r#"{"access_token":"acc-2","refresh_token":"ref-2","expires_in":3600,"email":null,"tier":"free"}"#,
+        ),
+        raw_json(
+            200,
+            r#"{"tier":"free","used":1000,"limit":600000,"remaining":599000,"resetAt":""}"#,
+        ),
+    ]);
+
+    // A build without a GitHub app id explains itself.
+    {
+        let _env = GatewayEnv::set(&[("NEXQL_GITHUB_CLIENT_ID", "")]);
+        let (_dir, app, mut cx) = start(cx);
+        settings_page(&mut cx, &app);
+        use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+        act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_github(cx));
+        let (good, why) = nexql_note(&mut cx, &app).unwrap();
+        assert!(!good && why.contains("not set up"), "{why}");
+        assert!(fake.requests().is_empty());
+    }
+
+    let _env = GatewayEnv::set(&[
+        ("NEXQL_GITHUB_CLIENT_ID", "cid"),
+        ("NEXQL_GITHUB_BASE", &fake.url),
+        ("NEXQL_API_BASE", &fake.url),
+    ]);
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_github(cx));
+    wait_until(&mut cx, &app, "the sign-in", |a, _| {
+        !a.ai_setup.nexql.busy && a.ai_setup.nexql.allowance.is_some()
+    });
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.ai_setup.nexql.who.as_deref(), Some("Free plan"));
+        assert!(a.ai_setup.nexql.code.is_none());
+        assert!(
+            a.ai_setup
+                .saved_keys
+                .contains_key(&AiProviderKind::NexqlFree)
+        );
+    });
+    assert!(fake.requests()[0].contains("\"client_id\":\"cid\""));
+    assert!(fake.requests()[3].contains("gho_test"));
+    crate::ai_session::delete();
+}
+
+#[gpui_kit::test]
+fn a_github_sign_in_that_is_denied_says_so(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
+    let device = r#"{"device_code":"dc","user_code":"WXYZ-0000","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#;
+    let fake = Fake::start(vec![
+        raw_json(200, device),
+        raw_json(200, r#"{"error":"access_denied"}"#),
+    ]);
+    let _env = GatewayEnv::set(&[
+        ("NEXQL_GITHUB_CLIENT_ID", "cid"),
+        ("NEXQL_GITHUB_BASE", &fake.url),
+    ]);
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_github(cx));
+    wait_until(&mut cx, &app, "the answer", |a, _| !a.ai_setup.nexql.busy);
+    let (good, why) = nexql_note(&mut cx, &app).unwrap();
+    assert!(!good && why.contains("cancelled"), "{why}");
+    assert!(crate::ai_session::load().is_none());
+}
+
+#[gpui_kit::test]
+fn a_saved_nexql_session_is_found_at_startup_and_an_unsigned_chat_asks_to_sign_in(
+    cx: &mut TestAppContext,
+) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let settings = || Settings {
+        onboarding_done: true,
+        connect_at_startup: true,
+        ai: nexql_ai::AiProviderConfig::default().switched_to(AiProviderKind::NexqlFree),
+        ..Default::default()
+    };
+
+    // Not signed in: the chat says what to do.
+    crate::ai_session::delete();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut vcx) = open_app_with_settings(cx, dir.path(), "", store(), settings());
+    vcx.simulate_resize(gpui_kit::size(gpui_kit::px(1600.), gpui_kit::px(2400.)));
+    app.update(&mut vcx, |app, cx| {
+        app.ai_drawer_open = true;
+        cx.notify();
+    });
+    draw(&mut vcx);
+    wait_until(&mut vcx, &app, "the startup look-up", |a, _| {
+        a.ai_setup.keys_scanned
+    });
+    app.read_with(&vcx, |a, _| {
+        assert!(!a.ai_ready());
+        assert!(a.ai_setup.nexql.who.is_none());
+    });
+    draw(&mut vcx);
+
+    // Signed in before: found at startup, with the allowance.
+    let fake = Fake::start(vec![raw_json(200, USAGE_REPLY)]);
+    let _env = GatewayEnv::set(&[("NEXQL_API_BASE", &fake.url)]);
+    crate::ai_session::save(&nexql_ai::gateway::GatewaySession {
+        access_token: "acc-3".into(),
+        refresh_token: "ref-3".into(),
+        expires_at: nexql_ai::gateway::now_secs() + 3600,
+        email: Some("grace@example.com".into()),
+        tier: Some("sponsor".into()),
+    })
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut vcx) = open_app_with_settings(cx, dir.path(), "", store(), settings());
+    wait_until(&mut vcx, &app, "the saved session", |a, _| {
+        a.ai_setup.nexql.allowance.is_some()
+    });
+    app.read_with(&vcx, |a, _| {
+        assert_eq!(
+            a.ai_setup.nexql.who.as_deref(),
+            Some("grace@example.com (Sponsor)")
+        );
+        assert!(a.ai_ready());
+    });
+    crate::ai_session::delete();
+}
+
 #[gpui_kit::test]
 fn nexql_ai_asks_for_a_sign_in_and_shows_the_account_once_it_has_one(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (_dir, app, mut cx) = start(cx);
     settings_page(&mut cx, &app);
     use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");

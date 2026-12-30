@@ -14,7 +14,6 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -29,11 +28,16 @@ const RENEW_WITHIN_SECS: i64 = 300;
 
 const QUICK: Duration = Duration::from_secs(20);
 
+/// A test server on this machine; the only plain-HTTP address accepted.
+fn is_loopback(url: &str) -> bool {
+    url.starts_with("http://localhost") || url.starts_with("http://127.0.0.1")
+}
+
 pub fn api_base() -> String {
     std::env::var("NEXQL_API_BASE")
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
-        .filter(|v| v.starts_with("https://") || v.starts_with("http://localhost"))
+        .filter(|v| v.starts_with("https://") || is_loopback(v))
         .unwrap_or_else(|| DEFAULT_API_BASE.to_string())
 }
 
@@ -165,8 +169,8 @@ pub fn gateway_error_message(status: u16, body: &str) -> Option<String> {
     })
 }
 
-async fn post(client: &AiClient, path: &str, body: &Value) -> Result<String, AiError> {
-    let url = format!("{}{path}", api_base());
+async fn post(client: &AiClient, base: &str, path: &str, body: &Value) -> Result<String, AiError> {
+    let url = format!("{base}{path}");
     let headers = [("content-type".to_string(), "application/json".to_string())];
     client.post_json(&url, &headers, body, QUICK).await
 }
@@ -174,12 +178,14 @@ async fn post(client: &AiClient, path: &str, body: &Value) -> Result<String, AiE
 /// Signs in with a NexQL license key.
 pub async fn sign_in_with_license(
     client: &AiClient,
+    base: &str,
     license_key: &str,
     instance_id: &str,
     device_name: &str,
 ) -> Result<GatewaySession, AiError> {
     let raw = post(
         client,
+        base,
         "/auth/session",
         &json!({
             "licenseKey": license_key.trim(),
@@ -196,12 +202,14 @@ pub async fn sign_in_with_license(
 /// Signs in a free user with the GitHub token from [`github_poll`].
 pub async fn sign_in_with_github(
     client: &AiClient,
+    base: &str,
     github_token: &str,
     device_id: &str,
     device_name: &str,
 ) -> Result<GatewaySession, AiError> {
     let raw = post(
         client,
+        base,
         "/auth/free-session",
         &json!({
             "provider": "github",
@@ -217,9 +225,14 @@ pub async fn sign_in_with_github(
 
 /// Trades the refresh token for a new session. An `Err` whose text says
 /// "rejected" means the refresh token is dead and the person must sign in again.
-pub async fn renew(client: &AiClient, session: &GatewaySession) -> Result<GatewaySession, AiError> {
+pub async fn renew(
+    client: &AiClient,
+    base: &str,
+    session: &GatewaySession,
+) -> Result<GatewaySession, AiError> {
     let raw = post(
         client,
+        base,
         "/auth/refresh",
         &json!({ "refresh_token": session.refresh_token }),
     )
@@ -298,8 +311,12 @@ pub fn parse_allowance(raw: &str) -> Result<Allowance, AiError> {
 }
 
 /// This month's usage for the signed-in account.
-pub async fn allowance(client: &AiClient, session: &GatewaySession) -> Result<Allowance, AiError> {
-    let url = format!("{}/ai/usage", api_base());
+pub async fn allowance(
+    client: &AiClient,
+    base: &str,
+    session: &GatewaySession,
+) -> Result<Allowance, AiError> {
+    let url = format!("{base}/ai/usage");
     let headers = [(
         "authorization".to_string(),
         format!("Bearer {}", session.access_token),
@@ -312,6 +329,21 @@ pub async fn allowance(client: &AiClient, session: &GatewaySession) -> Result<Al
 
 const GITHUB_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
 const GITHUB_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+
+/// GitHub's device-code and token URLs. `NEXQL_GITHUB_BASE` points both at a
+/// local test server (`http://localhost…` only).
+pub fn github_urls() -> (String, String) {
+    match std::env::var("NEXQL_GITHUB_BASE") {
+        Ok(base) if is_loopback(&base) => {
+            let base = base.trim_end_matches('/');
+            (
+                format!("{base}/login/device/code"),
+                format!("{base}/login/oauth/access_token"),
+            )
+        }
+        _ => (GITHUB_DEVICE_CODE_URL.into(), GITHUB_TOKEN_URL.into()),
+    }
+}
 
 /// The code the person types at `verification_uri`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,10 +424,14 @@ pub fn parse_github_poll(raw: &str) -> GithubPoll {
 
 /// Asks GitHub for a device code. No scope: the gateway only needs to know who
 /// the person is.
-pub async fn github_start(client: &AiClient, client_id: &str) -> Result<GithubDevice, AiError> {
+pub async fn github_start(
+    client: &AiClient,
+    url: &str,
+    client_id: &str,
+) -> Result<GithubDevice, AiError> {
     let raw = client
         .post_json(
-            GITHUB_DEVICE_CODE_URL,
+            url,
             &github_headers(),
             &json!({ "client_id": client_id }),
             QUICK,
@@ -407,12 +443,13 @@ pub async fn github_start(client: &AiClient, client_id: &str) -> Result<GithubDe
 /// One poll. Call it every `interval` seconds until it is not `Pending`.
 pub async fn github_poll(
     client: &AiClient,
+    url: &str,
     client_id: &str,
     device_code: &str,
 ) -> Result<GithubPoll, AiError> {
     let raw = client
         .post_json(
-            GITHUB_TOKEN_URL,
+            url,
             &github_headers(),
             &json!({
                 "client_id": client_id,
@@ -425,14 +462,10 @@ pub async fn github_poll(
     Ok(parse_github_poll(&raw))
 }
 
-/// True when the HTTP status says the session itself is bad.
-pub fn is_session_rejected(status: StatusCode) -> bool {
-    status == StatusCode::UNAUTHORIZED
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::StatusCode;
 
     fn session(expires_at: i64) -> GatewaySession {
         GatewaySession {
@@ -593,5 +626,202 @@ mod tests {
             std::env::remove_var("NEXQL_API_BASE");
         }
         assert_eq!(api_base(), DEFAULT_API_BASE);
+    }
+
+    // ── network functions, against a local server ───────────────────────────
+
+    use std::io::{Read, Write};
+    use std::sync::{Arc, Mutex};
+
+    /// Answers by request path: `(status, body)`. Records `(path, authorization,
+    /// body)` of every request.
+    type Seen = Arc<Mutex<Vec<(String, String, String)>>>;
+
+    fn mock(routes: &'static [(&'static str, u16, &'static str)]) -> (String, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head, body) = loop {
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    raw.extend_from_slice(&buf[..n]);
+                    let text = String::from_utf8_lossy(&raw).to_string();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let want = head
+                            .lines()
+                            .find_map(|l| {
+                                l.to_ascii_lowercase()
+                                    .strip_prefix("content-length:")
+                                    .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                            })
+                            .unwrap_or(0);
+                        if body.len() >= want || n == 0 {
+                            break (head.to_string(), body.to_string());
+                        }
+                    } else if n == 0 {
+                        break (text, String::new());
+                    }
+                };
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let auth = head
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("authorization:")
+                            .map(|v| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                log.lock().unwrap().push((path.clone(), auth, body));
+                let (status, reply) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map_or((404, "{}"), |(_, s, b)| (*s, *b));
+                let out = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = stream.write_all(out.as_bytes());
+            }
+        });
+        (base, seen)
+    }
+
+    const SESSION: &str = r#"{"access_token":"a1","refresh_token":"r1","expires_in":3600,"email":"ada@example.com","tier":"sponsor"}"#;
+
+    #[tokio::test]
+    async fn a_license_key_signs_in_and_a_bad_one_says_why() {
+        let (base, seen) = mock(&[("/auth/session", 200, SESSION)]);
+        let s = sign_in_with_license(&AiClient, &base, " NXQL-1 ", "dev-1", "Laptop")
+            .await
+            .unwrap();
+        assert_eq!(s.tier.as_deref(), Some("sponsor"));
+        let sent = seen.lock().unwrap()[0].2.clone();
+        assert!(
+            sent.contains("\"licenseKey\":\"NXQL-1\"") && sent.contains("\"instanceId\":\"dev-1\""),
+            "{sent}"
+        );
+
+        let (base, _) = mock(&[("/auth/session", 400, r#"{"error":"License not found"}"#)]);
+        let err = sign_in_with_license(&AiClient, &base, "x", "d", "n")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("License not found"), "{err}");
+        // A body that is not the gateway's JSON keeps the plain error.
+        let (base, _) = mock(&[("/auth/session", 502, "bad gateway")]);
+        assert!(
+            sign_in_with_license(&AiClient, &base, "x", "d", "n")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_github_token_becomes_a_free_session() {
+        let (base, seen) = mock(&[(
+            "/auth/free-session",
+            200,
+            r#"{"access_token":"a2","refresh_token":"r2","expires_in":3600,"email":null,"tier":"free"}"#,
+        )]);
+        let s = sign_in_with_github(&AiClient, &base, "gho_tok", "dev-1", "Laptop")
+            .await
+            .unwrap();
+        assert_eq!(s.tier.as_deref(), Some("free"));
+        assert_eq!(s.email, None);
+        assert!(seen.lock().unwrap()[0].2.contains("gho_tok"));
+    }
+
+    #[tokio::test]
+    async fn a_session_is_renewed_and_a_dead_refresh_token_is_rejected() {
+        let (base, _) = mock(&[(
+            "/auth/refresh",
+            200,
+            r#"{"access_token":"a3","refresh_token":"r3","expires_in":3600}"#,
+        )]);
+        let old = session(0);
+        let next = renew(&AiClient, &base, &old).await.unwrap();
+        assert_eq!(next.access_token, "a3");
+        assert_eq!(next.email.as_deref(), Some("ada@example.com"));
+
+        let (base, _) = mock(&[("/auth/refresh", 401, r#"{"error":"invalid_grant"}"#)]);
+        let err = renew(&AiClient, &base, &old).await.unwrap_err();
+        assert!(err.to_string().contains("rejected"), "{err}");
+
+        let (base, _) = mock(&[("/auth/refresh", 500, "oops")]);
+        let err = renew(&AiClient, &base, &old).await.unwrap_err();
+        assert!(!err.to_string().contains("rejected"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_allowance_is_read_with_the_bearer_token() {
+        let (base, seen) = mock(&[(
+            "/ai/usage",
+            200,
+            r#"{"tier":"free","used":100,"limit":600000,"remaining":599900,"resetAt":"2027-01-01T00:00:00.000Z"}"#,
+        )]);
+        let a = allowance(&AiClient, &base, &session(0)).await.unwrap();
+        assert_eq!(a.used, 100);
+        assert_eq!(seen.lock().unwrap()[0].1, "bearer acc");
+    }
+
+    #[tokio::test]
+    async fn the_github_device_flow_runs_against_its_urls() {
+        let (base, seen) = mock(&[
+            (
+                "/login/device/code",
+                200,
+                r#"{"device_code":"dc","user_code":"ABCD-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":1}"#,
+            ),
+            (
+                "/login/oauth/access_token",
+                200,
+                r#"{"access_token":"gho_x"}"#,
+            ),
+        ]);
+        let code_url = format!("{base}/login/device/code");
+        let token_url = format!("{base}/login/oauth/access_token");
+        let device = github_start(&AiClient, &code_url, "cid").await.unwrap();
+        assert_eq!(device.user_code, "ABCD-1234");
+        let polled = github_poll(&AiClient, &token_url, "cid", &device.device_code)
+            .await
+            .unwrap();
+        assert_eq!(polled, GithubPoll::Token("gho_x".into()));
+        let log = seen.lock().unwrap();
+        assert!(log[0].2.contains("\"client_id\":\"cid\""));
+        assert!(log[1].2.contains("device_code") && log[1].2.contains("grant_type"));
+    }
+
+    #[test]
+    fn github_urls_follow_the_test_override_only_for_localhost() {
+        // SAFETY: only this test touches NEXQL_GITHUB_BASE in this crate.
+        unsafe {
+            std::env::set_var("NEXQL_GITHUB_BASE", "http://localhost:9/");
+            assert_eq!(github_urls().0, "http://localhost:9/login/device/code");
+            assert_eq!(
+                github_urls().1,
+                "http://localhost:9/login/oauth/access_token"
+            );
+            std::env::set_var("NEXQL_GITHUB_BASE", "https://evil.example");
+            assert_eq!(github_urls().0, GITHUB_DEVICE_CODE_URL);
+            std::env::remove_var("NEXQL_GITHUB_BASE");
+        }
+        assert_eq!(github_urls().1, GITHUB_TOKEN_URL);
+    }
+
+    #[test]
+    fn the_client_id_comes_from_the_environment() {
+        // SAFETY: only this test touches NEXQL_GITHUB_CLIENT_ID in this crate.
+        unsafe {
+            std::env::set_var("NEXQL_GITHUB_CLIENT_ID", " Iv1.abc ");
+            assert_eq!(github_client_id().as_deref(), Some("Iv1.abc"));
+            std::env::set_var("NEXQL_GITHUB_CLIENT_ID", "  ");
+            assert_eq!(github_client_id(), None);
+            std::env::remove_var("NEXQL_GITHUB_CLIENT_ID");
+        }
+        assert!(now_secs() > 1_700_000_000);
     }
 }

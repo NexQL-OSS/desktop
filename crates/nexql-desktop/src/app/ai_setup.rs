@@ -381,7 +381,7 @@ impl NexqlDesktopApp {
                         access_token: token,
                         ..session
                     };
-                    gateway::allowance(&AiClient, &fresh)
+                    gateway::allowance(&AiClient, &gateway::api_base(), &fresh)
                         .await
                         .ok()
                         .map(|a| a.summary())
@@ -441,7 +441,15 @@ impl NexqlDesktopApp {
             let (id, name) = tokio::task::spawn_blocking(ai_session::device)
                 .await
                 .unwrap_or_else(|_| ("nexql-desktop".into(), "NexQL Desktop".into()));
-            let result = match gateway::sign_in_with_license(&AiClient, &typed, &id, &name).await {
+            let result = match gateway::sign_in_with_license(
+                &AiClient,
+                &gateway::api_base(),
+                &typed,
+                &id,
+                &name,
+            )
+            .await
+            {
                 Ok(session) => save_session(session).await,
                 Err(e) => Err(e.to_string()),
             };
@@ -510,7 +518,8 @@ async fn github_sign_in(
     client_id: &str,
     events: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
 ) -> Result<GatewaySession, String> {
-    let device = gateway::github_start(&AiClient, client_id)
+    let (device_url, token_url) = gateway::github_urls();
+    let device = gateway::github_start(&AiClient, &device_url, client_id)
         .await
         .map_err(|e| e.to_string())?;
     let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::Code {
@@ -524,7 +533,7 @@ async fn github_sign_in(
         if std::time::Instant::now() >= deadline {
             return Err("The code expired. Start again.".into());
         }
-        match gateway::github_poll(&AiClient, client_id, &device.device_code)
+        match gateway::github_poll(&AiClient, &token_url, client_id, &device.device_code)
             .await
             .map_err(|e| e.to_string())?
         {
@@ -537,7 +546,7 @@ async fn github_sign_in(
     let (id, name) = tokio::task::spawn_blocking(ai_session::device)
         .await
         .unwrap_or_else(|_| ("nexql-desktop".into(), "NexQL Desktop".into()));
-    gateway::sign_in_with_github(&AiClient, &token, &id, &name)
+    gateway::sign_in_with_github(&AiClient, &gateway::api_base(), &token, &id, &name)
         .await
         .map_err(|e| e.to_string())
 }
