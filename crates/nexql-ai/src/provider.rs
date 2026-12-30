@@ -18,6 +18,10 @@ use crate::error::AiError;
 pub enum AiProviderKind {
     #[default]
     Offline,
+    /// NexQL's managed gateway: free models first, signed in with GitHub or a
+    /// NexQL license instead of an API key. Same id as the VS Code extension.
+    #[serde(rename = "nexql-free")]
+    NexqlFree,
     #[serde(alias = "ollama")]
     LocalOllama,
     #[serde(rename = "lmstudio")]
@@ -63,7 +67,8 @@ pub enum Wire {
 }
 
 impl AiProviderKind {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
+        Self::NexqlFree,
         Self::ClaudeCode,
         Self::Codex,
         Self::OpenCode,
@@ -87,6 +92,7 @@ impl AiProviderKind {
     pub fn id(self) -> &'static str {
         match self {
             Self::Offline => "offline",
+            Self::NexqlFree => "nexql-free",
             Self::LocalOllama => "ollama",
             Self::LmStudio => "lmstudio",
             Self::OpenAi => "openai",
@@ -144,8 +150,13 @@ impl AiProviderKind {
         !(self.is_cli()
             || matches!(
                 self,
-                Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom
+                Self::Offline | Self::NexqlFree | Self::LocalOllama | Self::LmStudio | Self::Custom
             ))
+    }
+
+    /// A NexQL sign-in stands in for the API key.
+    pub fn needs_sign_in(self) -> bool {
+        self == Self::NexqlFree
     }
 
     /// The base URL is the user's to choose.
@@ -156,6 +167,7 @@ impl AiProviderKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Offline => "Offline (Local Rules)",
+            Self::NexqlFree => "NexQL AI",
             Self::LocalOllama => "Ollama (Local)",
             Self::LmStudio => "LM Studio (Local)",
             Self::OpenAi => "OpenAI",
@@ -185,6 +197,9 @@ impl AiProviderKind {
     pub fn blurb(self) -> &'static str {
         match self {
             Self::Offline => "Rule-based advice. No network, no key.",
+            Self::NexqlFree => {
+                "Free models to start, no API key. Sign in with GitHub or a NexQL license."
+            }
             Self::LocalOllama => "Models running on this machine through Ollama.",
             Self::LmStudio => "Models served by LM Studio on this machine.",
             Self::OpenAi => "GPT models. Needs an API key from platform.openai.com.",
@@ -221,6 +236,7 @@ impl AiProviderKind {
     pub fn default_model(self) -> &'static str {
         match self {
             Self::Offline => "nexql-offline-advisor",
+            Self::NexqlFree => "smart",
             Self::LocalOllama => "qwen2.5-coder:14b",
             Self::LmStudio => "local-model",
             Self::OpenAi => "gpt-6.1-sol",
@@ -239,6 +255,8 @@ impl AiProviderKind {
     pub fn suggested_models(self) -> &'static [&'static str] {
         match self {
             Self::Offline | Self::Custom | Self::LmStudio => &[],
+            // Aliases: the gateway maps them to models and checks the plan.
+            Self::NexqlFree => &["smart", "engineer", "architect"],
             Self::ClaudeCode => &["auto", "sonnet", "opus", "haiku", "fable"],
             Self::Codex | Self::OpenCode | Self::CopilotCli | Self::Cursor => &["auto"],
             Self::GeminiCli => &["auto"],
@@ -260,6 +278,7 @@ impl AiProviderKind {
     pub fn default_base_url(self) -> &'static str {
         match self {
             Self::Offline | Self::Custom => "",
+            Self::NexqlFree => "https://nexql.astrx.dev/api/ai/chat",
             // For agent CLIs this field holds the executable.
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
@@ -282,6 +301,7 @@ impl AiProviderKind {
     pub fn default_api_key_env(self) -> &'static str {
         match self {
             Self::Offline | Self::LocalOllama | Self::LmStudio | Self::Custom => "",
+            Self::NexqlFree => "",
             Self::OpenAi => "OPENAI_API_KEY",
             Self::Anthropic => "ANTHROPIC_API_KEY",
             Self::Gemini => "GEMINI_API_KEY",
@@ -395,6 +415,8 @@ impl AiProviderConfig {
             self.base_url.trim().trim_end_matches('/').to_string()
         };
         match self.wire() {
+            // The gateway's own path: `…/api/ai/chat`.
+            Wire::OpenAiChat if self.kind == AiProviderKind::NexqlFree => base,
             Wire::OpenAiChat if !base.is_empty() && !base.ends_with("/chat/completions") => {
                 format!("{base}/chat/completions")
             }
@@ -416,6 +438,8 @@ impl AiProviderConfig {
         let endpoint = self.endpoint();
         match self.wire() {
             Wire::None | Wire::Cli => None,
+            // Three fixed aliases, not a list to fetch.
+            Wire::OpenAiChat if self.kind == AiProviderKind::NexqlFree => None,
             Wire::OpenAiChat => endpoint
                 .strip_suffix("/chat/completions")
                 .map(|base| format!("{base}/models")),
@@ -474,10 +498,12 @@ pub struct BuiltAiRequest {
 }
 
 fn missing_key(cfg: &AiProviderConfig) -> AiError {
-    AiError::ProviderNotConfigured(
-        cfg.kind.label().into(),
-        "add an API key in Settings → AI assistant".into(),
-    )
+    let hint = if cfg.kind == AiProviderKind::NexqlFree {
+        "sign in in Settings → AI assistant"
+    } else {
+        "add an API key in Settings → AI assistant"
+    };
+    AiError::ProviderNotConfigured(cfg.kind.label().into(), hint.into())
 }
 
 /// Request headers for `cfg`. A missing key is an error only for providers that need one.
@@ -491,7 +517,9 @@ pub fn auth_headers(
         Wire::None | Wire::Cli => {}
         Wire::OpenAiChat | Wire::OpenAiResponses => match key {
             Some(key) => headers.push(("authorization".into(), format!("Bearer {key}"))),
-            None if cfg.kind.needs_key() => return Err(missing_key(cfg)),
+            None if cfg.kind.needs_key() || cfg.kind.needs_sign_in() => {
+                return Err(missing_key(cfg));
+            }
             None => {}
         },
         Wire::Anthropic => {
@@ -1014,6 +1042,9 @@ fn connect_hint(raw: &str) -> String {
 
 /// A short, key-free message for a failed status.
 pub fn status_message(status: StatusCode, body: &str) -> String {
+    if let Some(msg) = crate::gateway::gateway_error_message(status.as_u16(), body) {
+        return msg;
+    }
     let hint = match status.as_u16() {
         401 | 403 => " — the key was rejected. Check it in Settings → AI assistant.",
         404 => " — not found. Check the model name and the URL.",
@@ -1932,5 +1963,33 @@ mod tests {
     fn error_messages_never_echo_a_bearer_token_shape() {
         let msg = status_message(StatusCode::UNAUTHORIZED, r#"{"error":"bad key sk-abc123"}"#);
         assert!(msg.contains("rejected"));
+    }
+
+    #[test]
+    fn nexql_ai_is_a_signed_in_cloud_provider_on_the_gateway_path() {
+        let kind = AiProviderKind::NexqlFree;
+        assert_eq!(kind.id(), "nexql-free");
+        assert_eq!(AiProviderKind::from_id("nexql-free"), Some(kind));
+        assert_eq!(kind.short_label(), "NexQL AI");
+        assert!(!kind.needs_key() && kind.needs_sign_in());
+        assert!(!kind.is_local() && !kind.is_cli() && !kind.url_editable());
+        assert_eq!(kind.default_model(), "smart");
+        assert_eq!(kind.suggested_models(), &["smart", "engineer", "architect"]);
+        assert_eq!(AiProviderKind::ALL[0], kind);
+
+        let cfg = AiProviderConfig::default().switched_to(kind);
+        assert_eq!(cfg.wire(), Wire::OpenAiChat);
+        // The gateway's path is /ai/chat, not /chat/completions.
+        assert_eq!(cfg.endpoint(), "https://nexql.astrx.dev/api/ai/chat");
+        assert_eq!(cfg.models_url(None), None);
+
+        // No session, no request; with one it is a bearer token.
+        let err = auth_headers(&cfg, None).unwrap_err().to_string();
+        assert!(err.contains("sign in"), "{err}");
+        let headers = auth_headers(&cfg, Some("tok")).unwrap();
+        assert!(headers.contains(&("authorization".into(), "Bearer tok".into())));
+
+        let json = serde_json::to_string(&kind).unwrap();
+        assert_eq!(json, "\"nexql-free\"");
     }
 }

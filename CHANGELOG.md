@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### New
+- **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant; Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
+
 ## [0.3.2] - 2026-12-28
 
 ### New

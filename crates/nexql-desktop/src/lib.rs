@@ -4,6 +4,7 @@
 pub mod access;
 mod access_memory;
 mod ai_keys;
+mod ai_session;
 mod app;
 mod cancel;
 mod cell_value;

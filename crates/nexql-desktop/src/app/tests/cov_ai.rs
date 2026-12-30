@@ -2370,3 +2370,48 @@ fn the_assistant_on_a_live_server(cx: &mut TestAppContext) {
     let index = nexql_tools::session::default_index_root().join("dbindex");
     let _ = std::fs::remove_dir_all(index.join("cov_ai_live"));
 }
+
+#[gpui_kit::test]
+fn nexql_ai_asks_for_a_sign_in_and_shows_the_account_once_it_has_one(cx: &mut TestAppContext) {
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    let status = |cx: &VisualTestContext, app: &App| {
+        app.read_with(cx, |a, _| {
+            super::super::ai_setup::key_status(
+                &a.ai_setup,
+                &a.env.settings.ai,
+                AiProviderKind::NexqlFree,
+            )
+        })
+    };
+    assert_eq!(status(&cx, &app), ("Sign in to start", false));
+    app.read_with(&cx, |a, _| assert!(!a.ai_ready()));
+    draw(&mut cx);
+
+    // A finished GitHub sign-in marks the provider ready and names the account.
+    app.update(&mut cx, |app, cx| {
+        let session = nexql_ai::gateway::GatewaySession {
+            access_token: "acc".into(),
+            refresh_token: "ref".into(),
+            expires_at: i64::MAX / 2,
+            email: Some("ada@example.com".into()),
+            tier: Some("free".into()),
+        };
+        app.ai_setup.saved_keys.insert(
+            AiProviderKind::NexqlFree,
+            crate::ai_keys::KeyHome::EncryptedFile,
+        );
+        app.ai_setup.nexql.who = Some(session.who());
+        cx.notify();
+    });
+    assert_eq!(status(&cx, &app), ("Signed in", true));
+    app.read_with(&cx, |a, _| {
+        assert!(a.ai_ready());
+        assert_eq!(
+            a.ai_setup.nexql.who.as_deref(),
+            Some("ada@example.com (Free)")
+        );
+    });
+    draw(&mut cx);
+}

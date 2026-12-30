@@ -5,10 +5,12 @@ use std::collections::BTreeMap;
 
 use gpui_kit::component::input::InputState;
 use gpui_kit::{AppContext as _, Context, Entity, Window};
+use nexql_ai::gateway::{self, GatewaySession, GithubPoll};
 use nexql_ai::{AiClient, AiProviderConfig, AiProviderKind, resolve_effective_api_key};
 
 use super::{NexqlDesktopApp, UiEvent};
 use crate::ai_keys::{self, KeyHome};
+use crate::ai_session;
 
 /// A result line: `true` for good news.
 pub(super) type Note = (bool, String);
@@ -28,6 +30,34 @@ pub(super) struct AiSetup {
     pub key_note: Option<Note>,
     pub saving_key: bool,
     pub show_advanced: bool,
+    pub nexql: NexqlAccount,
+}
+
+/// The NexQL AI sign-in, as the settings page shows it.
+#[derive(Default)]
+pub(super) struct NexqlAccount {
+    /// "ada@example.com (Free)" while signed in.
+    pub who: Option<String>,
+    /// "412k of 600k tokens left this month".
+    pub allowance: Option<String>,
+    pub busy: bool,
+    /// The GitHub code to type, and where: shown while waiting.
+    pub code: Option<(String, String)>,
+    pub note: Option<Note>,
+}
+
+/// What the sign-in tells the window as it goes.
+#[derive(Debug)]
+pub(crate) enum NexqlAiEvent {
+    /// The saved session, looked up at start or after a sign-in.
+    Session {
+        who: Option<String>,
+        allowance: Option<String>,
+    },
+    /// GitHub gave a code to type at the address.
+    Code { user_code: String, uri: String },
+    /// Signed in and saved; the session is also on disk.
+    SignedIn(Result<(GatewaySession, KeyHome), String>),
 }
 
 impl AiSetup {
@@ -52,6 +82,7 @@ impl AiSetup {
             key_note: None,
             saving_key: false,
             show_advanced: false,
+            nexql: NexqlAccount::default(),
         }
     }
 
@@ -60,6 +91,7 @@ impl AiSetup {
         self.model_note = None;
         self.test = None;
         self.key_note = None;
+        self.nexql.note = None;
     }
 }
 
@@ -71,6 +103,13 @@ pub(super) fn key_status(
 ) -> (&'static str, bool) {
     match kind {
         AiProviderKind::Offline => ("No network", true),
+        AiProviderKind::NexqlFree => {
+            if setup.saved_keys.contains_key(&kind) {
+                ("Signed in", true)
+            } else {
+                ("Sign in to start", false)
+            }
+        }
         k if k.is_cli() => {
             let program = if cfg.kind == k {
                 cfg.program()
@@ -118,7 +157,11 @@ impl NexqlDesktopApp {
         self.env.runtime.spawn_blocking(move || {
             let mut found = BTreeMap::new();
             for kind in AiProviderKind::ALL {
-                if (kind.needs_key() || kind == AiProviderKind::Custom)
+                if kind.needs_sign_in() {
+                    if let Some((_, home)) = ai_session::load() {
+                        found.insert(kind, home);
+                    }
+                } else if (kind.needs_key() || kind == AiProviderKind::Custom)
                     && let Some((_, home)) = ai_keys::load_key(kind)
                 {
                     found.insert(kind, home);
@@ -291,6 +334,10 @@ impl NexqlDesktopApp {
 /// The key to send: what was typed, else what was saved, else the environment.
 pub(super) async fn key_for(cfg: &AiProviderConfig, typed: &str) -> Option<String> {
     let kind = cfg.kind;
+    if kind.needs_sign_in() {
+        // The box holds a license key being typed, not a credential to send.
+        return ai_session::access_token().await;
+    }
     let typed = typed.to_string();
     let saved = if typed.is_empty() {
         tokio::task::spawn_blocking(move || ai_keys::load_key(kind).map(|(k, _)| k))
@@ -307,4 +354,199 @@ pub(super) async fn key_for(cfg: &AiProviderConfig, typed: &str) -> Option<Strin
             .map(String::as_str)
             .or(saved.as_deref()),
     )
+}
+
+impl NexqlDesktopApp {
+    /// Reads the saved NexQL AI session and, when there is one, what is left
+    /// of this month's allowance.
+    pub(super) fn scan_nexql_session(&mut self, cx: &mut Context<Self>) {
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let loaded = tokio::task::spawn_blocking(ai_session::load)
+                .await
+                .ok()
+                .flatten();
+            let Some((session, _)) = loaded else {
+                let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::Session {
+                    who: None,
+                    allowance: None,
+                }));
+                return;
+            };
+            let who = session.who();
+            // Renews the session when it is about to end.
+            let allowance = match ai_session::access_token().await {
+                Some(token) => {
+                    let fresh = GatewaySession {
+                        access_token: token,
+                        ..session
+                    };
+                    gateway::allowance(&AiClient, &fresh)
+                        .await
+                        .ok()
+                        .map(|a| a.summary())
+                }
+                None => None,
+            };
+            let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::Session {
+                who: Some(who),
+                allowance,
+            }));
+        });
+        cx.notify();
+    }
+
+    /// Free sign-in: GitHub's device flow, then the gateway's free session.
+    pub(super) fn nexql_sign_in_github(&mut self, cx: &mut Context<Self>) {
+        if self.ai_setup.nexql.busy {
+            return;
+        }
+        let Some(client_id) = gateway::github_client_id() else {
+            self.ai_setup.nexql.note = Some((
+                false,
+                "GitHub sign-in is not set up in this build. Sign in with your NexQL license instead, or use another provider.".into(),
+            ));
+            cx.notify();
+            return;
+        };
+        self.ai_setup.nexql.busy = true;
+        self.ai_setup.nexql.note = None;
+        self.ai_setup.nexql.code = None;
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let result = match github_sign_in(&client_id, &events).await {
+                Ok(session) => save_session(session).await,
+                Err(why) => Err(why),
+            };
+            let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::SignedIn(result)));
+        });
+        cx.notify();
+    }
+
+    /// Paid sign-in with the license key typed in the box.
+    pub(super) fn nexql_sign_in_license(&mut self, cx: &mut Context<Self>) {
+        let typed = self.ai_setup.key_input.read(cx).value().trim().to_string();
+        if self.ai_setup.nexql.busy {
+            return;
+        }
+        if typed.is_empty() {
+            self.ai_setup.nexql.note = Some((false, "Paste your NexQL license key first.".into()));
+            cx.notify();
+            return;
+        }
+        self.ai_setup.nexql.busy = true;
+        self.ai_setup.nexql.note = None;
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            let (id, name) = tokio::task::spawn_blocking(ai_session::device)
+                .await
+                .unwrap_or_else(|_| ("nexql-desktop".into(), "NexQL Desktop".into()));
+            let result = match gateway::sign_in_with_license(&AiClient, &typed, &id, &name).await {
+                Ok(session) => save_session(session).await,
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::SignedIn(result)));
+        });
+        cx.notify();
+    }
+
+    pub(super) fn nexql_sign_out(&mut self, cx: &mut Context<Self>) {
+        self.env.runtime.spawn_blocking(ai_session::delete);
+        self.ai_setup.saved_keys.remove(&AiProviderKind::NexqlFree);
+        self.ai_setup.nexql = NexqlAccount {
+            note: Some((true, "Signed out.".into())),
+            ..NexqlAccount::default()
+        };
+        self.publish(super::windows::Change::AiKeys(
+            self.ai_setup.saved_keys.clone(),
+        ));
+        cx.notify();
+    }
+
+    pub(super) fn on_nexql_ai(
+        &mut self,
+        event: NexqlAiEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            NexqlAiEvent::Session { who, allowance } => {
+                self.ai_setup.nexql.who = who;
+                self.ai_setup.nexql.allowance = allowance;
+            }
+            NexqlAiEvent::Code { user_code, uri } => {
+                cx.open_url(&uri);
+                self.ai_setup.nexql.code = Some((user_code, uri));
+            }
+            NexqlAiEvent::SignedIn(result) => {
+                self.ai_setup.nexql.busy = false;
+                self.ai_setup.nexql.code = None;
+                match result {
+                    Ok((session, home)) => {
+                        self.ai_setup.nexql.who = Some(session.who());
+                        self.ai_setup.nexql.note = Some((true, "Signed in.".into()));
+                        self.ai_setup
+                            .saved_keys
+                            .insert(AiProviderKind::NexqlFree, home);
+                        self.publish(super::windows::Change::AiKeys(
+                            self.ai_setup.saved_keys.clone(),
+                        ));
+                        self.ai_setup
+                            .key_input
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        self.scan_nexql_session(cx);
+                    }
+                    Err(why) => self.ai_setup.nexql.note = Some((false, why)),
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+/// Runs GitHub's device flow to the end and trades the result for a gateway
+/// session. Tells the window the code to type as soon as GitHub has one.
+async fn github_sign_in(
+    client_id: &str,
+    events: &tokio::sync::mpsc::UnboundedSender<UiEvent>,
+) -> Result<GatewaySession, String> {
+    let device = gateway::github_start(&AiClient, client_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::Code {
+        user_code: device.user_code.clone(),
+        uri: device.verification_uri.clone(),
+    }));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(device.expires_in);
+    let mut every = device.interval;
+    let token = loop {
+        tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+        if std::time::Instant::now() >= deadline {
+            return Err("The code expired. Start again.".into());
+        }
+        match gateway::github_poll(&AiClient, client_id, &device.device_code)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            GithubPoll::Pending => {}
+            GithubPoll::SlowDown => every += 5,
+            GithubPoll::Token(token) => break token,
+            GithubPoll::Failed(why) => return Err(why),
+        }
+    };
+    let (id, name) = tokio::task::spawn_blocking(ai_session::device)
+        .await
+        .unwrap_or_else(|_| ("nexql-desktop".into(), "NexQL Desktop".into()));
+    gateway::sign_in_with_github(&AiClient, &token, &id, &name)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Stores a fresh session off the UI thread.
+async fn save_session(session: GatewaySession) -> Result<(GatewaySession, KeyHome), String> {
+    let stored = session.clone();
+    let home = tokio::task::spawn_blocking(move || ai_session::save(&stored))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok((session, home))
 }

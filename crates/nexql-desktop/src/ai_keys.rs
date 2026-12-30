@@ -49,8 +49,13 @@ pub fn save_key(kind: AiProviderKind, key: &str) -> Result<KeyHome, String> {
             "A key has no spaces. Check that you copied all of it and nothing else.".into(),
         );
     }
-    let stored = store_profile_password(&entry_name(kind), key)
-        .map_err(|e| format!("Could not store the key: {e}"))?;
+    store_named(&entry_name(kind), key)
+}
+
+/// Saves a secret under `name`: the OS keyring, else an encrypted file.
+pub(crate) fn store_named(name: &str, value: &str) -> Result<KeyHome, String> {
+    let stored =
+        store_profile_password(name, value).map_err(|e| format!("Could not store the key: {e}"))?;
     Ok(if stored.provider == "keyring" {
         KeyHome::Keyring
     } else {
@@ -60,14 +65,18 @@ pub fn save_key(kind: AiProviderKind, key: &str) -> Result<KeyHome, String> {
 
 /// The saved key for `kind`, with where it was found.
 pub fn load_key(kind: AiProviderKind) -> Option<(String, KeyHome)> {
-    let name = entry_name(kind);
-    if let Ok(key) = resolve_keyring_password(&name)
+    load_named(&entry_name(kind))
+}
+
+/// The secret saved under `name`, with where it was found.
+pub(crate) fn load_named(name: &str) -> Option<(String, KeyHome)> {
+    if let Ok(key) = resolve_keyring_password(name)
         && !key.trim().is_empty()
     {
         return Some((key, KeyHome::Keyring));
     }
-    let rel = secret_relative_path(&name);
-    resolve_encrypted_profile_password(&name, Path::new(&rel))
+    let rel = secret_relative_path(name);
+    resolve_encrypted_profile_password(name, Path::new(&rel))
         .ok()
         .filter(|k| !k.trim().is_empty())
         .map(|k| (k, KeyHome::EncryptedFile))
@@ -75,13 +84,17 @@ pub fn load_key(kind: AiProviderKind) -> Option<(String, KeyHome)> {
 
 /// Removes every saved copy of the key for `kind`.
 pub fn delete_key(kind: AiProviderKind) {
-    let name = entry_name(kind);
+    delete_named(&entry_name(kind));
+}
+
+/// Removes every saved copy of the secret under `name`.
+pub(crate) fn delete_named(name: &str) {
     // Test builds keep the OS keyring out of reach (see `isolated-credentials`).
     #[cfg(not(test))]
-    if let Ok(entry) = keyring::Entry::new("nexql-mcp", &name) {
+    if let Ok(entry) = keyring::Entry::new("nexql-mcp", name) {
         let _ = entry.delete_credential();
     }
-    let rel = secret_relative_path(&name);
+    let rel = secret_relative_path(name);
     delete_encrypted_profile_password(Some(Path::new(&rel)));
 }
 

@@ -37,6 +37,9 @@ impl NexqlDesktopApp {
         self.sync_ai_form(window, cx);
         self.save_settings();
         self.scan_ai_keys(cx);
+        if kind.needs_sign_in() {
+            self.scan_nexql_session(cx);
+        }
         cx.notify();
     }
 
@@ -211,14 +214,20 @@ impl NexqlDesktopApp {
     fn render_provider_picker(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let ai = &self.env.settings.ai;
         let group_of = |k: AiProviderKind| match k {
-            k if k.is_cli() => 0,
-            k if k.needs_key() => 1,
-            _ => 2,
+            k if k.needs_sign_in() => 0,
+            k if k.is_cli() => 1,
+            k if k.needs_key() => 2,
+            _ => 3,
         };
         let mut out = v_flex().w_full().gap_2();
-        for (group, title) in ["Command line agents", "Cloud APIs", "Local and other"]
-            .into_iter()
-            .enumerate()
+        for (group, title) in [
+            "NexQL",
+            "Command line agents",
+            "Cloud APIs",
+            "Local and other",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let mut pills = h_flex().flex_1().min_w_0().flex_wrap().gap_1p5();
             for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
@@ -389,6 +398,117 @@ impl NexqlDesktopApp {
             )
     }
 
+    /// NexQL AI has no key to paste: free users sign in with GitHub, paid
+    /// users with their license key. The gateway keeps the monthly allowance.
+    fn render_nexql_account_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let account = &self.ai_setup.nexql;
+        let typed = !self.ai_setup.key_input.read(cx).value().trim().is_empty();
+        let status = match (&account.who, &account.allowance) {
+            (Some(who), Some(left)) => Some((true, format!("Signed in as {who}. {left}."))),
+            (Some(who), None) => Some((true, format!("Signed in as {who}."))),
+            (None, _) => Some((
+                false,
+                "Not signed in. Free models need a GitHub or NexQL sign-in, no card and no API key.".into(),
+            )),
+        };
+        let label = |text: &'static str| {
+            div()
+                .w(zpx(170.))
+                .flex_shrink_0()
+                .text_small()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(self.c(self.palette.fg1))
+                .child(text)
+        };
+        let mut block = v_flex().gap_2().child(
+            h_flex()
+                .gap_3()
+                .items_start()
+                .child(label("Account"))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_1()
+                        .when_some(
+                            self.render_note(&account.note)
+                                .or_else(|| self.render_note(&status)),
+                            |el, n| el.child(n),
+                        )
+                        .when_some(account.code.clone(), |el, (code, uri)| {
+                            el.child(self.muted(format!(
+                                "Enter {code} at {uri} to finish. The page opened in your browser."
+                            )))
+                        }),
+                ),
+        );
+        if account.who.is_some() {
+            return block.child(
+                h_flex()
+                    .gap_3()
+                    .child(div().w(zpx(170.)).flex_shrink_0())
+                    .child(
+                        self.button("nexql-ai-sign-out", "Sign out", Btn::Ghost)
+                            .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_out(cx))),
+                    ),
+            );
+        }
+        block = block
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(label("Free"))
+                    .child(
+                        self.button(
+                            "nexql-ai-github",
+                            if account.busy {
+                                "Waiting for GitHub…"
+                            } else {
+                                "Sign in with GitHub"
+                            },
+                            if account.busy { Btn::Disabled } else { Btn::Primary },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_github(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(label("License key"))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.ai_setup.key_input)
+                                .aria_label("NexQL license key")
+                                .small()
+                                .mask_toggle(),
+                        ),
+                    )
+                    .child(
+                        self.button(
+                            "nexql-ai-license",
+                            "Sign in",
+                            if typed && !account.busy {
+                                Btn::Primary
+                            } else {
+                                Btn::Disabled
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_license(cx))),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(div().w(zpx(170.)).flex_shrink_0())
+                    .child(self.muted(
+                        "Sponsor and Singularity plans sign in with their license key. The session is stored in your OS keyring, never in settings.json or logs.",
+                    )),
+            );
+        block
+    }
+
     fn render_model_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let ai = &self.env.settings.ai;
         let kind = ai.kind;
@@ -526,7 +646,9 @@ impl NexqlDesktopApp {
                 "The offline advisor needs no setup. It reads the query and plan on this machine and suggests indexes and rewrites. Pick a provider above for a chat that can use tools and answer open questions.",
             ));
         } else {
-            if kind.needs_key() || kind == AiProviderKind::Custom {
+            if kind.needs_sign_in() {
+                setup_card = setup_card.child(self.render_nexql_account_block(cx));
+            } else if kind.needs_key() || kind == AiProviderKind::Custom {
                 setup_card = setup_card.child(self.render_key_block(cx));
             }
             setup_card = setup_card.child(self.render_model_block(cx));

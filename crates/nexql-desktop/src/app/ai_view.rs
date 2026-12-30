@@ -275,7 +275,11 @@ impl NexqlDesktopApp {
         } else if self.ai.busy {
             "Working…".into()
         } else if !self.ai_ready() {
-            "Needs an API key".into()
+            if self.env.settings.ai.kind.needs_sign_in() {
+                "Sign in to start".into()
+            } else {
+                "Needs an API key".into()
+            }
         } else if self.env.settings.ai.kind == AiProviderKind::Offline {
             "Offline advisor".into()
         } else {
@@ -399,10 +403,14 @@ impl NexqlDesktopApp {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("Choose a model to get started"),
                         )
-                        .child(self.muted(format!(
-                            "{} needs an API key. Pick a provider and paste its key in Settings; it takes a minute.",
-                            self.env.settings.ai.kind.short_label()
-                        )))
+                        .child(self.muted(if self.env.settings.ai.kind.needs_sign_in() {
+                            "NexQL AI starts free. Sign in with GitHub or your NexQL license in Settings; it takes a minute.".to_string()
+                        } else {
+                            format!(
+                                "{} needs an API key. Pick a provider and paste its key in Settings; it takes a minute.",
+                                self.env.settings.ai.kind.short_label()
+                            )
+                        }))
                         .child(
                             h_flex().child(
                                 self.icon_label_button(
