@@ -97,6 +97,8 @@ pub struct StreamAccumulator {
     reasoning_items: Vec<Value>,
     /// Suppresses leaked DeepSeek DSML markup while streaming OpenAI Chat.
     dsml_filter: DsmlStreamFilter,
+    /// True when the provider stopped because of the output token limit.
+    truncated: bool,
 }
 
 impl StreamAccumulator {
@@ -111,6 +113,7 @@ impl StreamAccumulator {
             reasoning: String::new(),
             reasoning_items: Vec::new(),
             dsml_filter: DsmlStreamFilter::default(),
+            truncated: false,
         }
     }
 
@@ -311,6 +314,9 @@ impl StreamAccumulator {
                         None
                     }
                     "response.completed" | "response.incomplete" => {
+                        if event == "response.incomplete" {
+                            self.truncated = true;
+                        }
                         if let Some(resp) = v.get("response") {
                             self.apply_responses_response(resp);
                         }
@@ -349,6 +355,9 @@ impl StreamAccumulator {
                     if let Some(c) = u["prompt_tokens_details"]["cached_tokens"].as_u64() {
                         self.usage.cache_read_tokens = c as usize;
                     }
+                }
+                if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+                    self.truncated = true;
                 }
                 let delta = &v["choices"][0]["delta"];
                 if let Some(tcs) = delta["tool_calls"].as_array() {
@@ -430,6 +439,9 @@ impl StreamAccumulator {
                     if let Some(o) = v["usage"]["output_tokens"].as_u64() {
                         self.usage.output_tokens = o as usize;
                     }
+                    if v["delta"]["stop_reason"].as_str() == Some("max_tokens") {
+                        self.truncated = true;
+                    }
                     None
                 }
                 _ => None,
@@ -443,6 +455,9 @@ impl StreamAccumulator {
                 }
                 if let Some(m) = v["modelVersion"].as_str() {
                     self.model = m.to_string();
+                }
+                if v["candidates"][0]["finishReason"].as_str() == Some("MAX_TOKENS") {
+                    self.truncated = true;
                 }
                 let mut delta_text = String::new();
                 for p in v["candidates"][0]["content"]["parts"]
@@ -504,6 +519,12 @@ impl StreamAccumulator {
         {
             text = cleaned;
             tool_calls = parsed;
+        }
+        if self.truncated && text.trim().is_empty() && tool_calls.is_empty() {
+            return Err(AiError::Http(
+                "The model hit its output token limit while thinking and produced no reply. Say \"continue\" or switch to a model with a higher limit."
+                    .into(),
+            ));
         }
         Ok(AssistantTurn {
             text,
@@ -1060,5 +1081,21 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "run_select");
         assert_eq!(turn.tool_calls[0].input["sql"], "SELECT 1;");
+    }
+
+    #[test]
+    fn reports_error_when_truncated_with_empty_output() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
+        let mut acc = StreamAccumulator::new(&cfg);
+        acc.on_event(&SseEvent {
+            event: None,
+            data: r#"{"choices":[{"delta":{"reasoning":"still thinking..."}}]}"#.into(),
+        });
+        acc.on_event(&SseEvent {
+            event: None,
+            data: r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#.into(),
+        });
+        let err = acc.into_turn().unwrap_err();
+        assert!(err.to_string().contains("output token limit"), "{err}");
     }
 }

@@ -1469,7 +1469,13 @@ impl NexqlDesktopApp {
                 self.on_connection_test_done(result);
                 cx.notify();
             }
-            UiEvent::Chat { turn, event } => self.on_chat_event(turn, event, cx),
+            UiEvent::Chat { turn, event } => {
+                let is_done = matches!(event, ai_chat::ChatEvent::Done(_));
+                self.on_chat_event(turn, event, cx);
+                if is_done {
+                    self.auto_cleanup_bot_tabs(window, cx);
+                }
+            }
             UiEvent::WhatIfDone { result, .. } => {
                 self.on_what_if_done(*result, cx);
             }

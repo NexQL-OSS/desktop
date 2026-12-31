@@ -130,6 +130,18 @@ pub fn render_prompt(
         .iter()
         .filter_map(|m| match m {
             AgentMessage::User(text) => Some(format!("User: {text}")),
+            AgentMessage::UserWithImages { text, images } => {
+                let tags = images
+                    .iter()
+                    .map(|img| format!("[Attached image: {}]", img.label))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(if text.trim().is_empty() {
+                    format!("User: {tags}")
+                } else {
+                    format!("User: {text}\n{tags}")
+                })
+            }
             AgentMessage::Assistant { text, .. } if !text.trim().is_empty() => {
                 Some(format!("Assistant: {text}"))
             }

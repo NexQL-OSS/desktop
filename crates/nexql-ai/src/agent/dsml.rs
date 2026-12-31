@@ -140,8 +140,7 @@ fn parse_invokes(container_body: &str, out: &mut Vec<ToolCall>) {
                 else {
                     break;
                 };
-                if let Some(param_name) =
-                    attr_value(p_open.attrs, "name").filter(|n| !n.is_empty())
+                if let Some(param_name) = attr_value(p_open.attrs, "name").filter(|n| !n.is_empty())
                 {
                     let raw = &inv_body[val_start..val_end];
                     let value = if attr_value(p_open.attrs, "string") == Some("false") {
@@ -381,7 +380,10 @@ mod tests {
     #[test]
     fn stream_filter_suppresses_split_dsml_and_passes_sql_comparisons() {
         let mut f = DsmlStreamFilter::default();
-        assert_eq!(f.push("SELECT * FROM t WHERE x < 10 "), "SELECT * FROM t WHERE x < 10 ");
+        assert_eq!(
+            f.push("SELECT * FROM t WHERE x < 10 "),
+            "SELECT * FROM t WHERE x < 10 "
+        );
         assert_eq!(f.push("AND y <"), "AND y ");
         assert_eq!(f.push(" 20; "), "< 20; ");
         assert_eq!(f.push("<"), "");

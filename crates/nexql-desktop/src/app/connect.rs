@@ -535,6 +535,7 @@ impl NexqlDesktopApp {
         });
         self.ws.conn = ConnState::Live(live);
         self.start_listener();
+        self.refresh_live_db_tools();
         let name = self.ws.profile.clone().unwrap_or_default();
         self.ws.access_mode = match self.ws.reconnect_mode.take() {
             Some(mode) => limit_mode(mode, self.ws.access_ceiling),

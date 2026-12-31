@@ -187,6 +187,16 @@ fn openai_body(model: &str, system: &str, messages: &[AgentMessage], tools: &[To
     for m in messages {
         list.push(match m {
             AgentMessage::User(t) => json!({"role": "user", "content": t}),
+            AgentMessage::UserWithImages { text, images } => {
+                let mut parts = vec![json!({"type": "text", "text": text})];
+                for img in images {
+                    parts.push(json!({
+                        "type": "image_url",
+                        "image_url": {"url": format!("data:{};base64,{}", img.mime_type, img.data_base64)}
+                    }));
+                }
+                json!({"role": "user", "content": parts})
+            }
             AgentMessage::Assistant {
                 text, tool_calls, ..
             } => {
@@ -240,6 +250,16 @@ fn openai_responses_body(
     for m in messages {
         match m {
             AgentMessage::User(t) => input.push(json!({"role": "user", "content": t})),
+            AgentMessage::UserWithImages { text, images } => {
+                let mut parts = vec![json!({"type": "input_text", "text": text})];
+                for img in images {
+                    parts.push(json!({
+                        "type": "input_image",
+                        "image_url": format!("data:{};base64,{}", img.mime_type, img.data_base64)
+                    }));
+                }
+                input.push(json!({"role": "user", "content": parts}));
+            }
             AgentMessage::Assistant {
                 text,
                 tool_calls,
@@ -311,6 +331,29 @@ fn anthropic_body(
                     json!({"type": "text", "text": t}),
                 );
             }
+            AgentMessage::UserWithImages { text, images } => {
+                push_part(
+                    &mut list,
+                    "user",
+                    "content",
+                    json!({"type": "text", "text": text}),
+                );
+                for img in images {
+                    push_part(
+                        &mut list,
+                        "user",
+                        "content",
+                        json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.data_base64
+                            }
+                        }),
+                    );
+                }
+            }
             AgentMessage::Assistant {
                 text, tool_calls, ..
             } => {
@@ -366,6 +409,22 @@ fn gemini_body(system: &str, messages: &[AgentMessage], tools: &[ToolDef]) -> Va
     for m in messages {
         match m {
             AgentMessage::User(t) => push_part(&mut contents, "user", "parts", json!({"text": t})),
+            AgentMessage::UserWithImages { text, images } => {
+                push_part(&mut contents, "user", "parts", json!({"text": text}));
+                for img in images {
+                    push_part(
+                        &mut contents,
+                        "user",
+                        "parts",
+                        json!({
+                            "inlineData": {
+                                "mimeType": img.mime_type,
+                                "data": img.data_base64
+                            }
+                        }),
+                    );
+                }
+            }
             AgentMessage::Assistant {
                 text, tool_calls, ..
             } => {
@@ -549,6 +608,17 @@ pub fn parse_agent_response(cfg: &AiProviderConfig, raw: &str) -> Result<Assista
             {
                 text = cleaned;
                 calls = parsed;
+            }
+            if text.trim().is_empty()
+                && calls.is_empty()
+                && v.pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                    == Some("length")
+            {
+                return Err(AiError::Http(
+                    "The model hit its output token limit while thinking and produced no reply. Say \"continue\" or switch to a model with a higher limit."
+                        .into(),
+                ));
             }
             Ok(AssistantTurn {
                 text,
@@ -1324,5 +1394,70 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].name, "app_state");
         assert_eq!(turn.tool_calls[0].input, json!({}));
+    }
+
+    #[test]
+    fn serializes_user_images_for_every_wire() {
+        let msgs = vec![AgentMessage::UserWithImages {
+            text: "What is this error?".into(),
+            images: vec![super::super::types::ImageAttachment {
+                label: "pasted-image-1.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+            }],
+        }];
+        let oai = build_agent_request(
+            &AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek),
+            "S",
+            &msgs,
+            &[],
+            Some("k"),
+        )
+        .unwrap();
+        assert_eq!(
+            oai.body["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let resp = build_agent_request(
+            &AiProviderConfig::default().switched_to(AiProviderKind::OpenAi),
+            "S",
+            &msgs,
+            &[],
+            Some("k"),
+        )
+        .unwrap();
+        assert_eq!(resp.body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(
+            resp.body["input"][0]["content"][1]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let ant = build_agent_request(
+            &AiProviderConfig::default().switched_to(AiProviderKind::Anthropic),
+            "S",
+            &msgs,
+            &[],
+            Some("k"),
+        )
+        .unwrap();
+        assert_eq!(ant.body["messages"][0]["content"][1]["type"], "image");
+        assert_eq!(
+            ant.body["messages"][0]["content"][1]["source"]["media_type"],
+            "image/png"
+        );
+
+        let gem = build_agent_request(
+            &AiProviderConfig::default().switched_to(AiProviderKind::Gemini),
+            "S",
+            &msgs,
+            &[],
+            Some("k"),
+        )
+        .unwrap();
+        assert_eq!(
+            gem.body["contents"][0]["parts"][1]["inlineData"]["mimeType"],
+            "image/png"
+        );
     }
 }

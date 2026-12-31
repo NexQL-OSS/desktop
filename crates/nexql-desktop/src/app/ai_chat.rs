@@ -19,9 +19,9 @@ use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
 use nexql_ai::agent::{
     APP_SERVER, AgentConfig, AgentEvent, AgentMessage, AgentMode, AgentSession, ApprovalRequest,
     CancelToken, ChannelApprover, CliRequest, CommandAction, CommandKind, ContextItem, Decision,
-    HttpCompleter, McpHub, McpLaunch, McpServerConfig, NexqlToolsBackend, PermissionPolicy,
-    ReadOnlyLock, Rule, SlashCommand, StopReason, SuggestedAction, ToolBackend, ToolRouter,
-    TriggerKind, TurnConnection, TurnContext, Usage, active_trigger, all_commands,
+    HttpCompleter, ImageAttachment, McpHub, McpLaunch, McpServerConfig, NexqlToolsBackend,
+    PermissionPolicy, ReadOnlyLock, Rule, SlashCommand, StopReason, SuggestedAction, ToolBackend,
+    ToolRouter, TriggerKind, TurnConnection, TurnContext, Usage, active_trigger, all_commands,
     apply_completion, build_invocation, expand_template, extract_actions, filter_commands,
     load_mcp_servers_merged, parse_slash, prepare_context_item, prepare_item, read_project_rules,
     referenced, render_prompt, render_turn_context, resolve_mcp, run_cli, system_prompt,
@@ -52,6 +52,8 @@ pub(super) const THOUGHT: &str = "thought";
 
 /// Files bigger than this are not attached (about 50k tokens).
 const MAX_ATTACH_BYTES: u64 = 200_000;
+/// Images bigger than this are not attached (5 MiB raw bytes).
+const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 const MAX_ATTACHMENTS: usize = 8;
 const MAX_CHATS_LISTED: usize = 60;
 
@@ -157,6 +159,31 @@ pub(super) enum PopupAction {
     AttachFile,
 }
 
+type DynamicBackendSlot = Arc<std::sync::RwLock<Option<Arc<dyn ToolBackend>>>>;
+
+/// Delegates to a swappable `ToolBackend` so database tools become available
+/// mid-turn as soon as `connect_connection` brings a profile online.
+struct DynamicToolsBackend(DynamicBackendSlot);
+
+#[async_trait::async_trait]
+impl ToolBackend for DynamicToolsBackend {
+    fn tools(&self) -> Vec<nexql_ai::agent::ToolDef> {
+        let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|b| b.tools()).unwrap_or_default()
+    }
+
+    async fn call(&self, name: &str, args: serde_json::Value) -> nexql_ai::agent::ToolResult {
+        let backend = {
+            let guard = self.0.read().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        match backend {
+            Some(b) => b.call(name, args).await,
+            None => nexql_ai::agent::ToolResult::err("no database connection is active"),
+        }
+    }
+}
+
 pub(super) struct AiDrawerState {
     pub items: Vec<ChatItem>,
     pub prompt_input: Entity<TextareaState>,
@@ -190,8 +217,17 @@ pub(super) struct AiDrawerState {
     pub(super) approvals: HashMap<String, (oneshot::Sender<Decision>, Option<WorkspaceKey>)>,
     pub(super) tools: Option<ChatTools>,
     mcp: Option<Arc<McpHub>>,
+    /// Live database backend slot for the active turn, populated mid-turn if
+    /// `connect_connection` brings a database online.
+    live_db_backend: Option<(DynamicBackendSlot, ToolProfile, AgentMode)>,
+    /// True when the user explicitly asked this turn to open/create/keep a tab.
+    pub(super) turn_keep_tabs: bool,
+    /// Tab that was active before this turn started, restored after scratch cleanup.
+    pub(super) turn_prev_tab: Option<Uuid>,
     /// Files the person attached.
     pub files: Vec<ContextItem>,
+    /// Images pasted from the clipboard or attached from disk.
+    pub images: Vec<ImageAttachment>,
     /// Things referenced with `@`.
     pub mentions: Vec<ContextItem>,
     pub popup_index: usize,
@@ -290,7 +326,11 @@ impl AiDrawerState {
             approvals: HashMap::new(),
             tools: None,
             mcp: None,
+            live_db_backend: None,
+            turn_keep_tabs: false,
+            turn_prev_tab: None,
             files: Vec::new(),
+            images: Vec::new(),
             mentions: Vec::new(),
             popup_index: 0,
             popup_off: false,
@@ -355,6 +395,7 @@ struct Transcript {
 struct TurnPlan {
     cfg: nexql_ai::AiProviderConfig,
     user_text: String,
+    images: Vec<ImageAttachment>,
     context: TurnContext,
     session: AgentSession,
     /// Attached live targets: `(scope, effective_access_mode, environment)`.
@@ -363,6 +404,7 @@ struct TurnPlan {
     tool_profile: ToolProfile,
     cache_key: String,
     cached: Option<ChatTools>,
+    db_slot: DynamicBackendSlot,
     mcp: Option<Arc<McpHub>>,
     mcp_configs: Vec<McpServerConfig>,
     rules: Option<String>,
@@ -789,9 +831,34 @@ impl NexqlDesktopApp {
                 || path.display().to_string(),
                 |n| n.to_string_lossy().into(),
             );
-            if self.ai.files.len() >= MAX_ATTACHMENTS {
+            if self.ai.files.len() + self.ai.images.len() >= MAX_ATTACHMENTS {
                 problems.push(format!("At most {MAX_ATTACHMENTS} files per message."));
                 break;
+            }
+            if let Some(mime) = image_mime_for_path(path) {
+                if self.ai.images.iter().any(|i| i.label == name) {
+                    continue;
+                }
+                match std::fs::read(path) {
+                    Ok(bytes) if bytes.is_empty() => {
+                        problems.push(format!("{name}: image is empty."));
+                    }
+                    Ok(bytes) if bytes.len() > MAX_IMAGE_BYTES => {
+                        problems.push(format!("{name}: image exceeds 5 MB limit."));
+                    }
+                    Ok(bytes) => {
+                        use base64::Engine as _;
+                        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                        self.ai.images.push(ImageAttachment {
+                            label: name,
+                            mime_type: mime.to_string(),
+                            data_base64,
+                        });
+                        added += 1;
+                    }
+                    Err(why) => problems.push(format!("{name}: {why}")),
+                }
+                continue;
             }
             if self.ai.files.iter().any(|f| f.label == name) {
                 continue;
@@ -816,9 +883,70 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn attach_clipboard_image(
+        &mut self,
+        image: &gpui_kit::Image,
+        cx: &mut Context<Self>,
+    ) {
+        let (mime, ext) = match image.format {
+            gpui_kit::ImageFormat::Png => ("image/png", "png"),
+            gpui_kit::ImageFormat::Jpeg => ("image/jpeg", "jpg"),
+            gpui_kit::ImageFormat::Webp => ("image/webp", "webp"),
+            gpui_kit::ImageFormat::Gif => ("image/gif", "gif"),
+            _ => {
+                self.ai.note =
+                    Some("Unsupported image format (use PNG, JPEG, WebP, or GIF).".into());
+                cx.notify();
+                return;
+            }
+        };
+        if image.bytes.is_empty() {
+            self.ai.note = Some("Clipboard image is empty.".into());
+            cx.notify();
+            return;
+        }
+        if image.bytes.len() > MAX_IMAGE_BYTES {
+            self.ai.note = Some("Image exceeds 5 MB limit.".into());
+            cx.notify();
+            return;
+        }
+        if self.ai.files.len() + self.ai.images.len() >= MAX_ATTACHMENTS {
+            self.ai.note = Some(format!(
+                "At most {MAX_ATTACHMENTS} attachments per message."
+            ));
+            cx.notify();
+            return;
+        }
+        let mut n = 1usize;
+        let label = loop {
+            let candidate = format!("pasted-image-{n}.{ext}");
+            if !self.ai.images.iter().any(|i| i.label == candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        use base64::Engine as _;
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
+        let kb = (image.bytes.len() + 1023) / 1024;
+        self.ai.images.push(ImageAttachment {
+            label: label.clone(),
+            mime_type: mime.to_string(),
+            data_base64,
+        });
+        self.ai.note = Some(format!("Attached {label} ({kb} KB)."));
+        cx.notify();
+    }
+
     pub(super) fn remove_chat_file(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.ai.files.len() {
             self.ai.files.remove(index);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn remove_chat_image(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.ai.images.len() {
+            self.ai.images.remove(index);
         }
         cx.notify();
     }
@@ -1005,7 +1133,7 @@ impl NexqlDesktopApp {
             return;
         }
         let text = self.ai.prompt_input.read(cx).value().to_string();
-        if text.trim().is_empty() && self.ai.files.is_empty() {
+        if text.trim().is_empty() && self.ai.files.is_empty() && self.ai.images.is_empty() {
             return;
         }
         self.ai
@@ -1092,7 +1220,9 @@ impl NexqlDesktopApp {
     /// (a slash command shows what was typed, the model gets the template).
     fn send_chat(&mut self, text: String, display: Option<String>, cx: &mut Context<Self>) {
         let text = text.trim().to_string();
-        if (text.is_empty() && self.ai.files.is_empty()) || self.ai.busy {
+        if (text.is_empty() && self.ai.files.is_empty() && self.ai.images.is_empty())
+            || self.ai.busy
+        {
             return;
         }
         self.want_schema();
@@ -1111,11 +1241,15 @@ impl NexqlDesktopApp {
 
         let editor_sql = self.editor.read(cx).value().to_string();
         let (items, kept) = self.chat_context(&text, &editor_sql);
-        let ref_labels: Vec<String> = items
+        let images = std::mem::take(&mut self.ai.images);
+        let mut ref_labels: Vec<String> = items
             .iter()
             .filter(|i| i.kind != "editor" || kept.contains(&i.label))
             .map(|i| i.label.clone())
             .collect();
+        for img in &images {
+            ref_labels.push(img.label.clone());
+        }
 
         if self.ai.chat_conns.is_empty() && self.ws.profile.is_some() {
             self.ai.chat_conns.push(self.ws.key());
@@ -1125,7 +1259,11 @@ impl NexqlDesktopApp {
 
         let shown = display.unwrap_or_else(|| text.clone());
         let shown = if shown.is_empty() {
-            "(see the attached files)".to_string()
+            if !images.is_empty() && items.is_empty() {
+                "(see the attached image)".to_string()
+            } else {
+                "(see the attached files)".to_string()
+            }
         } else {
             shown
         };
@@ -1259,6 +1397,8 @@ impl NexqlDesktopApp {
         };
 
         self.ai.turn += 1;
+        self.ai.turn_keep_tabs = user_asked_to_open_tab(&text);
+        self.ai.turn_prev_tab = self.active_tab_id();
         let cancel = CancelToken::new();
         self.ai.cancel = Some(cancel.clone());
         self.ai.busy = true;
@@ -1266,9 +1406,12 @@ impl NexqlDesktopApp {
         self.ai.step_started.clear();
         self.scroll_chat_to_end();
         self.tick_chat(cx);
+        let db_slot: DynamicBackendSlot = Arc::new(std::sync::RwLock::new(None));
+        self.ai.live_db_backend = Some((Arc::clone(&db_slot), tool_profile, self.ai.mode));
         let plan = TurnPlan {
             cfg,
             user_text: text,
+            images,
             context,
             session,
             scopes,
@@ -1276,6 +1419,7 @@ impl NexqlDesktopApp {
             tool_profile,
             cache_key,
             cached,
+            db_slot,
             mcp: self.ai.mcp.clone(),
             mcp_configs,
             rules: read_project_rules(&workspace),
@@ -1285,6 +1429,82 @@ impl NexqlDesktopApp {
         };
         let events = self.events.clone();
         self.env.runtime.spawn(run_turn(plan, events));
+        cx.notify();
+    }
+
+    /// If an agent turn is running and the active connection just came online,
+    /// attach `NexqlToolsBackend` into the turn's live slot so DB tools work
+    /// immediately on the next step without waiting for a new turn.
+    pub(super) fn refresh_live_db_tools(&self) {
+        let Some((slot, tool_profile, mode)) = self.ai.live_db_backend.clone() else {
+            return;
+        };
+        let Some((scope, access, env)) = self.tool_scope_for(&self.ws.key()) else {
+            return;
+        };
+        let effective_mode = if mode == AgentMode::Agent {
+            access
+        } else {
+            AccessMode::Read
+        };
+        let profile = Some(scope.profile.clone());
+        self.env.runtime.spawn(async move {
+            if let Ok(tool_session) =
+                crate::ext::multi_tool_session(vec![(scope, effective_mode, env)], profile).await
+            {
+                let router = nexql_tools::ToolRouter::new(tool_session)
+                    .with_profile(tool_profile)
+                    .with_managed_extension(true);
+                let backend: Arc<dyn ToolBackend> = Arc::new(
+                    NexqlToolsBackend::new(Arc::new(router)).with_host_approved_writes(true),
+                );
+                let mut guard = slot.write().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(backend);
+            }
+        });
+    }
+
+    /// Automatically closes untouched scratch tabs (`run_sql`, `run_readonly_sql`)
+    /// and clears scratch results when a turn finishes, unless the user explicitly
+    /// asked to open/create/keep a tab or interacted with it.
+    pub(super) fn auto_cleanup_bot_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prev_tab = self.ai.turn_prev_tab.take();
+        if self.ai.turn_keep_tabs {
+            self.ai.turn_keep_tabs = false;
+            return;
+        }
+        let untouched = self.bot_marks.untouched_scratch_tabs();
+        if untouched.is_empty() {
+            return;
+        }
+        let mut to_close: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| untouched.contains(&t.id))
+            .map(|(i, _)| i)
+            .collect();
+        if to_close.is_empty() {
+            return;
+        }
+        to_close.sort_unstable_by(|a, b| b.cmp(a));
+        for idx in to_close {
+            self.close_tab(idx, window, cx);
+        }
+        if self.bot_marks.clear_created_results() {
+            self.ws.selected_cell = None;
+            self.ws.table.update(cx, |t, cx| {
+                t.delegate_mut().clear();
+                t.clear_selection(cx);
+                cx.notify();
+            });
+            self.panel_open = false;
+        }
+        if let Some(prev_id) = prev_tab
+            && let Some(prev_idx) = self.tabs.iter().position(|t| t.id == prev_id)
+        {
+            self.select_tab(prev_idx, window, cx);
+        }
         cx.notify();
     }
 
@@ -1586,6 +1806,7 @@ impl NexqlDesktopApp {
     fn on_turn_done(&mut self, done: TurnDone) {
         self.close_reasoning();
         self.ai.busy = false;
+        self.ai.live_db_backend = None;
         self.ai.turn_started = None;
         self.ai.step_started.clear();
         self.ai.cancel = None;
@@ -1955,6 +2176,8 @@ impl NexqlDesktopApp {
         self.ai.pending_approval = None;
         self.ai.what_if = None;
         self.ai.files.clear();
+        self.ai.images.clear();
+        self.ai.live_db_backend = None;
         self.ai.mentions.clear();
         self.ai.expanded.clear();
         self.ai.usage = Usage::default();
@@ -2114,7 +2337,19 @@ impl NexqlDesktopApp {
         if !self.tab_matches(cx) {
             return;
         }
+        let can_delegate_to_agent = self.ai.mode == AgentMode::Agent
+            && self.env.settings.ai.kind != AiProviderKind::Offline
+            && !self.ai.busy;
         let Some(live) = self.live() else {
+            if can_delegate_to_agent {
+                self.send_ai_prompt(
+                    format!(
+                        "Connect to the database if needed and test this proposed index with hypopg against the query from this conversation (install hypopg if missing, and compare EXPLAIN costs before and after):\n\n```sql\n{index_ddl}\n```"
+                    ),
+                    cx,
+                );
+                return;
+            }
             self.ai_error("Connect to PostgreSQL first to run hypopg what-if evaluation.");
             cx.notify();
             return;
@@ -2122,6 +2357,15 @@ impl NexqlDesktopApp {
         let session = Arc::clone(&live.meta);
         let query_sql = self.editor.read(cx).value().to_string();
         if query_sql.trim().is_empty() {
+            if can_delegate_to_agent {
+                self.send_ai_prompt(
+                    format!(
+                        "Test this proposed index with hypopg against the query from this conversation (install hypopg if missing, and compare EXPLAIN costs before and after):\n\n```sql\n{index_ddl}\n```"
+                    ),
+                    cx,
+                );
+                return;
+            }
             self.ai_error(
                 "Put the target SELECT query in the active SQL editor before running hypopg what-if.",
             );
@@ -2337,6 +2581,36 @@ pub(super) fn chat_title(first_message: &str) -> String {
     truncate_chars(line.trim(), 60)
 }
 
+fn user_asked_to_open_tab(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "open ",
+        "new tab",
+        "create tab",
+        "in my editor",
+        "in the editor",
+        "saved query",
+        "keep the tab",
+        "leave it open",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
 fn read_text_attachment(path: &Path) -> Result<String, String> {
     let ext = path
         .extension()
@@ -2366,6 +2640,14 @@ fn transcript_text(messages: &[AgentMessage]) -> String {
         match m {
             AgentMessage::User(t) => {
                 out.push_str(&format!("User: {}\n\n", truncate_chars(t, 3000)))
+            }
+            AgentMessage::UserWithImages { text, images } => {
+                let tags = images
+                    .iter()
+                    .map(|img| format!("[image: {}]", img.label))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                out.push_str(&format!("User: {} {tags}\n\n", truncate_chars(text, 3000)));
             }
             AgentMessage::Assistant {
                 text, tool_calls, ..
@@ -2663,6 +2945,7 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
     let TurnPlan {
         cfg,
         user_text,
+        images,
         mut context,
         mut session,
         scopes,
@@ -2670,6 +2953,7 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
         tool_profile,
         cache_key,
         cached,
+        db_slot,
         mcp,
         mcp_configs,
         rules,
@@ -2680,10 +2964,24 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
     let mut notes: Vec<String> = Vec::new();
 
     if cfg.kind.is_cli() {
+        let cli_text = if images.is_empty() {
+            user_text.clone()
+        } else {
+            let names = images
+                .iter()
+                .map(|i| format!("[Attached image: {}]", i.label))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if user_text.trim().is_empty() {
+                names
+            } else {
+                format!("{user_text}\n{names}")
+            }
+        };
         let (agent_tx, forwarder) = forward_agent_events(events.clone(), turn);
         let result = run_external(ExternalTurn {
             cfg: &cfg,
-            user_text: &user_text,
+            user_text: &cli_text,
             context,
             session: &mut session,
             scopes,
@@ -2732,7 +3030,8 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
         Some(t) => (t, None),
         None => {
             let mut backends: Vec<Arc<dyn ToolBackend>> = Vec::new();
-            if !scopes.is_empty() {
+            let had_scopes = !scopes.is_empty();
+            if had_scopes {
                 let targets: Vec<(String, String)> = scopes
                     .iter()
                     .map(|(s, _, _)| (s.profile.clone(), s.database.clone()))
@@ -2756,13 +3055,17 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
                             )
                             .await;
                         }
-                        backends.push(backend);
+                        let mut guard = db_slot.write().unwrap_or_else(|e| e.into_inner());
+                        *guard = Some(backend as Arc<dyn ToolBackend>);
                     }
                     Err(why) => notes.push(format!(
                         "Could not open the database tools ({why}). Answering without them."
                     )),
                 }
             }
+            // Always register the dynamic DB backend slot so mid-turn
+            // `connect_connection` exposes database tools immediately.
+            backends.push(Arc::new(DynamicToolsBackend(Arc::clone(&db_slot))));
             if let Some(hub) = &mcp {
                 backends.push(hub.clone() as Arc<dyn ToolBackend>);
             }
@@ -2815,8 +3118,9 @@ async fn run_turn(plan: TurnPlan, events: mpsc::UnboundedSender<UiEvent>) {
 
     let approver = ChannelApprover { requests: ask_tx };
     let result = session
-        .run_turn(
+        .run_turn_with_images(
             &message,
+            images,
             &completer,
             &tools.router,
             &approver,

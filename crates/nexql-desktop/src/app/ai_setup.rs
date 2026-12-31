@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use gpui_kit::component::input::InputState;
-use gpui_kit::{AppContext as _, Context, Entity, Window};
+use gpui_kit::{AppContext as _, Context, Entity, ScrollHandle, Window};
 use nexql_ai::gateway::{self, GatewaySession, GithubPoll};
 use nexql_ai::{AiClient, AiProviderConfig, AiProviderKind, resolve_effective_api_key};
 
@@ -20,6 +20,12 @@ pub(super) struct AiSetup {
     pub key_input: Entity<InputState>,
     /// The search box of the model picker in the chat.
     pub model_search: Entity<InputState>,
+    /// Whether the model dropdown combobox in AI Settings is open.
+    pub model_menu_open: bool,
+    /// Search/custom-id input inside the AI Settings model dropdown combobox.
+    pub settings_model_search: Entity<InputState>,
+    /// Persistent scroll handle for the AI Settings model dropdown list.
+    pub settings_model_scroll: ScrollHandle,
     pub saved_keys: BTreeMap<AiProviderKind, KeyHome>,
     pub keys_scanned: bool,
     pub models: BTreeMap<AiProviderKind, Vec<String>>,
@@ -67,11 +73,16 @@ impl AiSetup {
                 .placeholder("Paste your API key")
                 .masked(true)
         });
-        let model_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Search models and providers"));
+        let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
+        let settings_model_search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search models or type a custom id…")
+        });
         Self {
             key_input,
             model_search,
+            model_menu_open: false,
+            settings_model_search,
+            settings_model_scroll: ScrollHandle::new(),
             saved_keys: BTreeMap::new(),
             keys_scanned: false,
             models: BTreeMap::new(),
@@ -88,10 +99,92 @@ impl AiSetup {
 
     /// Forgets what was learned about the previous provider.
     pub fn reset_for_provider(&mut self) {
+        self.model_menu_open = false;
+        self.settings_model_scroll = ScrollHandle::new();
         self.model_note = None;
         self.test = None;
         self.key_note = None;
         self.nexql.note = None;
+    }
+}
+
+/// Human-friendly display metadata for a model entry in the chat picker and
+/// the AI settings page.
+pub(super) struct ModelMeta {
+    pub title: String,
+    pub subtitle: Option<&'static str>,
+    pub badge: Option<&'static str>,
+}
+
+/// Maps a `(provider, model)` pair to its display title, one-line description,
+/// and optional tier/locality badge.
+pub(super) fn model_meta(kind: AiProviderKind, model: Option<&str>) -> ModelMeta {
+    match (kind, model) {
+        (AiProviderKind::NexqlFree, Some("smart")) => ModelMeta {
+            title: "Smart".into(),
+            subtitle: Some("Fast everyday SQL and answers"),
+            badge: Some("Free"),
+        },
+        (AiProviderKind::NexqlFree, Some("engineer")) => ModelMeta {
+            title: "Engineer".into(),
+            subtitle: Some("Deeper query tuning and analysis"),
+            badge: Some("Sponsor"),
+        },
+        (AiProviderKind::NexqlFree, Some("architect")) => ModelMeta {
+            title: "Architect".into(),
+            subtitle: Some("Complex schemas and migrations"),
+            badge: Some("Singularity"),
+        },
+        (AiProviderKind::Offline, _) => ModelMeta {
+            title: "Offline advisor".into(),
+            subtitle: Some("Local rules for plans and indexes · no network"),
+            badge: Some("Local"),
+        },
+        (k, Some("auto")) if k.is_cli() => ModelMeta {
+            title: "Auto".into(),
+            subtitle: Some("Use the CLI's default model"),
+            badge: Some("CLI"),
+        },
+        (AiProviderKind::ClaudeCode, Some("opus")) => ModelMeta {
+            title: "Opus".into(),
+            subtitle: Some("Most capable for complex tasks"),
+            badge: None,
+        },
+        (AiProviderKind::ClaudeCode, Some("sonnet")) => ModelMeta {
+            title: "Sonnet".into(),
+            subtitle: Some("Balanced speed and intelligence"),
+            badge: None,
+        },
+        (AiProviderKind::ClaudeCode, Some("haiku")) => ModelMeta {
+            title: "Haiku".into(),
+            subtitle: Some("Fastest for quick questions"),
+            badge: None,
+        },
+        (AiProviderKind::Anthropic, Some(m)) if m.contains("opus") => ModelMeta {
+            title: m.to_string(),
+            subtitle: Some("Most capable for complex tasks"),
+            badge: None,
+        },
+        (AiProviderKind::Anthropic, Some(m)) if m.contains("sonnet") => ModelMeta {
+            title: m.to_string(),
+            subtitle: Some("Balanced speed and intelligence"),
+            badge: None,
+        },
+        (AiProviderKind::Anthropic, Some(m)) if m.contains("haiku") => ModelMeta {
+            title: m.to_string(),
+            subtitle: Some("Fastest for quick questions"),
+            badge: None,
+        },
+        (k, None) => ModelMeta {
+            title: format!("Use {}", k.short_label()),
+            subtitle: Some(k.blurb()),
+            badge: k.is_local().then_some("Local"),
+        },
+        (k, Some(m)) => ModelMeta {
+            title: m.to_string(),
+            subtitle: None,
+            badge: k.is_local().then_some("Local"),
+        },
     }
 }
 

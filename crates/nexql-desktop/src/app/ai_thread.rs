@@ -17,7 +17,7 @@ use gpui_kit::{
     Styled as _, Window, div, linear_color_stop, linear_gradient, prelude::FluentBuilder as _,
     relative,
 };
-use nexql_ai::agent::{Decision, SuggestedAction, strip_actions_for_display};
+use nexql_ai::agent::{AgentMode, Decision, SuggestedAction, strip_actions_for_display};
 use nexql_planner::ApprovalCard;
 
 use super::ai_chat::{ChatItem, ResultPreview, THOUGHT, ToolStatus, truncate_chars};
@@ -548,6 +548,8 @@ impl NexqlDesktopApp {
         let lower = text.to_lowercase();
         let setup_hint =
             lower.contains("key") || lower.contains("configured") || lower.contains("401");
+        let hypopg_missing = lower.contains("hypopg")
+            && (lower.contains("not installed") || lower.contains("create extension hypopg"));
         h_flex()
             .px_3()
             .py_2p5()
@@ -568,18 +570,46 @@ impl NexqlDesktopApp {
                     .min_w_0()
                     .gap_1p5()
                     .child(div().text_small().child(text.to_string()))
-                    .when(setup_hint, |el| {
+                    .when(setup_hint || hypopg_missing, |el| {
                         el.child(
-                            h_flex().child(
-                                self.button(
-                                    ("ai-err-setup", idx),
-                                    "Open bot settings",
-                                    Btn::Normal,
-                                )
-                                .on_click(
-                                    cx.listener(|this, _, _, cx| this.host_open_ai_settings(cx)),
-                                ),
-                            ),
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .when(hypopg_missing, |row| {
+                                    row.child(
+                                        self.icon_label_button(
+                                            ("ai-err-hypopg", idx),
+                                            LucideIcon::Wrench,
+                                            "Install hypopg with Agent",
+                                            if self.ai.busy {
+                                                Btn::Disabled
+                                            } else {
+                                                Btn::Normal
+                                            },
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.ai.busy {
+                                                this.set_ai_mode(AgentMode::Agent, cx);
+                                                this.send_ai_prompt(
+                                                    "Install the `hypopg` extension on the active database (`CREATE EXTENSION IF NOT EXISTS hypopg;`) and confirm it is ready for hypothetical index testing.".into(),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                    )
+                                })
+                                .when(setup_hint, |row| {
+                                    row.child(
+                                        self.button(
+                                            ("ai-err-setup", idx),
+                                            "Open bot settings",
+                                            Btn::Normal,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.host_open_ai_settings(cx)
+                                        })),
+                                    )
+                                }),
                         )
                     }),
             )

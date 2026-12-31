@@ -12,7 +12,9 @@ use tokio::sync::{mpsc::UnboundedSender, watch};
 use super::backend::ToolRouter;
 use super::permissions::{AgentMode, Decision, PermissionPolicy, Verdict};
 use super::sse::{SseParser, StreamAccumulator};
-use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, Usage};
+use super::types::{
+    AgentMessage, AssistantTurn, ImageAttachment, ToolCall, ToolDef, ToolResult, Usage,
+};
 use super::wire::{build_agent_request, parse_agent_response};
 use crate::error::AiError;
 use crate::privacy::{
@@ -384,9 +386,40 @@ impl AgentSession {
         events: &UnboundedSender<AgentEvent>,
         cancel: &CancelToken,
     ) -> Result<StopReason, AiError> {
+        self.run_turn_with_images(
+            user_text,
+            Vec::new(),
+            completer,
+            router,
+            approver,
+            events,
+            cancel,
+        )
+        .await
+    }
+
+    /// Runs one user turn with optional attached images.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_turn_with_images(
+        &mut self,
+        user_text: &str,
+        images: Vec<ImageAttachment>,
+        completer: &dyn Completer,
+        router: &ToolRouter,
+        approver: &dyn Approver,
+        events: &UnboundedSender<AgentEvent>,
+        cancel: &CancelToken,
+    ) -> Result<StopReason, AiError> {
         self.config.boundary.check_provider(self.config.provider)?;
         let (clean, _) = redact_phi_patterns(user_text.trim());
-        self.messages.push(AgentMessage::User(clean));
+        self.messages.push(if images.is_empty() {
+            AgentMessage::User(clean)
+        } else {
+            AgentMessage::UserWithImages {
+                text: clean,
+                images,
+            }
+        });
         // Calls that failed in this turn, by name and arguments.
         let mut failed: HashMap<String, String> = HashMap::new();
 
@@ -530,27 +563,11 @@ impl AgentSession {
         }
 
         // The transcript must not end on tool results with no reply after
-        // them, or the next turn is malformed for some providers.
+        // them, or the next turn is malformed for some providers. Avoid
+        // repeating the previous assistant bubble's text verbatim.
         let steps = self.config.max_steps.max(1);
-        let last_text = self
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| match m {
-                AgentMessage::Assistant { text, .. } if !text.trim().is_empty() => {
-                    Some(text.clone())
-                }
-                _ => None,
-            })
-            .unwrap_or_default();
-        let text = if last_text.is_empty() {
-            format!(
-                "I stopped after {steps} rounds of tool calls without an answer. Ask me to \
-                 continue, or narrow the question."
-            )
-        } else {
-            format!("{last_text}\n\n(Stopped after {steps} rounds of tool calls.)")
-        };
+        let text =
+            format!("Stopped after {steps} rounds of tool calls. Say \"continue\" to keep going.");
         let _ = events.send(AgentEvent::Text(text.clone()));
         self.messages.push(AgentMessage::Assistant {
             text,

@@ -54,6 +54,12 @@ struct BotMark {
 pub(super) struct BotMarks {
     list: Vec<BotMark>,
     seq: usize,
+    /// SQL tabs created by the bot itself (never tabs that existed before).
+    created_tabs: Vec<Uuid>,
+    /// Scratch tabs created automatically to run/verify SQL (`run_sql`, `run_readonly_sql`).
+    scratch_tabs: Vec<Uuid>,
+    /// True while the current results panel holds scratch output opened by the bot.
+    created_results: bool,
 }
 
 impl BotMarks {
@@ -74,6 +80,34 @@ impl BotMarks {
     pub fn has(&self, surface: BotSurface) -> bool {
         self.get(surface).is_some()
     }
+
+    /// True when `id` was created by the bot and the user has not edited/claimed it.
+    pub fn is_bot_created_tab(&self, id: Uuid) -> bool {
+        self.created_tabs.contains(&id) && self.get(BotSurface::Tab(id)).is_some_and(|m| !m.used)
+    }
+
+    /// All open tabs created by the bot that the user has not touched.
+    pub fn untouched_created_tabs(&self) -> Vec<Uuid> {
+        self.created_tabs
+            .iter()
+            .copied()
+            .filter(|id| self.get(BotSurface::Tab(*id)).is_some_and(|m| !m.used))
+            .collect()
+    }
+
+    /// All open scratch tabs (`run_sql` / `run_readonly_sql`) that the user has not touched.
+    pub fn untouched_scratch_tabs(&self) -> Vec<Uuid> {
+        self.scratch_tabs
+            .iter()
+            .copied()
+            .filter(|id| self.get(BotSurface::Tab(*id)).is_some_and(|m| !m.used))
+            .collect()
+    }
+
+    /// Returns whether the bot opened the current results and clears the flag.
+    pub fn clear_created_results(&mut self) -> bool {
+        std::mem::take(&mut self.created_results)
+    }
 }
 
 /// What was on screen before a bot command, to see what it opened.
@@ -91,7 +125,7 @@ pub(super) struct Before {
 }
 
 impl NexqlDesktopApp {
-    fn active_tab_id(&self) -> Option<Uuid> {
+    pub(super) fn active_tab_id(&self) -> Option<Uuid> {
         self.tabs.get(self.active_tab).map(|t| t.id)
     }
 
@@ -138,15 +172,27 @@ impl NexqlDesktopApp {
                 || (name == "switch_tab" && before.active_tab != Some(tab)))
         {
             self.bot_marks.add(BotSurface::Tab(tab));
+            if !before.tabs.contains(&tab) && !self.bot_marks.created_tabs.contains(&tab) {
+                self.bot_marks.created_tabs.push(tab);
+                if matches!(name, "run_sql" | "run_readonly_sql")
+                    && !self.bot_marks.scratch_tabs.contains(&tab)
+                {
+                    self.bot_marks.scratch_tabs.push(tab);
+                }
+            }
         }
         // Running a query always shows Results; the new tab says enough.
         let ran = reopened(&["run_sql", "run_readonly_sql", "app_action"]);
+        if self.panel_open && ran {
+            self.bot_marks.created_results = true;
+        }
         if self.panel_open
             && !ran
             && (self.active_result_tab != before.result_tab || !before.panel_open)
         {
             self.bot_marks
                 .add(BotSurface::ResultTab(self.active_result_tab));
+            self.bot_marks.created_results = true;
         }
     }
 
@@ -164,6 +210,11 @@ impl NexqlDesktopApp {
         let (rail, result_tab) = (self.active_rail, self.active_result_tab);
         let panel_open = self.panel_open;
         let tabs: Vec<Uuid> = self.tabs.iter().map(|t| t.id).collect();
+        self.bot_marks.created_tabs.retain(|id| tabs.contains(id));
+        self.bot_marks.scratch_tabs.retain(|id| tabs.contains(id));
+        if !panel_open {
+            self.bot_marks.created_results = false;
+        }
         self.bot_marks.list.retain(|m| match m.surface {
             BotSurface::ConnectionForm => conn,
             BotSurface::DdlDialog => ddl,
@@ -189,6 +240,10 @@ impl NexqlDesktopApp {
         // A page's mark stays, unseen: it keeps the chat beside Settings.
         if !surface.is_dialog() && !matches!(surface, BotSurface::Page(_)) {
             self.bot_marks.list.retain(|m| m.surface != surface);
+        }
+        if let BotSurface::Tab(id) = surface {
+            self.bot_marks.created_tabs.retain(|t| *t != id);
+            self.bot_marks.scratch_tabs.retain(|t| *t != id);
         }
         cx.notify();
     }

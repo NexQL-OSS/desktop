@@ -81,6 +81,16 @@ impl NexqlToolsBackend {
     }
 }
 
+fn augment_access_mode_error(text: String) -> String {
+    if text.contains("this client cannot show an approval prompt (MCP elicitation)") {
+        format!(
+            "{text}\n\n[NexQL Desktop] Explain to the user which access mode is required (e.g. switch the connection to ADMIN in the title bar / connection badge) and give them the exact SQL command in a ```sql block so they can run it themselves or retry after switching. Do not mention MCP elicitation or other clients."
+        )
+    } else {
+        text
+    }
+}
+
 #[async_trait]
 impl ToolBackend for NexqlToolsBackend {
     fn tools(&self) -> Vec<ToolDef> {
@@ -96,7 +106,12 @@ impl ToolBackend for NexqlToolsBackend {
         }
         let outcome = self.router.call(name, args).await;
         if outcome.is_error {
-            ToolResult::err(outcome.text)
+            let text = if self.host_approved_writes {
+                augment_access_mode_error(outcome.text)
+            } else {
+                outcome.text
+            };
+            ToolResult::err(text)
         } else {
             ToolResult::ok(outcome.text)
         }
@@ -124,5 +139,18 @@ mod tests {
             NexqlToolsBackend::profile_token_estimate(ToolProfile::Query)
                 < NexqlToolsBackend::profile_token_estimate(ToolProfile::Full)
         );
+    }
+
+    #[test]
+    fn augments_access_mode_elicitation_errors() {
+        let raw = "tool execution failed: Needs the user's approval in a prompt: apply DDL (CreateExtensionStmt). It was not run because it needs admin access and this connection is set to write, and this client cannot show an approval prompt (MCP elicitation).";
+        let out = augment_access_mode_error(raw.to_string());
+        assert!(out.starts_with(raw));
+        assert!(out.contains("[NexQL Desktop]"));
+        assert!(out.contains("ADMIN"));
+        assert!(out.contains("```sql"));
+
+        let other = "ERROR 42P01: relation does not exist";
+        assert_eq!(augment_access_mode_error(other.to_string()), other);
     }
 }

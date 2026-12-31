@@ -30,9 +30,21 @@ pub struct ToolCall {
     pub signature: Option<String>,
 }
 
+/// An image attached to a user message (e.g. pasted from the clipboard).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub label: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AgentMessage {
     User(String),
+    UserWithImages {
+        text: String,
+        images: Vec<ImageAttachment>,
+    },
     Assistant {
         text: String,
         tool_calls: Vec<ToolCall>,

@@ -4,20 +4,21 @@
 use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _,
+    Anchor, AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window,
+    anchored, deferred, div, prelude::FluentBuilder as _,
 };
 use nexql_ai::{AiProviderKind, Wire};
 use nexql_state::PrivacyMode;
 
 use super::{parse_budget, valid_env_name};
 use crate::app::NexqlDesktopApp;
-use crate::app::ai_setup::key_status;
-use crate::app::ui::{Btn, TextScale as _};
+use crate::app::ai_setup::{key_status, model_meta};
+use crate::app::ui::{Btn, RADIUS, TextScale as _};
 
 impl NexqlDesktopApp {
     /// Switches provider, keeping the model last used with each one.
@@ -137,6 +138,7 @@ impl NexqlDesktopApp {
         if let Err(why) = self.host_set_ai_config(config, cx) {
             self.settings_note = format!("Could not save settings: {why}");
         }
+        self.ai_setup.model_menu_open = false;
         self.sync_ai_form(window, cx);
         cx.notify();
     }
@@ -184,33 +186,22 @@ impl NexqlDesktopApp {
         hint: Option<&'static str>,
         input: &Entity<gpui_kit::component::input::InputState>,
     ) -> gpui_kit::Div {
-        h_flex()
-            .gap_3()
-            .items_start()
-            .child(
-                v_flex()
-                    .w(zpx(170.))
-                    .flex_shrink_0()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_small()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(self.c(self.palette.fg1))
-                            .child(label),
-                    )
-                    .when_some(hint, |el, h| el.child(self.muted(h))),
-            )
+        v_flex()
+            .w_full()
+            .gap_1()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(input).aria_label(label).small()),
+                    .text_small()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.c(self.palette.fg1))
+                    .child(label),
             )
+            .child(Input::new(input).aria_label(label).small())
+            .when_some(hint, |el, h| el.child(self.muted(h)))
     }
 
-    /// Every provider as a pill, grouped by where it runs. The dot says
-    /// whether it can answer now; hovering says why.
+    /// Left master-detail rail: every provider grouped by where it runs. The
+    /// dot says whether it can answer now; hovering says why.
     fn render_provider_picker(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let ai = &self.env.settings.ai;
         let group_of = |k: AiProviderKind| match k {
@@ -219,17 +210,27 @@ impl NexqlDesktopApp {
             k if k.needs_key() => 2,
             _ => 3,
         };
-        let mut out = v_flex().w_full().gap_2();
-        for (group, title) in [
-            "NexQL",
-            "Command line agents",
-            "Cloud APIs",
-            "Local and other",
-        ]
-        .into_iter()
-        .enumerate()
+        let mut out = v_flex()
+            .w(zpx(208.))
+            .flex_shrink_0()
+            .p_2()
+            .gap_0p5()
+            .border_r_1()
+            .border_color(self.c(self.palette.border));
+        for (group, title) in ["NEXQL", "CLI AGENTS", "CLOUD APIS", "LOCAL & OTHER"]
+            .into_iter()
+            .enumerate()
         {
-            let mut pills = h_flex().flex_1().min_w_0().flex_wrap().gap_1p5();
+            out = out.child(
+                div()
+                    .px_2()
+                    .pt(if group == 0 { zpx(2.) } else { zpx(10.) })
+                    .pb_1()
+                    .text_label()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(self.c(self.palette.fg_muted))
+                    .child(title),
+            );
             for (idx, kind) in AiProviderKind::ALL.into_iter().enumerate() {
                 if group_of(kind) != group {
                     continue;
@@ -237,7 +238,7 @@ impl NexqlDesktopApp {
                 let selected = ai.kind == kind;
                 let (status, ready) = key_status(&self.ai_setup, ai, kind);
                 let hover = self.hover_bg();
-                pills = pills.child(
+                out = out.child(
                     h_flex()
                         .id(("ai-prov", idx))
                         .control(
@@ -245,27 +246,25 @@ impl NexqlDesktopApp {
                             format!("{}, {status}", kind.short_label()),
                         )
                         .aria_toggled(selected.into())
-                        .gap_1p5()
+                        .gap_2()
                         .items_center()
                         .px_2()
-                        .h(zpx(24.))
-                        .rounded(zpx(12.))
-                        .border_1()
+                        .py_1p5()
+                        .rounded(zpx(RADIUS))
                         .text_small()
                         .cursor_pointer()
                         .when(selected, |el| {
-                            el.border_color(self.ca(self.palette.accent, 0.7))
-                                .bg(self.ca(self.palette.accent, 0.14))
+                            el.bg(self.selected_bg())
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(self.c(self.palette.accent))
                         })
                         .when(!selected, |el| {
-                            el.border_color(self.c(self.palette.border))
-                                .text_color(self.c(if ready {
-                                    self.palette.fg0
-                                } else {
-                                    self.palette.fg_muted
-                                }))
-                                .hover(move |s| s.bg(hover))
+                            el.text_color(self.c(if ready {
+                                self.palette.fg0
+                            } else {
+                                self.palette.fg_muted
+                            }))
+                            .hover(move |s| s.bg(hover))
                         })
                         .child(self.dot(
                             self.c(if ready {
@@ -275,26 +274,19 @@ impl NexqlDesktopApp {
                             }),
                             6.,
                         ))
-                        .child(kind.short_label())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(kind.short_label()),
+                        )
                         .tooltip(move |window, cx| Tooltip::new(status).build(window, cx))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.pick_ai_provider(kind, window, cx)
                         })),
                 );
             }
-            out = out.child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(
-                        div()
-                            .w(zpx(170.))
-                            .flex_shrink_0()
-                            .pt(zpx(3.))
-                            .child(self.muted(title)),
-                    )
-                    .child(pills),
-            );
         }
         out
     }
@@ -325,20 +317,37 @@ impl NexqlDesktopApp {
             )),
         };
         v_flex()
-            .gap_2()
+            .w_full()
+            .gap_1p5()
             .child(
                 h_flex()
-                    .gap_3()
                     .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .w(zpx(170.))
-                            .flex_shrink_0()
+                            .flex_1()
                             .text_small()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(self.c(self.palette.fg1))
                             .child("API key"),
                     )
+                    .when(saved.is_some(), |el| {
+                        el.child(
+                            self.button("ai-key-remove", "Remove key", Btn::Ghost)
+                                .on_click(cx.listener(|this, _, _, cx| this.remove_ai_key(cx))),
+                        )
+                    })
+                    .when(!key_url.is_empty(), |el| {
+                        el.child(
+                            self.button("ai-key-get", "Get a key", Btn::Ghost)
+                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(key_url))),
+                        )
+                    }),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&setup.key_input)
@@ -364,38 +373,12 @@ impl NexqlDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| this.save_ai_key(cx))),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(div().w(zpx(170.)).flex_shrink_0())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .when_some(
-                                self.render_note(&setup.key_note)
-                                    .or_else(|| self.render_note(&status_line)),
-                                |el, n| el.child(n),
-                            )
-                            .child(self.muted(
-                                "Stored in your OS keyring, never in settings.json or logs.",
-                            )),
-                    )
-                    .when(saved.is_some(), |el| {
-                        el.child(
-                            self.button("ai-key-remove", "Remove key", Btn::Ghost)
-                                .on_click(cx.listener(|this, _, _, cx| this.remove_ai_key(cx))),
-                        )
-                    })
-                    .when(!key_url.is_empty(), |el| {
-                        el.child(
-                            self.button("ai-key-get", "Get a key", Btn::Ghost)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(key_url))),
-                        )
-                    }),
+            .when_some(
+                self.render_note(&setup.key_note)
+                    .or_else(|| self.render_note(&status_line)),
+                |el, n| el.child(n),
             )
+            .child(self.muted("Stored in your OS keyring, never in settings.json or logs."))
     }
 
     /// NexQL AI has no key to paste: free users sign in with GitHub, paid
@@ -411,101 +394,94 @@ impl NexqlDesktopApp {
                 "Not signed in. Free models need a GitHub or NexQL sign-in, no card and no API key.".into(),
             )),
         };
-        let label = |text: &'static str| {
-            div()
-                .w(zpx(170.))
-                .flex_shrink_0()
-                .text_small()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(self.c(self.palette.fg1))
-                .child(text)
-        };
-        let mut block = v_flex().gap_2().child(
-            h_flex()
-                .gap_3()
-                .items_start()
-                .child(label("Account"))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .when_some(
-                            self.render_note(&account.note)
-                                .or_else(|| self.render_note(&status)),
-                            |el, n| el.child(n),
-                        )
-                        .when_some(account.code.clone(), |el, (code, uri)| {
-                            el.child(self.muted(format!(
-                                "Enter {code} at {uri} to finish. The page opened in your browser."
-                            )))
-                        }),
-                ),
-        );
+        let mut block = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                div()
+                    .text_small()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.c(self.palette.fg1))
+                    .child("Account"),
+            )
+            .when_some(
+                self.render_note(&account.note)
+                    .or_else(|| self.render_note(&status)),
+                |el, n| el.child(n),
+            )
+            .when_some(account.code.clone(), |el, (code, uri)| {
+                el.child(self.muted(format!(
+                    "Enter {code} at {uri} to finish. The page opened in your browser."
+                )))
+            });
         if account.who.is_some() {
             return block.child(
-                h_flex()
-                    .gap_3()
-                    .child(div().w(zpx(170.)).flex_shrink_0())
-                    .child(
-                        self.button("nexql-ai-sign-out", "Sign out", Btn::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_out(cx))),
-                    ),
+                h_flex().child(
+                    self.button("nexql-ai-sign-out", "Sign out", Btn::Ghost)
+                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_out(cx))),
+                ),
             );
         }
         block = block
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(label("Free"))
-                    .child(
-                        self.button(
-                            "nexql-ai-github",
-                            if account.busy {
-                                "Waiting for GitHub…"
-                            } else {
-                                "Sign in with GitHub"
-                            },
-                            if account.busy { Btn::Disabled } else { Btn::Primary },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_github(cx))),
-                    ),
+                h_flex().gap_2().items_center().child(
+                    self.button(
+                        "nexql-ai-github",
+                        if account.busy {
+                            "Waiting for GitHub…"
+                        } else {
+                            "Sign in with GitHub"
+                        },
+                        if account.busy {
+                            Btn::Disabled
+                        } else {
+                            Btn::Primary
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_github(cx))),
+                ),
             )
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(label("License key"))
+                v_flex()
+                    .gap_1()
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.ai_setup.key_input)
-                                .aria_label("NexQL license key")
-                                .small()
-                                .mask_toggle(),
-                        ),
+                        div()
+                            .text_small()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(self.c(self.palette.fg1))
+                            .child("License key"),
                     )
                     .child(
-                        self.button(
-                            "nexql-ai-license",
-                            "Sign in",
-                            if typed && !account.busy {
-                                Btn::Primary
-                            } else {
-                                Btn::Disabled
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_license(cx))),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.ai_setup.key_input)
+                                        .aria_label("NexQL license key")
+                                        .small()
+                                        .mask_toggle(),
+                                ),
+                            )
+                            .child(
+                                self.button(
+                                    "nexql-ai-license",
+                                    "Sign in",
+                                    if typed && !account.busy {
+                                        Btn::Primary
+                                    } else {
+                                        Btn::Disabled
+                                    },
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.nexql_sign_in_license(cx)),
+                                ),
+                            ),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().w(zpx(170.)).flex_shrink_0())
-                    .child(self.muted(
-                        "Sponsor and Singularity plans sign in with their license key. The session is stored in your OS keyring, never in settings.json or logs.",
-                    )),
-            );
+            .child(self.muted(
+                "Sponsor and Singularity plans sign in with their license key. The session is stored in your OS keyring, never in settings.json or logs.",
+            ));
         block
     }
 
@@ -513,9 +489,13 @@ impl NexqlDesktopApp {
         let ai = &self.env.settings.ai;
         let kind = ai.kind;
         let setup = &self.ai_setup;
-        let typed = self
-            .form_value(&self.settings_form.ai_model, cx)
-            .to_lowercase();
+        let raw_query = setup
+            .settings_model_search
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let query = raw_query.to_lowercase();
         let fetched = setup.models.get(&kind);
         let pool: Vec<String> = match fetched {
             Some(models) => models.clone(),
@@ -525,99 +505,306 @@ impl NexqlDesktopApp {
                 .map(|m| m.to_string())
                 .collect(),
         };
+        let total = pool.len();
         let shown: Vec<String> = pool
             .into_iter()
-            .filter(|m| typed.is_empty() || m.to_lowercase().contains(&typed) || *m == ai.model)
-            .take(24)
+            .filter(|m| {
+                if query.is_empty() {
+                    return true;
+                }
+                let meta = model_meta(kind, Some(m.as_str()));
+                let text = format!(
+                    "{} {} {}",
+                    m.to_lowercase(),
+                    meta.title.to_lowercase(),
+                    meta.subtitle.unwrap_or("").to_lowercase()
+                );
+                query.split_whitespace().all(|word| text.contains(word))
+            })
             .collect();
-        let mut chips = h_flex().w_full().flex_wrap().gap_1p5();
-        for (idx, model) in shown.into_iter().enumerate() {
-            let active = model == ai.model;
-            let pick = model.clone();
-            let hover = self.hover_bg();
-            chips = chips.child(
+        let source_label = if fetched.is_some() {
+            format!("From provider · {total}")
+        } else if total > 0 {
+            "Suggested".into()
+        } else {
+            "Type a custom model id".into()
+        };
+        let active_id = if ai.model.is_empty() {
+            kind.default_model()
+        } else {
+            ai.model.as_str()
+        };
+        let active_meta = model_meta(kind, Some(active_id));
+        let hover = self.hover_bg();
+        let trigger = h_flex()
+            .id("ai-model-combo")
+            .control(Role::Button, format!("Model: {}", active_meta.title))
+            .aria_expanded(setup.model_menu_open)
+            .flex_1()
+            .min_w_0()
+            .h(zpx(28.))
+            .px_2p5()
+            .gap_2()
+            .items_center()
+            .rounded(zpx(RADIUS))
+            .border_1()
+            .border_color(self.c(if setup.model_menu_open {
+                self.palette.accent
+            } else {
+                self.palette.border_strong
+            }))
+            .bg(self.c(self.palette.bg0))
+            .cursor_pointer()
+            .when(!setup.model_menu_open, |el| el.hover(move |s| s.bg(hover)))
+            .child(
                 div()
-                    .id(("ai-model-chip", idx))
-                    .control(Role::RadioButton, model.clone())
-                    .aria_toggled(active.into())
-                    .px_2()
-                    .py_0p5()
-                    .rounded(zpx(10.))
-                    .border_1()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
                     .text_small()
-                    .cursor_pointer()
-                    .when(active, |el| {
-                        el.border_color(self.ca(self.palette.accent, 0.6))
-                            .bg(self.ca(self.palette.accent, 0.14))
-                            .text_color(self.c(self.palette.accent))
-                    })
-                    .when(!active, |el| {
-                        el.border_color(self.c(self.palette.border))
-                            .text_color(self.c(self.palette.fg1))
-                            .hover(move |s| s.bg(hover))
-                    })
-                    .child(model)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.choose_ai_model(pick.clone(), window, cx)
-                    })),
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.c(self.palette.fg0))
+                    .child(active_meta.title),
+            )
+            .when_some(active_meta.badge, |el, badge| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(zpx(8.))
+                        .bg(self.ca(self.palette.fg_muted, 0.14))
+                        .text_label()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(self.c(self.palette.fg1))
+                        .child(badge),
+                )
+            })
+            .child(
+                Icon::new(if setup.model_menu_open {
+                    LucideIcon::ChevronUp
+                } else {
+                    LucideIcon::ChevronDown
+                })
+                .size(zpx(13.))
+                .text_color(self.c(self.palette.fg_muted)),
+            )
+            .on_click(cx.listener(|this, _, window, cx| {
+                let open = !this.ai_setup.model_menu_open;
+                this.ai_setup.model_menu_open = open;
+                if open {
+                    this.ai_setup.settings_model_scroll = ScrollHandle::new();
+                    let search = this.ai_setup.settings_model_search.clone();
+                    search.update(cx, |input, cx| {
+                        input.set_value("", window, cx);
+                        input.focus(window, cx);
+                    });
+                }
+                cx.notify();
+            }));
+
+        let mut combo_wrap = v_flex().relative().flex_1().min_w_0().child(trigger);
+
+        if setup.model_menu_open {
+            let show_custom = !raw_query.is_empty()
+                && !raw_query.contains(' ')
+                && !shown.iter().any(|m| m == &raw_query);
+            let mut rows = v_flex()
+                .id("ai-settings-model-list")
+                .w_full()
+                .p_0p5()
+                .gap_0()
+                .overflow_y_scroll()
+                .track_scroll(&setup.settings_model_scroll)
+                .vertical_scrollbar(&setup.settings_model_scroll)
+                .max_h(zpx(220.));
+            if shown.is_empty() && !show_custom {
+                rows = rows.child(
+                    div()
+                        .px_2()
+                        .py_1p5()
+                        .child(self.muted("No matching models.")),
+                );
+            }
+            for (idx, model) in shown.into_iter().enumerate() {
+                let active = model == ai.model;
+                let meta = model_meta(kind, Some(&model));
+                let has_sub = meta.subtitle.is_some();
+                let pick = model.clone();
+                let hover = self.hover_bg();
+                rows = rows.child(
+                    h_flex()
+                        .id(("ai-model-chip", idx))
+                        .control(Role::RadioButton, model.clone())
+                        .aria_toggled(active.into())
+                        .px_2()
+                        .py_1()
+                        .pr_3()
+                        .gap_2()
+                        .items_center()
+                        .rounded(zpx(RADIUS))
+                        .cursor_pointer()
+                        .when(active, |el| el.bg(self.selected_bg()))
+                        .when(!active, |el| el.hover(move |s| s.bg(hover)))
+                        .child(
+                            div()
+                                .when(has_sub, |el| el.flex_shrink_0())
+                                .when(!has_sub, |el| el.flex_1().min_w_0().truncate())
+                                .text_small()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(self.c(self.palette.fg0))
+                                .child(meta.title),
+                        )
+                        .when_some(meta.subtitle, |el, sub| {
+                            el.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_label()
+                                    .text_color(self.c(self.palette.fg_muted))
+                                    .child(sub),
+                            )
+                        })
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .gap_1p5()
+                                .items_center()
+                                .when_some(meta.badge, |el, badge| {
+                                    el.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(zpx(8.))
+                                            .bg(self.ca(self.palette.fg_muted, 0.14))
+                                            .text_label()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(self.c(self.palette.fg1))
+                                            .child(badge),
+                                    )
+                                })
+                                .child(div().w(zpx(13.)).flex().justify_center().when(
+                                    active,
+                                    |el| {
+                                        el.child(
+                                            Icon::new(LucideIcon::Check)
+                                                .size(zpx(13.))
+                                                .text_color(self.c(self.palette.accent)),
+                                        )
+                                    },
+                                )),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_ai_model(pick.clone(), window, cx)
+                        })),
+                );
+            }
+            if show_custom {
+                let pick = raw_query.clone();
+                let hover = self.hover_bg();
+                rows = rows.child(
+                    h_flex()
+                        .id("ai-model-custom")
+                        .control(Role::RadioButton, format!("Use custom model {raw_query}"))
+                        .aria_toggled(false.into())
+                        .px_2()
+                        .py_1()
+                        .pr_3()
+                        .gap_2()
+                        .items_center()
+                        .rounded(zpx(RADIUS))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_small()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(self.c(self.palette.fg0))
+                                .child(format!("Use \"{raw_query}\"")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_label()
+                                .text_color(self.c(self.palette.fg_muted))
+                                .child("Custom model id"),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_ai_model(pick.clone(), window, cx)
+                        })),
+                );
+            }
+            let dropdown_surface = v_flex()
+                .w(zpx(420.))
+                .overflow_hidden()
+                .rounded(zpx(RADIUS))
+                .border_1()
+                .border_color(self.c(self.palette.border_strong))
+                .bg(self.c(self.palette.bg0))
+                .shadow_lg()
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.ai_setup.model_menu_open = false;
+                    cx.notify();
+                }))
+                .child(
+                    div().p_1().child(
+                        Input::new(&setup.settings_model_search)
+                            .aria_label("Search models")
+                            .small()
+                            .cleanable(true),
+                    ),
+                )
+                .child(div().h(zpx(1.)).bg(self.c(self.palette.border)))
+                .child(rows);
+            combo_wrap = combo_wrap.child(
+                deferred(
+                    anchored()
+                        .anchor(Anchor::TopLeft)
+                        .snap_to_window_with_margin(zpx(8.))
+                        .child(div().pt_1().occlude().child(dropdown_surface)),
+                )
+                .with_priority(1),
             );
         }
+
         v_flex()
-            .gap_2()
+            .w_full()
+            .gap_1p5()
             .child(
                 h_flex()
-                    .gap_3()
                     .items_center()
+                    .gap_2()
                     .child(
                         div()
-                            .w(zpx(170.))
-                            .flex_shrink_0()
+                            .flex_1()
                             .text_small()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(self.c(self.palette.fg1))
                             .child("Model"),
                     )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.settings_form.ai_model)
-                                .aria_label("Model")
-                                .small(),
-                        ),
-                    )
-                    .child(
-                        self.icon_label_button(
-                            "ai-fetch-models",
-                            LucideIcon::RefreshCw,
-                            if setup.fetching_models {
-                                "Loading…"
-                            } else {
-                                "Fetch models"
-                            },
-                            Btn::Normal,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.fetch_ai_models(cx))),
-                    ),
+                    .child(self.muted(source_label)),
             )
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(div().w(zpx(170.)).flex_shrink_0().child(self.muted(
-                        if fetched.is_some() {
-                            "From the provider"
+                h_flex().gap_2().items_center().child(combo_wrap).child(
+                    self.icon_label_button(
+                        "ai-fetch-models",
+                        LucideIcon::RefreshCw,
+                        if setup.fetching_models {
+                            "Loading…"
                         } else {
-                            "Suggestions"
+                            "Fetch models"
                         },
-                    )))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1p5()
-                            .child(chips)
-                            .when_some(self.render_note(&setup.model_note), |el, n| el.child(n)),
-                    ),
+                        Btn::Normal,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.fetch_ai_models(cx))),
+                ),
             )
+            .when_some(self.render_note(&setup.model_note), |el, n| el.child(n))
     }
 
     pub(in crate::app) fn render_ai_settings_section(
@@ -628,53 +815,97 @@ impl NexqlDesktopApp {
         let kind = ai.kind;
         let strict = self.env.settings.privacy == PrivacyMode::HipaaStrict;
         let setup = &self.ai_setup;
+        let (status, ready) = key_status(setup, ai, kind);
 
         let spent = self.ai.budget.spent_usd;
-        let choose = self
-            .section(
-                "Provider",
-                "Where NexQL Bot's answers come from. Each keeps its own key and model.",
-            )
-            .child(self.render_provider_picker(cx));
+        let mut detail = v_flex().flex_1().min_w_0().p_4().gap_3();
 
-        let mut setup_card = self.section(
-            "Set up the provider",
-            "Prompts pass the privacy boundary first: SQL literals are scrubbed and PHI is redacted before anything leaves this machine.",
+        // Provider header bar: name + blurb on left, status pill + test button on right.
+        detail = detail.child(
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_ui()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(self.c(self.palette.fg0))
+                                .child(kind.label()),
+                        )
+                        .child(self.muted(kind.blurb())),
+                )
+                .child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(zpx(10.))
+                                .border_1()
+                                .border_color(self.c(self.palette.border))
+                                .child(self.dot(
+                                    self.c(if ready {
+                                        self.palette.ok
+                                    } else {
+                                        self.palette.fg_muted
+                                    }),
+                                    6.,
+                                ))
+                                .child(
+                                    div()
+                                        .text_label()
+                                        .text_color(self.c(self.palette.fg1))
+                                        .child(status),
+                                ),
+                        )
+                        .when(kind != AiProviderKind::Offline, |el| {
+                            el.child(
+                                self.icon_label_button(
+                                    "ai-test-conn",
+                                    LucideIcon::Zap,
+                                    if setup.testing {
+                                        "Testing…"
+                                    } else {
+                                        "Test connection"
+                                    },
+                                    Btn::Normal,
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.test_ai_connection(cx)),
+                                ),
+                            )
+                        }),
+                ),
         );
+        if let Some(note) = self.render_note(&setup.test) {
+            detail = detail.child(note);
+        }
+        detail = detail.child(self.divider());
+
         if kind == AiProviderKind::Offline {
-            setup_card = setup_card.child(self.muted(
-                "The offline advisor needs no setup. It reads the query and plan on this machine and suggests indexes and rewrites. Pick a provider above for a chat that can use tools and answer open questions.",
+            detail = detail.child(self.muted(
+                "The offline advisor needs no setup. It reads the query and plan on this machine and suggests indexes and rewrites. Pick a provider on the left for a chat that can use tools and answer open questions.",
             ));
         } else {
             if kind.needs_sign_in() {
-                setup_card = setup_card.child(self.render_nexql_account_block(cx));
+                detail = detail.child(self.render_nexql_account_block(cx));
             } else if kind.needs_key() || kind == AiProviderKind::Custom {
-                setup_card = setup_card.child(self.render_key_block(cx));
+                detail = detail.child(self.render_key_block(cx));
             }
-            setup_card = setup_card.child(self.render_model_block(cx));
-            setup_card = setup_card.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        self.icon_label_button(
-                            "ai-test-conn",
-                            LucideIcon::Zap,
-                            if setup.testing {
-                                "Testing…"
-                            } else {
-                                "Test connection"
-                            },
-                            Btn::Normal,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.test_ai_connection(cx))),
-                    )
-                    .when_some(self.render_note(&setup.test), |el, n| {
-                        el.child(div().flex_1().min_w_0().child(n))
-                    }),
-            );
-            setup_card = setup_card.child(self.divider());
-            setup_card = setup_card.child(
+            detail = detail.child(self.render_model_block(cx));
+            detail = detail.child(self.divider());
+            detail = detail.child(
                 h_flex()
                     .id("ai-advanced-toggle")
                     .control(Role::Button, "Advanced")
@@ -710,7 +941,7 @@ impl NexqlDesktopApp {
                     })),
             );
             if setup.show_advanced || kind == AiProviderKind::Custom {
-                setup_card = setup_card
+                detail = detail
                     .child(self.field_row(
                         if kind.is_cli() {
                             "Path to the CLI"
@@ -736,7 +967,7 @@ impl NexqlDesktopApp {
                     });
             }
         }
-        setup_card = setup_card
+        detail = detail
             .child(self.divider())
             .child(self.field_row(
                 "Monthly budget (USD)",
@@ -754,6 +985,36 @@ impl NexqlDesktopApp {
                 |this, _, cx| this.save_ai_form(cx),
                 |this, window, cx| this.reset_ai_form(window, cx),
             ));
+
+        let workbench = v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_ui()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.c(self.palette.fg0))
+                            .child("Providers and models"),
+                    )
+                    .child(self.muted(
+                        "Pick a provider, manage its credentials, and choose a model. Prompts pass the privacy boundary before anything leaves this machine.",
+                    )),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_stretch()
+                    .overflow_hidden()
+                    .rounded(zpx(RADIUS + 2.))
+                    .border_1()
+                    .border_color(self.c(self.palette.border))
+                    .bg(self.c(self.palette.bg1))
+                    .child(self.render_provider_picker(cx))
+                    .child(detail),
+            );
 
         let profiles: [(&str, &'static str); 3] =
             [("query", "Query"), ("dba", "DBA"), ("full", "Full")];
@@ -793,7 +1054,7 @@ impl NexqlDesktopApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut config = this.env.settings.ai.clone();
                                 config.agentic_max_steps =
-                                    config.agentic_max_steps.saturating_sub(2).max(1);
+                                    config.agentic_max_steps.saturating_sub(5).max(1);
                                 let _ = this.host_set_ai_config(config, cx);
                             })),
                     )
@@ -809,7 +1070,7 @@ impl NexqlDesktopApp {
                         self.icon_button("ai-steps-up", LucideIcon::Plus, "More", false)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let mut config = this.env.settings.ai.clone();
-                                config.agentic_max_steps = (config.agentic_max_steps + 2).min(100);
+                                config.agentic_max_steps = (config.agentic_max_steps + 5).min(500);
                                 let _ = this.host_set_ai_config(config, cx);
                             })),
                     ),
@@ -834,8 +1095,7 @@ impl NexqlDesktopApp {
             ),
         ));
         vec![
-            choose.into_any_element(),
-            setup_card.into_any_element(),
+            workbench.into_any_element(),
             behavior.into_any_element(),
             cloud.into_any_element(),
         ]

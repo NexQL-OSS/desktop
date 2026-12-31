@@ -1434,8 +1434,17 @@ fn attachments_are_limited_and_problems_are_said(cx: &mut TestAppContext) {
     );
     // The same name twice is one attachment.
     assert_eq!(attach(&mut cx, &app, vec![good]).0, 1);
+    // PNG/JPEG/WebP/GIF files attach as images.
+    let img_path = file("p.png", b"x");
+    let (n, note) = attach(&mut cx, &app, vec![img_path]);
+    assert_eq!(n, 1);
+    assert_eq!(note, "Attached 1 file(s).");
+    app.update(&mut cx, |app, cx| {
+        assert_eq!(app.ai.images.len(), 1);
+        app.remove_chat_image(0, cx);
+    });
     for (path, why) in [
-        (file("p.png", b"x"), "images and PDFs"),
+        (file("doc.pdf", b"x"), "images and PDFs"),
         (file("bin.dat", &[0xff, 0xfe]), "not a text file"),
         (file("big.txt", &vec![b'a'; 200_001]), "too large"),
         (dir.path().to_path_buf(), "not a file"),
@@ -2118,6 +2127,12 @@ fn window_commands_validate_their_arguments(cx: &mut TestAppContext) {
                 "not read-only",
             ),
             ("run_notebook_cell", json!({"index": 99}), "cells."),
+            ("test_index_hypopg", json!({}), "index_ddl is required"),
+            (
+                "test_index_hypopg",
+                json!({"index_ddl": "CREATE INDEX idx_a ON t (a)"}),
+                "not connected",
+            ),
         ] {
             refused(app, cx, name, args, want);
         }
@@ -2694,4 +2709,142 @@ fn nexql_ai_asks_for_a_sign_in_and_shows_the_account_once_it_has_one(cx: &mut Te
         );
     });
     draw(&mut cx);
+}
+
+#[gpui_kit::test]
+fn clipboard_images_attach_validate_and_remove(cx: &mut TestAppContext) {
+    let (_dir, app, mut cx) = start(cx);
+    let png = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1, 2, 3, 4]);
+    let bmp = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Bmp, vec![1, 2, 3, 4]);
+    let big =
+        gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Jpeg, vec![0; 5 * 1024 * 1024 + 1]);
+
+    act(&mut cx, &app, |app, _, cx| {
+        app.attach_clipboard_image(&png, cx);
+        app.attach_clipboard_image(&bmp, cx);
+        app.attach_clipboard_image(&big, cx);
+    });
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.ai.images.len(), 1);
+        assert_eq!(a.ai.images[0].label, "pasted-image-1.png");
+        assert_eq!(a.ai.images[0].mime_type, "image/png");
+    });
+
+    act(&mut cx, &app, |app, _, cx| {
+        app.attach_clipboard_image(&png, cx);
+    });
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.ai.images.len(), 2);
+        assert_eq!(a.ai.images[1].label, "pasted-image-2.png");
+    });
+
+    act(&mut cx, &app, |app, _, cx| {
+        app.remove_chat_image(0, cx);
+    });
+    app.read_with(&cx, |a, _| {
+        assert_eq!(a.ai.images.len(), 1);
+        assert_eq!(a.ai.images[0].label, "pasted-image-2.png");
+    });
+}
+
+#[gpui_kit::test]
+fn hypopg_in_agent_mode_delegates_when_offline(cx: &mut TestAppContext) {
+    let (_dir, app, mut cx) = start(cx);
+    let fake = Fake::start(vec![json_reply(
+        200,
+        json!({"choices":[{"message":{"content":"Checking hypopg."}}]}),
+    )]);
+    use_provider(&mut cx, &app, AiProviderKind::Custom, &fake.url);
+    act(&mut cx, &app, |app, _, cx| {
+        app.set_ai_mode(AgentMode::Agent, cx);
+        app.run_hypopg_what_if("CREATE INDEX idx_t_a ON t (a);".into(), cx);
+    });
+    idle(&mut cx, &app);
+    let text = chat(&cx, &app);
+    assert!(!text.contains("Connect to PostgreSQL first"), "{text}");
+    assert!(text.contains("hypopg"), "{text}");
+    assert!(text.contains("idx_t_a"), "{text}");
+}
+
+#[gpui_kit::test]
+fn cleanup_bot_tabs_only_removes_untouched_bot_tabs(cx: &mut TestAppContext) {
+    let (_dir, app, mut cx) = start(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        // Existing user tab(s).
+        let base = app.tabs.len();
+        assert!(base >= 1);
+        let user_id = app.tabs[0].id;
+
+        // Simulate bot creating a new tab and running a scratch query.
+        let before = app.before_bot_command();
+        app.open_tab(None, "SELECT 2".into(), window, cx);
+        let bot_idx = app.tabs.len() - 1;
+        let bot_id = app.tabs[bot_idx].id;
+        app.panel_open = true;
+        app.mark_bot_changes("run_readonly_sql", &before);
+        assert_eq!(app.tabs.len(), base + 1);
+        assert!(!app.bot_marks.is_bot_created_tab(user_id));
+        assert!(app.bot_marks.is_bot_created_tab(bot_id));
+
+        // Passing both user tab index 0 and the bot tab index only closes the bot tab.
+        let res = ask_app(
+            app,
+            window,
+            cx,
+            "cleanup_bot_tabs",
+            json!({"tab_indices": [0, bot_idx]}),
+        );
+        assert!(!res.is_error, "{}", res.content);
+        assert!(
+            res.content.contains("closed 1 temporary tab"),
+            "{}",
+            res.content
+        );
+        assert!(
+            res.content.contains("cleared scratch results"),
+            "{}",
+            res.content
+        );
+        assert_eq!(app.tabs.len(), base);
+        assert_eq!(app.tabs[0].id, user_id);
+        assert!(!app.panel_open);
+    });
+}
+
+#[gpui_kit::test]
+fn auto_cleanup_closes_scratch_tabs_unless_requested_or_touched(cx: &mut TestAppContext) {
+    let (_dir, app, mut cx) = start(cx);
+    app.update_in(&mut cx, |app, window, cx| {
+        let base = app.tabs.len();
+        let user_id = app.tabs[0].id;
+
+        // Scratch tab is automatically closed and previous tab restored.
+        app.ai.turn_keep_tabs = false;
+        app.ai.turn_prev_tab = Some(user_id);
+        let before = app.before_bot_command();
+        app.open_tab(None, "SELECT 99".into(), window, cx);
+        app.panel_open = true;
+        app.mark_bot_changes("run_readonly_sql", &before);
+        app.auto_cleanup_bot_tabs(window, cx);
+        assert_eq!(app.tabs.len(), base);
+        assert_eq!(app.tabs[app.active_tab].id, user_id);
+        assert!(!app.panel_open);
+
+        // When user asked to keep/open tabs, scratch tab stays open.
+        app.ai.turn_keep_tabs = true;
+        let before = app.before_bot_command();
+        app.open_tab(None, "SELECT 100".into(), window, cx);
+        let kept_id = app.tabs.last().unwrap().id;
+        app.mark_bot_changes("run_readonly_sql", &before);
+        app.auto_cleanup_bot_tabs(window, cx);
+        assert_eq!(app.tabs.len(), base + 1);
+        assert!(app.tabs.iter().any(|t| t.id == kept_id));
+
+        // When user interacts with the scratch tab, it is never auto-closed.
+        app.ai.turn_keep_tabs = false;
+        app.use_bot_surface(crate::app::bot_marks::BotSurface::Tab(kept_id), cx);
+        app.auto_cleanup_bot_tabs(window, cx);
+        assert_eq!(app.tabs.len(), base + 1);
+        assert!(app.tabs.iter().any(|t| t.id == kept_id));
+    });
 }

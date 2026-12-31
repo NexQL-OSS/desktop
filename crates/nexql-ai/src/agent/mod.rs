@@ -47,5 +47,7 @@ pub use session::{
     Completer, DEFAULT_MAX_RESULT_CHARS, DEFAULT_TOOL_TIMEOUT, HttpCompleter, StopReason, clip,
 };
 pub use sse::{SseEvent, SseParser, StreamAccumulator};
-pub use types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, ToolResult, Usage};
+pub use types::{
+    AgentMessage, AssistantTurn, ImageAttachment, ToolCall, ToolDef, ToolResult, Usage,
+};
 pub use wire::{build_agent_request, gemini_schema, parse_agent_response, provider_error};

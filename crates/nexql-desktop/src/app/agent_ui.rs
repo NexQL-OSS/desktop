@@ -48,6 +48,8 @@ enum Reply {
     Text(String),
     /// A query was started; the answer is sent when it finishes.
     Wait(Uuid),
+    /// An async operation runs in the background and replies when finished.
+    Async(std::pin::Pin<Box<dyn std::future::Future<Output = ToolResult> + Send>>),
 }
 
 struct ActionSpec {
@@ -613,6 +615,33 @@ pub(super) fn app_command_tools() -> Vec<ToolDef> {
             &["index"],
             false,
         ),
+        tool(
+            "test_index_hypopg",
+            "Tests a proposed CREATE INDEX statement against a SELECT query using the hypopg extension (hypothetical index, no table writes). Uses query_sql if given, otherwise the active SQL editor. Returns cost and buffer reads before/after.",
+            json!({
+                "index_ddl": {"type": "string", "description": "Proposed CREATE INDEX statement to test."},
+                "query_sql": {"type": "string", "description": "Optional target SELECT query. Defaults to the active SQL editor."},
+            }),
+            &["index_ddl"],
+            true,
+        ),
+        tool(
+            "cleanup_bot_tabs",
+            "Closes untouched SQL tabs created automatically by the bot during this session and clears bot-created scratch results. Never closes tabs created or edited by the user. Pass tab_indices to close specific bot-created tabs, or omit to clean up all untouched bot-created tabs.",
+            json!({
+                "tab_indices": {
+                    "type": "array",
+                    "items": {"type": "integer", "minimum": 0},
+                    "description": "Optional tab indices to close; user-created tabs are ignored."
+                },
+                "clear_results": {
+                    "type": "boolean",
+                    "description": "Optional (default true): clears and closes the results panel if the bot produced the current scratch results."
+                },
+            }),
+            &[],
+            true,
+        ),
     ]
 }
 
@@ -681,6 +710,8 @@ fn note_for(name: &str, args: &Value) -> String {
         "open_connection_form" => "opened the new connection form".into(),
         "edit_connection_form" => "opened a connection to edit".into(),
         "run_sql" | "run_readonly_sql" => "ran a query in a new tab".into(),
+        "test_index_hypopg" => "tested an index with hypopg".into(),
+        "cleanup_bot_tabs" => "cleaned up temporary tabs".into(),
         "editor_set_sql" => "wrote SQL into the editor".into(),
         "connect_connection" => match (text(args, "name"), text(args, "database")) {
             (Some(name), Some(database)) => format!("opened {name}/{database}"),
@@ -785,6 +816,12 @@ impl NexqlDesktopApp {
                 let _ = reply.send(ToolResult::ok(text));
             }
             Ok(Reply::Wait(id)) => self.agent_waits.push((id, reply)),
+            Ok(Reply::Async(fut)) => {
+                self.env.runtime.spawn(async move {
+                    let result = fut.await;
+                    let _ = reply.send(result);
+                });
+            }
             Err(why) => {
                 let _ = reply.send(ToolResult::err(why));
             }
@@ -935,6 +972,13 @@ impl NexqlDesktopApp {
             "connection_form_open": self.conn_form.open,
             "create_or_alter_dialog_open": self.ddl_dialog.is_some(),
             "tabs": self.tabs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+            "bot_created_tabs": self
+                .tabs
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| self.bot_marks.is_bot_created_tab(t.id))
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>(),
             "active_tab": (!self.tabs.is_empty()).then_some(self.active_tab),
             "connection": {
                 "name": self.ws.profile,
@@ -1450,6 +1494,9 @@ impl NexqlDesktopApp {
                 self.sidebar_open = true;
                 self.open_connection(key.clone(), window, cx);
                 self.unfold_database(&key);
+                if self.live().is_some() {
+                    self.refresh_live_db_tools();
+                }
                 Ok(Reply::Text(format!(
                     "opening {}; check app_state for the result",
                     self.target_name(&key)
@@ -1569,6 +1616,92 @@ impl NexqlDesktopApp {
                 self.on_rail_changed(window, cx);
                 self.run_notebook_cell(i, cx);
                 done("cell started")
+            }
+            "test_index_hypopg" => {
+                let Some(index_ddl) = text(args, "index_ddl").map(str::to_string) else {
+                    return Err("index_ddl is required.".into());
+                };
+                let Some(live) = self.live() else {
+                    return Err(
+                        "not connected. Call connect_connection first, then retry test_index_hypopg."
+                            .into(),
+                    );
+                };
+                let query_sql = text(args, "query_sql")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| self.editor.read(cx).value().to_string());
+                if query_sql.trim().is_empty() {
+                    return Err("query_sql is required when the active SQL editor is empty.".into());
+                }
+                let session = std::sync::Arc::clone(&live.meta);
+                Ok(Reply::Async(Box::pin(async move {
+                    match nexql_planner::evaluate_what_if(&session, &query_sql, &index_ddl).await {
+                        Ok(what_if) => ToolResult::ok(format!(
+                            "hypopg simulated `{}`: cost {:.1} -> {:.1} ({:+.1}%), buffers read {} -> {}, improved={}. Safe migration SQL:\n{}",
+                            what_if.index_ddl,
+                            what_if.diff.cost_before,
+                            what_if.diff.cost_after,
+                            what_if.diff.cost_delta_pct,
+                            what_if.diff.buffers_read_before,
+                            what_if.diff.buffers_read_after,
+                            what_if.diff.improved,
+                            what_if.safe_migration_sql
+                        )),
+                        Err(err) => ToolResult::err(format!("hypopg failed: {err}")),
+                    }
+                })))
+            }
+            "cleanup_bot_tabs" => {
+                let untouched = self.bot_marks.untouched_created_tabs();
+                let filter: Option<Vec<usize>> = args
+                    .get("tab_indices")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_u64().map(|n| n as usize))
+                            .collect()
+                    });
+                let mut to_close: Vec<usize> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| {
+                        untouched.contains(&t.id)
+                            && filter.as_ref().is_none_or(|wanted| wanted.contains(i))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                to_close.sort_unstable_by(|a, b| b.cmp(a));
+                let closed = to_close.len();
+                for idx in to_close {
+                    self.close_tab(idx, window, cx);
+                }
+                let clear_results = args
+                    .get("clear_results")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let cleared_results = clear_results && self.bot_marks.clear_created_results();
+                if cleared_results {
+                    self.ws.selected_cell = None;
+                    self.ws.table.update(cx, |t, cx| {
+                        t.delegate_mut().clear();
+                        t.clear_selection(cx);
+                        cx.notify();
+                    });
+                    self.panel_open = false;
+                }
+                if closed == 0 && !cleared_results {
+                    done("nothing to clean up")
+                } else {
+                    Ok(Reply::Text(format!(
+                        "closed {closed} temporary tab(s){}",
+                        if cleared_results {
+                            " and cleared scratch results"
+                        } else {
+                            ""
+                        }
+                    )))
+                }
             }
             other => Err(format!("unknown command \"{other}\".")),
         }

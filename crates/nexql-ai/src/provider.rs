@@ -315,7 +315,7 @@ impl AiProviderKind {
 }
 
 fn default_max_steps() -> usize {
-    20
+    100
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1343,7 +1343,7 @@ mod tests {
         let cfg: AiProviderConfig =
             serde_json::from_str(r#"{"kind":"local_ollama","model":"x"}"#).unwrap();
         assert_eq!(cfg.kind, AiProviderKind::LocalOllama);
-        assert_eq!(cfg.agentic_max_steps, 20);
+        assert_eq!(cfg.agentic_max_steps, 100);
         let cfg: AiProviderConfig = serde_json::from_str(r#"{"kind":"deepseek"}"#).unwrap();
         assert_eq!(cfg.kind, AiProviderKind::DeepSeek);
     }
