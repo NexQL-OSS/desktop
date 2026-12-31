@@ -2,8 +2,24 @@
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-31
+
+NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alongside a redesigned model picker, clipboard image pasting, and a more autonomous Agent mode.
+
 ### New
 - **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant; Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
+- **Redesigned model picker & AI settings.** Replaced text-based model selection with a compact, searchable floating dropdown combobox with a visible scrollbar and isolated scroll wheel in both the chat composer and Settings › AI assistant.
+- **Clipboard image pasting in NexQL Bot.** Paste screenshots and images directly into the chat composer with attachment preview chips, supported across all AI provider wires.
+- **Autonomous Agent mode & `hypopg` workflow.** Agent mode can now connect offline databases mid-turn and attach live database tools immediately, test proposed indexes with `test_index_hypopg`, and offer an **Install hypopg with Agent** action when `hypopg` is missing.
+- **Automatic cleanup of temporary agent tabs.** NexQL Bot now closes scratch SQL tabs and clears temporary results it opened automatically to check or verify, while keeping tabs you asked it to open.
+
+### Changed
+- **Higher default Agent step limit.** Raised the default tool-call step limit from `20` to `100` (configurable up to `500` in Settings › AI assistant).
+- **Clearer access-mode guidance.** When a command such as `CREATE EXTENSION` needs `ADMIN` access on a `WRITE` or `READ` connection, NexQL Bot now tells you which mode to switch to in the title bar and provides the exact SQL command to run.
+
+### Fixed
+- **Leaked DeepSeek DSML tool calls.** Suppressed raw DSML tool-call markup from streaming replies and recovered tool calls cleanly.
+- **Stalled streams & truncation reporting.** Improved empty-response `finish_reason: "length"` error reporting, eliminated duplicate assistant replies when hitting the step limit, and paired with backend 2× tier token caps and automatic free-model stall failover.
 
 ## [0.3.2] - 2026-12-28
 

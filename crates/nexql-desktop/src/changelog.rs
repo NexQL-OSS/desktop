@@ -160,18 +160,27 @@ pub fn feature_link(item: &ReleaseItem, section_heading: &str) -> Option<Feature
             PaletteAction::OpenSettingsPage("integrations"),
         );
     }
+    if has("nexql ai")
+        || has("settings › ai")
+        || has("model picker")
+        || has("openai")
+        || has("default models")
+        || has("agent cli")
+    {
+        return link(
+            "Settings › AI assistant",
+            PaletteAction::OpenSettingsPage("ai"),
+        );
+    }
     if has("multi-database chat")
         || has("pinned chat")
         || has("follow-up suggestions")
         || has("nexql bot")
+        || has("hypopg")
+        || has("agent mode")
+        || has("clipboard image")
     {
         return link("Open NexQL Bot", PaletteAction::ToggleAiDrawer);
-    }
-    if has("openai") || has("default models") || has("agent cli") {
-        return link(
-            "Settings › NexQL Bot",
-            PaletteAction::OpenSettingsPage("ai"),
-        );
     }
     if has("cmd shortcuts")
         || has("keymap")
@@ -448,6 +457,7 @@ mod tests {
         let all = releases();
         assert!(all.len() >= 5, "should include Unreleased + past releases");
         assert!(all[0].is_unreleased(), "first entry is Unreleased");
+        assert!(all.iter().any(|r| r.version == "0.3.5"));
         assert!(all.iter().any(|r| r.version == "0.3.2"));
         assert!(all.iter().any(|r| r.version == "0.3.1"));
         assert!(all.iter().any(|r| r.version == "0.3.0"));
