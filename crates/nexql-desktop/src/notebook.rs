@@ -27,6 +27,8 @@ pub struct CellOutput {
     pub rows: Vec<Vec<Option<String>>>,
     /// Rows the statement returned; `rows` holds the first `OUTPUT_ROWS`.
     pub total: usize,
+    /// When set, the statement stopped at this many rows.
+    pub truncated_at: Option<usize>,
     /// The statement that returned the rows, for `INSERT` exports.
     pub sql: String,
 }
@@ -46,6 +48,7 @@ impl CellOutput {
             kinds,
             rows,
             total,
+            truncated_at: None,
             sql,
         }
     }
@@ -68,6 +71,7 @@ impl CellOutput {
                 .map(|row| columns.iter().map(|&c| row[c].clone()).collect())
                 .collect(),
             total: self.total,
+            truncated_at: self.truncated_at,
             sql: self.sql.clone(),
         }
     }

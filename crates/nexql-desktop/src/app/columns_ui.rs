@@ -39,7 +39,7 @@ impl NexqlDesktopApp {
     ) {
         match command {
             ColumnCommand::AutoFit => {
-                self.ws.table.update(cx, |table, cx| {
+                self.ws.pane.table.update(cx, |table, cx| {
                     table.delegate_mut().auto_fit_column(col);
                     table.refresh(cx);
                 });
@@ -47,7 +47,7 @@ impl NexqlDesktopApp {
                 return;
             }
             ColumnCommand::AutoFitAll => {
-                self.ws.table.update(cx, |table, cx| {
+                self.ws.pane.table.update(cx, |table, cx| {
                     table.delegate_mut().auto_fit_all_columns();
                     table.refresh(cx);
                 });
@@ -67,7 +67,7 @@ impl NexqlDesktopApp {
             ColumnCommand::Reset => layout.reset(),
             ColumnCommand::AutoFit | ColumnCommand::AutoFitAll => {}
         };
-        self.ws.table.update(cx, |table, cx| {
+        self.ws.pane.table.update(cx, |table, cx| {
             if command == ColumnCommand::Reset {
                 table.delegate_mut().reset_column_widths();
             }
@@ -78,9 +78,17 @@ impl NexqlDesktopApp {
 
     /// Writes the grid's column choices to the tab the result came from.
     pub(super) fn keep_columns(&mut self, cx: &mut Context<Self>) {
-        let saved = self.ws.table.read(cx).delegate().saved_columns().cloned();
+        let saved = self
+            .ws
+            .pane
+            .table
+            .read(cx)
+            .delegate()
+            .saved_columns()
+            .cloned();
         if let Some(tab) = self
             .ws
+            .pane
             .result_tab
             .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id))
             && tab.columns != saved
@@ -102,7 +110,7 @@ impl NexqlDesktopApp {
         if target.is_some() || self.result_view_state(None).all_columns {
             return (0..count).collect();
         }
-        let layout = self.ws.table.read(cx).delegate().layout();
+        let layout = self.ws.pane.table.read(cx).delegate().layout();
         layout
             .shown()
             .iter()
@@ -112,7 +120,14 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn hidden_columns(&self, cx: &Context<Self>) -> usize {
-        self.ws.table.read(cx).delegate().layout().hidden().count()
+        self.ws
+            .pane
+            .table
+            .read(cx)
+            .delegate()
+            .layout()
+            .hidden()
+            .count()
     }
 
     /// Says that columns are hidden, and brings them back on a click.

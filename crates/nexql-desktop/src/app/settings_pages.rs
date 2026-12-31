@@ -140,6 +140,14 @@ fn parse_memory_mb(raw: &str) -> Result<u32, String> {
     Ok(mb)
 }
 
+/// Accepts a default row limit: 0 for no limit, or a whole number of rows.
+fn parse_row_limit(raw: &str) -> Result<u32, String> {
+    raw.trim()
+        .replace(',', "")
+        .parse()
+        .map_err(|_| "Enter a whole number of rows, or 0 for no limit.".to_string())
+}
+
 /// Accepts a monthly budget in US dollars, 0 to 10000.
 fn parse_budget(raw: &str) -> Result<f64, String> {
     let usd: f64 = raw
@@ -168,6 +176,7 @@ pub(super) struct SettingsForm {
     /// The font list that is open: the editor's (`true`) or the interface's.
     pub(in crate::app) font_picker: Option<bool>,
     results_mb: Entity<InputState>,
+    pub(in crate::app) default_row_limit: Entity<InputState>,
     pg_tools_dir: Entity<InputState>,
     pub(in crate::app) ai_model: Entity<InputState>,
     pub(in crate::app) ai_base_url: Entity<InputState>,
@@ -175,6 +184,9 @@ pub(super) struct SettingsForm {
     pub(in crate::app) ai_budget: Entity<InputState>,
     /// Asked before HIPAA-strict privacy is turned off.
     confirm_privacy_downgrade: bool,
+    /// A settings backup waiting for confirmation: the parsed file and what
+    /// restoring it would change.
+    pub(in crate::app) restore_pending: Option<(crate::settings_backup::Backup, Vec<String>)>,
     /// The privacy mode the state store was opened with.
     privacy_at_start: PrivacyMode,
     tool_report: Vec<(String, String, bool)>,
@@ -201,6 +213,7 @@ impl SettingsForm {
             self.ai_key_env.clone(),
             self.ai_budget.clone(),
             self.font_filter.clone(),
+            self.default_row_limit.clone(),
         ]
     }
 
@@ -217,6 +230,7 @@ impl SettingsForm {
             font_filter: input("Filter fonts...", String::new()),
             font_picker: None,
             results_mb: input("128", settings.results_memory_mb.to_string()),
+            default_row_limit: input("10000", settings.default_row_limit.to_string()),
             pg_tools_dir: input(
                 "Folder holding psql, pg_dump and pg_restore",
                 settings.pg_tools_dir.clone().unwrap_or_default(),
@@ -226,6 +240,7 @@ impl SettingsForm {
             ai_key_env: input("e.g. ANTHROPIC_API_KEY", settings.ai.api_key_env.clone()),
             ai_budget: input("25", format!("{}", settings.ai.monthly_budget_usd)),
             confirm_privacy_downgrade: false,
+            restore_pending: None,
             privacy_at_start: settings.privacy,
             tool_report: Vec::new(),
             tools_checking: false,
@@ -308,10 +323,15 @@ impl NexqlDesktopApp {
         let new = &self.env.settings;
         let results = (old.results_memory_mb != new.results_memory_mb)
             .then(|| new.results_memory_mb.to_string());
+        let row_limit = (old.default_row_limit != new.default_row_limit)
+            .then(|| new.default_row_limit.to_string());
         let tools = (old.pg_tools_dir != new.pg_tools_dir)
             .then(|| new.pg_tools_dir.clone().unwrap_or_default());
         if let Some(value) = results {
             Self::set_form_value(&self.settings_form.results_mb, value, window, cx);
+        }
+        if let Some(value) = row_limit {
+            Self::set_form_value(&self.settings_form.default_row_limit, value, window, cx);
         }
         if let Some(value) = tools {
             Self::set_form_value(&self.settings_form.pg_tools_dir, value, window, cx);
@@ -775,6 +795,26 @@ impl NexqlDesktopApp {
         self.log(format!("Privacy mode set to {mode:?}"));
     }
 
+    /// Applies the default row limit typed in Settings › Editor & keys.
+    pub(super) fn apply_default_row_limit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parsed = parse_row_limit(&self.form_value(&self.settings_form.default_row_limit, cx));
+        match parsed {
+            Ok(limit) => {
+                self.env.settings.default_row_limit = limit;
+                self.save_settings();
+                let input = self.settings_form.default_row_limit.clone();
+                Self::set_form_value(&input, limit.to_string(), window, cx);
+                self.settings_note = if limit == 0 {
+                    "Results show every row unless the connection limits them.".into()
+                } else {
+                    format!("Results stop after {limit} rows unless the connection limits them.")
+                };
+            }
+            Err(why) => self.settings_note = why,
+        }
+        cx.notify();
+    }
+
     fn apply_results_memory(
         &mut self,
         mb: Option<u32>,
@@ -791,7 +831,8 @@ impl NexqlDesktopApp {
                 self.save_settings();
                 let bytes = self.env.settings.results_budget_bytes();
                 for ws in self.workspaces() {
-                    ws.table
+                    ws.pane
+                        .table
                         .update(cx, |table, _| table.delegate_mut().set_spill_budget(bytes));
                 }
                 let input = self.settings_form.results_mb.clone();
@@ -1328,6 +1369,11 @@ mod tests {
     #[test]
     fn memory_and_budget_inputs_are_validated() {
         assert_eq!(parse_memory_mb("512"), Ok(512));
+        assert_eq!(parse_row_limit("10000"), Ok(10_000));
+        assert_eq!(parse_row_limit("10,000"), Ok(10_000));
+        assert_eq!(parse_row_limit(" 0 "), Ok(0));
+        assert!(parse_row_limit("-1").is_err());
+        assert!(parse_row_limit("lots").is_err());
         assert_eq!(parse_memory_mb(" 1024 MB "), Ok(1024));
         assert!(parse_memory_mb("8").is_err());
         assert!(parse_memory_mb("lots").is_err());

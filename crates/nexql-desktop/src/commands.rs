@@ -211,6 +211,15 @@ pub static COMMANDS: &[Command] = &[
         true,
     ),
     c(
+        "watch_query",
+        "Watch query",
+        "Run the active read-only query again on a timer (5 s at first); run this again to stop",
+        Group::Query,
+        "",
+        PaletteAction::WatchQuery,
+        true,
+    ),
+    c(
         "cancel_query",
         "Cancel running query",
         "Ask the server to stop it",
@@ -1232,16 +1241,18 @@ mod tests {
         let keymap = default_keymap(KeySet::Ctrl);
         assert_eq!(keymap.len(), COMMANDS.len(), "ids are unique");
         for command in COMMANDS {
-            assert!(!command.keys.is_empty(), "{} has no shortcut", command.id);
             assert!(!command.label.is_empty() && !command.about.is_empty());
-            for stroke in command.keys.split_whitespace() {
-                assert!(
-                    Keystroke::parse(Box::leak(stroke.to_string().into_boxed_str())).is_ok(),
-                    "{stroke}"
-                );
-            }
-            if let Some(other) = conflicts(&keymap, command.id, command.keys).first() {
-                panic!("{} and {} share {}", command.id, other.id, command.keys);
+            // A command may have no default shortcut, like a menu-only action.
+            if !command.keys.is_empty() {
+                for stroke in command.keys.split_whitespace() {
+                    assert!(
+                        Keystroke::parse(Box::leak(stroke.to_string().into_boxed_str())).is_ok(),
+                        "{stroke}"
+                    );
+                }
+                if let Some(other) = conflicts(&keymap, command.id, command.keys).first() {
+                    panic!("{} and {} share {}", command.id, other.id, command.keys);
+                }
             }
         }
         let labels: BTreeSet<_> = COMMANDS.iter().map(|c| c.label).collect();
@@ -1313,6 +1324,7 @@ mod tests {
                 ("explain_analyze", "alt-super-enter"),
                 ("dry_run", "super-e d"),
                 ("lock_forecast", "super-e l"),
+                ("watch_query", ""),
                 ("cancel_query", "super-shift-x"),
                 ("save_query", "super-s"),
                 ("format_sql", "super-shift-f"),

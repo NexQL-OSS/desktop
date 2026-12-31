@@ -94,6 +94,8 @@ pub struct StreamAccumulator {
     reasoning: String,
     /// OpenAI Responses reasoning items, replayed on the next round.
     reasoning_items: Vec<Value>,
+    /// How much of `text` was handed out (chat wire only).
+    shown: usize,
 }
 
 impl StreamAccumulator {
@@ -107,6 +109,7 @@ impl StreamAccumulator {
             error: None,
             reasoning: String::new(),
             reasoning_items: Vec::new(),
+            shown: 0,
         }
     }
 
@@ -366,8 +369,14 @@ impl StreamAccumulator {
                 {
                     self.reasoning.push_str(thought);
                 }
-                let text = delta["content"].as_str().unwrap_or_default().to_string();
-                self.take_text(&text)
+                // Markup of a tool call is held back; `into_turn` reads it.
+                self.text
+                    .push_str(delta["content"].as_str().unwrap_or_default());
+                let end = super::dsml::visible_len(&self.text);
+                let new = self.text.get(self.shown..end).unwrap_or_default();
+                let new = (!new.is_empty()).then(|| new.to_string());
+                self.shown = self.shown.max(end);
+                new
             }
             Wire::Anthropic => match v["type"].as_str().unwrap_or_default() {
                 "message_start" => {
@@ -487,13 +496,17 @@ impl StreamAccumulator {
                 signature: c.signature,
             })
             .collect();
-        Ok(AssistantTurn {
+        let turn = AssistantTurn {
             text: self.text,
             tool_calls,
             usage: self.usage,
             model: self.model,
             reasoning_items: self.reasoning_items,
-        })
+        };
+        if self.wire == Wire::OpenAiChat {
+            return turn.with_written_calls();
+        }
+        Ok(turn)
     }
 }
 
@@ -569,6 +582,27 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].input["sql"], "select 1");
         assert_eq!(turn.usage.input_tokens, 9);
+    }
+
+    #[test]
+    fn a_tool_call_written_as_text_becomes_a_call_and_is_never_shown() {
+        let mut acc = StreamAccumulator::new(
+            &AiProviderConfig::default().switched_to(AiProviderKind::NexqlFree),
+        );
+        let answer = "One moment: a < b.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"run_select\">\n<｜DSML｜parameter name=\"sql\" string=\"true\">select 1</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+        let mut shown = String::new();
+        for c in answer.chars() {
+            let data = json!({"choices": [{"delta": {"content": c.to_string()}}]}).to_string();
+            if let Some(new) = acc.on_event(&SseEvent { event: None, data }) {
+                shown.push_str(&new);
+            }
+        }
+        assert_eq!(shown, "One moment: a < b.\n");
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.text, "One moment: a < b.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "run_select");
+        assert_eq!(turn.tool_calls[0].input, json!({"sql": "select 1"}));
     }
 
     #[test]

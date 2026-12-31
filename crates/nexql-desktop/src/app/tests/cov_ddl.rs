@@ -233,7 +233,9 @@ fn flip(
 
 fn exec(cx: &mut VisualTestContext, app: &App, sql: &str) {
     run_and_wait(cx, app, sql);
-    app.read_with(cx, |app, _| assert_eq!(app.ws.last_error, None, "{sql}"));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.ws.pane.last_error, None, "{sql}")
+    });
 }
 
 fn scalar(cx: &mut VisualTestContext, app: &App, sql: &str) -> String {
@@ -249,7 +251,7 @@ fn run_dialog(cx: &mut VisualTestContext, app: &App) -> String {
     });
     wait_until(cx, app, &text, |app, _| app.ws.running.is_none());
     app.read_with(cx, |app, _| {
-        assert_eq!(app.ws.last_error, None, "{text}");
+        assert_eq!(app.ws.pane.last_error, None, "{text}");
         assert!(app.ddl_dialog.is_none());
     });
     text
@@ -754,7 +756,7 @@ fn cov_ddl_live_domain_rule_and_event_trigger(cx: &mut TestAppContext) {
         "INSERT INTO cov_ddl.cov_ddl_orders VALUES (1, 1)",
     );
     run_and_agree(&mut cx, &app, "DELETE FROM cov_ddl.cov_ddl_orders");
-    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.pane.last_error, None));
     assert_eq!(
         scalar(&mut cx, &app, "SELECT count(*) FROM cov_ddl.cov_ddl_orders"),
         "1"
@@ -1901,7 +1903,7 @@ fn cov_ddl_live_table_export_and_import(cx: &mut TestAppContext) {
     app.update(&mut cx, |app, cx| {
         app.export_table(&items, file("x.json"), &of(CopyFormat::Json), cx);
         assert!(app.messages.last().unwrap().contains("result toolbar"));
-        app.ws.committing = true;
+        app.ws.pane.committing = true;
         app.export_table(&items, file("x.csv"), &of(CopyFormat::Csv), cx);
         assert!(
             app.messages
@@ -1909,7 +1911,7 @@ fn cov_ddl_live_table_export_and_import(cx: &mut TestAppContext) {
                 .unwrap()
                 .contains("Wait for the running query")
         );
-        app.ws.committing = false;
+        app.ws.pane.committing = false;
     });
 
     // Structured import: the workbook just written, then JSON.
@@ -1984,7 +1986,7 @@ fn cov_ddl_live_table_export_and_import(cx: &mut TestAppContext) {
                 .to_lowercase()
                 .contains("column")
         );
-        app.ws.committing = true;
+        app.ws.pane.committing = true;
         app.import_structured_table(
             &sink,
             file("in.json"),
@@ -1995,7 +1997,7 @@ fn cov_ddl_live_table_export_and_import(cx: &mut TestAppContext) {
             cx,
         );
         app.import_table(&sink, file("items.csv"), &of(CopyFormat::Csv), cx);
-        app.ws.committing = false;
+        app.ws.pane.committing = false;
         app.ws.access_mode = AccessMode::Read;
         app.import_structured_table(
             &sink,

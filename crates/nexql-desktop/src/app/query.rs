@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::{Context, Window};
+use gpui_kit::{Context, Focusable as _, Keystroke, Window};
 use nexql_desktop_engine::{
     CommitMode, EngineError, PoolerMode, QueryEvent, ScriptOptions, build_edit_target, catalog,
     column_rules, editable_source_table, editable_table_oid, ensure_read_only,
@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::connect::ConnState;
 use super::key_nav::{LinkRequest, read_links};
 use super::params_prompt::ParamRunKind;
+use super::result_pane::PaneKey;
 use super::toast::BlockedRun;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
 use crate::grid::{RowRef, export_csv, export_json, export_xlsx};
@@ -36,15 +37,45 @@ pub(super) enum Origin {
     Maintenance,
 }
 
+/// Whether a run belongs to a watched query, and whether it repeats one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WatchRun {
+    None,
+    First,
+    Repeat,
+    /// "Load more" of a result that was cut: the same statement with this
+    /// limit, or none. Not a watch, but it replaces the rows like a repeat.
+    LoadMore(Option<usize>),
+}
+
+impl WatchRun {
+    fn is_watch(self) -> bool {
+        matches!(self, Self::First | Self::Repeat)
+    }
+
+    /// Whether the rows on screen stay until the new ones arrive.
+    fn replaces_rows(self) -> bool {
+        matches!(self, Self::Repeat | Self::LoadMore(_))
+    }
+}
+
 pub(super) struct Running {
     pub id: Uuid,
     pub started: Instant,
     pub origin: Origin,
+    pub watch: WatchRun,
+    /// The pane its rows belong to, fixed when it starts.
+    pub pane: PaneKey,
+    /// The rows of the run before are still on screen: a repeat takes them
+    /// away when its own first answer arrives.
+    old_rows: bool,
+    /// How the grid looked when a repeat took the old rows away.
+    keep: Option<super::watch::WatchKeep>,
     sql: String,
     sent: Option<SentSql>,
     statement: usize,
     plan: String,
-    rows: usize,
+    pub(super) rows: usize,
 }
 
 /// A new run queued behind an automatic reconnect after a dropped connection.
@@ -58,6 +89,7 @@ pub(super) struct PendingRun {
     pub confirmed: bool,
     /// The locks were looked at: agreed to, or nothing to ask about.
     pub locks_seen: bool,
+    pub watch: WatchRun,
 }
 
 #[derive(Debug, Clone)]
@@ -170,6 +202,18 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+/// The time a running query has taken: "3 s", "1 m 05 s", "1 h 02 m".
+/// Empty during the first second.
+pub(super) fn elapsed_text(took: std::time::Duration) -> String {
+    let secs = took.as_secs();
+    match secs {
+        0 => String::new(),
+        1..60 => format!("{secs} s"),
+        60..3600 => format!("{} m {:02} s", secs / 60, secs % 60),
+        _ => format!("{} h {:02} m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
 pub(super) fn audit(
     store: &StateStore,
     profile: &str,
@@ -229,6 +273,18 @@ impl NexqlDesktopApp {
         }
     }
 
+    /// The pane a run of `origin` with `sent` writes to.
+    fn run_pane(&self, origin: Origin, sent: Option<&SentSql>) -> PaneKey {
+        match origin {
+            Origin::Notebook(_) => PaneKey::Shared,
+            _ => match sent {
+                Some(sent) => PaneKey::Tab(sent.tab),
+                None if self.background || self.pane_hidden => self.ws.pane_key,
+                None => self.current_pane_key(),
+            },
+        }
+    }
+
     /// Pre-checks connection/busy/staging before opening a parameter prompt.
     fn can_start_run(&mut self, origin: Origin, cx: &mut Context<Self>) -> bool {
         let can_connect = matches!(self.ws.conn, ConnState::Offline) && self.ws.profile.is_some();
@@ -239,11 +295,17 @@ impl NexqlDesktopApp {
             self.warn("Not connected. Choose a connection in the sidebar.", cx);
             return false;
         }
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("A query is already running. Cancel it or wait for it.", cx);
             return false;
         }
-        if !self.ws.staging.is_empty() && origin != Origin::Explain {
+        let pane = self.run_pane(origin, None);
+        if self
+            .ws
+            .pane_by_key(pane)
+            .is_some_and(|pane| !pane.staging.is_empty())
+            && origin != Origin::Explain
+        {
             self.warn(
                 "You have staged edits. Commit or discard them before running something else.",
                 cx,
@@ -377,20 +439,34 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn reset_results(&mut self, cx: &mut Context<Self>) {
-        self.ws.staging.clear();
-        self.ws.staging_preview = None;
-        self.ws.edit_target = None;
-        self.ws.key_links = Default::default();
-        self.ws.edit_blocked = "Run a query on one table to edit its rows.".into();
-        self.ws.selected_cell = None;
-        self.ws.committing = false;
-        self.ws.outcomes.clear();
-        self.ws.results_gen += 1;
-        self.ws.table.update(cx, |table, cx| {
+        self.ws.pane.staging.clear();
+        self.ws.pane.staging_preview = None;
+        self.ws.pane.edit_target = None;
+        self.ws.pane.key_links = Default::default();
+        self.ws.pane.edit_blocked = "Run a query on one table to edit its rows.".into();
+        self.ws.pane.selected_cell = None;
+        self.ws.pane.grid_stats = None;
+        self.ws.pane.last_block = None;
+        self.ws.pane.committing = false;
+        self.ws.pane.outcomes.clear();
+        self.ws.pane.results_gen = self.next_results_gen();
+        self.ws.pane.table.update(cx, |table, cx| {
             table.delegate_mut().clear();
             table.refresh(cx);
             cx.notify();
         });
+    }
+
+    /// Clears the results of every pane in the workspace, for a disconnect.
+    pub(super) fn reset_all_results(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<PaneKey> = self.ws.panes().map(|(key, _)| key).collect();
+        for key in keys {
+            self.in_pane(key, |app| {
+                app.ws.pane.last_error = None;
+                app.ws.pane.last_exec_ms = None;
+                app.reset_results(cx);
+            });
+        }
     }
 
     /// Starts `sql` on the user's session. Returns false, with a message, when
@@ -424,6 +500,31 @@ impl NexqlDesktopApp {
                 sent,
                 confirmed: false,
                 locks_seen: false,
+                watch: WatchRun::None,
+            },
+            cx,
+        )
+    }
+
+    /// Starts a run that belongs to a watched query.
+    pub(super) fn run_watch_with_sent(
+        &mut self,
+        sql: String,
+        mode: AccessMode,
+        origin: Origin,
+        sent: Option<SentSql>,
+        watch: WatchRun,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.start_run(
+            PendingRun {
+                sql,
+                mode,
+                origin,
+                sent,
+                confirmed: false,
+                locks_seen: false,
+                watch,
             },
             cx,
         )
@@ -440,9 +541,29 @@ impl NexqlDesktopApp {
             sent,
             confirmed,
             locks_seen,
+            watch,
         } = run;
         if sql.trim().is_empty() {
             return false;
+        }
+        let pane = self.run_pane(origin, sent.as_ref());
+        if self.watch.is_some() && !watch.is_watch() {
+            self.stop_watch("another query was run", cx);
+        }
+        if watch.is_watch() {
+            let dropped = matches!(
+                self.ws.conn,
+                ConnState::Offline | ConnState::Disconnected(_)
+            ) || self.live().is_none()
+                || self.live().is_some_and(|l| l.session.is_closed());
+            if dropped {
+                self.stop_watch("the connection dropped", cx);
+                return false;
+            }
+            if self.ws.stale {
+                self.stop_watch("the profile changed", cx);
+                return false;
+            }
         }
         // A saved connection chosen at launch is offline: connect it first and
         // run the statement once it is up, like the reconnect below.
@@ -456,6 +577,7 @@ impl NexqlDesktopApp {
                 sent,
                 confirmed,
                 locks_seen,
+                watch,
             });
             self.reconnect(cx);
             return true;
@@ -479,6 +601,7 @@ impl NexqlDesktopApp {
                 sent,
                 confirmed,
                 locks_seen,
+                watch,
             });
             self.reconnect(cx);
             return true;
@@ -487,7 +610,7 @@ impl NexqlDesktopApp {
             self.warn("Not connected. Choose a connection in the sidebar.", cx);
             return false;
         };
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("A query is already running. Cancel it or wait for it.", cx);
             return false;
         }
@@ -511,7 +634,12 @@ impl NexqlDesktopApp {
         } else {
             mode
         };
-        if !self.ws.staging.is_empty() && origin != Origin::Explain {
+        if self
+            .ws
+            .pane_by_key(pane)
+            .is_some_and(|pane| !pane.staging.is_empty())
+            && origin != Origin::Explain
+        {
             self.warn(
                 "You have staged edits. Commit or discard them before running something else.",
                 cx,
@@ -546,6 +674,7 @@ impl NexqlDesktopApp {
                     sent,
                     confirmed,
                     locks_seen,
+                    watch,
                 };
                 self.ask_whole_table(run, changes, cx);
                 return true;
@@ -561,13 +690,16 @@ impl NexqlDesktopApp {
                     sent,
                     confirmed,
                     locks_seen,
+                    watch,
                 };
                 self.check_locks(Some(run), entries, cx);
                 return true;
             }
         }
-        if origin != Origin::Explain {
-            self.reset_results(cx);
+        if watch.replaces_rows() {
+            self.in_pane(pane, |app| app.prepare_repeat_start());
+        } else if origin != Origin::Explain {
+            self.in_pane(pane, |app| app.reset_results(cx));
         }
         if !matches!(origin, Origin::Notebook(_)) {
             self.ws.notebook_run = None;
@@ -581,20 +713,24 @@ impl NexqlDesktopApp {
             .map(|s| s.recorded(&sql))
             .unwrap_or_else(|| sql.clone());
 
-        // The columns hidden or moved in this tab before.
-        if origin != Origin::Explain {
-            match (&sent, origin) {
-                (Some(sent), _) => self.ws.result_tab = Some(sent.tab),
-                (None, Origin::Editor) => {}
-                (None, _) => self.ws.result_tab = None,
-            }
-            let saved = self
-                .ws
-                .result_tab
+        // The columns hidden or moved in this tab before. A repeat has them, and
+        // setting them would drop the selected block.
+        if origin != Origin::Explain && !watch.replaces_rows() {
+            let result_tab = match (&sent, origin) {
+                (Some(sent), _) => Some(sent.tab),
+                (None, Origin::Editor) => {
+                    self.ws.pane_by_key(pane).and_then(|pane| pane.result_tab)
+                }
+                (None, _) => None,
+            };
+            let saved = result_tab
                 .and_then(|id| self.tabs.iter().find(|t| t.id == id))
                 .and_then(|t| t.columns.clone());
-            self.ws.table.update(cx, |table, _| {
-                table.delegate_mut().set_saved_columns(saved);
+            self.in_pane(pane, |app| {
+                app.ws.pane.result_tab = result_tab;
+                app.ws.pane.table.update(cx, |table, _| {
+                    table.delegate_mut().set_saved_columns(saved);
+                });
             });
         }
 
@@ -604,13 +740,23 @@ impl NexqlDesktopApp {
             id,
             started,
             origin,
+            watch,
+            pane,
+            old_rows: watch.replaces_rows(),
+            keep: None,
             sql: sql.clone(),
             sent,
             statement: 0,
             plan: String::new(),
             rows: 0,
         });
-        self.ws.last_error = None;
+        if watch.is_watch()
+            && let Some(watch) = self.watch.as_mut()
+        {
+            watch.run_id = Some(id);
+        }
+        self.start_run_ticker(cx);
+        self.in_pane(pane, |app| app.ws.pane.last_error = None);
         self.clear_mode_offer();
 
         let workspace = self.ws.id;
@@ -619,12 +765,10 @@ impl NexqlDesktopApp {
         let profile = self.ws.profile.clone().unwrap_or_default();
         let database = self.database_name();
         let statement_count = pg_query::split_with_scanner(&sql).map_or(1, |s| s.len().max(1));
+        let (max_rows, stop_early) = self.row_limit_for(origin, mode, watch);
         let script_options = ScriptOptions {
-            max_rows: if matches!(origin, Origin::Explain | Origin::Maintenance) {
-                None
-            } else {
-                self.ws.max_rows
-            },
+            max_rows,
+            stop_early,
             commit_mode: if matches!(origin, Origin::Explain | Origin::Maintenance) {
                 CommitMode::Auto
             } else {
@@ -654,7 +798,7 @@ impl NexqlDesktopApp {
             let _ = forward.await;
 
             let duration = started.elapsed();
-            if origin != Origin::Explain {
+            if origin != Origin::Explain && !watch.replaces_rows() {
                 let _ = store.record_history(&NewHistoryEntry {
                     profile_id: profile.clone(),
                     database_name: database.clone(),
@@ -711,11 +855,69 @@ impl NexqlDesktopApp {
         true
     }
 
+    /// Keeps the old grid on screen while a repeat runs, without editing it.
+    pub(super) fn prepare_repeat_start(&mut self) {
+        self.ws.pane.edit_target = None;
+        self.ws.pane.key_links = Default::default();
+        self.ws.pane.edit_blocked = "Results are being refreshed…".into();
+    }
+
+    /// Takes the old rows of a watched query away, and remembers how the grid
+    /// looked for when the new ones are in.
+    fn replace_watched_rows(&mut self, cx: &mut Context<Self>) {
+        let keep = self.capture_watch_keep(cx);
+        self.reset_results(cx);
+        if let Some(running) = self.ws.running.as_mut() {
+            running.keep = Some(keep);
+        }
+    }
+
+    /// Redraws the elapsed time once a second while the workspace on screen runs.
+    pub(super) fn start_run_ticker(&mut self, cx: &mut Context<Self>) {
+        self.run_ticker_epoch += 1;
+        let epoch = self.run_ticker_epoch;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(1))
+                    .await;
+                let alive = this.update(cx, |app, cx| {
+                    if app.run_ticker_epoch != epoch {
+                        return false;
+                    }
+                    let Some(running) = app.ws.running.as_ref() else {
+                        return false;
+                    };
+                    if !elapsed_text(running.started.elapsed()).is_empty() {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn on_query_event(&mut self, id: Uuid, event: QueryEvent, cx: &mut Context<Self>) {
         let Some(running) = self.ws.running.as_mut().filter(|r| r.id == id) else {
             return;
         };
         let explaining = running.origin == Origin::Explain;
+        let watch = running.watch;
+        // Not on `StatementStarted`: until there is an answer the old rows stay.
+        let answers = matches!(
+            event,
+            QueryEvent::Columns { .. } | QueryEvent::CommandComplete { .. }
+        );
+        if answers && std::mem::take(&mut running.old_rows) {
+            self.replace_watched_rows(cx);
+        }
+        let Some(running) = self.ws.running.as_mut() else {
+            return;
+        };
         match event {
             QueryEvent::StatementStarted { index, .. } => {
                 running.statement = index;
@@ -728,7 +930,7 @@ impl NexqlDesktopApp {
                 // The result set remembers its statement so that it can be
                 // edited and refreshed on its own.
                 let sql = self.statement_sql(index).unwrap_or_default();
-                let result = self.ws.table.update(cx, |table, cx| {
+                let result = self.ws.pane.table.update(cx, |table, cx| {
                     let result = table.delegate_mut().begin_result(index, sql, schema);
                     table.refresh(cx);
                     cx.notify();
@@ -748,7 +950,7 @@ impl NexqlDesktopApp {
                     }
                     return;
                 }
-                let result = self.ws.table.update(cx, |table, cx| {
+                let result = self.ws.pane.table.update(cx, |table, cx| {
                     let result = table.delegate_mut().push_page(index, page);
                     cx.notify();
                     result
@@ -761,14 +963,18 @@ impl NexqlDesktopApp {
                 if explaining {
                     return;
                 }
-                self.ws.table.update(cx, |table, cx| {
+                self.ws.pane.table.update(cx, |table, cx| {
                     table.delegate_mut().mark_truncated(index, limit);
                     cx.notify();
                 });
-                self.log(format!(
-                    "Statement {} stopped at the profile's {limit}-row limit.",
-                    index + 1
-                ));
+                self.ws.pane.result_snapshot.replace(None);
+                if watch != WatchRun::Repeat {
+                    self.log(format!(
+                        "Statement {}: {}.",
+                        index + 1,
+                        crate::row_limit::truncated_label(limit)
+                    ));
+                }
             }
             QueryEvent::CommandComplete {
                 index,
@@ -779,6 +985,7 @@ impl NexqlDesktopApp {
                 }
                 let has_rows = self
                     .ws
+                    .pane
                     .table
                     .read(cx)
                     .delegate()
@@ -786,15 +993,19 @@ impl NexqlDesktopApp {
                     .iter()
                     .any(|r| r.statement_index == index);
                 if has_rows {
-                    self.log(format!(
-                        "Statement {} finished ({rows_affected} rows).",
-                        index + 1
-                    ));
+                    if watch != WatchRun::Repeat {
+                        self.log(format!(
+                            "Statement {} finished ({rows_affected} rows).",
+                            index + 1
+                        ));
+                    }
                 } else {
                     let sql = self.statement_sql(index).unwrap_or_default();
                     let summary = outcome_summary(&sql, rows_affected);
-                    self.log(format!("Statement {}: {summary}.", index + 1));
-                    self.ws.outcomes.push(Outcome {
+                    if watch != WatchRun::Repeat {
+                        self.log(format!("Statement {}: {summary}.", index + 1));
+                    }
+                    self.ws.pane.outcomes.push(Outcome {
                         statement_index: index,
                         sql,
                         summary,
@@ -814,28 +1025,39 @@ impl NexqlDesktopApp {
         let Some(running) = self.ws.running.take_if(|r| r.id == id) else {
             return;
         };
-        let (origin, started, ok) = (running.origin, running.started, result.is_ok());
-        let elapsed = running.started.elapsed().as_millis();
-        self.ws.last_exec_ms = Some(elapsed);
-        crate::telemetry::track(
-            "query_executed",
-            &[
-                ("success", result.is_ok().into()),
-                (
-                    "durationBucket",
-                    crate::telemetry::duration_bucket(elapsed).into(),
-                ),
-                (
-                    "resultSizeBucket",
-                    crate::telemetry::row_bucket(running.rows as u64).into(),
-                ),
-            ],
+        let (origin, started, ok, watch) = (
+            running.origin,
+            running.started,
+            result.is_ok(),
+            running.watch,
         );
-        if running.origin != Origin::Explain {
-            self.ws.last_sql = running.sql.clone();
+        let repeat = watch == WatchRun::Repeat;
+        let elapsed = running.started.elapsed().as_millis();
+        self.ws.pane.last_exec_ms = Some(elapsed);
+        if !repeat {
+            crate::telemetry::track(
+                "query_executed",
+                &[
+                    ("success", result.is_ok().into()),
+                    (
+                        "durationBucket",
+                        crate::telemetry::duration_bucket(elapsed).into(),
+                    ),
+                    (
+                        "resultSizeBucket",
+                        crate::telemetry::row_bucket(running.rows as u64).into(),
+                    ),
+                ],
+            );
         }
-        self.history_rows = self.env.state_store.list_history(50).unwrap_or_default();
-        self.publish(super::windows::Change::History);
+        if running.origin != Origin::Explain {
+            self.ws.pane.last_sql = running.sql.clone();
+        }
+        if !repeat {
+            self.history_rows = self.env.state_store.list_history(50).unwrap_or_default();
+            self.refresh_history_search(cx);
+            self.publish(super::windows::Change::History);
+        }
 
         match result {
             Ok(()) => match running.origin {
@@ -878,7 +1100,7 @@ impl NexqlDesktopApp {
                 }
             },
             Err(failure) => {
-                self.ws.last_error = Some(failure.message.clone());
+                self.ws.pane.last_error = Some(failure.message.clone());
                 match running.origin {
                     Origin::Explain => self.ws.explain_text = failure.message.clone(),
                     Origin::Notebook(id) => {
@@ -913,7 +1135,7 @@ impl NexqlDesktopApp {
                 if failure.connection_lost {
                     self.mark_disconnected(failure.message.clone(), failure.transaction_lost, cx);
                 }
-                if running.origin != Origin::Explain {
+                if running.origin != Origin::Explain && !repeat {
                     self.show_result_tab(ResultTab::Messages);
                 }
                 if failure.read_only
@@ -933,13 +1155,51 @@ impl NexqlDesktopApp {
             }
         }
         // After the match, which may have started the next cell of a Run all.
-        self.notify_run_ended(origin, started, ok, window, cx);
+        if watch.replaces_rows() {
+            if !ok {
+                self.resolve_edit_target(cx);
+            }
+            if let Some(keep) = running.keep {
+                self.restore_watch_keep(keep, window, cx);
+            }
+        }
+        if !repeat {
+            self.notify_run_ended(origin, started, ok, window, cx);
+        }
+        self.watch_run_ended(id, ok, cx);
+        self.refresh_grid_stats(cx);
+        self.on_grid_view_changed(cx);
+    }
+
+    /// The row limit for a run, from the profile's own Max rows or the
+    /// default setting. Explain and maintenance run without one.
+    pub(super) fn row_limit_for(
+        &self,
+        origin: Origin,
+        mode: AccessMode,
+        watch: WatchRun,
+    ) -> (Option<usize>, bool) {
+        if matches!(origin, Origin::Explain | Origin::Maintenance) {
+            return (None, false);
+        }
+        if let WatchRun::LoadMore(limit) = watch {
+            return (limit, mode == AccessMode::Read);
+        }
+        if let Some(limit) = self.ws.max_rows.filter(|&n| n > 0) {
+            return (Some(limit), true);
+        }
+        let default = self.env.settings.default_row_limit as usize;
+        if default == 0 {
+            (None, false)
+        } else {
+            (Some(default), mode == AccessMode::Read)
+        }
     }
 
     /// The first rows of the last result with columns, for a notebook
     /// cell's output.
     fn cell_output(&self, sql: &str, cx: &Context<Self>) -> Option<crate::notebook::CellOutput> {
-        let table = self.ws.table.read(cx);
+        let table = self.ws.pane.table.read(cx);
         let results = table.delegate().results();
         let set = results.iter().rev().find(|r| !r.schema.is_empty())?;
         // The statement of that result, when the cell held several.
@@ -956,34 +1216,37 @@ impl NexqlDesktopApp {
         &self,
         cx: &Context<Self>,
     ) -> Option<std::rc::Rc<crate::notebook::CellOutput>> {
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let set = delegate.active()?;
         if set.schema.is_empty() {
             return None;
         }
         let key = (
-            self.ws.results_gen,
+            self.ws.pane.results_gen,
             delegate.active_index(),
             delegate.results().len(),
             set.total_rows(),
         );
-        if let Some((k, out)) = self.ws.result_snapshot.borrow().as_ref()
+        if let Some((k, out)) = self.ws.pane.result_snapshot.borrow().as_ref()
             && *k == key
         {
             return Some(std::rc::Rc::clone(out));
         }
         let sql = self
             .ws
-            .running
-            .as_ref()
+            .running_here()
             .map(|r| r.sql.clone())
-            .unwrap_or_else(|| self.ws.last_sql.clone());
-        let sql = split_statements(&sql)
-            .ok()
-            .and_then(|s| s.get(set.statement_index).map(|s| s.sql.clone()))
-            .unwrap_or(sql);
+            .unwrap_or_else(|| self.ws.pane.last_sql.clone());
+        let sql = if delegate.shows_earlier() {
+            set.sql.clone()
+        } else {
+            split_statements(&sql)
+                .ok()
+                .and_then(|s| s.get(set.statement_index).map(|s| s.sql.clone()))
+                .unwrap_or(sql)
+        };
         let out = std::rc::Rc::new(result_snapshot(set, sql));
-        *self.ws.result_snapshot.borrow_mut() = Some((key, std::rc::Rc::clone(&out)));
+        *self.ws.pane.result_snapshot.borrow_mut() = Some((key, std::rc::Rc::clone(&out)));
         Some(out)
     }
 
@@ -1000,6 +1263,13 @@ impl NexqlDesktopApp {
         let Some(id) = self.ws.running.as_ref().map(|r| r.id) else {
             return;
         };
+        if self
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.connection == self.ws.key())
+        {
+            self.stop_watch("the run was cancelled", cx);
+        }
         self.ws.notebook_queue.clear();
         let workspace = self.ws.id;
         let registry = self.registry.clone();
@@ -1014,6 +1284,56 @@ impl NexqlDesktopApp {
         });
         self.log("Cancel requested.");
         cx.notify();
+    }
+
+    /// The statement to run again for more rows, and where it was cut. Only in
+    /// READ, for SQL that changes nothing, and when it is the only result: the
+    /// others of a script would go with it.
+    pub(super) fn cut_result(&self, cx: &Context<Self>) -> Option<(String, usize)> {
+        let delegate = self.ws.pane.table.read(cx).delegate();
+        let [set] = delegate.results() else {
+            return None;
+        };
+        if delegate.shows_earlier() {
+            return None;
+        }
+        let limit = set.truncated_at?;
+        (self.ws.access_mode == AccessMode::Read && ensure_read_only(&set.sql).is_ok())
+            .then(|| (set.sql.clone(), limit))
+    }
+
+    /// Runs the statement of a cut result again with ten times the limit, or
+    /// without one. The rows on screen stay until the new ones arrive.
+    pub(super) fn load_more_result(&mut self, all: bool, cx: &mut Context<Self>) {
+        let Some((sql, limit)) = self.cut_result(cx) else {
+            return;
+        };
+        let limit = (!all).then(|| limit.saturating_mul(10));
+        self.start_run(
+            PendingRun {
+                sql,
+                mode: AccessMode::Read,
+                origin: Origin::Editor,
+                sent: None,
+                confirmed: false,
+                locks_seen: false,
+                watch: WatchRun::LoadMore(limit),
+            },
+            cx,
+        );
+    }
+
+    /// What an export or a copy of the result on screen says when it was cut.
+    pub(super) fn cut_note(&self, cx: &Context<Self>) -> String {
+        self.ws
+            .pane
+            .table
+            .read(cx)
+            .delegate()
+            .active()
+            .and_then(|r| r.truncated_at)
+            .map(|limit| format!(" ({})", crate::row_limit::truncated_note(limit)))
+            .unwrap_or_default()
     }
 
     /// Toggles Auto commit / Manual commit for the active connection.
@@ -1098,33 +1418,67 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn show_result(&mut self, index: usize, cx: &mut Context<Self>) {
-        if !self.ws.staging.is_empty() {
+        if !self.ws.pane.staging.is_empty() {
             self.warn(
                 "Commit or discard staged edits before switching result.",
                 cx,
             );
             return;
         }
-        self.ws.table.update(cx, |table, cx| {
+        self.ws.pane.table.update(cx, |table, cx| {
             table.delegate_mut().set_active(index);
             table.refresh(cx);
             cx.notify();
         });
-        self.ws.selected_cell = None;
+        self.ws.pane.selected_cell = None;
         self.resolve_edit_target(cx);
+        cx.notify();
+    }
+
+    /// Keeps the result at `index` when this tab runs something else, or lets
+    /// it go.
+    pub(super) fn toggle_result_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        let (before, done) = self.ws.pane.table.update(cx, |table, cx| {
+            let before = table.delegate().active().map(|set| set.ran_at);
+            let done = table.delegate_mut().toggle_result_pin(index);
+            table.refresh(cx);
+            cx.notify();
+            (before, done)
+        });
+        if !done {
+            self.warn(
+                format!(
+                    "A tab keeps up to {} pinned results. Unpin one first.",
+                    crate::grid::MAX_PINS
+                ),
+                cx,
+            );
+            return;
+        }
+        self.ws.pane.result_snapshot.replace(None);
+        let shown = self.ws.pane.table.read(cx).delegate().active();
+        if shown.map(|set| set.ran_at) != before {
+            self.ws.pane.selected_cell = None;
+            self.resolve_edit_target(cx);
+        }
         cx.notify();
     }
 
     /// Works out whether the visible result maps onto one table with a primary
     /// key, and which foreign keys can be followed from it.
-    fn resolve_edit_target(&mut self, cx: &Context<Self>) {
-        self.ws.edit_target = None;
-        self.ws.key_links = Default::default();
+    pub(super) fn resolve_edit_target(&mut self, cx: &Context<Self>) {
+        self.ws.pane.edit_target = None;
+        self.ws.pane.key_links = Default::default();
+        // Its rows can be older than what the table holds now.
+        if self.ws.pane.table.read(cx).delegate().shows_earlier() {
+            self.ws.pane.edit_blocked = "Pinned result. Run the query again to edit.".into();
+            return;
+        }
         let Some(meta) = self.live().map(|l| Arc::clone(&l.meta)) else {
             return;
         };
         let (events, workspace) = (self.events.clone(), self.ws.id);
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let result_index = delegate.active_index();
         let Some((sql, schema)) = delegate.active().map(|r| (r.sql.clone(), r.schema.clone()))
         else {
@@ -1133,7 +1487,8 @@ impl NexqlDesktopApp {
         let request = LinkRequest {
             workspace,
             result_index,
-            run: self.ws.results_gen,
+            pane: self.ws.pane_key,
+            run: self.ws.pane.results_gen,
         };
         // A transaction pooler does not report where columns come from, so
         // the table is read from FROM and the columns from the select list.
@@ -1141,9 +1496,9 @@ impl NexqlDesktopApp {
             && schema.iter().all(|c| c.table_oid.is_none());
         if pooled {
             match editable_source_table(&sql) {
-                Err(why) => self.ws.edit_blocked = format!("Read-only result: {why}."),
+                Err(why) => self.ws.pane.edit_blocked = format!("Read-only result: {why}."),
                 Ok(source) => {
-                    self.ws.edit_blocked = "Checking the table's primary key...".into();
+                    self.ws.pane.edit_blocked = "Checking the table's primary key...".into();
                     self.env.runtime.spawn(async move {
                         let resolved = async {
                             let oid = catalog::resolve_relation_oid(
@@ -1169,6 +1524,8 @@ impl NexqlDesktopApp {
                         };
                         let _ = events.send(UiEvent::EditTarget {
                             workspace,
+                            pane: request.pane,
+                            results_gen: request.run,
                             result_index,
                             sql,
                             target,
@@ -1183,14 +1540,14 @@ impl NexqlDesktopApp {
         }
         match editable_table_oid(&sql, &schema) {
             Err(why) => {
-                self.ws.edit_blocked = format!("Read-only result: {why}.");
+                self.ws.pane.edit_blocked = format!("Read-only result: {why}.");
                 // A join is read-only, but its keys can still be followed.
                 self.env
                     .runtime
                     .spawn(read_links(meta, events, request, schema));
             }
             Ok(oid) => {
-                self.ws.edit_blocked = "Checking the table's primary key...".into();
+                self.ws.pane.edit_blocked = "Checking the table's primary key...".into();
                 self.env.runtime.spawn(async move {
                     let target = async {
                         let info = catalog::table_info(&meta, oid).await?;
@@ -1201,6 +1558,8 @@ impl NexqlDesktopApp {
                     .unwrap_or_else(|err| Err(err.to_string()));
                     let _ = events.send(UiEvent::EditTarget {
                         workspace,
+                        pane: request.pane,
+                        results_gen: request.run,
                         result_index,
                         sql,
                         target,
@@ -1213,14 +1572,26 @@ impl NexqlDesktopApp {
 
     pub(super) fn on_edit_target(
         &mut self,
+        results_gen: u64,
         result_index: usize,
         sql: &str,
         target: Result<nexql_desktop_engine::EditTarget, String>,
         cx: &mut Context<Self>,
     ) {
+        if results_gen != self.ws.pane.results_gen {
+            return;
+        }
+        // These rows are about to be replaced, so an edit would be lost.
+        if self
+            .ws
+            .running_here()
+            .is_some_and(|r| r.watch.replaces_rows())
+        {
+            return;
+        }
         // The user may have moved to another result while we were asking.
         let still_showing = {
-            let delegate = self.ws.table.read(cx).delegate();
+            let delegate = self.ws.pane.table.read(cx).delegate();
             delegate.active_index() == result_index
                 && delegate.active().is_some_and(|r| r.sql == sql)
         };
@@ -1228,8 +1599,8 @@ impl NexqlDesktopApp {
             return;
         }
         match target {
-            Ok(target) => self.ws.edit_target = Some(target),
-            Err(why) => self.ws.edit_blocked = format!("Read-only result: {why}."),
+            Ok(target) => self.ws.pane.edit_target = Some(target),
+            Err(why) => self.ws.pane.edit_blocked = format!("Read-only result: {why}."),
         }
     }
 
@@ -1241,10 +1612,17 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.ws.selected_cell = Some((row, col));
+        self.ws.pane.selected_cell = Some((row, col));
+        let place = self.ws.pane.table.read(cx).delegate().layout().place(col);
+        self.ws.pane.table.update(cx, |table, cx| {
+            table
+                .delegate_mut()
+                .set_selected_display(place.map(|place| (row, place)));
+            cx.notify();
+        });
         let value = self.ws.cell_value(row, col, cx).flatten();
         if start_editing {
-            self.ws.edit_mode = true;
+            self.ws.pane.edit_mode = true;
             let allowed = self
                 .value_edit_blocked_for_cell(row, col, value.as_deref(), cx)
                 .is_none();
@@ -1252,21 +1630,246 @@ impl NexqlDesktopApp {
         } else {
             self.reset_value_panel();
         }
-        self.cell_edit_input.update(cx, |input, cx| {
-            input.set_value(value.unwrap_or_default(), window, cx);
-        });
+        if !self.background && !self.pane_hidden {
+            self.cell_edit_input.update(cx, |input, cx| {
+                input.set_value(value.unwrap_or_default(), window, cx);
+            });
+        }
+        self.refresh_grid_stats(cx);
         cx.notify();
     }
 
+    /// Recomputes the status bar summary from the block or selected cell.
+    /// Runs when the selection changes, never on every frame.
+    pub(super) fn refresh_grid_stats(&mut self, cx: &mut Context<Self>) {
+        let stats = {
+            let delegate = self.ws.pane.table.read(cx).delegate();
+            if delegate.block().is_some() {
+                delegate.block_stats()
+            } else if let Some((_, col)) = self.ws.pane.selected_cell {
+                delegate.column_stats(col)
+            } else {
+                None
+            }
+        };
+        self.ws.pane.grid_stats = stats;
+    }
+
+    /// Keeps the status bar and screen reader in step with the table entity.
+    pub(super) fn on_grid_table_changed(&mut self, cx: &mut Context<Self>) {
+        let (block, size, version) = {
+            let delegate = self.ws.pane.table.read(cx).delegate();
+            (
+                delegate.block(),
+                delegate.block_size(),
+                delegate.view_version(),
+            )
+        };
+        if version != self.ws.pane.grid_version {
+            self.ws.pane.grid_version = version;
+            self.on_grid_view_changed(cx);
+            self.refresh_grid_stats(cx);
+        }
+        if block != self.ws.pane.last_block {
+            self.ws.pane.last_block = block;
+            if block.is_some() {
+                self.announce(format!("{} rows by {} columns selected", size.0, size.1));
+            }
+            self.refresh_grid_stats(cx);
+            cx.notify();
+        }
+    }
+
+    /// Keyboard keys the results grid handles before table bindings: Shift
+    /// arrows extend the block, Ctrl/Cmd+A selects every shown cell and
+    /// Ctrl/Cmd+C copies the selection. Returns whether the key was used.
+    pub(super) fn grid_keystroke(
+        &mut self,
+        keystroke: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.palette_open
+            || self.active_rail != super::RailSection::Sql
+            || self.active_result_tab != ResultTab::Results
+            || self.ws.pane.table.read(cx).delegate().active().is_none()
+            || !self.ws.pane.table.focus_handle(cx).is_focused(window)
+        {
+            return false;
+        }
+        let m = &keystroke.modifiers;
+        let primary = crate::commands::primary_held(m, self.mac);
+        let key = keystroke.key.as_str();
+        if m.shift && !m.control && !m.alt && !m.platform {
+            match key {
+                "up" => {
+                    self.extend_grid_block(-1, 0, cx);
+                    return true;
+                }
+                "down" => {
+                    self.extend_grid_block(1, 0, cx);
+                    return true;
+                }
+                "left" => {
+                    self.extend_grid_block(0, -1, cx);
+                    return true;
+                }
+                "right" => {
+                    self.extend_grid_block(0, 1, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if primary && !m.shift && !m.alt {
+            match key {
+                "a" => {
+                    self.select_all_grid_cells(cx);
+                    return true;
+                }
+                "c" => {
+                    self.copy_grid_selection(cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if key == "escape" && !m.modified() {
+            let find_open = self
+                .find
+                .as_ref()
+                .is_some_and(|b| b.open && b.target == super::find_bar::FindTarget::Results);
+            if find_open {
+                self.close_find(window, cx);
+                return true;
+            }
+            let has_selection = {
+                let table = self.ws.pane.table.read(cx);
+                table.delegate().block().is_some() || table.selected_cell().is_some()
+            };
+            if !has_selection {
+                return false;
+            }
+            self.ws.pane.table.update(cx, |table, cx| {
+                table.delegate_mut().clear_block();
+                table.clear_selection(cx);
+                cx.notify();
+            });
+            self.ws.pane.selected_cell = None;
+            self.ws.pane.grid_stats = None;
+            self.cell_edit_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn extend_grid_block(&mut self, dr: isize, dc: isize, cx: &mut Context<Self>) {
+        self.ws.pane.table.update(cx, |table, cx| {
+            let (rows, cols) = {
+                let delegate = table.delegate();
+                (
+                    delegate.visible_rows_count(),
+                    delegate.layout().shown().len(),
+                )
+            };
+            if rows == 0 || cols == 0 {
+                return;
+            }
+            let anchor = table
+                .delegate()
+                .block()
+                .map(|b| (b.anchor_row, b.anchor_col))
+                .or_else(|| table.selected_cell())
+                .unwrap_or((0, 0));
+            let lead = table
+                .delegate()
+                .block()
+                .map(|b| (b.lead_row, b.lead_col))
+                .unwrap_or(anchor);
+            let lead = (
+                lead.0.saturating_add_signed(dr).min(rows - 1),
+                lead.1.saturating_add_signed(dc).min(cols - 1),
+            );
+            table.delegate_mut().set_block(anchor, lead);
+            table.scroll_to_row(lead.0, cx);
+            table.scroll_to_col(lead.1, cx);
+            cx.notify();
+        });
+    }
+
+    fn select_all_grid_cells(&mut self, cx: &mut Context<Self>) {
+        self.ws.pane.table.update(cx, |table, cx| {
+            let (rows, cols) = {
+                let delegate = table.delegate();
+                (
+                    delegate.visible_rows_count(),
+                    delegate.layout().shown().len(),
+                )
+            };
+            if rows == 0 || cols == 0 {
+                return;
+            }
+            // The selected cell and the scroll position stay where they are.
+            table.delegate_mut().set_block((0, 0), (rows - 1, cols - 1));
+            cx.notify();
+        });
+    }
+
+    /// Copies the selected block, or the selected cell's value as the cell
+    /// menu's "Copy value" does.
+    pub(super) fn copy_grid_selection(&mut self, cx: &mut Context<Self>) {
+        if self.ws.pane.table.read(cx).delegate().block().is_some() {
+            self.copy_grid_block(false, cx);
+            return;
+        }
+        let Some((row, col)) = self.ws.pane.selected_cell else {
+            return;
+        };
+        let value = {
+            let delegate = self.ws.pane.table.read(cx).delegate();
+            match delegate.row_ref(row) {
+                Some(RowRef::New(_)) => self.ws.cell_value(row, col, cx).flatten(),
+                Some(RowRef::Result(source)) => delegate.value(source, col).flatten(),
+                None => None,
+            }
+        }
+        .unwrap_or_default();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(value));
+        self.log("Copied the value");
+    }
+
+    pub(super) fn copy_grid_block(&mut self, with_header: bool, cx: &mut Context<Self>) {
+        let Some(block) = self.ws.pane.table.read(cx).delegate().block() else {
+            return;
+        };
+        let count = block.cell_count();
+        if count > crate::grid::MAX_COPY_CELLS {
+            self.warn("Select at most 1,000,000 cells to copy.", cx);
+            return;
+        }
+        let text = self
+            .ws
+            .pane
+            .table
+            .read(cx)
+            .delegate()
+            .block_text(with_header)
+            .unwrap_or_default();
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+        self.log(format!("Copied {count} cells"));
+    }
+
     pub(super) fn stage_selected_cell(&mut self, set_null: bool, cx: &mut Context<Self>) {
-        let Some((row, col)) = self.ws.selected_cell else {
+        let Some((row, col)) = self.ws.pane.selected_cell else {
             self.warn("Select a cell first.", cx);
             return;
         };
         if !self.can_stage(cx) {
             return;
         }
-        let Some(target) = &self.ws.edit_target else {
+        let Some(target) = &self.ws.pane.edit_target else {
             return;
         };
         if !target.columns.contains_key(&col) {
@@ -1279,7 +1882,7 @@ impl NexqlDesktopApp {
         }
         let rows_blocked = target.rows_blocked.clone();
         let new = (!set_null).then(|| self.cell_edit_input.read(cx).value().to_string());
-        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        let row_ref = self.ws.pane.table.read(cx).delegate().row_ref(row);
         if let Some(RowRef::New(index)) = row_ref {
             self.stage_new_cell(index, col, Some(new), cx);
             return;
@@ -1291,12 +1894,12 @@ impl NexqlDesktopApp {
             self.warn(format!("Only new rows can be added: {why}."), cx);
             return;
         }
-        let Some(original) = self.ws.table.read(cx).delegate().value(source, col) else {
+        let Some(original) = self.ws.pane.table.read(cx).delegate().value(source, col) else {
             return;
         };
-        self.ws.staging.stage_cell(source, col, &original, new);
-        let staged = self.ws.staging.staged_value(source, col).cloned();
-        self.ws.table.update(cx, |table, cx| {
+        self.ws.pane.staging.stage_cell(source, col, &original, new);
+        let staged = self.ws.pane.staging.staged_value(source, col).cloned();
+        self.ws.pane.table.update(cx, |table, cx| {
             table
                 .delegate_mut()
                 .set_staged_override(source, col, staged);
@@ -1307,14 +1910,14 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn toggle_delete_selected_row(&mut self, cx: &mut Context<Self>) {
-        let Some((row, _)) = self.ws.selected_cell else {
+        let Some((row, _)) = self.ws.pane.selected_cell else {
             self.warn("Select a cell on the row first.", cx);
             return;
         };
         if !self.can_stage(cx) {
             return;
         }
-        let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+        let row_ref = self.ws.pane.table.read(cx).delegate().row_ref(row);
         if let Some(RowRef::New(index)) = row_ref {
             self.remove_new_row(index, cx);
             return;
@@ -1324,6 +1927,7 @@ impl NexqlDesktopApp {
         };
         let rows_blocked = self
             .ws
+            .pane
             .edit_target
             .as_ref()
             .and_then(|t| t.rows_blocked.clone());
@@ -1331,8 +1935,8 @@ impl NexqlDesktopApp {
             self.warn(format!("Only new rows can be added: {why}."), cx);
             return;
         }
-        let deleted = self.ws.staging.toggle_delete_row(source);
-        self.ws.table.update(cx, |table, cx| {
+        let deleted = self.ws.pane.staging.toggle_delete_row(source);
+        self.ws.pane.table.update(cx, |table, cx| {
             table.delegate_mut().set_row_deleted(source, deleted);
             cx.notify();
         });
@@ -1343,18 +1947,20 @@ impl NexqlDesktopApp {
     pub(super) fn discard_staging(&mut self, cx: &mut Context<Self>) {
         let on_new_row = self
             .ws
+            .pane
             .selected_cell
             .is_some_and(|(row, _)| self.ws.new_row_index(row, cx).is_some());
         if on_new_row {
-            self.ws.selected_cell = None;
+            self.ws.pane.selected_cell = None;
             self.ws
+                .pane
                 .table
                 .update(cx, |table, cx| table.clear_selection(cx));
         }
         self.reset_value_panel();
-        self.ws.staging.clear();
-        self.ws.staging_preview = None;
-        self.ws.table.update(cx, |table, cx| {
+        self.ws.pane.staging.clear();
+        self.ws.pane.staging_preview = None;
+        self.ws.pane.table.update(cx, |table, cx| {
             table.delegate_mut().clear_staging();
             cx.notify();
         });
@@ -1364,26 +1970,30 @@ impl NexqlDesktopApp {
     pub(super) fn staged_statements(&self, cx: &Context<Self>) -> Result<Vec<String>, String> {
         let target = self
             .ws
+            .pane
             .edit_target
             .as_ref()
-            .ok_or_else(|| self.ws.edit_blocked.clone())?;
-        let delegate = self.ws.table.read(cx).delegate();
+            .ok_or_else(|| self.ws.pane.edit_blocked.clone())?;
+        let delegate = self.ws.pane.table.read(cx).delegate();
         self.ws
+            .pane
             .staging
             .statements(target, |row, col| delegate.value(row, col))
     }
 
     pub(super) fn refresh_staging_preview(&mut self, cx: &Context<Self>) {
-        self.ws.staging_preview =
-            (!self.ws.staging.is_empty()).then(|| match self.staged_statements(cx) {
+        self.ws.pane.staging_preview =
+            (!self.ws.pane.staging.is_empty()).then(|| match self.staged_statements(cx) {
                 Ok(statements) => preview_sql(&statements),
                 Err(why) => why,
             });
-        self.announce(match self.ws.staging.change_count() {
-            0 => "No changes left to commit".into(),
-            1 => "1 change to commit".to_string(),
-            n => format!("{n} changes to commit"),
-        });
+        if !self.pane_hidden {
+            self.announce(match self.ws.pane.staging.change_count() {
+                0 => "No changes left to commit".into(),
+                1 => "1 change to commit".to_string(),
+                n => format!("{n} changes to commit"),
+            });
+        }
     }
 
     /// Applies staged edits in one transaction. They stay staged until the
@@ -1395,7 +2005,7 @@ impl NexqlDesktopApp {
             self.offer_mode(AccessMode::Write, why, None, cx);
             return;
         }
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("Wait for the running query to finish.", cx);
             return;
         }
@@ -1410,8 +2020,10 @@ impl NexqlDesktopApp {
                 return;
             }
         };
-        self.ws.committing = true;
+        self.ws.pane.committing = true;
         let (events, workspace) = (self.events.clone(), self.ws.id);
+        let pane = self.ws.pane_key;
+        let results_gen = self.ws.pane.results_gen;
         self.env.runtime.spawn(async move {
             let result = session
                 .apply_edits(&statements)
@@ -1419,6 +2031,8 @@ impl NexqlDesktopApp {
                 .map_err(|e| e.to_string());
             let _ = events.send(UiEvent::EditsApplied {
                 workspace,
+                pane,
+                results_gen,
                 statements,
                 result,
             });
@@ -1432,7 +2046,7 @@ impl NexqlDesktopApp {
         result: Result<u64, String>,
         cx: &mut Context<Self>,
     ) {
-        self.ws.committing = false;
+        self.ws.pane.committing = false;
         match result {
             Ok(rows) => {
                 let profile = self.ws.profile.clone().unwrap_or_default();
@@ -1452,11 +2066,12 @@ impl NexqlDesktopApp {
                 self.log(format!("Committed changes to {rows} row(s)."));
                 // The rerun below shows what the server stored, defaults and
                 // triggers included, but only for rows the query returns.
-                if !self.ws.staging.new_rows().is_empty() {
+                if !self.ws.pane.staging.new_rows().is_empty() {
                     self.log("New rows show in the grid when they match the query.");
                 }
                 let reload = self
                     .ws
+                    .pane
                     .table
                     .read(cx)
                     .delegate()
@@ -1496,7 +2111,7 @@ impl NexqlDesktopApp {
             if json { "json" } else { "csv" }
         ));
         let outcome = std::fs::create_dir_all(&dir).and_then(|()| {
-            let delegate = self.ws.table.read(cx).delegate();
+            let delegate = self.ws.pane.table.read(cx).delegate();
             let set = delegate
                 .active()
                 .ok_or_else(|| std::io::Error::other("there are no results to export"))?;
@@ -1510,7 +2125,11 @@ impl NexqlDesktopApp {
         match outcome {
             Ok(rows) => {
                 self.refresh_exports_state();
-                self.warn(format!("Exported {rows} rows to {}", path.display()), cx);
+                let note = self.cut_note(cx);
+                self.warn(
+                    format!("Exported {rows} rows{note} to {}", path.display()),
+                    cx,
+                );
             }
             Err(err) => self.warn(format!("Export failed: {err}"), cx),
         }
@@ -1530,7 +2149,7 @@ impl NexqlDesktopApp {
         let options = self.result_view_state(None).export;
         let mut sql_for_audit = String::new();
         let outcome = std::fs::create_dir_all(&dir).and_then(|()| {
-            let delegate = self.ws.table.read(cx).delegate();
+            let delegate = self.ws.pane.table.read(cx).delegate();
             let set = delegate
                 .active()
                 .ok_or_else(|| std::io::Error::other("there are no results to export"))?;
@@ -1552,7 +2171,8 @@ impl NexqlDesktopApp {
         match outcome {
             Ok(rows) => {
                 self.refresh_exports_state();
-                let mut msg = format!("Exported {rows} rows to {}", path.display());
+                let note = self.cut_note(cx);
+                let mut msg = format!("Exported {rows} rows{note} to {}", path.display());
                 let profile = self.ws.profile.clone().unwrap_or_default();
                 let database = self.database_name();
                 if let Err(why) = audit(
@@ -1579,7 +2199,7 @@ impl NexqlDesktopApp {
         let outcome = std::fs::create_dir_all(&dir)
             .map_err(|e| e.to_string())
             .and_then(|()| {
-                let delegate = self.ws.table.read(cx).delegate();
+                let delegate = self.ws.pane.table.read(cx).delegate();
                 let set = delegate
                     .active()
                     .ok_or_else(|| "there are no results to export".to_string())?;
@@ -1590,7 +2210,8 @@ impl NexqlDesktopApp {
         match outcome {
             Ok(rows) => {
                 self.refresh_exports_state();
-                let mut msg = format!("Exported {rows} rows to {}", path.display());
+                let note = self.cut_note(cx);
+                let mut msg = format!("Exported {rows} rows{note} to {}", path.display());
                 let profile = self.ws.profile.clone().unwrap_or_default();
                 let database = self.database_name();
                 if let Err(why) = audit(
@@ -1623,7 +2244,9 @@ fn result_snapshot(set: &crate::grid::ResultSet, sql: String) -> crate::notebook
                 .collect()
         })
         .collect();
-    crate::notebook::CellOutput::new(columns, types, rows, total, sql)
+    let mut out = crate::notebook::CellOutput::new(columns, types, rows, total, sql);
+    out.truncated_at = set.truncated_at;
+    out
 }
 
 #[cfg(test)]
@@ -1643,6 +2266,15 @@ mod tests {
         ] {
             assert_eq!(outcome_summary(sql, rows), expected, "{sql}");
         }
+    }
+
+    #[test]
+    fn a_running_query_shows_whole_seconds() {
+        use std::time::Duration;
+        assert_eq!(elapsed_text(Duration::from_millis(400)), "");
+        assert_eq!(elapsed_text(Duration::from_secs(3)), "3 s");
+        assert_eq!(elapsed_text(Duration::from_secs(65)), "1 m 05 s");
+        assert_eq!(elapsed_text(Duration::from_secs(3600 + 120)), "1 h 02 m");
     }
 
     #[test]

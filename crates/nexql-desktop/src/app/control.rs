@@ -450,11 +450,11 @@ impl NexqlDesktopApp {
         let target = match (name, id) {
             ("app_action", "cancel_query") => self.ws.running.as_ref().map(|r| r.id.to_string()),
             ("app_action", "export_csv" | "export_json" | "toggle_row_editing") => {
-                let results = self.ws.table.read(cx).delegate();
+                let results = self.ws.pane.table.read(cx).delegate();
                 let columns: Vec<&str> = results.schema().iter().map(|c| c.name.as_str()).collect();
                 Some(format!(
                     "{} {} {columns:?}",
-                    self.ws.results_gen,
+                    self.ws.pane.results_gen,
                     results.total_rows()
                 ))
             }

@@ -583,7 +583,7 @@ impl NexqlDesktopApp {
                 }),
             );
         }
-        if let Some(error) = &self.ws.last_error {
+        if let Some(error) = &self.ws.pane.last_error {
             push(
                 "error".into(),
                 "The last statement error".into(),

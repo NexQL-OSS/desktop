@@ -657,8 +657,37 @@ impl SpillStore {
             return Ok(());
         }
 
+        self.write_spilled(&page)?;
+        Ok(())
+    }
+
+    /// Moves one resident page to disk. Returns whether any page is still
+    /// resident after it.
+    pub fn spill_one(&mut self) -> Result<bool, EngineError> {
+        let Some(page_index) = self.in_memory.keys().copied().min() else {
+            return Ok(false);
+        };
+        let Some(page) = self.in_memory.remove(&page_index) else {
+            return Ok(false);
+        };
+        let bytes = page.approx_bytes();
+        self.resident_bytes = self.resident_bytes.saturating_sub(bytes);
+        if let Err(err) = self.write_spilled(&page) {
+            self.resident_bytes += bytes;
+            self.in_memory.insert(page_index, page);
+            return Err(err);
+        }
+        Ok(!self.in_memory.is_empty())
+    }
+
+    /// Bytes of result pages still held in memory.
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    fn write_spilled(&mut self, page: &ResultPage) -> Result<(), EngineError> {
         let page_index = page.page_index;
-        let encoded = serde_json::to_vec(&page)?;
+        let encoded = serde_json::to_vec(page)?;
         let mut nonce_bytes = [0u8; 12];
 
         let disk_payload = if self.encrypt_spill {
@@ -799,6 +828,38 @@ mod tests {
             assert_eq!(page.text_at(1, i), Some(None));
         }
         assert_eq!(page.text_at(2, 0), None);
+    }
+
+    #[test]
+    fn pages_move_to_disk_one_at_a_time_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pages = [sample_page(0, "SECRET_ONE"), sample_page(1, "SECRET_TWO")];
+        let mut store = SpillStore::new(dir.path(), usize::MAX, true).expect("spill store");
+        for page in &pages {
+            store.push_page(page.clone()).unwrap();
+        }
+        assert_eq!((store.resident_count(), store.spilled_count()), (2, 0));
+
+        let both = store.resident_bytes();
+        assert!(store.spill_one().unwrap(), "one page is left");
+        assert_eq!((store.resident_count(), store.spilled_count()), (1, 1));
+        assert!((1..both).contains(&store.resident_bytes()));
+        assert!(!store.spill_one().unwrap(), "that was the last one");
+        assert_eq!((store.resident_count(), store.spilled_count()), (0, 2));
+        assert_eq!(store.resident_bytes(), 0);
+        assert!(!store.spill_one().unwrap(), "nothing to do");
+
+        for (index, page) in pages.iter().enumerate() {
+            let path = store.spill_dir().join(format!("page_{index:08}.bin"));
+            let raw = fs::read(&path).expect("read spill file");
+            assert!(!String::from_utf8_lossy(&raw).contains("SECRET"));
+            #[cfg(unix)]
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(store.load_page(index).unwrap().as_ref(), Some(page));
+        }
     }
 
     #[test]

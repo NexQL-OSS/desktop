@@ -3,7 +3,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -81,6 +81,18 @@ fn redact(sql: &str) -> Option<String> {
     }
     out.push_str(sql.get(copied..)?);
     Some(out.trim().to_string())
+}
+
+/// Escapes LIKE wildcards so `%`, `_` and `\` in a search are literal.
+fn like_escape(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// True when the file starts with the unencrypted SQLite header.
@@ -356,6 +368,63 @@ impl StateStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
+    /// Searches every kept history entry, newest first. Every whitespace
+    /// separated word has to occur, in any order and without case. The SQL
+    /// text is never logged or stored by this search.
+    pub fn search_history(
+        &self,
+        text: &str,
+        profile: Option<&str>,
+        failed_only: bool,
+        limit: usize,
+    ) -> Result<Vec<HistoryEntry>, StateError> {
+        let limit = limit.min(200) as i64;
+        let mut sql = String::from(
+            "SELECT id, profile_id, database_name, sql_text, statement_count,
+                    duration_ms, row_count, succeeded, error_code, created_at
+             FROM history WHERE 1 = 1",
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        for word in text.split_whitespace() {
+            let pattern = format!("%{}%", like_escape(word));
+            args.push(pattern.into());
+            sql.push_str(&format!(
+                " AND LOWER(sql_text) LIKE LOWER(?{}) ESCAPE '\\'",
+                args.len()
+            ));
+        }
+        if let Some(profile) = profile {
+            args.push(profile.to_string().into());
+            sql.push_str(&format!(" AND profile_id = ?{}", args.len()));
+        }
+        if failed_only {
+            sql.push_str(" AND succeeded = 0");
+        }
+        args.push(limit.into());
+        sql.push_str(&format!(
+            " ORDER BY created_at DESC, rowid DESC LIMIT ?{}",
+            args.len()
+        ));
+        let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
+        let mut stmt = guard.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(args.iter()), |row| {
+            let succeeded_int: i64 = row.get(7)?;
+            Ok(HistoryEntry {
+                id: row.get(0)?,
+                profile_id: row.get(1)?,
+                database_name: row.get(2)?,
+                sql_text: row.get(3)?,
+                statement_count: row.get(4)?,
+                duration_ms: row.get(5)?,
+                row_count: row.get(6)?,
+                succeeded: succeeded_int != 0,
+                error_code: row.get(8)?,
+                created_at: row.get(9)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Purges expired history rows according to the active [`PrivacyMode`].
     pub fn purge_expired(&self, now_epoch_secs: i64) -> Result<usize, StateError> {
         let cutoff = now_epoch_secs - self.privacy.retention_secs();
@@ -445,7 +514,25 @@ impl StateStore {
 
     pub fn upsert_saved_query(&self, query: &SavedQuery) -> Result<(), StateError> {
         let guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
-        guard.execute(
+        Self::write_saved_query(&guard, query)?;
+        Ok(())
+    }
+
+    /// Stores several saved queries in one transaction, so an import lands
+    /// whole or not at all.
+    pub fn upsert_saved_queries(&self, queries: &[SavedQuery]) -> Result<(), StateError> {
+        let mut guard = self.conn.lock().map_err(|_| StateError::LockPoisoned)?;
+        let tx = guard.transaction()?;
+        for query in queries {
+            Self::write_saved_query(&tx, query)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Writes one saved query row. Shared by the single and batched upserts.
+    fn write_saved_query(conn: &Connection, query: &SavedQuery) -> Result<(), rusqlite::Error> {
+        conn.execute(
             "INSERT INTO saved_queries (id, title, profile_id, database_name, sql_text, tags_json, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(id) DO UPDATE SET
@@ -715,6 +802,103 @@ pub const MAX_AI_SESSIONS: i64 = 500;
 mod tests {
     use super::*;
 
+    fn history_entry(profile: &str, sql: &str, succeeded: bool, at: i64) -> NewHistoryEntry {
+        NewHistoryEntry {
+            profile_id: profile.into(),
+            database_name: "db".into(),
+            sql: sql.into(),
+            statement_count: 1,
+            duration_ms: 1,
+            row_count: None,
+            succeeded,
+            error_code: None,
+            created_at: at,
+        }
+    }
+
+    #[test]
+    fn history_search_matches_words_any_order_and_escapes_wildcards() {
+        let store = StateStore::open_in_memory(PrivacyMode::Standard).expect("open store");
+        for (profile, sql, ok, at) in [
+            ("prod", "SELECT id FROM orders WHERE total > 10", true, 10),
+            ("prod", "SELECT name FROM customers", false, 20),
+            ("stage", "SELECT id FROM orders WHERE total > 10", true, 30),
+            ("prod", "SELECT 100% done FROM t_100", true, 40),
+        ] {
+            store
+                .record_history(&history_entry(profile, sql, ok, at))
+                .unwrap();
+        }
+
+        let rows = store.search_history("orders id", None, false, 50).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].created_at, 30);
+        assert_eq!(rows[1].created_at, 10);
+
+        assert_eq!(
+            store
+                .search_history("orders id", Some("prod"), false, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_history("select", None, true, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_history("customers", Some("prod"), true, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_history("orders", None, true, 50)
+                .unwrap()
+                .len(),
+            0
+        );
+        // `%` and `_` are literal, not wildcards.
+        let rows = store.search_history("100% t_1", None, false, 50).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].created_at, 40);
+        assert_eq!(store.search_history("%", None, false, 50).unwrap().len(), 1);
+        assert_eq!(store.search_history("_", None, false, 50).unwrap().len(), 1);
+
+        // Newest first and limited.
+        let limited = store.search_history("select", None, false, 2).unwrap();
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].created_at, 40);
+        assert_eq!(limited[1].created_at, 30);
+        assert_eq!(
+            store
+                .search_history("select", None, false, 999)
+                .unwrap()
+                .len(),
+            4
+        );
+        // Case does not matter.
+        assert_eq!(
+            store
+                .search_history("CUSTOMERS", None, false, 50)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .search_history("sElEcT", None, false, 50)
+                .unwrap()
+                .len(),
+            4
+        );
+    }
+
     #[test]
     fn ai_sessions_round_trip_and_are_listed_newest_first() {
         let store = StateStore::open_in_memory(PrivacyMode::Standard).expect("open store");
@@ -741,6 +925,44 @@ mod tests {
         assert_eq!(store.load_ai_session("c").unwrap().unwrap().title, "chat c");
         store.delete_ai_session("c").unwrap();
         assert!(store.load_ai_session("c").unwrap().is_none());
+    }
+
+    #[test]
+    fn saved_query_batch_upsert_rolls_back_on_error() {
+        let store = StateStore::open_in_memory(PrivacyMode::Standard).expect("open store");
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER reject_bad_saved_query BEFORE INSERT ON saved_queries
+                 WHEN NEW.title = 'boom'
+                 BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+            )
+            .unwrap();
+        let query = |id: &str, title: &str| SavedQuery {
+            id: id.into(),
+            title: title.into(),
+            profile_id: None,
+            database_name: None,
+            sql_text: "SELECT 1".into(),
+            tags_json: "[]".into(),
+            updated_at: 1,
+        };
+        let failed = store.upsert_saved_queries(&[
+            query("550e8400-e29b-41d4-a716-446655440000", "good"),
+            query("550e8400-e29b-41d4-a716-446655440001", "boom"),
+        ]);
+        assert!(failed.is_err());
+        assert!(store.list_saved_queries().unwrap().is_empty());
+
+        store
+            .upsert_saved_queries(&[
+                query("550e8400-e29b-41d4-a716-446655440000", "good"),
+                query("550e8400-e29b-41d4-a716-446655440001", "fine"),
+            ])
+            .unwrap();
+        assert_eq!(store.list_saved_queries().unwrap().len(), 2);
     }
 
     #[test]

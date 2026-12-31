@@ -1,6 +1,10 @@
 //! Files opened from outside the app: a double click on a `.sql` file starts
 //! the program with its path. The first start opens it in its own window. A
 //! later one leaves the path in a folder the running app reads, and ends.
+//!
+//! `nexql://` links come the same way. They are kept as they were written until
+//! the window parses them, and nothing in one is trusted: any web page can
+//! hold one.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -18,19 +22,78 @@ pub fn is_notebook(path: &Path) -> bool {
         .is_some_and(|e| ["pgsql", "pgquery", "nexql"].contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// The files named on the command line, as full paths. Linux desktops may pass
-/// them as `file://` addresses.
+const LINK_SCHEME: &str = "nexql://";
+/// Longer than any real name needs.
+const MAX_LINK_BYTES: usize = 2048;
+
+/// The files and links named on the command line, files as full paths. Linux
+/// desktops may pass files as `file://` addresses.
 pub fn files_in(args: &[String]) -> Vec<PathBuf> {
     args.iter()
         .filter(|a| !a.starts_with('-'))
-        .filter_map(|a| match a.strip_prefix("file://") {
-            Some(address) => percent_decoded(address),
-            None => Some(a.clone()),
+        .filter_map(|a| {
+            if is_link(a) {
+                return Some(PathBuf::from(a));
+            }
+            let path = match a.strip_prefix("file://") {
+                Some(address) => PathBuf::from(percent_decoded(address)?),
+                None => PathBuf::from(a),
+            };
+            path.is_file()
+                .then(|| std::path::absolute(path).ok())
+                .flatten()
         })
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .filter_map(|p| std::path::absolute(p).ok())
         .collect()
+}
+
+fn is_link(text: &str) -> bool {
+    text.get(..LINK_SCHEME.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(LINK_SCHEME))
+}
+
+/// The link `path` stands for, when it is not a file.
+pub fn link_in(path: &Path) -> Option<&str> {
+    path.to_str().filter(|text| is_link(text))
+}
+
+/// `nexql://<connection>/<database>/object/<schema>/<name>`, the address
+/// nexql-mcp gives a table or function. Names are percent-encoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectLink {
+    pub profile: String,
+    pub database: String,
+    pub schema: String,
+    pub name: String,
+}
+
+impl ObjectLink {
+    pub fn parse(link: &str) -> Option<Self> {
+        if link.len() > MAX_LINK_BYTES || !is_link(link) {
+            return None;
+        }
+        let parts: Vec<&str> = link[LINK_SCHEME.len()..].split('/').collect();
+        let [profile, database, "object", schema, name] = parts[..] else {
+            return None;
+        };
+        // Shown in a question, so it must not be able to disguise itself.
+        let read = |part: &str| {
+            percent_decoded(part).filter(|text| {
+                !text.trim().is_empty() && !text.chars().any(|c| c.is_control() || reorders(c))
+            })
+        };
+        Some(Self {
+            profile: read(profile)?,
+            database: read(database)?,
+            schema: read(schema)?,
+            name: read(name)?,
+        })
+    }
+}
+
+/// Characters that are invisible or change the direction of the text around
+/// them.
+fn reorders(c: char) -> bool {
+    matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
 }
 
 fn percent_decoded(text: &str) -> Option<String> {
@@ -198,16 +261,60 @@ mod tests {
         std::fs::write(&path, "select 1").unwrap();
         let plain = path.to_string_lossy().into_owned();
         let address = format!("file://{}", plain.replace(' ', "%20"));
-        let args = [
-            "--flag".into(),
-            "nexql://object/1".into(),
-            "missing.sql".into(),
-            plain,
-        ];
+        let args = ["--flag".into(), "missing.sql".into(), plain];
         assert_eq!(files_in(&args), vec![path.clone()]);
         if cfg!(unix) {
             assert_eq!(files_in(&[address]), vec![path]);
         }
+    }
+
+    #[test]
+    fn links_are_passed_on_and_parsed() {
+        let link = "nexql://prod/shop/object/public/orders".to_string();
+        let found = files_in(&["--flag".into(), link.clone(), "missing.sql".into()]);
+        assert_eq!(found, vec![PathBuf::from(&link)]);
+        assert_eq!(link_in(&found[0]), Some(link.as_str()));
+        assert_eq!(link_in(Path::new("/tmp/nexql.sql")), None);
+
+        let parsed = ObjectLink::parse(&link).unwrap();
+        assert_eq!(
+            (parsed.profile.as_str(), parsed.database.as_str()),
+            ("prod", "shop")
+        );
+        assert_eq!(
+            (parsed.schema.as_str(), parsed.name.as_str()),
+            ("public", "orders")
+        );
+        let odd = ObjectLink::parse("NexQL://my%20conn/db%2F1/object/public/caf%C3%A9").unwrap();
+        assert_eq!(
+            (odd.profile.as_str(), odd.database.as_str()),
+            ("my conn", "db/1")
+        );
+        assert_eq!(odd.name, "café");
+    }
+
+    #[test]
+    fn a_link_that_is_not_an_object_address_is_refused() {
+        for bad in [
+            "nexql://",
+            "nexql://prod/shop",
+            "nexql://prod/shop/manifest",
+            "nexql://object/7/public/orders",
+            "nexql://prod/shop/object/public",
+            "nexql://prod/shop/object/public/orders/x",
+            "nexql://prod/shop/query/public/orders",
+            "nexql:///shop/object/public/orders",
+            "nexql://prod/%20/object/public/orders",
+            "nexql://prod/shop/object/public/a%0Ab",
+            "nexql://prod/shop/object/public/a%E2%80%AEb",
+            "nexql://prod/shop/object/public/%FF",
+            "nexql://prod/shop/object/public/%2",
+            "https://prod/shop/object/public/orders",
+        ] {
+            assert_eq!(ObjectLink::parse(bad), None, "{bad}");
+        }
+        let long = format!("nexql://prod/shop/object/public/{}", "a".repeat(3000));
+        assert_eq!(ObjectLink::parse(&long), None);
     }
 
     #[test]

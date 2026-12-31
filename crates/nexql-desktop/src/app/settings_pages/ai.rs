@@ -5,7 +5,7 @@ use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -402,111 +402,194 @@ impl NexqlDesktopApp {
     /// users with their license key. The gateway keeps the monthly allowance.
     fn render_nexql_account_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
         let account = &self.ai_setup.nexql;
-        let typed = !self.ai_setup.key_input.read(cx).value().trim().is_empty();
-        let status = match (&account.who, &account.allowance) {
-            (Some(who), Some(left)) => Some((true, format!("Signed in as {who}. {left}."))),
-            (Some(who), None) => Some((true, format!("Signed in as {who}."))),
-            (None, _) => Some((
-                false,
-                "Not signed in. Free models need a GitHub or NexQL sign-in, no card and no API key.".into(),
-            )),
+        let row = |text: &'static str| {
+            h_flex().w_full().gap_3().items_start().child(
+                div()
+                    .w(zpx(170.))
+                    .flex_shrink_0()
+                    .pt(zpx(4.))
+                    .text_small()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(self.c(self.palette.fg1))
+                    .child(text),
+            )
         };
-        let label = |text: &'static str| {
-            div()
-                .w(zpx(170.))
-                .flex_shrink_0()
-                .text_small()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(self.c(self.palette.fg1))
-                .child(text)
-        };
-        let mut block = v_flex().gap_2().child(
-            h_flex()
-                .gap_3()
-                .items_start()
-                .child(label("Account"))
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_1()
-                        .when_some(
-                            self.render_note(&account.note)
-                                .or_else(|| self.render_note(&status)),
-                            |el, n| el.child(n),
-                        )
-                        .when_some(account.code.clone(), |el, (code, uri)| {
-                            el.child(self.muted(format!(
-                                "Enter {code} at {uri} to finish. The page opened in your browser."
-                            )))
-                        }),
-                ),
-        );
-        if account.who.is_some() {
-            return block.child(
-                h_flex()
-                    .gap_3()
-                    .child(div().w(zpx(170.)).flex_shrink_0())
+        let hint = |text: &'static str| div().w_full().child(self.muted(text));
+        let column = || v_flex().flex_1().min_w_0().gap_1p5();
+
+        if let Some(who) = &account.who {
+            let status = (true, format!("Signed in as {who}"));
+            return v_flex().child(
+                row("Account")
+                    .child(
+                        column()
+                            .pt(zpx(4.))
+                            .when_some(self.render_note(&Some(status)), |el, n| el.child(n))
+                            .when_some(account.allowance.clone(), |el, left| {
+                                el.child(self.muted(left))
+                            }),
+                    )
                     .child(
                         self.button("nexql-ai-sign-out", "Sign out", Btn::Ghost)
                             .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_out(cx))),
                     ),
             );
         }
-        block = block
+
+        let note = self.render_note(&account.note);
+        if account.github.is_some() {
+            return v_flex()
+                .child(row("Account").child(column().child(self.render_github_wait(cx))));
+        }
+
+        let typed = !self.ai_setup.key_input.read(cx).value().trim().is_empty();
+        v_flex()
+            .gap_3()
+            .when_some(note, |el, n| {
+                el.child(row("Account").child(column().pt(zpx(4.)).child(n)))
+            })
             .child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .child(label("Free"))
-                    .child(
-                        self.button(
-                            "nexql-ai-github",
-                            if account.busy {
-                                "Waiting for GitHub…"
-                            } else {
-                                "Sign in with GitHub"
-                            },
-                            if account.busy { Btn::Disabled } else { Btn::Primary },
+                row("Free").child(
+                    column()
+                        .child(
+                            h_flex().child(
+                                self.icon_label_button(
+                                    "nexql-ai-github",
+                                    LucideIcon::Github,
+                                    "Sign in with GitHub",
+                                    if account.busy {
+                                        Btn::Disabled
+                                    } else {
+                                        Btn::Primary
+                                    },
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.nexql_sign_in_github(cx)),
+                                ),
+                            ),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_github(cx))),
-                    ),
+                        .child(hint(
+                            "Free models with a monthly allowance. No card and no API key. NexQL sees only your public GitHub profile.",
+                        )),
+                ),
+            )
+            .child(
+                row("License key").child(
+                    column()
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .gap_3()
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.ai_setup.key_input)
+                                            .aria_label("NexQL license key")
+                                            .small()
+                                            .mask_toggle(),
+                                    ),
+                                )
+                                .child(
+                                    self.button(
+                                        "nexql-ai-license",
+                                        if account.busy { "Signing in…" } else { "Sign in" },
+                                        if typed && !account.busy {
+                                            Btn::Primary
+                                        } else {
+                                            Btn::Disabled
+                                        },
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| this.nexql_sign_in_license(cx),
+                                    )),
+                                ),
+                        )
+                        .child(hint(
+                            "For Sponsor and Singularity plans. The session is stored in your OS keyring, never in settings.json or logs.",
+                        )),
+                ),
+            )
+    }
+
+    /// The code to give GitHub, shown until the sign-in is approved there.
+    fn render_github_wait(&self, cx: &mut Context<Self>) -> gpui_kit::Div {
+        let accent = self.palette.accent;
+        let panel = v_flex()
+            .w_full()
+            .p_4()
+            .gap_3()
+            .rounded(zpx(8.))
+            .border_1()
+            .border_color(self.ca(accent, 0.35))
+            .bg(self.ca(accent, 0.06));
+        let cancel = self
+            .button("nexql-ai-github-cancel", "Cancel", Btn::Ghost)
+            .on_click(cx.listener(|this, _, _, cx| this.nexql_cancel_github(cx)));
+        let waiting = |text: &'static str| {
+            h_flex()
+                .w_full()
+                .gap_2()
+                .items_center()
+                .child(self.step_spinner())
+                .child(div().flex_1().min_w_0().child(self.muted(text)))
+        };
+        let Some((code, uri)) = self.ai_setup.nexql.code.clone() else {
+            return panel.child(waiting("Asking GitHub for a code…").child(cancel));
+        };
+        panel
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.c(self.palette.fg0))
+                            .child("Paste this code on GitHub"),
+                    )
+                    .child(self.muted(
+                        "It is already on your clipboard, and the page is open in your browser.",
+                    )),
             )
             .child(
                 h_flex()
+                    .w_full()
+                    .flex_wrap()
                     .gap_3()
                     .items_center()
-                    .child(label("License key"))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.ai_setup.key_input)
-                                .aria_label("NexQL license key")
-                                .small()
-                                .mask_toggle(),
-                        ),
+                        div()
+                            .px_4()
+                            .py_1p5()
+                            .rounded(zpx(6.))
+                            .border_1()
+                            .border_color(self.c(self.palette.border))
+                            .bg(self.c(self.palette.bg0))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(zpx(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(self.c(self.palette.fg0))
+                            .child(code),
                     )
                     .child(
-                        self.button(
-                            "nexql-ai-license",
-                            "Sign in",
-                            if typed && !account.busy {
-                                Btn::Primary
-                            } else {
-                                Btn::Disabled
-                            },
+                        self.icon_label_button(
+                            "nexql-ai-github-copy",
+                            LucideIcon::Copy,
+                            "Copy again",
+                            Btn::Ghost,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.nexql_sign_in_license(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_nexql_code(cx))),
+                    )
+                    .child(
+                        self.icon_label_button(
+                            "nexql-ai-github-open",
+                            LucideIcon::ExternalLink,
+                            "Open GitHub",
+                            Btn::Ghost,
+                        )
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&uri))),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().w(zpx(170.)).flex_shrink_0())
-                    .child(self.muted(
-                        "Sponsor and Singularity plans sign in with their license key. The session is stored in your OS keyring, never in settings.json or logs.",
-                    )),
-            );
-        block
+            .child(waiting("Waiting for you to approve it on GitHub…").child(cancel))
     }
 
     fn render_model_block(&self, cx: &mut Context<Self>) -> gpui_kit::Div {

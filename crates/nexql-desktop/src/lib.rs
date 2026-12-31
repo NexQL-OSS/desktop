@@ -53,7 +53,9 @@ mod result_analysis;
 mod result_where;
 mod row_export;
 mod row_filter;
+mod row_limit;
 mod row_text;
+mod saved_query_file;
 mod schema_compare;
 mod scripts;
 mod search;
@@ -62,6 +64,7 @@ mod server_config;
 mod server_log;
 mod server_objects;
 mod settings;
+mod settings_backup;
 mod snippets;
 mod sql_format;
 mod sql_params;
@@ -83,7 +86,7 @@ pub use app::harness as testing;
 
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::assets::AllAssets;
@@ -261,6 +264,28 @@ fn count_start(data_dir: &Path, args: &[String]) -> Result<Option<String>, Resta
     }
 }
 
+const HELP: &str = "\
+NexQL Desktop, a PostgreSQL workbench
+
+Usage: nexql-desktop [FILE | LINK]...
+       nexql-desktop attach [--socket PATH]
+       nexql-desktop OPTION
+
+  FILE    A .sql file or .pgsql notebook to open. Nothing in it runs.
+  LINK    nexql://connection/database/object/schema/name
+
+  attach  Connects an AI tool to the running app (MCP over stdin and stdout)
+
+Options:
+  -h, --help                   Show this help
+      --version                Show the version
+      --doctor                 Show folders, profiles and PostgreSQL tools found
+      --diagnostics-bundle [PATH]
+                               Write a report without secrets for a bug report
+      --gpu-info               Show the graphics card and display server
+      --rollback               Go back to the version before the last update
+";
+
 /// Starts NexQL Desktop: command-line modes first, then the window.
 pub fn run(extensions: ext::Extensions) -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -272,6 +297,10 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
     // (`updater::install`), so it must stay as it is.
     if args.iter().any(|a| a == "--version") {
         println!("{}", updater::version_line(updater::CURRENT_VERSION));
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--rollback") {
@@ -447,39 +476,49 @@ pub fn run(extensions: ext::Extensions) -> ExitCode {
         std::process::abort();
     }
 
-    gpui_kit::application()
-        .with_assets(AllAssets)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            // Names the app on system notifications; Windows needs it to show
-            // them at all.
-            cx.set_app_identity("dev.nexql.desktop", "NexQL Desktop");
-            // Also on macOS, where the default is to stay running.
-            cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
-            app::serve_control(control_rx, cx);
-            if !smoke_mode {
-                app::serve_files(inbox, files, cx);
+    // macOS sends double-clicked files and links to the running app, not as
+    // arguments.
+    let from_system = Arc::new(Mutex::new(Vec::new()));
+    let application = gpui_kit::application().with_assets(AllAssets);
+    application.on_open_urls({
+        let from_system = from_system.clone();
+        move |urls| {
+            if let Ok(mut opened) = from_system.lock() {
+                opened.extend(urls);
             }
-            let mut env = env;
-            env.startup_messages
-                .extend(bind_keys(&config_dir, &env.settings, cx));
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        // Names the app on system notifications; Windows needs it to show
+        // them at all.
+        cx.set_app_identity("dev.nexql.desktop", "NexQL Desktop");
+        // Also on macOS, where the default is to stay running.
+        cx.set_quit_mode(gpui_kit::QuitMode::LastWindowClosed);
+        app::serve_control(control_rx, cx);
+        if !smoke_mode {
+            app::serve_files(inbox, files, from_system, cx);
+        }
+        let mut env = env;
+        env.startup_messages
+            .extend(bind_keys(&config_dir, &env.settings, cx));
 
-            let bounds = window_state::load(&env.state_store)
-                .map(|saved| saved.to_options(cx))
-                .unwrap_or_else(|| {
-                    WindowBounds::Windowed(gpui_kit::Bounds::centered(
-                        None,
-                        size(px(1440.), px(900.)),
-                        cx,
-                    ))
-                });
-            let mut env = Some(env);
-            gpui_kit::open_window(app::window_options(bounds), cx, move |window, cx| {
-                let env = env.take().expect("the window is opened once");
-                cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
-            })
-            .detach_and_log_err(cx);
-        });
+        let bounds = window_state::load(&env.state_store)
+            .map(|saved| saved.to_options(cx))
+            .unwrap_or_else(|| {
+                WindowBounds::Windowed(gpui_kit::Bounds::centered(
+                    None,
+                    size(px(1440.), px(900.)),
+                    cx,
+                ))
+            });
+        let mut env = Some(env);
+        gpui_kit::open_window(app::window_options(bounds), cx, move |window, cx| {
+            let env = env.take().expect("the window is opened once");
+            cx.new(|cx| NexqlDesktopApp::new(window, cx, env))
+        })
+        .detach_and_log_err(cx);
+    });
     telemetry::shutdown();
     ExitCode::SUCCESS
 }

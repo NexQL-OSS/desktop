@@ -153,7 +153,11 @@ pub fn build_agent_request(
         Wire::OpenAiChat => Ok(BuiltAiRequest {
             url: base,
             headers,
-            body: openai_body(&model, system_prompt, messages, tools),
+            body: if cfg.kind == AiProviderKind::NexqlFree {
+                openai_body(&model, system_prompt, messages, &gateway_tools(tools))
+            } else {
+                openai_body(&model, system_prompt, messages, tools)
+            },
         }),
         Wire::OpenAiResponses => Ok(BuiltAiRequest {
             url: base,
@@ -179,6 +183,60 @@ pub fn build_agent_request(
             })
         }
     }
+}
+
+fn openai_tool(t: &ToolDef) -> Value {
+    json!({"type": "function", "function": {
+        "name": t.name,
+        "description": t.description,
+        "parameters": t.input_schema
+    }})
+}
+
+/// The NexQL gateway takes this many tools, in this many bytes of JSON. It cuts
+/// a longer list and drops one that is too big as a whole, so the model would
+/// be left without any.
+const GATEWAY_TOOLS: usize = 16;
+const GATEWAY_TOOL_BYTES: usize = 8192;
+
+/// What the gateway's models get first: finding the schema, reading data and
+/// working with the editor. Other tools follow while there is room.
+const GATEWAY_FIRST: &[&str] = &[
+    "run_select",
+    "inspect_or_search",
+    "describe_object",
+    "orient",
+    "app_state",
+    "editor_get_sql",
+    "editor_set_sql",
+    "run_sql",
+    "refresh_index",
+    "explain_query",
+    "result_summary",
+    "open_object",
+];
+
+/// The tools that fit the gateway's limits, the most useful ones first.
+fn gateway_tools(tools: &[ToolDef]) -> Vec<ToolDef> {
+    let rank = |t: &ToolDef| {
+        GATEWAY_FIRST
+            .iter()
+            .position(|name| *name == t.name)
+            .unwrap_or(GATEWAY_FIRST.len())
+    };
+    let mut ordered: Vec<&ToolDef> = tools.iter().collect();
+    ordered.sort_by_key(|t| rank(t));
+    // The brackets of the list, then each tool with its comma.
+    let mut bytes = 2;
+    let mut out = Vec::new();
+    for tool in ordered {
+        let size = openai_tool(tool).to_string().len() + 1;
+        if out.len() < GATEWAY_TOOLS && bytes + size <= GATEWAY_TOOL_BYTES {
+            bytes += size;
+            out.push(tool.clone());
+        }
+    }
+    out
 }
 
 fn openai_body(model: &str, system: &str, messages: &[AgentMessage], tools: &[ToolDef]) -> Value {
@@ -215,16 +273,7 @@ fn openai_body(model: &str, system: &str, messages: &[AgentMessage], tools: &[To
         "max_tokens": MAX_OUTPUT_TOKENS
     });
     if !tools.is_empty() {
-        body["tools"] = tools
-            .iter()
-            .map(|t| {
-                json!({"type": "function", "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.input_schema
-                }})
-            })
-            .collect();
+        body["tools"] = tools.iter().map(openai_tool).collect();
     }
     body
 }
@@ -542,7 +591,7 @@ pub fn parse_agent_response(cfg: &AiProviderConfig, raw: &str) -> Result<Assista
                     signature: None,
                 });
             }
-            Ok(AssistantTurn {
+            AssistantTurn {
                 text: msg["content"].as_str().unwrap_or_default().to_string(),
                 tool_calls: calls,
                 usage: Usage {
@@ -552,7 +601,8 @@ pub fn parse_agent_response(cfg: &AiProviderConfig, raw: &str) -> Result<Assista
                 },
                 model,
                 reasoning_items: Vec::new(),
-            })
+            }
+            .with_written_calls()
         }
         Wire::Anthropic => {
             let blocks = v["content"]
@@ -713,6 +763,35 @@ mod tests {
             read_only: true,
             returns_rows: true,
         }
+    }
+
+    #[test]
+    fn the_gateway_gets_no_more_tools_than_it_takes() {
+        let named = |name: &str, size: usize| ToolDef {
+            name: name.into(),
+            description: "x".repeat(size),
+            ..tool()
+        };
+        let mut tools: Vec<ToolDef> = (0..60).map(|i| named(&format!("t{i}"), 600)).collect();
+        tools.push(named("huge", 9000));
+        tools.push(named("run_select", 1500));
+        tools.push(named("app_state", 100));
+        let sent = |kind| {
+            let cfg = AiProviderConfig::default().switched_to(kind);
+            let request = build_agent_request(&cfg, "S", &convo(), &tools, Some("k")).unwrap();
+            request.body["tools"].clone()
+        };
+        let gateway = sent(AiProviderKind::NexqlFree);
+        let list = gateway.as_array().unwrap();
+        assert!(list.len() <= GATEWAY_TOOLS && list.len() > 5);
+        assert!(gateway.to_string().len() <= GATEWAY_TOOL_BYTES);
+        assert_eq!(list[0]["function"]["name"], "run_select");
+        assert_eq!(list[1]["function"]["name"], "app_state");
+        // Other providers get them all.
+        assert_eq!(
+            sent(AiProviderKind::DeepSeek).as_array().unwrap().len(),
+            tools.len()
+        );
     }
 
     fn convo() -> Vec<AgentMessage> {

@@ -96,11 +96,11 @@ fn a_statement_without_a_condition_is_asked_about_first(cx: &mut TestAppContext)
     assert_eq!(estimates(&mut cx), [Some(1234)]);
     click_control(&mut cx, "whole-table-run");
     wait_until(&mut cx, app, "the update", |app, _| {
-        app.ws.running.is_none() && !app.ws.outcomes.is_empty()
+        app.ws.running.is_none() && !app.ws.pane.outcomes.is_empty()
     });
     app.read_with(&cx, |app, _| {
-        assert_eq!(app.ws.last_error, None);
-        assert_eq!(app.ws.outcomes[0].summary, "1234 rows updated");
+        assert_eq!(app.ws.pane.last_error, None);
+        assert_eq!(app.ws.pane.outcomes[0].summary, "1234 rows updated");
     });
     run_and_wait(&mut cx, app, "ROLLBACK");
 
@@ -109,7 +109,7 @@ fn a_statement_without_a_condition_is_asked_about_first(cx: &mut TestAppContext)
     assert!(asked(&cx, app));
     click_control(&mut cx, "whole-table-quiet");
     wait_until(&mut cx, app, "the delete", |app, _| {
-        app.ws.running.is_none() && !app.ws.outcomes.is_empty()
+        app.ws.running.is_none() && !app.ws.pane.outcomes.is_empty()
     });
     assert_eq!(count(&mut cx, app, "cov_whole.t"), "0");
     run_and_wait(&mut cx, app, "DELETE FROM cov_whole.t");
@@ -247,7 +247,7 @@ fn a_dry_run_shows_the_rows_and_leaves_them(cx: &mut TestAppContext) {
     click_control(&mut cx, "dry-run-for-real");
     app.read_with(&cx, |app, _| assert!(app.ws.whole_table.is_none()));
     wait_until(&mut cx, app, "the delete", |app, _| {
-        app.ws.running.is_none() && !app.ws.outcomes.is_empty()
+        app.ws.running.is_none() && !app.ws.pane.outcomes.is_empty()
     });
     assert_eq!(count(&mut cx, app, "cov_dry.t"), "0");
 
@@ -276,13 +276,20 @@ fn an_edit_reaches_its_column_wherever_it_is_shown(cx: &mut TestAppContext) {
     let run = |cx: &mut VisualTestContext| {
         run_and_wait(cx, app, query);
         wait_until(cx, app, "edit target", |app, _| {
-            app.ws.edit_target.is_some()
+            app.ws.pane.edit_target.is_some()
         });
         draw(cx);
     };
     let shown = |cx: &VisualTestContext| {
         app.read_with(cx, |app, cx| {
-            app.ws.table.read(cx).delegate().layout().shown().to_vec()
+            app.ws
+                .pane
+                .table
+                .read(cx)
+                .delegate()
+                .layout()
+                .shown()
+                .to_vec()
         })
     };
     run(&mut cx);
@@ -295,12 +302,13 @@ fn an_edit_reaches_its_column_wherever_it_is_shown(cx: &mut TestAppContext) {
     // The grid's own event names the third column on screen, which is `b`.
     app.update(&mut cx, |app, cx| {
         app.ws
+            .pane
             .table
             .update(cx, |table, cx| table.set_selected_cell(0, 2, cx));
     });
     cx.run_until_parked();
     app.read_with(&cx, |app, cx| {
-        assert_eq!(app.ws.selected_cell, Some((0, 2)));
+        assert_eq!(app.ws.pane.selected_cell, Some((0, 2)));
         assert_eq!(app.cell_edit_input.read(cx).value().as_ref(), "b1");
     });
     // Moving columns keeps the selection on `b`.
@@ -310,15 +318,15 @@ fn an_edit_reaches_its_column_wherever_it_is_shown(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     app.update_in(&mut cx, |app, window, cx| {
-        assert_eq!(app.ws.table.read(cx).selected_cell(), Some((0, 1)));
-        assert_eq!(app.ws.selected_cell, Some((0, 2)));
+        assert_eq!(app.ws.pane.table.read(cx).selected_cell(), Some((0, 1)));
+        assert_eq!(app.ws.pane.selected_cell, Some((0, 2)));
         app.cell_edit_input
             .update(cx, |input, cx| input.set_value("b2", window, cx));
         app.stage_selected_cell(false, cx);
         app.commit_staging(cx);
     });
     wait_until(&mut cx, app, "the edit", |app, _| {
-        !app.ws.committing && app.ws.staging.is_empty()
+        !app.ws.pane.committing && app.ws.pane.staging.is_empty()
     });
 
     // The next run of the tab, and a tab that is restored, keep the columns.
@@ -332,11 +340,11 @@ fn an_edit_reaches_its_column_wherever_it_is_shown(cx: &mut TestAppContext) {
     };
     assert_eq!(row(&mut cx), "c1\tb2");
     app.update(&mut cx, |app, _| {
-        app.ws.result_views.entry(None).or_default().all_columns = true;
+        app.ws.pane.result_view.all_columns = true;
     });
     assert_eq!(row(&mut cx), "1\ta1\tb2\tc1");
     app.update(&mut cx, |app, _| {
-        app.ws.result_views.entry(None).or_default().all_columns = false;
+        app.ws.pane.result_view.all_columns = false;
         app.save_workspace_now();
         let saved = super::super::persist::restore(&app.env.state_store);
         let tabs = super::super::persist::tabs_from(saved.as_ref());
@@ -581,11 +589,18 @@ fn a_server_newer_than_the_parser_is_not_called_wrong(cx: &mut TestAppContext) {
     // SHOW works in READ mode, SET does not.
     app.update(&mut cx, |app, cx| app.set_access_mode(AccessMode::Read, cx));
     run_and_wait(&mut cx, &app, "SHOW work_mem");
-    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.pane.last_error, None));
     assert!(cell(&cx, &app, 0, 0).is_some());
     run_and_wait(&mut cx, &app, "SET work_mem = '8MB'");
     app.read_with(&cx, |app, _| {
-        assert!(app.ws.last_error.as_deref().unwrap().contains("READ mode"));
+        assert!(
+            app.ws
+                .pane
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("READ mode")
+        );
     });
 }
 

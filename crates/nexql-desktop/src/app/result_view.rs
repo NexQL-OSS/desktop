@@ -230,11 +230,15 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 
 impl NexqlDesktopApp {
     pub(super) fn result_view_state(&self, target: ViewTarget) -> ResultViewState {
-        self.ws
-            .result_views
-            .get(&target)
-            .cloned()
-            .unwrap_or_default()
+        match target {
+            None => self.ws.pane.result_view.clone(),
+            Some(_) => self
+                .ws
+                .result_views
+                .get(&target)
+                .cloned()
+                .unwrap_or_default(),
+        }
     }
 
     fn update_view(
@@ -243,7 +247,10 @@ impl NexqlDesktopApp {
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut ResultViewState),
     ) {
-        f(self.ws.result_views.entry(target).or_default());
+        match target {
+            None => f(&mut self.ws.pane.result_view),
+            Some(_) => f(self.ws.result_views.entry(target).or_default()),
+        }
         cx.notify();
     }
 
@@ -288,14 +295,22 @@ impl NexqlDesktopApp {
             ResultMode::Pivot => self.pivot_view(target, slot, out, rows, &state, cx),
         };
 
-        let mut summary = if state.filter.trim().is_empty() {
-            plural(out.total, "row", "rows")
-        } else {
-            format!(
+        let mut summary = match out.truncated_at {
+            Some(limit) if state.filter.trim().is_empty() => {
+                crate::row_limit::truncated_label(limit)
+            }
+            Some(limit) => format!(
+                "{} · {} of {} match",
+                crate::row_limit::truncated_label(limit),
+                fmt_number(order.len() as f64),
+                plural(out.rows.len(), "row", "rows")
+            ),
+            None if state.filter.trim().is_empty() => plural(out.total, "row", "rows"),
+            None => format!(
                 "{} of {} match",
                 fmt_number(order.len() as f64),
                 plural(out.rows.len(), "row", "rows")
-            )
+            ),
         };
         let paged = matches!(state.mode, ResultMode::Table | ResultMode::Transpose);
         let page = if state.mode == ResultMode::Transpose {
@@ -678,7 +693,9 @@ impl NexqlDesktopApp {
             &table,
             &state.export,
         );
-        let partial = if out.partial() {
+        let partial = if let Some(limit) = out.truncated_at {
+            format!(" ({})", crate::row_limit::truncated_note(limit))
+        } else if out.partial() {
             format!(
                 " (the first {} of {})",
                 fmt_number(out.rows.len() as f64),
@@ -739,8 +756,12 @@ impl NexqlDesktopApp {
             .and_then(|()| crate::xlsx_export::write_file(&path, "Results", || items.next()));
         match res {
             Ok(n) => {
+                let note = out
+                    .truncated_at
+                    .map(|limit| format!(" ({})", crate::row_limit::truncated_note(limit)))
+                    .unwrap_or_default();
                 let mut msg = format!(
-                    "Saved {} to {}",
+                    "Saved {}{note} to {}",
                     plural(n as usize, "row", "rows"),
                     path.display()
                 );
@@ -1150,6 +1171,12 @@ impl NexqlDesktopApp {
             notes.push(format!(
                 "{} more labels not drawn.",
                 fmt_number(data.hidden as f64)
+            ));
+        }
+        if let Some(limit) = out.truncated_at {
+            notes.push(format!(
+                "This chart uses only the first {} rows.",
+                fmt_number(limit as f64)
             ));
         }
         v_flex()

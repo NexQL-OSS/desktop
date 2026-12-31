@@ -28,6 +28,7 @@ use uuid::Uuid;
 use super::bot_marks::BotSurface;
 use super::focus_areas::Area;
 use super::object_menu::{self, TabCommand};
+use super::result_pane::PaneKey;
 use super::result_view::ResultMode;
 use super::ui::{Btn, PANEL_HEADER_H, TAB_BAR_H, TOOLBAR_H, TextScale as _};
 use super::{NexqlDesktopApp, QueryTab, RailSection, ResultTab};
@@ -116,8 +117,12 @@ impl NexqlDesktopApp {
     }
 
     /// Opens a file from disk: a notebook in the notebook page, anything else
-    /// as SQL text. Nothing in it runs.
+    /// as SQL text. Nothing in it runs. A `nexql://` link shows its object.
     pub(super) fn open_file(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(link) = open_files::link_in(path) {
+            self.open_link(link, window, cx);
+            return;
+        }
         if open_files::is_notebook(path) {
             self.active_rail = RailSection::Notebooks;
             self.open_notebook_file(path, window, cx);
@@ -181,10 +186,11 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn select_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(sql) = self.tabs.get(index).map(|t| t.sql.clone()) else {
+        let Some((sql, id)) = self.tabs.get(index).map(|t| (t.sql.clone(), t.id)) else {
             return;
         };
         self.active_tab = index;
+        self.watch_tab_changed(Some(id), cx);
         self.workspace_dirty = true;
         self.tab_seq += 1;
         let current = self.ws.profile.is_some().then(|| self.ws.key());
@@ -203,6 +209,7 @@ impl NexqlDesktopApp {
         if let Some(conn) = conn {
             self.activate_connection(conn, window, cx);
         }
+        self.show_current_pane(window, cx);
         cx.notify();
     }
 
@@ -210,29 +217,15 @@ impl NexqlDesktopApp {
         if index >= self.tabs.len() {
             return;
         }
+        if self.refuse_tab_close(index, cx) {
+            return;
+        }
         let removed = self.tabs.remove(index);
-        if !removed.sql.trim().is_empty() || removed.file.is_some() {
-            self.closed_tabs.push(removed.clone());
-            if self.closed_tabs.len() > 20 {
-                self.closed_tabs.remove(0);
-            }
-        }
-        self.tab_params.remove(&removed.id);
-        if self
-            .query_error
-            .as_ref()
-            .is_some_and(|m| m.tab == removed.id)
-        {
-            self.query_error = None;
-        }
-        self.workspace_dirty = true;
+        self.forget_closed_tab(&removed, cx);
         if self.tabs.is_empty() {
             // No editor has to stay open: the welcome page takes over.
-            self.active_tab = 0;
-            self.syntax = None;
-            self.editor
-                .update(cx, |editor, cx| editor.set_value("", window, cx));
-            cx.notify();
+            self.show_no_tab(window, cx);
+            self.drop_tab_pane(removed.id, None, window, cx);
             return;
         }
         let next = if self.active_tab > index {
@@ -241,6 +234,16 @@ impl NexqlDesktopApp {
             self.active_tab.min(self.tabs.len() - 1)
         };
         self.select_tab(next, window, cx);
+        self.drop_tab_pane(removed.id, None, window, cx);
+    }
+
+    fn show_no_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_tab = 0;
+        self.syntax = None;
+        self.editor
+            .update(cx, |editor, cx| editor.set_value("", window, cx));
+        self.show_current_pane(window, cx);
+        cx.notify();
     }
 
     /// Reopens the most recently closed SQL tab.
@@ -466,19 +469,76 @@ impl NexqlDesktopApp {
             }
             TabCommand::Close => self.close_tab(index, window, cx),
             TabCommand::CloseOthers => {
-                self.tabs = vec![tab];
-                self.select_tab(0, window, cx);
+                let others = self.tabs.iter().map(|t| t.id).filter(|id| *id != tab.id);
+                self.close_tabs(others.collect(), tab.id, window, cx);
             }
             TabCommand::CloseRight => {
-                self.tabs.truncate(index + 1);
-                let next = self.active_tab.min(index);
-                self.select_tab(next, window, cx);
+                let right = self.tabs.iter().skip(index + 1).map(|t| t.id).collect();
+                let open = self.tabs.get(self.active_tab.min(index)).map(|t| t.id);
+                self.close_tabs(right, open.unwrap_or(tab.id), window, cx);
             }
             TabCommand::CloseAll => {
-                self.tabs.clear();
-                self.open_tab(None, String::new(), window, cx);
+                let all = self.tabs.iter().map(|t| t.id).collect();
+                self.close_tabs(all, tab.id, window, cx);
+                if self.tabs.is_empty() {
+                    self.open_tab(None, String::new(), window, cx);
+                }
             }
             TabCommand::ReopenClosed => self.reopen_closed_tab(window, cx),
+        }
+        self.workspace_dirty = true;
+    }
+
+    /// Closes the tabs `ids`, except those whose results hold edits, and shows
+    /// `then` when it is still open.
+    fn close_tabs(
+        &mut self,
+        ids: Vec<Uuid>,
+        then: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut closed = Vec::new();
+        for id in ids {
+            let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+                continue;
+            };
+            if self.refuse_tab_close(index, cx) {
+                continue;
+            }
+            let removed = self.tabs.remove(index);
+            self.forget_closed_tab(&removed, cx);
+            closed.push(id);
+        }
+        if self.tabs.is_empty() {
+            self.show_no_tab(window, cx);
+        } else {
+            let then = self.tabs.iter().position(|tab| tab.id == then);
+            self.select_tab(then.unwrap_or(0), window, cx);
+        }
+        for id in closed {
+            self.drop_tab_pane(id, None, window, cx);
+        }
+    }
+
+    /// Bookkeeping shared by every way a tab is closed.
+    fn forget_closed_tab(&mut self, removed: &QueryTab, cx: &mut Context<Self>) {
+        if self.watch.as_ref().is_some_and(|w| w.tab == removed.id) {
+            self.stop_watch("the tab closed", cx);
+        }
+        if !removed.sql.trim().is_empty() || removed.file.is_some() {
+            self.closed_tabs.push(removed.clone());
+            if self.closed_tabs.len() > 20 {
+                self.closed_tabs.remove(0);
+            }
+        }
+        self.tab_params.remove(&removed.id);
+        if self
+            .query_error
+            .as_ref()
+            .is_some_and(|m| m.tab == removed.id)
+        {
+            self.query_error = None;
         }
         self.workspace_dirty = true;
     }
@@ -593,11 +653,26 @@ impl NexqlDesktopApp {
             let conn = tab.conn.clone().unwrap_or_default();
             let conn_color = self.connection_color(&conn);
             let runs_on = format!("Runs on {}", self.target_name(&conn));
+            // A query can end in a tab that is not looked at.
+            let pane = PaneKey::Tab(tab_id);
+            let ws = self.workspaces().find(|ws| ws.key() == conn);
+            let busy = ws
+                .and_then(|ws| ws.running.as_ref())
+                .is_some_and(|run| run.pane == pane);
+            let unseen = !busy
+                && ws
+                    .and_then(|ws| ws.pane_by_key(pane))
+                    .is_some_and(|pane| pane.unseen);
+            let state = match (busy, unseen) {
+                (true, _) => ", running",
+                (_, true) => ", new results",
+                _ => "",
+            };
             let group: SharedString = format!("tab-{idx}").into();
             tabs = tabs.child(
                 h_flex()
                     .id(("tab-item", idx))
-                    .control(Role::Tab, format!("{}, {runs_on}", tab.title))
+                    .control(Role::Tab, format!("{}{state}, {runs_on}", tab.title))
                     .aria_selected(active)
                     .debug_selector(move || format!("tab-item-{idx}"))
                     .group(group.clone())
@@ -690,6 +765,21 @@ impl NexqlDesktopApp {
                             })
                             .into_any_element()
                     })
+                    .when(busy, |el| {
+                        el.child(
+                            Icon::new(LucideIcon::LoaderCircle)
+                                .size(zpx(13.))
+                                .text_color(self.c(self.palette.accent)),
+                        )
+                    })
+                    .when(unseen, |el| {
+                        el.child(
+                            div()
+                                .size(zpx(6.))
+                                .rounded_full()
+                                .bg(self.c(self.palette.accent)),
+                        )
+                    })
                     .when(bot_tab, |el| {
                         el.child(
                             Icon::new(LucideIcon::Bot)
@@ -780,6 +870,12 @@ impl NexqlDesktopApp {
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let running = self.ws.running.is_some();
+        let run_elapsed = self
+            .ws
+            .running
+            .as_ref()
+            .map(|r| super::query::elapsed_text(r.started.elapsed()))
+            .unwrap_or_default();
         let fg_muted = self.c(self.palette.fg_muted);
         let crumb_sep = || {
             Icon::new(LucideIcon::ChevronRight)
@@ -961,6 +1057,15 @@ impl NexqlDesktopApp {
                 })
                 .on_click(cx.listener(|this, _, _, cx| this.run_active_sql(cx))),
             )
+            .when(running && !run_elapsed.is_empty(), |el| {
+                el.child(
+                    div()
+                        .text_small()
+                        .text_color(self.c(self.palette.fg_muted))
+                        .child(run_elapsed.clone()),
+                )
+            })
+            .child(self.render_watch_controls(cx))
     }
 
     fn result_tab_button(
@@ -1013,11 +1118,16 @@ impl NexqlDesktopApp {
     }
 
     fn render_result_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let rows = delegate.total_rows();
-        let has_results = !delegate.results().is_empty();
+        let has_results = delegate.active().is_some();
         let results_badge = has_results.then_some((rows, self.palette.accent));
-        let messages_badge = self.ws.last_error.as_ref().map(|_| (1, self.palette.err));
+        let messages_badge = self
+            .ws
+            .pane
+            .last_error
+            .as_ref()
+            .map(|_| (1, self.palette.err));
         let exports_badge = (!self.exports.files.is_empty())
             .then_some((self.exports.files.len(), self.palette.fg_muted));
         h_flex()
@@ -1064,12 +1174,12 @@ impl NexqlDesktopApp {
                         self.icon_label_button(
                             "edit-mode-toggle-btn",
                             LucideIcon::Pencil,
-                            if self.ws.edit_mode {
-                                format!("Editing ({})", self.ws.staging.change_count())
+                            if self.ws.pane.edit_mode {
+                                format!("Editing ({})", self.ws.pane.staging.change_count())
                             } else {
                                 "Edit rows".into()
                             },
-                            if self.ws.edit_mode {
+                            if self.ws.pane.edit_mode {
                                 Btn::Active
                             } else {
                                 Btn::Normal
@@ -1078,10 +1188,9 @@ impl NexqlDesktopApp {
                         .h(zpx(24.))
                         .mr_1()
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.ws.edit_mode = !this.ws.edit_mode;
-                            if this.ws.edit_mode {
-                                this.ws.result_views.entry(None).or_default().mode =
-                                    ResultMode::Table;
+                            this.ws.pane.edit_mode = !this.ws.pane.edit_mode;
+                            if this.ws.pane.edit_mode {
+                                this.ws.pane.result_view.mode = ResultMode::Table;
                             }
                             cx.notify();
                         })),
@@ -1118,31 +1227,59 @@ impl NexqlDesktopApp {
     }
 
     fn render_result_body(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
+        let page = self.render_result_page(cx);
+        // A page without rows has no switcher of its own, and pinned results
+        // have to stay in reach.
+        let delegate = self.ws.pane.table.read(cx).delegate();
+        let empty = delegate.active().is_none() && delegate.all_results().next().is_some();
+        let editing = self.ws.pane.edit_mode || !self.ws.pane.staging.is_empty();
+        if self.active_result_tab != ResultTab::Results || !empty || editing {
+            return page;
+        }
+        v_flex()
+            .size_full()
+            .child(self.render_result_picker(cx))
+            .child(div().flex_1().min_h_0().child(page))
+            .into_any_element()
+    }
+
+    fn render_result_page(&self, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
         let scroll = |id: &'static str| div().id(id).size_full().scrolls(id);
         match self.active_result_tab {
             ResultTab::Results
-                if self.ws.running.is_none()
-                    && !self.ws.outcomes.is_empty()
-                    && self.ws.table.read(cx).delegate().results().is_empty()
-                    && self.ws.staging.is_empty() =>
+                if self.ws.running_here().is_none()
+                    && !self.ws.pane.outcomes.is_empty()
+                    && self.ws.pane.table.read(cx).delegate().active().is_none()
+                    && self.ws.pane.staging.is_empty() =>
             {
                 scroll("outcomes-scroll")
                     .child(self.render_outcomes(cx))
                     .into_any_element()
             }
             ResultTab::Results
-                if self.ws.table.read(cx).delegate().results().is_empty()
-                    && !self.ws.edit_mode
-                    && self.ws.staging.is_empty() =>
+                if self.ws.pane.table.read(cx).delegate().active().is_none()
+                    && !self.ws.pane.edit_mode
+                    && self.ws.pane.staging.is_empty() =>
             {
-                if self.ws.running.is_some() {
-                    self.empty_state(
-                        LucideIcon::LoaderCircle,
-                        "Running query…",
-                        "Results stream in as rows arrive.",
-                    )
-                    .into_any_element()
-                } else if self.ws.where_state.base.is_some() {
+                if let Some(run) = self.ws.running_here() {
+                    let took = super::query::elapsed_text(run.started.elapsed());
+                    let title = if took.is_empty() {
+                        "Running query…".to_string()
+                    } else {
+                        format!("Running query… {took}")
+                    };
+                    let hint = if run.rows == 0 {
+                        "Waiting for the first rows".to_string()
+                    } else {
+                        format!(
+                            "{} {}",
+                            run.rows,
+                            if run.rows == 1 { "row" } else { "rows" }
+                        )
+                    };
+                    self.empty_state(LucideIcon::LoaderCircle, title, hint)
+                        .into_any_element()
+                } else if self.ws.pane.where_state.base.is_some() {
                     // The filtered query failed: keep the WHERE box to fix it.
                     v_flex()
                         .size_full()
@@ -1167,8 +1304,8 @@ impl NexqlDesktopApp {
             }
             ResultTab::Results
                 if self.result_view_state(None).mode != ResultMode::Table
-                    && !self.ws.edit_mode
-                    && self.ws.staging.is_empty() =>
+                    && !self.ws.pane.edit_mode
+                    && self.ws.pane.staging.is_empty() =>
             {
                 let picker = if self.shows_result_picker(cx) {
                     Some(self.render_result_picker(cx).into_any_element())
@@ -1200,17 +1337,19 @@ impl NexqlDesktopApp {
                 .when(self.shows_result_picker(cx), |el| {
                     el.child(self.render_result_picker(cx))
                 })
-                .when(self.ws.edit_mode || !self.ws.staging.is_empty(), |el| {
-                    el.child(self.render_staging_bar(cx))
-                })
+                .when(
+                    self.ws.pane.edit_mode || !self.ws.pane.staging.is_empty(),
+                    |el| el.child(self.render_staging_bar(cx)),
+                )
                 .child(self.render_grid_filter_bar(cx))
+                .children(self.render_result_find_bar(cx))
                 .child(
                     h_flex()
                         .flex_1()
                         .min_h_0()
                         .child(
                             div().flex_1().min_w_0().h_full().child(
-                                DataTable::new(&self.ws.table)
+                                DataTable::new(&self.ws.pane.table)
                                     .accessibility_label("Results")
                                     .stripe(true)
                                     .header_row_height(crate::kit::tpx(56.))
@@ -1222,7 +1361,7 @@ impl NexqlDesktopApp {
                                     }),
                             ),
                         )
-                        .when(self.ws.value_panel.open, |el| {
+                        .when(self.ws.pane.value_panel.open, |el| {
                             el.child(self.render_value_panel(cx))
                         }),
                 )
@@ -1325,7 +1464,7 @@ impl NexqlDesktopApp {
                 // Blocked by READ mode is not a mistake in the SQL, so it
                 // gets the ways to run it and not the ways to fix it.
                 let blocked_bar = self.render_blocked_bar(cx);
-                let failed = self.ws.last_error.is_some() && blocked_bar.is_none();
+                let failed = self.ws.pane.last_error.is_some() && blocked_bar.is_none();
                 let jump_mark = self
                     .query_error
                     .as_ref()
@@ -1333,7 +1472,7 @@ impl NexqlDesktopApp {
                     .cloned();
                 let error_actions = failed.then(|| {
                     let drag_error = crate::drag_drop::ExplorerDrag::QueryError {
-                        message: self.ws.last_error.clone().unwrap_or_default(),
+                        message: self.ws.pane.last_error.clone().unwrap_or_default(),
                         sql: self.editor.read(cx).value().to_string(),
                     };
                     let drag_palette = self.palette.clone();
@@ -1383,7 +1522,7 @@ impl NexqlDesktopApp {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     let sql = this.editor.read(cx).value().to_string();
-                                    let error = this.ws.last_error.clone().unwrap_or_default();
+                                    let error = this.ws.pane.last_error.clone().unwrap_or_default();
                                     this.open_assistant(
                                         crate::ext::AgentIntent::ExplainError { sql, error },
                                         window,
@@ -1402,7 +1541,7 @@ impl NexqlDesktopApp {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     let sql = this.editor.read(cx).value().to_string();
-                                    let error = this.ws.last_error.clone().unwrap_or_default();
+                                    let error = this.ws.pane.last_error.clone().unwrap_or_default();
                                     this.open_assistant(
                                         crate::ext::AgentIntent::FixQuery { sql, error },
                                         window,
@@ -1560,15 +1699,15 @@ impl NexqlDesktopApp {
             row = row.child(self.icon_button(id, icon, tip, current == mode).on_click(
                 cx.listener(move |this, _, _, cx| {
                     if mode != ResultMode::Table
-                        && (this.ws.edit_mode || !this.ws.staging.is_empty())
+                        && (this.ws.pane.edit_mode || !this.ws.pane.staging.is_empty())
                     {
-                        if !this.ws.staging.is_empty() {
+                        if !this.ws.pane.staging.is_empty() {
                             this.warn("Commit or discard staged edits first.", cx);
                             return;
                         }
-                        this.ws.edit_mode = false;
+                        this.ws.pane.edit_mode = false;
                     }
-                    this.ws.result_views.entry(None).or_default().mode = mode;
+                    this.ws.pane.result_view.mode = mode;
                     cx.notify();
                 }),
             ));
@@ -1580,7 +1719,7 @@ impl NexqlDesktopApp {
     fn render_outcomes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mono = cx.theme().mono_font_family.clone();
         let mut list = v_flex().py_1();
-        for outcome in &self.ws.outcomes {
+        for outcome in &self.ws.pane.outcomes {
             list = list.child(
                 h_flex()
                     .px_3()
@@ -1612,22 +1751,26 @@ impl NexqlDesktopApp {
     }
 
     fn shows_result_picker(&self, cx: &Context<Self>) -> bool {
-        let sets = self.ws.table.read(cx).delegate().results().len();
-        sets > 0 && sets + self.ws.outcomes.len() > 1
+        let delegate = self.ws.pane.table.read(cx).delegate();
+        let sets = delegate.results().len();
+        delegate.all_results().any(|set| set.pinned)
+            || (sets > 0 && sets + self.ws.pane.outcomes.len() > 1)
     }
 
     fn render_result_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let delegate = self.ws.table.read(cx).delegate();
-        let active = delegate.active_index();
-        let labels: Vec<String> = delegate
-            .results()
-            .iter()
-            .map(|r| {
-                format!(
-                    "Statement {} · {} rows",
-                    r.statement_index + 1,
-                    r.total_rows()
-                )
+        let delegate = self.ws.pane.table.read(cx).delegate();
+        let active = delegate.active().map(|_| delegate.active_index());
+        let current = delegate.results().len();
+        let sets: Vec<(String, bool)> = delegate
+            .all_results()
+            .enumerate()
+            .map(|(idx, r)| {
+                let name = if idx < current {
+                    format!("Statement {}", r.statement_index + 1)
+                } else {
+                    r.ran_at.format("%H:%M:%S").to_string()
+                };
+                (format!("{name} · {} rows", r.total_rows()), r.pinned)
             })
             .collect();
         let mut row = h_flex()
@@ -1637,18 +1780,31 @@ impl NexqlDesktopApp {
             .flex_wrap()
             .border_b_1()
             .border_color(self.c(self.palette.border));
-        for (idx, label) in labels.into_iter().enumerate() {
-            let kind = if idx == active {
+        for (idx, (label, pinned)) in sets.into_iter().enumerate() {
+            let kind = if Some(idx) == active {
                 Btn::Active
             } else {
                 Btn::Normal
             };
-            row = row.child(
-                self.button(("result-set", idx), label, kind)
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_result(idx, cx))),
-            );
+            let (icon, tip) = match (pinned, idx < current) {
+                (false, _) => (LucideIcon::Pin, "Pin: keep this result when you run again"),
+                (true, true) => (LucideIcon::PinOff, "Unpin this result"),
+                (true, false) => (LucideIcon::PinOff, "Unpin and remove this result"),
+            };
+            row = row
+                .child(
+                    self.button(("result-set", idx), label, kind)
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_result(idx, cx))),
+                )
+                .child(
+                    self.icon_button(("result-pin", idx), icon, tip, pinned)
+                        .debug_selector(move || format!("result-pin-{idx}"))
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.toggle_result_pin(idx, cx)),
+                        ),
+                );
         }
-        for outcome in &self.ws.outcomes {
+        for outcome in &self.ws.pane.outcomes {
             row = row.child(self.muted(format!(
                 "Statement {} · {}",
                 outcome.statement_index + 1,
@@ -1663,7 +1819,7 @@ impl NexqlDesktopApp {
         let muted = self.c(p.fg_muted);
         let mono = cx.theme().mono_font_family.clone();
         let mut row = h_flex().px_3().py_1().gap_1().items_center();
-        match &self.ws.edit_target {
+        match &self.ws.pane.edit_target {
             Some(t) => {
                 let keys: Vec<&str> = t.key_columns.iter().map(|(_, n)| n.as_str()).collect();
                 row = row.child(self.icon_chip(
@@ -1701,12 +1857,12 @@ impl NexqlDesktopApp {
                         div()
                             .text_small()
                             .text_color(self.c(p.warn))
-                            .child(self.ws.edit_blocked.clone()),
+                            .child(self.ws.pane.edit_blocked.clone()),
                     );
             }
         }
-        if self.ws.edit_target.is_some() {
-            let changes = self.ws.staging.change_count();
+        if self.ws.pane.edit_target.is_some() {
+            let changes = self.ws.pane.staging.change_count();
             row = row
                 .child(
                     self.icon_button("stage-add-btn", LucideIcon::ListPlus, "Add row", false)
@@ -1743,12 +1899,12 @@ impl NexqlDesktopApp {
                 .child(
                     self.icon_label_button(
                         "stage-commit-btn",
-                        if self.ws.committing {
+                        if self.ws.pane.committing {
                             LucideIcon::LoaderCircle
                         } else {
                             LucideIcon::GitCommitHorizontal
                         },
-                        if self.ws.committing {
+                        if self.ws.pane.committing {
                             "Committing".to_string()
                         } else {
                             format!("Commit {changes}")
@@ -1771,7 +1927,7 @@ impl NexqlDesktopApp {
             .border_b_1()
             .border_color(self.c(p.border_strong))
             .child(row);
-        bar.when_some(self.ws.staging_preview.as_ref(), |el, preview| {
+        bar.when_some(self.ws.pane.staging_preview.as_ref(), |el, preview| {
             let mut block = v_flex().px_3().py_1().gap_0p5().bg(self.c(p.bg0));
             for line in preview.lines().take(8) {
                 block = block.child(self.sql_line(line, mono.clone()));
@@ -1784,7 +1940,8 @@ impl NexqlDesktopApp {
     }
 
     fn render_result_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let delegate = self.ws.table.read(cx).delegate();
+        let can_load_more = self.ws.running.is_none() && self.cut_result(cx).is_some();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let spilled = delegate.active().map_or(0, |r| r.spilled_pages());
         let truncated_at = delegate.active().and_then(|r| r.truncated_at);
         let mut note = format!("Privacy: {:?}", self.env.state_store.privacy());
@@ -1792,32 +1949,51 @@ impl NexqlDesktopApp {
             note.push_str(&format!(" · {spilled} result pages on disk (encrypted)"));
         }
         let summary = match (
-            delegate.results().is_empty(),
+            delegate.active().is_none(),
             truncated_at,
-            self.ws.last_exec_ms,
+            self.ws.pane.last_exec_ms,
         ) {
-            (true, _, Some(ms)) if !self.ws.outcomes.is_empty() => {
-                match self.ws.outcomes.as_slice() {
+            (true, _, Some(ms)) if !self.ws.pane.outcomes.is_empty() => {
+                match self.ws.pane.outcomes.as_slice() {
                     [only] => format!("{} · {ms} ms", only.summary),
                     many => format!("{} statements · {ms} ms", many.len()),
                 }
             }
             (true, _, _) => String::new(),
+            (false, limit, _) if delegate.shows_earlier() => {
+                let ran_at = delegate.active().map(|set| set.ran_at.format("%H:%M"));
+                let rows = match limit {
+                    Some(limit) => crate::row_limit::truncated_label(limit),
+                    None => format!("{} rows", delegate.total_rows()),
+                };
+                format!(
+                    "{rows} · pinned, from {}",
+                    ran_at.map_or(String::new(), |t| t.to_string())
+                )
+            }
             (false, Some(limit), Some(ms)) => {
-                format!(
-                    "{} rows (stopped at profile limit of {limit}) · {ms} ms",
-                    delegate.total_rows()
-                )
+                format!("{} · {ms} ms", crate::row_limit::truncated_label(limit))
             }
-            (false, Some(limit), None) => {
-                format!(
-                    "{} rows (stopped at profile limit of {limit})",
-                    delegate.total_rows()
-                )
-            }
+            (false, Some(limit), None) => crate::row_limit::truncated_label(limit),
             (false, None, Some(ms)) => format!("{} rows · {ms} ms", delegate.total_rows()),
             (false, None, None) => format!("{} rows", delegate.total_rows()),
         };
+        let mut summary_row = h_flex().gap_2().items_center().child(self.muted(summary));
+        if can_load_more {
+            summary_row = summary_row
+                .child(
+                    self.button("result-load-more", "Load 10× more", Btn::Normal)
+                        .h(zpx(20.))
+                        .debug_selector(|| "result-load-more".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_result(false, cx))),
+                )
+                .child(
+                    self.button("result-load-all", "Load all", Btn::Normal)
+                        .h(zpx(20.))
+                        .debug_selector(|| "result-load-all".into())
+                        .on_click(cx.listener(|this, _, _, cx| this.load_more_result(true, cx))),
+                );
+        }
         h_flex()
             .h(zpx(26.))
             .flex_shrink_0()
@@ -1836,6 +2012,6 @@ impl NexqlDesktopApp {
                     .child(Icon::new(LucideIcon::Lock).size(zpx(12.)))
                     .child(self.muted(note)),
             )
-            .child(self.muted(summary))
+            .child(summary_row)
     }
 }

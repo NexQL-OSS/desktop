@@ -84,6 +84,8 @@ struct Fixture {
     cx: VisualTestContext,
     database: String,
     _dir: tempfile::TempDir,
+    /// The page an entry starts from; another one is its effect.
+    home: RailSection,
 }
 
 fn pg_url() -> Option<String> {
@@ -148,7 +150,7 @@ fn fixture(cx: &mut TestAppContext, url: &str, database: &str) -> Fixture {
             format!("CREATE DATABASE {database}"),
         ] {
             run_and_wait(&mut vcx, &app, &sql);
-            app.read_with(&vcx, |app, _| assert_eq!(app.ws.last_error, None));
+            app.read_with(&vcx, |app, _| assert_eq!(app.ws.pane.last_error, None));
         }
     }
     let config = format!(
@@ -159,7 +161,7 @@ fn fixture(cx: &mut TestAppContext, url: &str, database: &str) -> Fixture {
     for sql in SEED.split(";\n") {
         run_and_wait(&mut vcx, &app, sql);
         app.read_with(&vcx, |app, _| {
-            assert_eq!(app.ws.last_error, None, "{sql}");
+            assert_eq!(app.ws.pane.last_error, None, "{sql}");
         });
     }
     app.update(&mut vcx, |app, _| app.load_catalog());
@@ -178,6 +180,7 @@ fn fixture(cx: &mut TestAppContext, url: &str, database: &str) -> Fixture {
         cx: vcx,
         database: database.to_string(),
         _dir: dir,
+        home: RailSection::Notebooks,
     }
 }
 
@@ -198,6 +201,7 @@ impl Fixture {
     /// Puts the app where each effect of a menu entry can be told apart.
     fn reset(&mut self) {
         let app = self.app.clone();
+        let home = self.home;
         wait_until(&mut self.cx, &app, "idle", |app, _| {
             app.ws.running.is_none()
         });
@@ -210,7 +214,7 @@ impl Fixture {
             app.ws.named_focus = None;
             app.ws.erd_schema = None;
             app.messages.clear();
-            app.active_rail = RailSection::Notebooks;
+            app.active_rail = home;
             cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
         });
     }
@@ -226,7 +230,7 @@ impl Fixture {
                 format!("tab:{}", app.tabs.last().unwrap().title)
             } else if let Some(o) = &app.ws.selected_object {
                 format!("select:{}", o.name)
-            } else if app.active_rail != RailSection::Notebooks {
+            } else if app.active_rail != self.home {
                 format!("rail:{:?}", app.active_rail)
             } else {
                 "none".to_string()
@@ -264,6 +268,8 @@ impl Fixture {
         menu.simulate_keystrokes("enter");
         menu.run_until_parked();
         menu.update(|window, _| window.remove_window());
+        // The menu's window was the last to draw something of the app.
+        draw(&mut self.cx);
     }
 
     /// Asserts entry `path` does `expected`.
@@ -1181,10 +1187,13 @@ fn tab_history_session_and_cell_menus(cx: &mut TestAppContext) {
         assert!(app.tabs[0].sql.is_empty());
     });
 
-    // Cells of an editable result with a key in both directions.
+    // Cells of an editable result with a key in both directions. The notebook
+    // page shows the notebook's results, not the tab's.
+    f.home = RailSection::Sql;
+    f.reset();
     run_and_wait(&mut f.cx, &app, "SELECT * FROM cov_items ORDER BY id");
     wait_until(&mut f.cx, &app, "edit target", |app, cx| {
-        app.ws.edit_target.is_some() && !app.ws.cell_links(0, 2, cx).is_empty()
+        app.ws.pane.edit_target.is_some() && !app.ws.cell_links(0, 2, cx).is_empty()
     });
     let at = |row: usize, col: usize| {
         let w = weak.clone();
@@ -1228,9 +1237,10 @@ fn tab_history_session_and_cell_menus(cx: &mut TestAppContext) {
     }
 
     // A new row: its cells can be left to the default, and it is removed.
+    f.reset();
     run_and_wait(&mut f.cx, &app, "SELECT * FROM cov_items ORDER BY id");
     wait_until(&mut f.cx, &app, "edit target", |app, _| {
-        app.ws.edit_target.is_some()
+        app.ws.pane.edit_target.is_some()
     });
     app.update(&mut f.cx, |app, cx| app.add_new_row(cx));
     for i in 0..14 {

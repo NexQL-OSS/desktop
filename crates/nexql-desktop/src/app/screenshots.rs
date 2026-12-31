@@ -235,7 +235,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("query results", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
         });
     }
     s.shoot("01-editor");
@@ -255,7 +255,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("its results", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
         });
         s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("its schema", |app, _| {
@@ -338,7 +338,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("the orders", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() == 50
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() == 50
         });
         s.update(|app, _, cx| {
             use super::columns_ui::ColumnCommand;
@@ -364,7 +364,7 @@ fn screenshots() {
         s.shoot("01-read-mode-blocked");
         s.update(|app, _, _| {
             app.clear_mode_offer();
-            app.ws.last_error = None;
+            app.ws.pane.last_error = None;
             app.show_result_tab(ResultTab::Results);
         });
     }
@@ -625,15 +625,15 @@ fn screenshots() {
             app.panel_open = true;
             app.panel_maximized = true;
             app.show_result_tab(ResultTab::Results);
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Chart;
+            app.ws.pane.result_view.mode = ResultMode::Chart;
         });
         s.shoot("02-results-chart");
         s.update(|app, _, _| {
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Stats;
+            app.ws.pane.result_view.mode = ResultMode::Stats;
         });
         s.shoot("02-results-stats");
         s.update(|app, _, _| {
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Table;
+            app.ws.pane.result_view.mode = ResultMode::Table;
             app.panel_maximized = false;
             app.active_rail = RailSection::Notebooks;
         });
@@ -1448,7 +1448,7 @@ fn explorer_screenshots() {
         app.run_active_sql(cx);
     });
     s.wait("results", |app, cx| {
-        app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+        app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
     });
     s.update(|app, _, _| app.show_result_tab(ResultTab::Results));
     s.shoot("17-results");

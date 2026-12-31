@@ -96,6 +96,27 @@ impl Matcher {
         (out, false)
     }
 
+    /// Whether `text` has at least one match, without collecting them.
+    pub fn is_match(&self, text: &str) -> bool {
+        let mut at = 0;
+        while at <= text.len() {
+            let Some(m) = self.regex.find_at(text, at) else {
+                return false;
+            };
+            let range = m.range();
+            if range.is_empty() {
+                at = after_char(text, range.end);
+                continue;
+            }
+            if self.whole_word && !is_whole_word(text, &range) {
+                at = after_char(text, range.start);
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
     /// What `range`, one of [`Self::find`]'s matches, becomes: `replacement`
     /// as typed, or with its groups filled in for a regular expression.
     pub fn replacement_for(&self, text: &str, range: &Range<usize>, replacement: &str) -> String {

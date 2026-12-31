@@ -217,6 +217,7 @@ impl NexqlDesktopApp {
             origin,
             sent,
             locks_seen,
+            watch,
             ..
         } = prompt.run;
         self.resume_run(
@@ -227,6 +228,7 @@ impl NexqlDesktopApp {
                 sent,
                 confirmed: true,
                 locks_seen,
+                watch,
             },
             cx,
         );

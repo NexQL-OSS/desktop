@@ -60,8 +60,8 @@ pub enum QueryEvent {
         index: usize,
         page: ResultPage,
     },
-    /// The statement produced more rows than the profile's `max_rows` limit, so
-    /// reading stopped at `limit` rows.
+    /// The statement produced more rows than its row limit, so only the first
+    /// `limit` rows were kept.
     Truncated {
         index: usize,
         limit: usize,
@@ -85,8 +85,12 @@ pub enum CommitMode {
 /// Per-run execution options for [`PinnedSession::execute_script_with_options`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScriptOptions {
-    /// Stop reading rows after this many per result set (`None` = unlimited).
+    /// Keep at most this many rows per result set (`None` = unlimited).
     pub max_rows: Option<usize>,
+    /// Stop reading rows once `max_rows` is reached, by using a cursor for
+    /// read-only SELECTs. Off runs the statement to its end and drops rows
+    /// over the limit, so side effects still happen for every row.
+    pub stop_early: bool,
     /// Auto-commit or manual-commit for WRITE/ADMIN statements.
     pub commit_mode: CommitMode,
     /// Temporarily disable the session's `statement_timeout` (for long-running
@@ -94,17 +98,52 @@ pub struct ScriptOptions {
     pub bypass_timeout: bool,
 }
 
+/// Whether a run was asked to stop. The server only stops what it is running
+/// at that moment, and a run takes several round trips, so a request that
+/// arrives between two of them has to be remembered here.
+#[derive(Default)]
+pub struct StopFlag {
+    asked: AtomicBool,
+    sending: tokio::sync::Mutex<()>,
+}
+
+impl StopFlag {
+    fn check(&self) -> Result<(), EngineError> {
+        if self.asked.load(Ordering::SeqCst) {
+            return Err(EngineError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Waits for a request that is still on its way to the server, which would
+    /// otherwise stop the next query of this connection.
+    pub(crate) async fn settle(&self) {
+        if self.asked.load(Ordering::SeqCst) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), self.sending.lock()).await;
+        }
+    }
+}
+
+type ActiveQuery = (CancelToken, ConnectionParams, Arc<StopFlag>);
+
 /// Registry tracking active `CancelToken`s by query ID for out-of-band cancellation.
 #[derive(Clone, Default)]
 pub struct ActiveQueryRegistry {
-    tokens: Arc<Mutex<HashMap<Uuid, (CancelToken, ConnectionParams)>>>,
+    tokens: Arc<Mutex<HashMap<Uuid, ActiveQuery>>>,
 }
 
 impl ActiveQueryRegistry {
-    pub fn register(&self, id: Uuid, token: CancelToken, params: ConnectionParams) {
+    pub fn register(
+        &self,
+        id: Uuid,
+        token: CancelToken,
+        params: ConnectionParams,
+    ) -> Arc<StopFlag> {
+        let stop = Arc::new(StopFlag::default());
         if let Ok(mut guard) = self.tokens.lock() {
-            guard.insert(id, (token, params));
+            guard.insert(id, (token, params, stop.clone()));
         }
+        stop
     }
 
     pub fn unregister(&self, id: Uuid) {
@@ -113,26 +152,50 @@ impl ActiveQueryRegistry {
         }
     }
 
+    fn active(&self, id: Uuid) -> Result<Option<ActiveQuery>, EngineError> {
+        let guard = self
+            .tokens
+            .lock()
+            .map_err(|_| EngineError::Postgres("query registry lock poisoned".into()))?;
+        Ok(guard.get(&id).cloned())
+    }
+
     /// Cancels an active query over an out-of-band PostgreSQL cancel socket.
+    /// The server ignores a request that arrives just before the statement
+    /// does, so it is repeated for a while until the run has ended.
     pub async fn cancel(&self, id: Uuid) -> Result<bool, EngineError> {
-        let entry = {
-            let guard = self
-                .tokens
-                .lock()
-                .map_err(|_| EngineError::Postgres("query registry lock poisoned".into()))?;
-            guard.get(&id).cloned()
-        };
-        let Some((token, params)) = entry else {
-            return Ok(false);
-        };
-        if connection_needs_tls(&params) {
-            let tls = build_rustls_connector(&params)?;
-            token.cancel_query(tls).await?;
-        } else {
-            token.cancel_query(NoTls).await?;
+        const TRIES: usize = 8;
+        const PAUSE: Duration = Duration::from_millis(250);
+        for attempt in 0..TRIES {
+            if attempt > 0 {
+                tokio::time::sleep(PAUSE).await;
+            }
+            let Some((token, params, stop)) = self.active(id)? else {
+                return Ok(attempt > 0);
+            };
+            let _sending = stop.sending.lock().await;
+            // The run may have ended while this waited.
+            if self.active(id)?.is_none() {
+                return Ok(attempt > 0);
+            }
+            stop.asked.store(true, Ordering::SeqCst);
+            let sent = if connection_needs_tls(&params) {
+                let tls = build_rustls_connector(&params)?;
+                token.cancel_query(tls).await
+            } else {
+                token.cancel_query(NoTls).await
+            };
+            // Only the first one is worth reporting.
+            if attempt == 0 {
+                sent?;
+            }
         }
         Ok(true)
     }
+}
+
+fn was_cancelled(err: &EngineError) -> bool {
+    matches!(err, EngineError::Database(info) if info.code == "57014")
 }
 
 /// Rejects any statement that is not allowed while the session is in READ mode.
@@ -287,6 +350,14 @@ fn is_long_running_maintenance(root: Option<&NodeEnum>) -> bool {
                 | NodeEnum::CopyStmt(_)
         )
     )
+}
+
+/// Reads from the cursor of `sql`. The server shows the statement that is
+/// running, so `sql` goes with it: `FETCH` alone says nothing to whoever looks
+/// at the server's sessions or its log.
+fn cursor_fetch_sql(name: &str, limit: u64, sql: &str) -> String {
+    let shown = sql.trim().replace("*/", "* /").replace("/*", "/ *");
+    format!("/* {shown} */ FETCH {limit} FROM {name}")
 }
 
 /// Builds a `DECLARE ... CURSOR FOR` statement for a plain read-only `SELECT`,
@@ -695,16 +766,19 @@ impl PinnedSession {
             return Err(EngineError::TransactionOpen);
         }
 
-        self.registry
-            .register(query_id, self.client.cancel_token(), self.params.clone());
+        let stop =
+            self.registry
+                .register(query_id, self.client.cancel_token(), self.params.clone());
         let was_in_transaction = self.in_transaction();
 
         let mut result = Ok(());
         for stmt in &statements {
-            result = if access_mode == AccessMode::Read {
-                self.run_read_only(stmt, options, &tx).await
+            result = if let Err(cancelled) = stop.check() {
+                Err(cancelled)
+            } else if access_mode == AccessMode::Read {
+                self.run_read_only(stmt, options, &stop, &tx).await
             } else {
-                self.run_tracked(stmt, options, &tx).await
+                self.run_tracked(stmt, options, &stop, &tx).await
             };
             if let Err(ref err) = result {
                 if err.is_connection_lost() {
@@ -724,29 +798,64 @@ impl PinnedSession {
         // the connection stuck in "current transaction is aborted".
         let connection_lost = result.as_ref().is_err_and(EngineError::is_connection_lost);
         if result.is_err() && !connection_lost && !was_in_transaction && self.in_transaction() {
-            let _ = self.client.batch_execute("ROLLBACK").await;
+            let _ = self.clean_up("ROLLBACK", &stop).await;
             self.in_transaction.store(false, Ordering::SeqCst);
             self.tx_aborted.store(false, Ordering::SeqCst);
         }
 
         self.registry.unregister(query_id);
+        stop.settle().await;
         result?;
         let _ = tx.send(QueryEvent::Finished).await;
         Ok(())
+    }
+
+    /// Runs what puts the connection back in order after a statement: a
+    /// `ROLLBACK`, or a setting that was changed for it. A request to cancel
+    /// that was meant for the statement can hit this instead, which would leave
+    /// the connection in a failed transaction. So none is sent meanwhile, and
+    /// one that was already on its way does not count.
+    pub(crate) async fn clean_up(&self, sql: &str, stop: &StopFlag) -> Result<(), EngineError> {
+        const TRIES: usize = 5;
+        let _quiet = tokio::time::timeout(Duration::from_secs(2), stop.sending.lock()).await;
+        let mut done = Ok(());
+        for _ in 0..TRIES {
+            done = self
+                .client
+                .batch_execute(sql)
+                .await
+                .map_err(EngineError::from);
+            if !done.as_ref().is_err_and(was_cancelled) {
+                break;
+            }
+        }
+        done
+    }
+
+    /// Opens a transaction, or leaves none behind.
+    async fn begin(&self, sql: &str, stop: &StopFlag) -> Result<(), EngineError> {
+        let begun = self
+            .client
+            .batch_execute(sql)
+            .await
+            .map_err(EngineError::from);
+        if begun.as_ref().is_err_and(|e| !e.is_connection_lost()) {
+            let _ = self.clean_up("ROLLBACK", stop).await;
+        }
+        begun
     }
 
     async fn run_read_only(
         &self,
         stmt: &SqlStatement,
         options: ScriptOptions,
+        stop: &StopFlag,
         tx: &mpsc::Sender<QueryEvent>,
     ) -> Result<(), EngineError> {
         let root = parsed_root(&stmt.sql);
         let timeout_ms = self.statement_timeout_ms();
         let bypass_timeout = options.bypass_timeout || is_long_running_maintenance(root.as_ref());
-        self.client
-            .batch_execute("BEGIN TRANSACTION READ ONLY")
-            .await?;
+        self.begin("BEGIN TRANSACTION READ ONLY", stop).await?;
         let setup = if bypass_timeout && timeout_ms > 0 {
             self.client
                 .batch_execute("SET LOCAL statement_timeout = 0")
@@ -762,7 +871,7 @@ impl PinnedSession {
         };
         let result = match setup {
             Ok(()) => {
-                self.run_statement(stmt, root, options.max_rows, true, true, tx)
+                self.run_statement(stmt, root, options, true, stop, tx)
                     .await
             }
             Err(err) => Err(err),
@@ -770,7 +879,7 @@ impl PinnedSession {
         if result.as_ref().is_err_and(EngineError::is_connection_lost) {
             return result;
         }
-        let ended = self.client.batch_execute("ROLLBACK").await;
+        let ended = self.clean_up("ROLLBACK", stop).await;
         result?;
         ended?;
         Ok(())
@@ -780,6 +889,7 @@ impl PinnedSession {
         &self,
         stmt: &SqlStatement,
         options: ScriptOptions,
+        stop: &StopFlag,
         tx: &mpsc::Sender<QueryEvent>,
     ) -> Result<(), EngineError> {
         let root = parsed_root(&stmt.sql);
@@ -807,12 +917,11 @@ impl PinnedSession {
                     .await?;
             }
             let result = self
-                .run_statement(stmt, root, options.max_rows, false, false, tx)
+                .run_statement(stmt, root, options, false, stop, tx)
                 .await;
             if reset_timeout && !result.as_ref().is_err_and(EngineError::is_connection_lost) {
                 let _ = self
-                    .client
-                    .batch_execute(&format!("SET statement_timeout = {timeout_ms}"))
+                    .clean_up(&format!("SET statement_timeout = {timeout_ms}"), stop)
                     .await;
             }
             return result;
@@ -822,7 +931,7 @@ impl PinnedSession {
             && !self.in_transaction()
             && effect == TxnEffect::Unchanged
         {
-            self.client.batch_execute("BEGIN").await?;
+            self.begin("BEGIN", stop).await?;
             self.in_transaction.store(true, Ordering::SeqCst);
             self.tx_aborted.store(false, Ordering::SeqCst);
             if !self.capabilities.supports_session_set && timeout_ms > 0 && !bypass_timeout {
@@ -844,12 +953,12 @@ impl PinnedSession {
                     .await?;
             }
             let result = self
-                .run_statement(stmt, root, options.max_rows, true, true, tx)
+                .run_statement(stmt, root, options, true, stop, tx)
                 .await;
-            if reset_timeout && result.is_ok() {
+            // After an error the rollback brings the old value back.
+            if reset_timeout && matches!(result, Ok(()) | Err(EngineError::Cancelled)) {
                 let _ = self
-                    .client
-                    .batch_execute(&format!("SET statement_timeout = {timeout_ms}"))
+                    .clean_up(&format!("SET statement_timeout = {timeout_ms}"), stop)
                     .await;
             }
             match effect {
@@ -864,6 +973,11 @@ impl PinnedSession {
                     }
                 }
                 TxnEffect::Closes => {
+                    // Cancelled before it did anything: the server is left
+                    // with a failed transaction that can only be rolled back.
+                    if result.as_ref().is_err_and(was_cancelled) {
+                        let _ = self.clean_up("ROLLBACK", stop).await;
+                    }
                     self.in_transaction.store(false, Ordering::SeqCst);
                     self.tx_aborted.store(false, Ordering::SeqCst);
                 }
@@ -879,7 +993,7 @@ impl PinnedSession {
         // BEGIN / COMMIT / ROLLBACK).
         if effect != TxnEffect::Unchanged {
             let result = self
-                .run_statement(stmt, root, options.max_rows, false, false, tx)
+                .run_statement(stmt, root, options, false, stop, tx)
                 .await;
             match effect {
                 TxnEffect::Opens if result.is_ok() => {
@@ -893,6 +1007,11 @@ impl PinnedSession {
                     }
                 }
                 TxnEffect::Closes => {
+                    // Cancelled before it did anything: the server is left
+                    // with a failed transaction that can only be rolled back.
+                    if result.as_ref().is_err_and(was_cancelled) {
+                        let _ = self.clean_up("ROLLBACK", stop).await;
+                    }
                     self.in_transaction.store(false, Ordering::SeqCst);
                     self.tx_aborted.store(false, Ordering::SeqCst);
                 }
@@ -903,11 +1022,12 @@ impl PinnedSession {
 
         let need_pooler_timeout =
             !self.capabilities.supports_session_set && timeout_ms > 0 && !bypass_timeout;
-        let can_cursor = options.max_rows.is_some_and(|n| n > 0)
+        let can_cursor = options.stop_early
+            && options.max_rows.is_some_and(|n| n > 0)
             && describable_select(root.as_ref())
             && ensure_read_only(&stmt.sql).is_ok();
         if need_pooler_timeout || can_cursor {
-            self.client.batch_execute("BEGIN").await?;
+            self.begin("BEGIN", stop).await?;
             let setup = if need_pooler_timeout {
                 self.client
                     .batch_execute(&format!("SET LOCAL statement_timeout = {timeout_ms}"))
@@ -918,7 +1038,7 @@ impl PinnedSession {
             };
             let result = match setup {
                 Ok(()) => {
-                    self.run_statement(stmt, root, options.max_rows, true, can_cursor, tx)
+                    self.run_statement(stmt, root, options, can_cursor, stop, tx)
                         .await
                 }
                 Err(err) => Err(err),
@@ -927,9 +1047,13 @@ impl PinnedSession {
                 return result;
             }
             if result.is_ok() {
-                self.client.batch_execute("COMMIT").await?;
+                let committed = self.client.batch_execute("COMMIT").await;
+                if committed.is_err() && !self.client.is_closed() {
+                    let _ = self.clean_up("ROLLBACK", stop).await;
+                }
+                committed?;
             } else {
-                let _ = self.client.batch_execute("ROLLBACK").await;
+                let _ = self.clean_up("ROLLBACK", stop).await;
             }
             return result;
         }
@@ -942,12 +1066,11 @@ impl PinnedSession {
                 .await?;
         }
         let result = self
-            .run_statement(stmt, root, options.max_rows, false, false, tx)
+            .run_statement(stmt, root, options, false, stop, tx)
             .await;
         if reset_timeout && !result.as_ref().is_err_and(EngineError::is_connection_lost) {
             let _ = self
-                .client
-                .batch_execute(&format!("SET statement_timeout = {timeout_ms}"))
+                .clean_up(&format!("SET statement_timeout = {timeout_ms}"), stop)
                 .await;
         }
         result
@@ -957,9 +1080,10 @@ impl PinnedSession {
         &self,
         stmt: &SqlStatement,
         root: Option<NodeEnum>,
-        max_rows: Option<usize>,
-        in_tx: bool,
+        options: ScriptOptions,
+        // Only inside a transaction, where a cursor can live.
         can_use_cursor: bool,
+        stop: &StopFlag,
         tx: &mpsc::Sender<QueryEvent>,
     ) -> Result<(), EngineError> {
         let _ = tx
@@ -995,9 +1119,15 @@ impl PinnedSession {
             Vec::new()
         };
 
-        let cap = max_rows.filter(|&n| n > 0);
-        let use_cursor = cap.is_some()
-            && in_tx
+        // A COMMIT or ROLLBACK is always sent: its caller counts on it.
+        let can_stop = transaction_effect(root.as_ref()) == TxnEffect::Unchanged;
+        if can_stop {
+            stop.check()?;
+        }
+
+        let cap = options.max_rows.filter(|&n| n > 0);
+        let use_cursor = options.stop_early
+            && cap.is_some()
             && can_use_cursor
             && describable_select(root.as_ref())
             && ensure_read_only(&stmt.sql).is_ok();
@@ -1006,13 +1136,17 @@ impl PinnedSession {
             self.client
                 .batch_execute(&cursor_declare_sql(&name, &stmt.sql))
                 .await?;
+            if let Err(cancelled) = stop.check() {
+                let _ = self.client.batch_execute(&format!("CLOSE {name}")).await;
+                return Err(cancelled);
+            }
             Some(name)
         } else {
             None
         };
         let fetch_sql = cursor.as_ref().map(|name| {
             let fetch_limit = (cap.unwrap_or(0) as u64).saturating_add(1);
-            format!("FETCH {fetch_limit} FROM {name}")
+            cursor_fetch_sql(name, fetch_limit, &stmt.sql)
         });
         let query_text = fetch_sql.as_deref().unwrap_or(&stmt.sql);
 
@@ -1337,8 +1471,9 @@ impl PinnedSession {
         if self.in_transaction() {
             return Err(EngineError::TransactionOpen);
         }
-        self.registry
-            .register(query_id, self.client.cancel_token(), self.params.clone());
+        let stop =
+            self.registry
+                .register(query_id, self.client.cancel_token(), self.params.clone());
         let result = async {
             self.client
                 .batch_execute("BEGIN TRANSACTION READ ONLY")
@@ -1359,8 +1494,9 @@ impl PinnedSession {
             Ok(())
         }
         .await;
-        let ended = self.client.batch_execute("ROLLBACK").await;
+        let ended = self.clean_up("ROLLBACK", &stop).await;
         self.registry.unregister(query_id);
+        stop.settle().await;
         result?;
         ended?;
         Ok(())
@@ -1383,8 +1519,9 @@ impl PinnedSession {
         if self.in_transaction() {
             return Err(EngineError::TransactionOpen);
         }
-        self.registry
-            .register(query_id, self.client.cancel_token(), self.params.clone());
+        let stop =
+            self.registry
+                .register(query_id, self.client.cancel_token(), self.params.clone());
         let result = async {
             self.client.batch_execute("BEGIN").await?;
             if self.statement_timeout_ms() > 0 {
@@ -1402,9 +1539,10 @@ impl PinnedSession {
         }
         .await;
         if result.is_err() {
-            let _ = self.client.batch_execute("ROLLBACK").await;
+            let _ = self.clean_up("ROLLBACK", &stop).await;
         }
         self.registry.unregister(query_id);
+        stop.settle().await;
         result
     }
 }
@@ -1580,6 +1718,24 @@ mod tests {
     }
 
     #[test]
+    fn a_fetch_names_its_statement_in_one_comment() {
+        for sql in [
+            "SELECT 1",
+            "SELECT 1 -- note",
+            "SELECT /* a /* b */ c */ 1",
+            "SELECT '*/ DROP TABLE t; /*'",
+            "SELECT 2 **/*/ 1",
+            "SELECT 1 /**//*/**/*/",
+            "SELECT 1 *",
+        ] {
+            let fetch = cursor_fetch_sql("nexql_lim_1", 11, sql);
+            let (comment, rest) = fetch.split_once("*/").unwrap();
+            assert_eq!(rest, " FETCH 11 FROM nexql_lim_1", "{sql}");
+            assert_eq!(comment.matches("/*").count(), 1, "{sql}");
+        }
+    }
+
+    #[test]
     fn cursor_declare_handles_semicolons_and_comments() {
         let sql = cursor_declare_sql("nexql_lim_1", "SELECT 1 -- note");
         assert!(sql.starts_with("DECLARE nexql_lim_1 CURSOR FOR\nSELECT 1 -- note\n"));
@@ -1716,6 +1872,83 @@ mod tests {
 
     async fn exec(s: &PinnedSession, sql: &str, mode: AccessMode) -> Result<(), EngineError> {
         exec_with(s, sql, mode, ScriptOptions::default()).await
+    }
+
+    #[tokio::test]
+    async fn rows_past_the_limit_are_dropped_without_stopping_the_statement() {
+        let Some(s) = live(PoolerMode::Session).await else {
+            return;
+        };
+        let schema = format!("cov_rows_{}", Uuid::new_v4().simple());
+        exec(&s, &format!("CREATE SCHEMA {schema}"), AccessMode::Write)
+            .await
+            .unwrap();
+        exec(
+            &s,
+            &format!("CREATE SEQUENCE {schema}.seq"),
+            AccessMode::Write,
+        )
+        .await
+        .unwrap();
+        let sql = format!("SELECT nextval('{schema}.seq'), g FROM generate_series(1, 20) g");
+
+        let run_capped = |sql: String, stop_early: bool| {
+            let s = &s;
+            let schema = schema.clone();
+            async move {
+                let (tx, mut rx) = mpsc::channel(64);
+                let collect = async {
+                    let mut rows = 0usize;
+                    let mut truncated = None;
+                    while let Some(event) = rx.recv().await {
+                        match event {
+                            QueryEvent::Page { page, .. } => rows += page.row_count,
+                            QueryEvent::Truncated { limit, .. } => truncated = Some(limit),
+                            _ => {}
+                        }
+                    }
+                    (rows, truncated)
+                };
+                let options = ScriptOptions {
+                    max_rows: Some(3),
+                    stop_early,
+                    ..Default::default()
+                };
+                let (result, (rows, truncated)) = tokio::join!(
+                    s.execute_script_with_options(
+                        Uuid::new_v4(),
+                        &sql,
+                        AccessMode::Write,
+                        options,
+                        tx,
+                    ),
+                    collect
+                );
+                result.unwrap();
+                let last = s
+                    .query_rows(&format!("SELECT last_value::text FROM {schema}.seq"))
+                    .await
+                    .unwrap();
+                (rows, truncated, last[0][0].clone())
+            }
+        };
+
+        // The statement runs to its end, so every row's side effect happens,
+        // but only the first three rows are kept and Truncated still arrives.
+        let (rows, truncated, last) = run_capped(sql.clone(), false).await;
+        assert_eq!((rows, truncated, last.as_deref()), (3, Some(3), Some("20")));
+
+        // Stopping early uses a cursor: the server evaluates only limit + 1 rows.
+        let (rows, truncated, last) = run_capped(sql.clone(), true).await;
+        assert_eq!((rows, truncated, last.as_deref()), (3, Some(3), Some("24")));
+
+        exec(
+            &s,
+            &format!("DROP SCHEMA {schema} CASCADE"),
+            AccessMode::Write,
+        )
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

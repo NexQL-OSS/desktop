@@ -466,6 +466,47 @@ async fn a_running_query_can_be_cancelled() {
     ok(&s, "SELECT 1", AccessMode::Read).await;
 }
 
+/// A run takes several round trips; a request to stop counts between them too.
+#[tokio::test]
+async fn a_query_can_be_cancelled_at_any_moment() {
+    let registry = ActiveQueryRegistry::default();
+    let Some(s) = connect_with(mode(), registry.clone()).await else {
+        return;
+    };
+    let slow = "SELECT sum(a) FROM generate_series(1, 100000) a, generate_series(1, 100000) b";
+    let limited = ScriptOptions {
+        max_rows: Some(10),
+        stop_early: true,
+        ..ScriptOptions::default()
+    };
+    for step in 0..60u64 {
+        let id = Uuid::new_v4();
+        let (tx, mut rx) = mpsc::channel(8);
+        let drain = async { while rx.recv().await.is_some() {} };
+        let cancel = async {
+            tokio::time::sleep(Duration::from_micros(step * 50)).await;
+            while !registry.cancel(id).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+        };
+        let run = async {
+            let (result, (), ()) = tokio::join!(
+                s.execute_script_with_options(id, slow, AccessMode::Read, limited, tx),
+                drain,
+                cancel
+            );
+            result
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap_or_else(|_| panic!("step {step}: the query ran on"));
+        let code = result.unwrap_err().history_code();
+        assert!(["57014", "cancelled"].contains(&code.as_str()), "{code}");
+        // The request does not reach the next query.
+        ok(&s, "SELECT 1", AccessMode::Read).await;
+    }
+}
+
 #[tokio::test]
 async fn partitions_policies_roles_and_extensions_are_read_and_rebuilt() {
     let Some(s) = connect().await else { return };
@@ -1161,6 +1202,7 @@ async fn max_rows_stops_select_and_does_not_cut_update_returning_short() {
             };
             let opts = ScriptOptions {
                 max_rows: Some(5),
+                stop_early: true,
                 commit_mode: CommitMode::Auto,
                 bypass_timeout: false,
             };

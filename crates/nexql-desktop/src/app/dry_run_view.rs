@@ -122,7 +122,7 @@ impl NexqlDesktopApp {
             );
             return;
         }
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("A query is already running. Cancel it or wait for it.", cx);
             return;
         }
@@ -224,6 +224,7 @@ impl NexqlDesktopApp {
             sent: view.sent,
             confirmed: true,
             locks_seen: false,
+            watch: super::query::WatchRun::None,
         };
         if self.start_run(run, cx) {
             self.show_result_tab(ResultTab::Results);

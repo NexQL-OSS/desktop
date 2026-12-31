@@ -162,6 +162,312 @@ impl NexqlDesktopApp {
         cx.notify();
     }
 
+    /// Writes the saved queries to the path the picker returned.
+    fn export_saved_queries_to(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = crate::saved_query_file::to_json(&self.saved_queries);
+        let note = match nexql_hub::write_atomic_keeping_mode(path, json.as_bytes()) {
+            Ok(()) => format!(
+                "Exported {} saved queries to {}.",
+                self.saved_queries.len(),
+                path.display()
+            ),
+            Err(err) => format!("Could not write {}: {err}", path.display()),
+        };
+        self.settings_note = note.clone();
+        self.log(note);
+        cx.notify();
+    }
+
+    fn pick_saved_queries_export(&mut self, cx: &mut Context<Self>) {
+        if self.saved_queries.is_empty() {
+            let note = "There are no saved queries to export.".to_string();
+            self.settings_note = note.clone();
+            self.log(note);
+            cx.notify();
+            return;
+        }
+        let dir = self.env.data_dir.join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let file_name = format!(
+            "saved-queries-{}.json",
+            chrono::Local::now().format("%Y-%m-%d")
+        );
+        let picked = cx.prompt_for_new_path(&dir, Some(&file_name));
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |app, cx| match picked {
+                Ok(Ok(Some(path))) => app.export_saved_queries_to(&path, cx),
+                Ok(Err(err)) => {
+                    let note = format!("The file picker failed: {err}");
+                    app.settings_note = note.clone();
+                    app.log(note);
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    /// Reads a saved-queries file and stores every accepted entry at once.
+    pub(super) fn import_saved_queries(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let planned = (|| {
+            let meta = std::fs::metadata(path)
+                .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+            if meta.len() > crate::saved_query_file::MAX_BYTES {
+                return Err("The file is larger than 20 MB.".to_string());
+            }
+            let text = std::fs::read_to_string(path)
+                .map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+            let known: std::collections::HashSet<String> =
+                self.config.profiles.keys().cloned().collect();
+            let tab_ids: Vec<uuid::Uuid> = self.tabs.iter().map(|tab| tab.id).collect();
+            let existing = crate::saved_query_file::Existing {
+                queries: &self.saved_queries,
+                tab_ids: &tab_ids,
+            };
+            crate::saved_query_file::plan(&existing, &text, &known, chrono::Utc::now().timestamp())
+        })();
+        let note = match planned {
+            Err(why) => why,
+            Ok(plan) => match self.env.state_store.upsert_saved_queries(&plan.queries) {
+                Err(err) => format!("Could not save the imported queries: {err}"),
+                Ok(()) => {
+                    self.reload_saved_queries();
+                    self.publish(super::windows::Change::SavedQueries);
+                    format!(
+                        "Imported {}, updated {}, skipped {}.",
+                        plan.imported, plan.updated, plan.skipped
+                    )
+                }
+            },
+        };
+        self.settings_note = note.clone();
+        self.log(note);
+        cx.notify();
+    }
+
+    fn pick_saved_queries_import(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |app, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        app.import_saved_queries(path, cx);
+                    }
+                }
+                Ok(Err(err)) => {
+                    let note = format!("The file picker failed: {err}");
+                    app.settings_note = note.clone();
+                    app.log(note);
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    fn pick_settings_backup_export(&mut self, cx: &mut Context<Self>) {
+        let dir = self.env.data_dir.join("backups");
+        let _ = std::fs::create_dir_all(&dir);
+        let name = format!(
+            "nexql-desktop-settings-{}.json",
+            chrono::Utc::now().format("%Y-%m-%d")
+        );
+        let picked = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |app, cx| match picked {
+                Ok(Ok(Some(path))) => app.export_settings_backup(&path, cx),
+                Ok(Err(err)) => {
+                    app.settings_note = format!("The file picker failed: {err}");
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn export_settings_backup(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match crate::settings_backup::write_backup(&self.env.config_dir, path) {
+            Ok(()) => {
+                let message = format!("Settings backed up to {}.", path.display());
+                self.settings_note = message.clone();
+                self.log(message);
+            }
+            Err(why) => self.settings_note = format!("Could not back up settings: {why}"),
+        }
+        cx.notify();
+    }
+
+    fn pick_restore_backup(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = picked.await;
+            let _ = this.update(cx, |app, cx| match picked {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.first() {
+                        app.start_restore_backup(path, cx);
+                    }
+                }
+                Ok(Err(err)) => {
+                    app.settings_note = format!("The file picker failed: {err}");
+                    cx.notify();
+                }
+                _ => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(in crate::app) fn start_restore_backup(&mut self, path: &Path, cx: &mut Context<Self>) {
+        match crate::settings_backup::read_backup_file(path) {
+            Ok(backup) => {
+                let lines = crate::settings_backup::preview(
+                    &backup,
+                    &self.env.settings,
+                    &self.env.config_dir,
+                    self.key_set(),
+                );
+                self.settings_form.restore_pending = Some((backup, lines));
+                self.settings_note.clear();
+            }
+            Err(why) => {
+                self.settings_form.restore_pending = None;
+                self.settings_note = format!("Could not restore settings: {why}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(in crate::app) fn confirm_restore_backup(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((backup, _)) = self.settings_form.restore_pending.take() else {
+            return;
+        };
+        let old = self.env.settings.clone();
+        let key_set = self.key_set();
+        let restored = match crate::settings_backup::restore(
+            &self.env.config_dir,
+            &self.env.data_dir,
+            &backup,
+            &old,
+            key_set,
+        ) {
+            Ok(restored) => restored,
+            Err(why) => {
+                self.settings_note = format!("Restore failed: {why}");
+                self.log(self.settings_note.clone());
+                cx.notify();
+                return;
+            }
+        };
+        let crate::settings_backup::Restored {
+            settings: new,
+            copy,
+            written,
+            notes,
+        } = restored;
+
+        let old = std::mem::replace(&mut self.env.settings, new);
+        let new = self.env.settings.clone();
+        self.custom_themes = nexql_theme::load_custom_themes(&self.env.config_dir.join("themes"));
+        crate::kit::set_reduce_motion(new.reduce_motion);
+        let mut restart = false;
+        let wanted = new.theme_for(self.system_dark).to_string();
+        match super::shell::find_palette(&wanted, &self.custom_themes) {
+            Some(palette) => {
+                if palette != self.palette {
+                    nexql_theme::apply_palette_to_gpui(&palette, cx);
+                    self.use_palette(palette, cx);
+                }
+            }
+            None => {
+                restart = true;
+                self.log(format!(
+                    "Theme \"{wanted}\" was not found; the current one stays."
+                ));
+            }
+        }
+        self.apply_fonts(cx);
+        self.apply_editor_options(window, cx);
+        if (old.zoom, old.ui_font_size) != (new.zoom, new.ui_font_size) {
+            self.refresh_tables(cx);
+        }
+        if old.results_memory_mb != new.results_memory_mb {
+            let bytes = new.results_budget_bytes();
+            let tables: Vec<_> = self.workspaces().flat_map(|ws| ws.tables()).collect();
+            for table in tables {
+                table.update(cx, |table, _| table.delegate_mut().set_spill_budget(bytes));
+            }
+        }
+        self.install_completion(cx);
+        if old.keymap_preset != new.keymap_preset {
+            self.vim.reset();
+        }
+        self.ai.budget.monthly_limit_usd = new.ai.monthly_budget_usd;
+        if old.ai != new.ai {
+            if old.ai.kind != new.ai.kind {
+                self.ai_setup.reset_for_provider();
+            }
+            self.sync_ai_form(window, cx);
+        }
+        self.sync_settings_form(&old, window, cx);
+
+        let mut notes = notes;
+        for problem in self.reload_keymap(cx) {
+            notes.push(problem);
+        }
+        let bind_problems =
+            crate::commands::apply_keymap(&self.keymap, self.key_set(), self.mac, cx);
+        let bind_failed = !bind_problems.is_empty();
+        notes.extend(bind_problems);
+        self.reload_snippets();
+
+        self.publish(super::windows::Change::CustomThemes);
+        self.publish(super::windows::Change::Keymap(self.keymap.clone()));
+        self.publish_settings();
+
+        let mut message = if written.is_empty() {
+            "Nothing was written.".to_string()
+        } else {
+            format!("Restored {}.", written.join(", "))
+        };
+        message.push_str(&format!(
+            " Your previous settings are saved in {}.",
+            copy.display()
+        ));
+        if !notes.is_empty() {
+            message.push_str(&format!(" Skipped: {}.", notes.join("; ")));
+        }
+        if restart || bind_failed {
+            message.push_str(" Restart NexQL to finish.");
+        }
+        self.settings_note = message.clone();
+        self.log(message);
+        window.refresh();
+        cx.notify();
+    }
+
     fn pick_import(&mut self, source: ImportSource, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -822,6 +1128,117 @@ impl NexqlDesktopApp {
             );
         }
         out.push(where_section.into_any_element());
+        let export_kind = if self.saved_queries.is_empty() {
+            Btn::Disabled
+        } else {
+            Btn::Normal
+        };
+        out.push(
+            self.section(
+                "Saved queries",
+                "Write all saved queries to one JSON file, or read them back. The same file works in the NexQL VS Code extension in both directions.",
+            )
+            .child(self.setting_row(
+                "Saved queries file",
+                "The file holds SQL text as you wrote it, so check it before sharing.",
+                h_flex()
+                    .gap_1p5()
+                    .items_center()
+                    .child(
+                        self.button("saved-queries-export-btn", "Export", export_kind)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_saved_queries_export(cx)
+                            })),
+                    )
+                    .child(
+                        self.button("saved-queries-import-btn", "Import", Btn::Normal)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_saved_queries_import(cx)
+                            })),
+                    ),
+            ))
+            .into_any_element(),
+        );
+
+        let mut backup = self
+            .section(
+                "Back up and restore",
+                "Save settings, shortcuts, snippets and custom themes to one file. Connections and passwords are not included.",
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        self.button("settings-backup-export", "Export", Btn::Normal)
+                            .debug_selector(|| "settings-backup-export".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pick_settings_backup_export(cx)
+                            })),
+                    )
+                    .child(
+                        self.button("settings-backup-restore", "Restore", Btn::Normal)
+                            .debug_selector(|| "settings-backup-restore".into())
+                            .on_click(cx.listener(|this, _, _, cx| this.pick_restore_backup(cx))),
+                    ),
+            );
+        if let Some((_, lines)) = &self.settings_form.restore_pending {
+            let lines = lines.clone();
+            backup = backup.child(
+                v_flex()
+                    .gap_2()
+                    .p_2()
+                    .rounded(zpx(6.))
+                    .bg(self.ca(self.palette.warn, 0.10))
+                    .border_1()
+                    .border_color(self.ca(self.palette.warn, 0.4))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(LucideIcon::TriangleAlert)
+                                    .size(zpx(14.))
+                                    .mt(zpx(2.))
+                                    .flex_shrink_0()
+                                    .text_color(self.c(self.palette.warn)),
+                            )
+                            .child(div().flex_1().min_w_0().text_ui().child(
+                                "Restoring replaces your current settings and files. A copy of your current settings is saved first.",
+                            )),
+                    )
+                    .children(
+                        lines
+                            .into_iter()
+                            .map(|line| div().text_ui().child(line)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                self.button(
+                                    "settings-backup-confirm",
+                                    "Restore",
+                                    Btn::Danger,
+                                )
+                                .debug_selector(|| "settings-backup-confirm".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.confirm_restore_backup(window, cx);
+                                })),
+                            )
+                            .child(
+                                self.button("settings-backup-cancel", "Cancel", Btn::Normal)
+                                    .debug_selector(|| "settings-backup-cancel".into())
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_form.restore_pending = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+        }
+        out.push(backup.into_any_element());
         out
     }
 

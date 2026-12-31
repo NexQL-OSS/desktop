@@ -20,16 +20,21 @@ pub(super) enum QuitKind {
 impl NexqlDesktopApp {
     /// Each connection holding work that closing this window would lose, and
     /// what it is.
-    fn unfinished_work(&self) -> Vec<(String, &'static str)> {
+    fn unfinished_work(&self) -> Vec<(String, String)> {
         let mut held: Vec<_> = self
             .workspaces()
             .filter_map(|ws| {
                 // Ending psql rolls back a transaction open in it, and there
                 // is no asking it whether one is.
                 let psql = ws.psql.as_ref().is_some_and(PsqlTerminal::is_running);
-                let what = ws.unsaved().or(psql.then_some(
-                    "a psql session running (a transaction open in it would be rolled back)",
-                ))?;
+                let what = match ws.unsaved() {
+                    Some(work) => self.held_text(&work),
+                    None if psql => {
+                        "a psql session running (a transaction open in it would be rolled back)"
+                            .to_string()
+                    }
+                    None => return None,
+                };
                 Some((self.target_name(&ws.key()), what))
             })
             .collect();
@@ -38,7 +43,7 @@ impl NexqlDesktopApp {
     }
 
     /// What `kind` would lose: a restart ends every window, not just this one.
-    fn work_at_risk(&self, kind: QuitKind, cx: &App) -> Vec<(String, &'static str)> {
+    fn work_at_risk(&self, kind: QuitKind, cx: &App) -> Vec<(String, String)> {
         let mut held = self.unfinished_work();
         if kind == QuitKind::RestartForUpdate {
             for (_, app) in windows::others(self.seq, cx) {
