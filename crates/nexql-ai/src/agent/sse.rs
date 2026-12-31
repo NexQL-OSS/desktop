@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value};
 
+use super::dsml::{DsmlStreamFilter, extract_dsml_tool_calls};
 use super::types::{AssistantTurn, ToolCall, Usage};
 use super::wire::{gemini_call, openai_args, provider_error, responses_error};
 use crate::error::AiError;
@@ -94,6 +95,8 @@ pub struct StreamAccumulator {
     reasoning: String,
     /// OpenAI Responses reasoning items, replayed on the next round.
     reasoning_items: Vec<Value>,
+    /// Suppresses leaked DeepSeek DSML markup while streaming OpenAI Chat.
+    dsml_filter: DsmlStreamFilter,
 }
 
 impl StreamAccumulator {
@@ -107,6 +110,7 @@ impl StreamAccumulator {
             error: None,
             reasoning: String::new(),
             reasoning_items: Vec::new(),
+            dsml_filter: DsmlStreamFilter::default(),
         }
     }
 
@@ -198,10 +202,16 @@ impl StreamAccumulator {
     }
 
     fn take_text(&mut self, s: &str) -> Option<String> {
-        (!s.is_empty()).then(|| {
-            self.text.push_str(s);
-            s.to_string()
-        })
+        if s.is_empty() {
+            return None;
+        }
+        self.text.push_str(s);
+        if self.wire == Wire::OpenAiChat {
+            let visible = self.dsml_filter.push(s);
+            (!visible.is_empty()).then_some(visible)
+        } else {
+            Some(s.to_string())
+        }
     }
 
     /// The error the provider reported mid-stream, if any.
@@ -467,7 +477,8 @@ impl StreamAccumulator {
         if let Some(err) = self.error {
             return Err(AiError::Http(err));
         }
-        let tool_calls = self
+        let mut text = self.text;
+        let mut tool_calls: Vec<ToolCall> = self
             .pending_calls
             .into_iter()
             .enumerate()
@@ -487,8 +498,15 @@ impl StreamAccumulator {
                 signature: c.signature,
             })
             .collect();
+        if self.wire == Wire::OpenAiChat
+            && tool_calls.is_empty()
+            && let Some((cleaned, parsed)) = extract_dsml_tool_calls(&text)
+        {
+            text = cleaned;
+            tool_calls = parsed;
+        }
         Ok(AssistantTurn {
-            text: self.text,
+            text,
             tool_calls,
             usage: self.usage,
             model: self.model,
@@ -1013,5 +1031,34 @@ mod tests {
         assert_eq!(turn.model, "gpt-6.1-sol");
         assert_eq!(turn.reasoning_items.len(), 1);
         assert_eq!(turn.reasoning_items[0]["encrypted_content"], "ENC");
+    }
+
+    #[test]
+    fn suppresses_streamed_dsml_and_recovers_tool_calls() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
+        let mut acc = StreamAccumulator::new(&cfg);
+        let chunks = [
+            "Running it. ",
+            "<｜DSML",
+            "｜calls><｜DSML｜invoke name=\"run_select\">",
+            "<｜DSML｜parameter name=\"sql\" string=\"true\">SELECT 1;</｜DSML｜parameter>",
+            "</｜DSML｜invoke></｜DSML｜calls>",
+        ];
+        let mut visible = String::new();
+        for c in chunks {
+            let ev = SseEvent {
+                event: None,
+                data: serde_json::json!({"choices":[{"delta":{"content": c}}]}).to_string(),
+            };
+            if let Some(d) = acc.on_event(&ev) {
+                visible.push_str(&d);
+            }
+        }
+        assert_eq!(visible, "Running it. ");
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.text, "Running it.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "run_select");
+        assert_eq!(turn.tool_calls[0].input["sql"], "SELECT 1;");
     }
 }

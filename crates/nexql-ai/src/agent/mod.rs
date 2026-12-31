@@ -6,6 +6,7 @@ pub mod app_control;
 pub mod backend;
 pub mod catalog;
 pub mod commands;
+mod dsml;
 pub mod external;
 pub mod mcp;
 pub mod mentions;

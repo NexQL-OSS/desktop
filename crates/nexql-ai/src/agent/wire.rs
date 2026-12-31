@@ -2,6 +2,7 @@
 
 use serde_json::{Map, Value, json};
 
+use super::dsml::extract_dsml_tool_calls;
 use super::types::{AgentMessage, AssistantTurn, ToolCall, ToolDef, Usage};
 use crate::error::AiError;
 use crate::provider::{
@@ -542,8 +543,15 @@ pub fn parse_agent_response(cfg: &AiProviderConfig, raw: &str) -> Result<Assista
                     signature: None,
                 });
             }
+            let mut text = msg["content"].as_str().unwrap_or_default().to_string();
+            if calls.is_empty()
+                && let Some((cleaned, parsed)) = extract_dsml_tool_calls(&text)
+            {
+                text = cleaned;
+                calls = parsed;
+            }
             Ok(AssistantTurn {
-                text: msg["content"].as_str().unwrap_or_default().to_string(),
+                text,
                 tool_calls: calls,
                 usage: Usage {
                     input_tokens: usage_at(&v, "/usage/prompt_tokens"),
@@ -1305,5 +1313,16 @@ mod tests {
         };
         let b = build_agent_request(&ollama, "S", &convo(), &[], None).unwrap();
         assert!(!b.headers.iter().any(|(k, _)| k == "authorization"));
+    }
+
+    #[test]
+    fn recovers_dsml_tool_calls_from_non_streaming_openai_chat() {
+        let cfg = AiProviderConfig::default().switched_to(AiProviderKind::DeepSeek);
+        let raw = r#"{"choices":[{"message":{"content":"<｜DSML｜calls><｜DSML｜invoke name=\"app_state\"></｜DSML｜invoke></｜DSML｜calls>"}}],"usage":{"prompt_tokens":10,"completion_tokens":5}}"#;
+        let turn = parse_agent_response(&cfg, raw).unwrap();
+        assert_eq!(turn.text, "");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "app_state");
+        assert_eq!(turn.tool_calls[0].input, json!({}));
     }
 }
