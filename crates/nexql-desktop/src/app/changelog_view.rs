@@ -6,6 +6,8 @@
 //! pane on the right with inline code pills and clickable links to features
 //! and settings.
 
+use std::sync::Arc;
+
 use crate::access::{Control as _, FollowsFocus as _, Role};
 use crate::changelog::{self, CategoryFilter, InlineSpan, Release, ReleaseItem};
 use crate::kit::{tpx, zpx};
@@ -13,9 +15,9 @@ use crate::palette::PaletteAction;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, input::Input, v_flex};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, HighlightStyle, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Window, div, prelude::FluentBuilder as _,
+    AnyElement, Context, FontWeight, HighlightStyle, Image, ImageFormat, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledImage as _, StyledText, Window, div, img, prelude::FluentBuilder as _,
 };
 
 use super::ui::{Btn, CARD_RADIUS, RADIUS, TextScale as _};
@@ -189,6 +191,28 @@ impl NexqlDesktopApp {
             });
 
         let mut body = v_flex().gap_3();
+        for picture in &release.images {
+            let Some(bytes) = changelog::image_bytes(&picture.path) else {
+                continue;
+            };
+            let image = Arc::new(Image::from_bytes(ImageFormat::Webp, bytes.to_vec()));
+            body = body.child(
+                v_flex()
+                    .w_full()
+                    .flex_shrink_0()
+                    .gap_1()
+                    // The pictures are 16:10, and this size fits the column.
+                    .child(
+                        img(image)
+                            .w(zpx(640.))
+                            .max_w_full()
+                            .h(zpx(400.))
+                            .flex_shrink_0()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .child(self.muted(picture.caption.clone())),
+            );
+        }
         if release.sections.is_empty() {
             let msg = if raw_empty && release.is_unreleased() {
                 "No unreleased entries yet — check the past releases on the left."

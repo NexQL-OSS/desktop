@@ -12,7 +12,44 @@ pub struct Release {
     pub version: String,
     pub date: Option<String>,
     pub summary: Option<String>,
+    pub images: Vec<ReleaseImage>,
     pub sections: Vec<ReleaseSection>,
+}
+
+/// A `![caption](path)` line of a release. The path is from the repository
+/// root, and the picture is built into the program (see [`image_bytes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReleaseImage {
+    pub caption: String,
+    pub path: String,
+}
+
+/// The pictures that release notes may show.
+const IMAGES: &[(&str, &[u8])] = &[
+    (
+        "docs/images/0.4.0/results-pins-selection.webp",
+        include_bytes!("../../../docs/images/0.4.0/results-pins-selection.webp"),
+    ),
+    (
+        "docs/images/0.4.0/nexql-ai-sign-in.webp",
+        include_bytes!("../../../docs/images/0.4.0/nexql-ai-sign-in.webp"),
+    ),
+];
+
+/// The WebP bytes of the picture at `path`, if the program has it.
+pub fn image_bytes(path: &str) -> Option<&'static [u8]> {
+    IMAGES.iter().find(|(p, _)| *p == path).map(|(_, b)| *b)
+}
+
+fn parse_image(line: &str) -> Option<ReleaseImage> {
+    let (caption, path) = line
+        .strip_prefix("![")?
+        .strip_suffix(')')?
+        .split_once("](")?;
+    Some(ReleaseImage {
+        caption: caption.to_string(),
+        path: path.to_string(),
+    })
 }
 
 impl Release {
@@ -310,6 +347,12 @@ pub fn filter_release(release: &Release, query: &str, category: CategoryFilter) 
         version: release.version.clone(),
         date: release.date.clone(),
         summary: release.summary.clone(),
+        // Pictures belong to the whole release, not to a search or a category.
+        images: if q.is_empty() && category == CategoryFilter::All {
+            release.images.clone()
+        } else {
+            Vec::new()
+        },
         sections,
     }
 }
@@ -361,11 +404,18 @@ pub fn parse_changelog(raw: &str) -> Vec<Release> {
                 version,
                 date,
                 summary: None,
+                images: Vec::new(),
                 sections: Vec::new(),
             });
             continue;
         }
         if current.is_none() {
+            continue;
+        }
+        if let Some(image) = parse_image(trimmed) {
+            if let Some(release) = current.as_mut() {
+                release.images.push(image);
+            }
             continue;
         }
         if let Some(heading) = trimmed.strip_prefix("### ") {
@@ -451,6 +501,21 @@ pub fn should_auto_open(seen_version: Option<&str>, current: &str, onboarding: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_picture_in_the_notes_is_built_in() {
+        let all = releases();
+        let images: Vec<_> = all.iter().flat_map(|r| &r.images).collect();
+        assert!(!images.is_empty());
+        for image in images {
+            assert!(!image.caption.is_empty(), "{}", image.path);
+            assert!(image_bytes(&image.path).is_some(), "{}", image.path);
+        }
+        let release = all.iter().find(|r| r.version == "0.4.0").unwrap();
+        assert!(!release.summary.as_ref().unwrap().contains("!["));
+        let fixed = filter_release(release, "", CategoryFilter::Fixed);
+        assert!(fixed.images.is_empty());
+    }
 
     #[test]
     fn parses_embedded_changelog_including_unreleased() {

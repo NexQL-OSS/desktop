@@ -326,6 +326,8 @@ jobs:
           awk -v head="## [${GITHUB_REF_NAME#v}]" \
             '/^## / { on = index($0, head) == 1; next } on' \
             source/CHANGELOG.md > release-notes.md
+          # Pictures are paths in the repository; the release page needs URLs.
+          sed -i "s#](docs/images/#](https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_REF_NAME/docs/images/#" release-notes.md
           # The checks a person still has to do on this draft.
           printf '\n' >> release-notes.md
           cat source/docs/qa-signoff.md >> release-notes.md

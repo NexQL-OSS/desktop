@@ -4,7 +4,7 @@
 
 ## [0.4.0] - 2027-01-01
 
-The first release since 0.3.2; 0.3.5 and 0.3.6 were never published, so their changes are here. The big ones: **NexQL AI** works with no API key, **every tab keeps its own results** with pins and block selection, and **Agent mode** does more on its own.
+The first release since 0.3.2; 0.3.5 and 0.3.6 were never published, so their changes are here. The big ones: NexQL AI works with no API key, every tab keeps its own results with pins and block selection, and Agent mode does more on its own.
 
 ### Highlights
 - **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant (the code is copied for you); Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
@@ -43,6 +43,9 @@ The first release since 0.3.2; 0.3.5 and 0.3.6 were never published, so their ch
 - NexQL Bot is more careful with a tool call that a DeepSeek model wrote as text: a call that was cut off does not run, and an example inside a code block stays text.
 - NexQL AI sends the gateway a tool list that fits its limits.
 - **Cancel** right after a query starts now stops it. It could be missed before, and the query ran on.
+
+![Pinned results and a block of cells with its sum and average](docs/images/0.4.0/results-pins-selection.webp)
+![NexQL AI sign-in, with GitHub or a license key](docs/images/0.4.0/nexql-ai-sign-in.webp)
 
 ## [0.3.2] - 2026-12-28
 
