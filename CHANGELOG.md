@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [0.3.5] - 2026-12-31
+## [0.3.6] - 2027-01-01
 
-NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alongside a redesigned model picker, clipboard image pasting, and a more autonomous Agent mode.
+0.3.5 was tagged on Dec 31 but never published, so its changes ship here. NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alongside a redesigned model picker, clipboard image pasting, and a more autonomous Agent mode.
 
 ### New
 - **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant; Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
@@ -18,6 +18,7 @@ NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alo
 - **Clearer access-mode guidance.** When a command such as `CREATE EXTENSION` needs `ADMIN` access on a `WRITE` or `READ` connection, NexQL Bot now tells you which mode to switch to in the title bar and provides the exact SQL command to run.
 
 ### Fixed
+- **Security updates.** Updated `zbus` and `zgvariant` for RUSTSEC-2026-0751 and RUSTSEC-2026-0752 (Linux).
 - **Leaked DeepSeek DSML tool calls.** Suppressed raw DSML tool-call markup from streaming replies and recovered tool calls cleanly.
 - **Stalled streams & truncation reporting.** Improved empty-response `finish_reason: "length"` error reporting, eliminated duplicate assistant replies when hitting the step limit, and paired with backend 2× tier token caps and automatic free-model stall failover.
 
