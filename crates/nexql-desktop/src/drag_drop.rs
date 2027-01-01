@@ -1,9 +1,95 @@
 //! Pure payload and formatting logic for dragging objects from the Explorer
 //! into the SQL / Notebook editors or NexQL Bot chat.
 
-use nexql_desktop_engine::{DbObject, catalog};
+use nexql_desktop_engine::{DbObject, ForeignKeyEdge, catalog};
 
 use crate::scripts::ChildKind;
+
+/// One side of a foreign-key join: its relation and the name that qualifies
+/// its columns in the statement.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ForeignKeySide<'a> {
+    pub schema: Option<&'a str>,
+    pub table: &'a str,
+    pub qualifier: &'a str,
+}
+
+/// The conditions of every foreign key between `a` and `b`, as
+/// `(constraint name, condition)`, in the order they appear in `fks`.
+///
+/// A composite key's column pairs are joined with `AND`. `a_first` puts `a`'s
+/// column on the left of each equality; otherwise the referencing (from) side
+/// is on the left. `quote` writes each qualifier and column name.
+pub(crate) fn foreign_key_conditions(
+    fks: &[ForeignKeyEdge],
+    a: &ForeignKeySide<'_>,
+    b: &ForeignKeySide<'_>,
+    a_first: bool,
+    quote: &dyn Fn(&str) -> String,
+) -> Vec<(String, String)> {
+    struct Group {
+        key: (String, String, String, String, String),
+        constraint: String,
+        condition: String,
+    }
+    let matches = |side: &ForeignKeySide<'_>, schema: &str, table: &str| {
+        side.table == table && side.schema.is_none_or(|s| s == schema)
+    };
+    let mut groups: Vec<Group> = Vec::new();
+    for fk in fks {
+        let a_is_from =
+            matches(a, &fk.from_schema, &fk.from_table) && matches(b, &fk.to_schema, &fk.to_table);
+        let b_is_from =
+            matches(b, &fk.from_schema, &fk.from_table) && matches(a, &fk.to_schema, &fk.to_table);
+        // On a self-join both hold; taking the first names `a` the from side.
+        let a_is_from = if a_is_from {
+            true
+        } else if b_is_from {
+            false
+        } else {
+            continue;
+        };
+        let (a_col, b_col) = if a_is_from {
+            (&fk.from_column, &fk.to_column)
+        } else {
+            (&fk.to_column, &fk.from_column)
+        };
+        let left_is_a = a_first || a_is_from;
+        let (left, right) = if left_is_a {
+            ((a.qualifier, a_col), (b.qualifier, b_col))
+        } else {
+            ((b.qualifier, b_col), (a.qualifier, a_col))
+        };
+        let piece = format!(
+            "{}.{} = {}.{}",
+            quote(left.0),
+            quote(left.1),
+            quote(right.0),
+            quote(right.1)
+        );
+        let key = (
+            fk.constraint_name.clone(),
+            fk.from_schema.clone(),
+            fk.from_table.clone(),
+            fk.to_schema.clone(),
+            fk.to_table.clone(),
+        );
+        if let Some(group) = groups.iter_mut().find(|g| g.key == key) {
+            group.condition.push_str(" AND ");
+            group.condition.push_str(&piece);
+        } else {
+            groups.push(Group {
+                key,
+                constraint: fk.constraint_name.clone(),
+                condition: piece,
+            });
+        }
+    }
+    groups
+        .into_iter()
+        .map(|g| (g.constraint, g.condition))
+        .collect()
+}
 
 /// Something dragged out of the Explorer sidebar.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,43 +205,41 @@ impl ExplorerDrag {
 
     /// Returns a `JOIN ... ON ...` clause if `existing_sql` already mentions a
     /// table linked to `self` by a foreign key in `fks`.
-    pub fn sql_join_snippet(
-        &self,
-        existing_sql: &str,
-        fks: &[nexql_desktop_engine::ForeignKeyEdge],
-    ) -> Option<String> {
+    pub fn sql_join_snippet(&self, existing_sql: &str, fks: &[ForeignKeyEdge]) -> Option<String> {
         let Self::Object(target) = self else {
             return None;
         };
         if existing_sql.trim().is_empty() {
             return None;
         }
+        let target_side = ForeignKeySide {
+            schema: Some(&target.schema),
+            table: &target.name,
+            qualifier: &target.name,
+        };
         for fk in fks {
-            if fk.from_schema == target.schema
+            let other = if fk.from_schema == target.schema
                 && fk.from_table == target.name
                 && sql_mentions_table(existing_sql, &fk.to_table)
             {
-                return Some(format!(
-                    "\nJOIN {} ON {}.{} = {}.{}",
-                    target.qualified_name(),
-                    catalog::quote_ident(&fk.from_table),
-                    catalog::quote_ident(&fk.from_column),
-                    catalog::quote_ident(&fk.to_table),
-                    catalog::quote_ident(&fk.to_column),
-                ));
-            }
-            if fk.to_schema == target.schema
+                (&fk.to_schema, &fk.to_table)
+            } else if fk.to_schema == target.schema
                 && fk.to_table == target.name
                 && sql_mentions_table(existing_sql, &fk.from_table)
             {
-                return Some(format!(
-                    "\nJOIN {} ON {}.{} = {}.{}",
-                    target.qualified_name(),
-                    catalog::quote_ident(&fk.to_table),
-                    catalog::quote_ident(&fk.to_column),
-                    catalog::quote_ident(&fk.from_table),
-                    catalog::quote_ident(&fk.from_column),
-                ));
+                (&fk.from_schema, &fk.from_table)
+            } else {
+                continue;
+            };
+            let other_side = ForeignKeySide {
+                schema: Some(other.0),
+                table: other.1,
+                qualifier: other.1,
+            };
+            let conditions =
+                foreign_key_conditions(fks, &target_side, &other_side, true, &catalog::quote_ident);
+            if let Some((_, condition)) = conditions.first() {
+                return Some(format!("\nJOIN {} ON {condition}", target.qualified_name()));
             }
         }
         None

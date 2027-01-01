@@ -27,7 +27,7 @@ fn finished(cx: &mut VisualTestContext, app: &App) {
     wait_until(cx, app, "the run", |app, _| {
         app.ws.lock_forecast.is_none() && app.ws.running.is_none()
     });
-    app.read_with(cx, |app, _| assert_eq!(app.ws.last_error, None));
+    app.read_with(cx, |app, _| assert_eq!(app.ws.pane.last_error, None));
 }
 
 /// Runs `sql`, agreeing if asked.

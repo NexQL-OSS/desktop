@@ -19,6 +19,8 @@ pub enum PaletteAction {
     DryRun,
     LockForecast,
     CancelQuery,
+    /// Stops a watch, or starts one at the last interval.
+    WatchQuery,
     NewTab,
     NewWindow,
     SaveQuery,

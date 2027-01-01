@@ -1305,7 +1305,7 @@ fn the_popup_offers_commands_and_references_and_takes_keys(cx: &mut TestAppConte
     set_sql(&mut cx, &app, "SELECT 1");
     app.update(&mut cx, |app, _| {
         app.ws.explain_text = "Seq Scan".into();
-        app.ws.last_error = Some("ERROR boom".into());
+        app.ws.pane.last_error = Some("ERROR boom".into());
         let mut idx = app.ws.schema_index.borrow_mut();
         idx.objects = vec![object(1, "public", "cov_orders")];
         app.ws.schema_read = true;
@@ -1504,7 +1504,7 @@ fn the_welcome_page_suggests_what_can_be_asked(cx: &mut TestAppContext) {
     set_sql(&mut cx, &app, "SELECT 1");
     app.update(&mut cx, |app, cx| {
         app.ws.explain_text = "Seq Scan".into();
-        app.ws.last_error = Some("ERROR boom".into());
+        app.ws.pane.last_error = Some("ERROR boom".into());
         cx.notify();
     });
     for (intent, want) in [
@@ -1639,6 +1639,11 @@ fn fill(cx: &mut VisualTestContext, app: &App, model: &str, url: &str, env: &str
 
 #[gpui_kit::test]
 fn the_ai_settings_page_draws_every_provider_and_saves_a_model(cx: &mut TestAppContext) {
+    // Picking NexQL AI looks up the shared session and asks the gateway.
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
     let (dir, app, mut cx) = start(cx);
     settings_page(&mut cx, &app);
     act(&mut cx, &app, |app, window, cx| {
@@ -2187,7 +2192,7 @@ fn window_commands_validate_their_arguments(cx: &mut TestAppContext) {
         ok(app, cx, "editor_set_sql", json!({"sql": "select 'Maya'"}));
         let got = ok(app, cx, "editor_get_sql", json!({}));
         assert!(!got.contains("Maya"), "{got}");
-        app.ws.last_error = Some("Key (name)=(Maya) exists".into());
+        app.ws.pane.last_error = Some("Key (name)=(Maya) exists".into());
         let summary = ok(app, cx, "result_summary", json!({}));
         assert!(summary.contains("withheld"), "{summary}");
         ok(app, cx, "close_tab", json!({"index": 0}));
@@ -2231,7 +2236,7 @@ fn the_assistant_on_a_live_server(cx: &mut TestAppContext) {
         &app,
         "DROP TABLE IF EXISTS cov_ai_t; CREATE TABLE cov_ai_t (id int PRIMARY KEY, note text); INSERT INTO cov_ai_t VALUES (1, 'x')",
     );
-    app.read_with(&cx, |app, _| assert_eq!(app.ws.last_error, None));
+    app.read_with(&cx, |app, _| assert_eq!(app.ws.pane.last_error, None));
 
     // The model reads with a database tool, then asks to run a statement.
     let fake = Fake::start(vec![
@@ -2584,6 +2589,53 @@ fn github_signs_a_free_user_in_through_the_device_code(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+fn the_github_code_is_copied_and_the_wait_can_be_cancelled(cx: &mut TestAppContext) {
+    let _turn = crate::ai_session::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::ai_session::delete();
+    // The next poll is a minute away, so the sign-in stays open.
+    let device = r#"{"device_code":"dc","user_code":"WXYZ-1234","verification_uri":"https://github.com/login/device","expires_in":900,"interval":60}"#;
+    let fake = Fake::start(vec![raw_json(200, device)]);
+    let _env = GatewayEnv::set(&[
+        ("NEXQL_GITHUB_CLIENT_ID", "cid"),
+        ("NEXQL_GITHUB_BASE", &fake.url),
+    ]);
+    let (_dir, app, mut cx) = start(cx);
+    settings_page(&mut cx, &app);
+    use_provider(&mut cx, &app, AiProviderKind::NexqlFree, "");
+    act(&mut cx, &app, |app, _, cx| app.nexql_sign_in_github(cx));
+    wait_until(&mut cx, &app, "the code", |a, _| {
+        a.ai_setup.nexql.code.is_some()
+    });
+    let clipboard =
+        |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(clipboard(&mut cx).as_deref(), Some("WXYZ-1234"));
+    draw(&mut cx);
+
+    // Something else was copied since.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("other".into()));
+    act(&mut cx, &app, |app, _, cx| app.copy_nexql_code(cx));
+    assert_eq!(clipboard(&mut cx).as_deref(), Some("WXYZ-1234"));
+
+    act(&mut cx, &app, |app, _, cx| app.nexql_cancel_github(cx));
+    // A code that was still on its way changes nothing.
+    act(&mut cx, &app, |app, window, cx| {
+        let late = super::super::ai_setup::NexqlAiEvent::Code {
+            user_code: "LATE-0000".into(),
+            uri: "https://github.com/login/device".into(),
+        };
+        app.on_nexql_ai(late, window, cx);
+    });
+    app.read_with(&cx, |a, _| {
+        assert!(!a.ai_setup.nexql.busy);
+        assert!(a.ai_setup.nexql.code.is_none());
+        assert!(a.ai_setup.nexql.note.is_none());
+    });
+    assert_eq!(clipboard(&mut cx).as_deref(), Some("WXYZ-1234"));
+}
+
+#[gpui_kit::test]
 fn a_github_sign_in_that_is_denied_says_so(cx: &mut TestAppContext) {
     let _turn = crate::ai_session::TEST_LOCK
         .lock()
@@ -2642,7 +2694,8 @@ fn a_saved_nexql_session_is_found_at_startup_and_an_unsigned_chat_asks_to_sign_i
     draw(&mut vcx);
 
     // Signed in before: found at startup, with the allowance.
-    let fake = Fake::start(vec![raw_json(200, USAGE_REPLY)]);
+    // The first window's look-up may still be running and ask as well.
+    let fake = Fake::start(vec![raw_json(200, USAGE_REPLY), raw_json(200, USAGE_REPLY)]);
     let _env = GatewayEnv::set(&[("NEXQL_API_BASE", &fake.url)]);
     crate::ai_session::save(&nexql_ai::gateway::GatewaySession {
         access_token: "acc-3".into(),

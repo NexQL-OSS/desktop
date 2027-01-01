@@ -49,6 +49,8 @@ pub(super) struct NexqlAccount {
     pub busy: bool,
     /// The GitHub code to type, and where: shown while waiting.
     pub code: Option<(String, String)>,
+    /// The GitHub sign-in that is under way, to stop it.
+    pub github: Option<tokio::task::AbortHandle>,
     pub note: Option<Note>,
 }
 
@@ -70,7 +72,7 @@ impl AiSetup {
     pub fn new(window: &mut Window, cx: &mut gpui_kit::App) -> Self {
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Paste your API key")
+                .placeholder("Paste your key")
                 .masked(true)
         });
         let model_search = cx.new(|cx| InputState::new(window, cx).placeholder("Search models…"));
@@ -506,14 +508,33 @@ impl NexqlDesktopApp {
         self.ai_setup.nexql.note = None;
         self.ai_setup.nexql.code = None;
         let events = self.events.clone();
-        self.env.runtime.spawn(async move {
+        let task = self.env.runtime.spawn(async move {
             let result = match github_sign_in(&client_id, &events).await {
                 Ok(session) => save_session(session).await,
                 Err(why) => Err(why),
             };
             let _ = events.send(UiEvent::NexqlAi(NexqlAiEvent::SignedIn(result)));
         });
+        self.ai_setup.nexql.github = Some(task.abort_handle());
         cx.notify();
+    }
+
+    /// Stops waiting for GitHub, so another way to sign in can be used.
+    pub(super) fn nexql_cancel_github(&mut self, cx: &mut Context<Self>) {
+        let Some(task) = self.ai_setup.nexql.github.take() else {
+            return;
+        };
+        task.abort();
+        self.ai_setup.nexql.busy = false;
+        self.ai_setup.nexql.code = None;
+        cx.notify();
+    }
+
+    /// Puts the GitHub code on the clipboard.
+    pub(super) fn copy_nexql_code(&self, cx: &mut Context<Self>) {
+        if let Some((code, _)) = &self.ai_setup.nexql.code {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.clone()));
+        }
     }
 
     /// Paid sign-in with the license key typed in the box.
@@ -576,12 +597,19 @@ impl NexqlDesktopApp {
                 self.ai_setup.nexql.allowance = allowance;
             }
             NexqlAiEvent::Code { user_code, uri } => {
+                // Sent just before the sign-in was cancelled.
+                if self.ai_setup.nexql.github.is_none() {
+                    return;
+                }
+                // Copied first: the browser covers this window.
+                self.ai_setup.nexql.code = Some((user_code, uri.clone()));
+                self.copy_nexql_code(cx);
                 cx.open_url(&uri);
-                self.ai_setup.nexql.code = Some((user_code, uri));
             }
             NexqlAiEvent::SignedIn(result) => {
                 self.ai_setup.nexql.busy = false;
                 self.ai_setup.nexql.code = None;
+                self.ai_setup.nexql.github = None;
                 match result {
                     Ok((session, home)) => {
                         self.ai_setup.nexql.who = Some(session.who());

@@ -323,7 +323,7 @@ impl NexqlDesktopApp {
 
     /// Suggestions shown before the first message.
     fn render_ai_welcome(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let has_error = self.ws.last_error.is_some();
+        let has_error = self.ws.pane.last_error.is_some();
         let has_plan = !self.ws.explain_text.trim().is_empty();
         let ready = self.ai_ready();
         let suggestion = |id: &'static str,
@@ -472,7 +472,7 @@ impl NexqlDesktopApp {
                 .when(has_error, |el| {
                     el.on_click(cx.listener(|this, _, window, cx| {
                         let sql = this.editor.read(cx).value().to_string();
-                        let error = this.ws.last_error.clone().unwrap_or_default();
+                        let error = this.ws.pane.last_error.clone().unwrap_or_default();
                         this.open_assistant(AgentIntent::ExplainError { sql, error }, window, cx);
                     }))
                 }),

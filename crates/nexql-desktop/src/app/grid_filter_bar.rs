@@ -26,44 +26,47 @@ impl NexqlDesktopApp {
     pub(super) fn apply_where_condition(&mut self, clause: String, cx: &mut Context<Self>) {
         let shown = self
             .ws
+            .pane
             .table
             .read(cx)
             .delegate()
             .active()
             .map(|r| r.sql.clone());
-        let Some(base) = self.ws.where_state.base_for(shown.as_deref()) else {
-            self.ws.where_state.error = Some("Run a query first, then filter its rows.".into());
+        let Some(base) = self.ws.pane.where_state.base_for(shown.as_deref()) else {
+            self.ws.pane.where_state.error =
+                Some("Run a query first, then filter its rows.".into());
             cx.notify();
             return;
         };
         let sql = match filtered_sql(&base, &clause) {
             Ok(sql) => sql,
             Err(why) => {
-                self.ws.where_state.error = Some(why);
+                self.ws.pane.where_state.error = Some(why);
                 cx.notify();
                 return;
             }
         };
-        self.ws.where_state.error = None;
+        self.ws.pane.where_state.error = None;
         self.ws.notebook_queue.clear();
         let mode = self.ws.access_mode;
         if self.run_with_sent(sql.clone(), mode, Origin::Editor, None, cx) {
             self.show_result_tab(ResultTab::Results);
-            self.ws.where_state.base = Some(base);
-            self.ws.where_state.sent = Some(sql);
-            self.ws.result_where = Some(clause.trim().to_string());
+            self.ws.pane.where_state.base = Some(base);
+            self.ws.pane.where_state.sent = Some(sql);
+            self.ws.pane.result_where = Some(clause.trim().to_string());
         }
         cx.notify();
     }
 
     /// Drops the WHERE condition and shows the unfiltered query again.
     pub(super) fn clear_where_condition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let state = std::mem::take(&mut self.ws.where_state);
-        self.ws.result_where = None;
+        let state = std::mem::take(&mut self.ws.pane.where_state);
+        self.ws.pane.result_where = None;
         self.where_clause_input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
         let shown = self
             .ws
+            .pane
             .table
             .read(cx)
             .delegate()
@@ -72,7 +75,7 @@ impl NexqlDesktopApp {
         // Only when the grid shows (or failed to show) the filtered rows.
         let filtered_on_screen = match &shown {
             Some(sql) => state.sent_matches(sql),
-            None => state.sent_matches(&self.ws.last_sql),
+            None => state.sent_matches(&self.ws.pane.last_sql),
         };
         if filtered_on_screen && let Some(base) = state.base {
             let mode = self.ws.access_mode;
@@ -86,17 +89,22 @@ impl NexqlDesktopApp {
     /// The WHERE condition's error: a refused condition, or the server's
     /// error for the filtered query.
     fn where_error(&self) -> Option<String> {
-        if let Some(why) = &self.ws.where_state.error {
+        if let Some(why) = &self.ws.pane.where_state.error {
             return Some(why.clone());
         }
-        let ran = self.ws.running.is_none() && self.ws.where_state.sent_matches(&self.ws.last_sql);
-        ran.then(|| self.ws.last_error.clone()).flatten()
+        let ran = self.ws.running.is_none()
+            && self
+                .ws
+                .pane
+                .where_state
+                .sent_matches(&self.ws.pane.last_sql);
+        ran.then(|| self.ws.pane.last_error.clone()).flatten()
     }
 
     pub(super) fn render_grid_filter_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let hidden_chip = self.hidden_columns_chip(cx);
         let p = &self.palette;
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let total = delegate.total_rows();
         let shown = delegate.visible_old_count();
         let filters = delegate.filter_summary();
@@ -104,7 +112,8 @@ impl NexqlDesktopApp {
             let name = delegate.schema().get(col)?.name.clone();
             Some((name, desc))
         });
-        let has_where = self.ws.result_where.is_some() || self.ws.where_state.base.is_some();
+        let has_where =
+            self.ws.pane.result_where.is_some() || self.ws.pane.where_state.base.is_some();
         let error = self.where_error();
         let err = self.c(p.err);
         let accent = self.c(p.accent);
@@ -200,7 +209,7 @@ impl NexqlDesktopApp {
                         Tooltip::new("Remove this column filter").build(window, cx)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.ws.table.update(cx, |table, cx| {
+                        this.ws.pane.table.update(cx, |table, cx| {
                             refilter(table, |d| d.clear_column_filter(col), cx)
                         });
                         cx.notify();
@@ -230,6 +239,7 @@ impl NexqlDesktopApp {
                     })
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.ws
+                            .pane
                             .table
                             .update(cx, |table, cx| refilter(table, |d| d.set_sort(None), cx));
                         cx.notify();
@@ -253,7 +263,7 @@ impl NexqlDesktopApp {
                     Btn::Normal,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    this.ws.table.update(cx, |table, cx| {
+                    this.ws.pane.table.update(cx, |table, cx| {
                         refilter(
                             table,
                             |d| {
@@ -291,7 +301,7 @@ impl NexqlDesktopApp {
                     "toggle-value-panel-btn",
                     LucideIcon::PanelRight,
                     self.tip("Cell value panel", "toggle_value_panel"),
-                    self.ws.value_panel.open,
+                    self.ws.pane.value_panel.open,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_value_panel(cx))),
             )

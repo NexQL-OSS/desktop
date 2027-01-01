@@ -55,14 +55,16 @@ fn fresh_db(cx: &mut TestAppContext, url: &str, name: &str, setup: &str) -> Stri
         format!("CREATE DATABASE {name}"),
     ] {
         run_and_wait(&mut vcx, &app, &sql);
-        app.read_with(&vcx, |app, _| assert_eq!(app.ws.last_error, None, "{sql}"));
+        app.read_with(&vcx, |app, _| {
+            assert_eq!(app.ws.pane.last_error, None, "{sql}")
+        });
     }
     let target = db_url(url, name);
     let dir = tempfile::tempdir().unwrap();
     let (app, mut vcx) = connected(cx, dir.path(), &target);
     run_and_wait(&mut vcx, &app, setup);
     app.read_with(&vcx, |app, _| {
-        assert_eq!(app.ws.last_error, None, "{setup}")
+        assert_eq!(app.ws.pane.last_error, None, "{setup}")
     });
     target
 }
@@ -376,7 +378,7 @@ fn maintenance_builds_runs_and_shows_vacuum_progress(cx: &mut TestAppContext) {
     app.read_with(&cx, |app, _| {
         assert!(logged(app, "zz_cov_tools_maint"), "{:?}", app.ws.dba.log);
         assert!(logged(app, "ANALYZE"));
-        assert_eq!(app.ws.last_error, None);
+        assert_eq!(app.ws.pane.last_error, None);
         assert_eq!(app.active_result_tab, ResultTab::Messages);
     });
 

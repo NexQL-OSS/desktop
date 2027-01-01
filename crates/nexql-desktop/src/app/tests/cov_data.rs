@@ -45,7 +45,9 @@ fn live_app(cx: &mut TestAppContext, dir: &Path, url: &str) -> (App, VisualTestC
 
 fn exec(cx: &mut VisualTestContext, app: &App, sql: &str) {
     run_and_wait(cx, app, sql);
-    app.read_with(cx, |app, _| assert_eq!(app.ws.last_error, None, "{sql}"));
+    app.read_with(cx, |app, _| {
+        assert_eq!(app.ws.pane.last_error, None, "{sql}")
+    });
 }
 
 fn scalar(cx: &mut VisualTestContext, app: &App, sql: &str) -> String {
@@ -968,7 +970,7 @@ fn history_keys_select_open_copy_and_rerun_past_queries(cx: &mut TestAppContext)
     wait_until(&mut cx, &app, "run again", |app, _| {
         app.ws.running.is_none()
     });
-    app.read_with(&cx, |app, _| assert!(app.ws.last_error.is_some()));
+    app.read_with(&cx, |app, _| assert!(app.ws.pane.last_error.is_some()));
     show_panel(&mut cx, &app, ResultTab::History);
     assert!(key(&mut cx, HistoryKey::FailedOnly));
 
@@ -1207,13 +1209,13 @@ fn notebook_cells_run_in_order_and_stop_at_a_failure(cx: &mut TestAppContext) {
     let id = app.read_with(&cx, |app, _| app.notebook.cells[1].id);
     app.update(&mut cx, |app, cx| app.edit_notebook_rows(id, cx));
     settle_notebook(&mut cx, &app);
-    wait_until(&mut cx, &app, "edit mode", |app, _| app.ws.edit_mode);
+    wait_until(&mut cx, &app, "edit mode", |app, _| app.ws.pane.edit_mode);
     app.update(&mut cx, |app, cx| {
         assert_eq!(app.notebook.cells[1].exec, Some(3));
-        app.ws.edit_mode = false;
+        app.ws.pane.edit_mode = false;
         app.edit_notebook_rows(id, cx);
-        assert!(app.ws.edit_mode, "already in the panel");
-        app.ws.edit_mode = false;
+        assert!(app.ws.pane.edit_mode, "already in the panel");
+        app.ws.pane.edit_mode = false;
         app.active_rail = RailSection::Notebooks;
     });
     draw(&mut cx);

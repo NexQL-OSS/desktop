@@ -4,7 +4,13 @@
 use crate::access::{Control as _, Role};
 use crate::kit::zpx;
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::{ActiveTheme as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    input::Input,
+    v_flex,
+};
 use gpui_kit::{
     Context, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, SharedString,
     StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
@@ -17,21 +23,44 @@ use super::{NexqlDesktopApp, RailSection};
 use crate::commands::primary_held;
 use crate::dashboard::fmt_duration;
 use crate::sql_pretty;
+use gpui_kit::base::{Disableable as _, Selectable as _};
 use gpui_kit::component::menu::ContextMenuExt as _;
 
 const SHORTCUTS: &str = "↑ ↓ or J K  select a query\n\
 Enter  show or hide it\n\
-Esc  hide it\n\
+Esc  hide it, or clear the search box\n\
+/  search the history\n\
 E  open it in a new editor tab\n\
 Ctrl+Enter  open it and run it again\n\
 Ctrl+C or Y  copy it\n\
 F  show only failed queries";
 
-#[derive(Default)]
 pub(super) struct HistoryUi {
     pub selected: Option<String>,
     pub expanded: Option<String>,
     pub failed_only: bool,
+    pub search: String,
+    /// Filters the search to the connection on screen; all by default.
+    pub all_connections: bool,
+    /// Results from `StateStore::search_history` while a search or filter is on.
+    pub results: Option<Vec<HistoryEntry>>,
+    pub truncated: bool,
+    pub(super) search_gen: u64,
+}
+
+impl Default for HistoryUi {
+    fn default() -> Self {
+        Self {
+            selected: None,
+            expanded: None,
+            failed_only: false,
+            search: String::new(),
+            all_connections: true,
+            results: None,
+            truncated: false,
+            search_gen: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,16 +104,74 @@ pub(super) fn ago(created_at: i64, now: i64) -> String {
 }
 
 impl NexqlDesktopApp {
+    /// True when the list is read from the store instead of the newest 50.
+    fn history_search_active(&self) -> bool {
+        !self.history_ui.search.trim().is_empty()
+            || self.history_ui.failed_only
+            || (!self.history_ui.all_connections && self.ws.profile.is_some())
+    }
+
     pub(super) fn shown_history(&self) -> Vec<&HistoryEntry> {
+        let ui = &self.history_ui;
+        if let Some(rows) = ui.results.as_ref().filter(|_| self.history_search_active()) {
+            return rows.iter().collect();
+        }
+        if !ui.search.trim().is_empty() {
+            return Vec::new();
+        }
+        // The newest ones answer a filter at once, until all kept ones are read.
+        let profile = self.ws.profile.as_ref().filter(|_| !ui.all_connections);
         self.history_rows
             .iter()
-            .filter(|e| !(self.history_ui.failed_only && e.succeeded))
+            .filter(|e| !(ui.failed_only && e.succeeded))
+            .filter(|e| profile.is_none_or(|p| &e.profile_id == p))
             .collect()
     }
 
     fn selected_history(&self) -> Option<&HistoryEntry> {
         let id = self.history_ui.selected.as_ref()?;
-        self.history_rows.iter().find(|e| &e.id == id)
+        self.shown_history().into_iter().find(|e| &e.id == id)
+    }
+
+    /// Searches every kept entry after typing settles. A newer change makes
+    /// the answer of an older search stale and it is dropped.
+    pub(super) fn refresh_history_search(&mut self, cx: &mut Context<Self>) {
+        if !self.history_ui.all_connections && self.ws.profile.is_none() {
+            self.history_ui.all_connections = true;
+        }
+        self.history_ui.search_gen += 1;
+        let generation = self.history_ui.search_gen;
+        if !self.history_search_active() {
+            self.history_ui.results = None;
+            self.history_ui.truncated = false;
+            cx.notify();
+            return;
+        }
+        if self.history_ui.search.trim().is_empty() {
+            self.history_ui.results = None;
+            self.history_ui.truncated = false;
+        }
+        let text = self.history_ui.search.clone();
+        let profile = if self.history_ui.all_connections {
+            None
+        } else {
+            self.ws.profile.clone()
+        };
+        let failed_only = self.history_ui.failed_only;
+        let store = std::sync::Arc::clone(&self.env.state_store);
+        let events = self.events.clone();
+        self.env.runtime.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let rows = tokio::task::spawn_blocking(move || {
+                store
+                    .search_history(&text, profile.as_deref(), failed_only, 200)
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            let _ = events.send(super::UiEvent::HistorySearch { generation, rows });
+        });
+        cx.notify();
     }
 
     /// Opens `sql` in a new editor tab, and runs it when `run` is set.
@@ -159,14 +246,18 @@ impl NexqlDesktopApp {
                 };
                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(sql));
             }
-            HistoryKey::FailedOnly => self.history_ui.failed_only = !self.history_ui.failed_only,
+            HistoryKey::FailedOnly => {
+                self.history_ui.failed_only = !self.history_ui.failed_only;
+                self.refresh_history_search(cx);
+            }
         }
         cx.notify();
         true
     }
 
     pub(super) fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.history_rows.is_empty() {
+        let active = self.history_search_active();
+        if !active && self.history_rows.is_empty() {
             return v_flex().size_full().child(self.empty_state(
                 LucideIcon::Clock,
                 "No history yet",
@@ -175,7 +266,8 @@ impl NexqlDesktopApp {
         }
         let p = &self.palette;
         let now = chrono::Utc::now().timestamp();
-        let failed = self.history_rows.iter().filter(|e| !e.succeeded).count();
+        let shown = self.shown_history();
+        let failed = shown.iter().filter(|e| !e.succeeded).count();
         let muted = self.c(p.fg_muted);
 
         let toolbar = h_flex()
@@ -188,7 +280,7 @@ impl NexqlDesktopApp {
             .child(self.icon_chip(
                 "history-count",
                 LucideIcon::Clock,
-                self.history_rows.len().to_string(),
+                shown.len().to_string(),
                 "Queries kept (newest first)",
                 self.c(p.accent),
             ))
@@ -212,8 +304,56 @@ impl NexqlDesktopApp {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.history_ui.failed_only = !this.history_ui.failed_only;
-                    cx.notify();
+                    this.refresh_history_search(cx);
                 })),
+            )
+            .child(
+                div()
+                    .id("history-search-box")
+                    .w(zpx(190.))
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let k = &event.keystroke;
+                        if k.key == "escape" && !k.modifiers.platform && !k.modifiers.alt {
+                            this.history_ui.search.clear();
+                            this.history_search_input.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                            });
+                            this.refresh_history_search(cx);
+                            this.history_focus.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        Input::new(&self.history_search_input)
+                            .small()
+                            .aria_label("Search history"),
+                    ),
+            )
+            .child(
+                Button::new("history-this-connection")
+                    .ghost()
+                    .small()
+                    .label("This connection")
+                    .selected(!self.history_ui.all_connections)
+                    .disabled(self.ws.profile.is_none())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.ws.profile.is_some() {
+                            this.history_ui.all_connections = false;
+                            this.refresh_history_search(cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("history-all-connections")
+                    .ghost()
+                    .small()
+                    .label("All connections")
+                    .selected(self.history_ui.all_connections)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.history_ui.all_connections = true;
+                        this.refresh_history_search(cx);
+                    })),
             )
             .child(div().flex_1())
             .child(self.hint_icon(
@@ -228,9 +368,15 @@ impl NexqlDesktopApp {
         let mono = cx.theme().mono_font_family.clone();
         let focus = self.history_focus.clone();
         let mut list = v_flex();
-        let shown = self.shown_history();
         if shown.is_empty() {
-            list = list.child(div().p_3().child(self.muted("No failed queries.")));
+            let empty = if active && self.history_ui.results.is_none() {
+                "Searching…"
+            } else if active {
+                "No matches."
+            } else {
+                "No failed queries."
+            };
+            list = list.child(div().p_3().child(self.muted(empty)));
         }
         let weak = cx.entity().downgrade();
         for entry in shown {
@@ -360,25 +506,44 @@ impl NexqlDesktopApp {
                 list = list.child(self.history_details(entry, mono.clone()));
             }
         }
-        v_flex().child(toolbar).child(
-            div()
-                .id("history-list")
-                .track_focus(&self.history_focus)
-                .key_context("HistoryList")
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                    let k = &event.keystroke;
-                    if (k.modifiers.platform && !this.mac) || k.modifiers.alt {
-                        return;
-                    }
-                    let ctrl = primary_held(&k.modifiers, this.mac);
-                    if let Some(key) = HistoryKey::from_keystroke(&k.key, ctrl, k.modifiers.shift)
-                        && this.history_key(key, window, cx)
-                    {
-                        cx.stop_propagation();
-                    }
-                }))
-                .child(list),
-        )
+        v_flex()
+            .child(toolbar)
+            .when(self.history_ui.truncated, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .text_small()
+                        .text_color(muted)
+                        .child("Showing the newest 200"),
+                )
+            })
+            .child(
+                div()
+                    .id("history-list")
+                    .track_focus(&self.history_focus)
+                    .key_context("HistoryList")
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        let k = &event.keystroke;
+                        if (k.modifiers.platform && !this.mac) || k.modifiers.alt {
+                            return;
+                        }
+                        let ctrl = primary_held(&k.modifiers, this.mac);
+                        if k.key == "/" && !ctrl && !k.modifiers.shift {
+                            this.history_search_input
+                                .update(cx, |input, cx| input.focus(window, cx));
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if let Some(key) =
+                            HistoryKey::from_keystroke(&k.key, ctrl, k.modifiers.shift)
+                            && this.history_key(key, window, cx)
+                        {
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(list),
+            )
     }
 
     fn history_actions(&self, entry: &HistoryEntry, cx: &mut Context<Self>) -> impl IntoElement {

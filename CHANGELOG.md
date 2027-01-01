@@ -2,6 +2,36 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2027-01-01
+
+Every tab now keeps its own results: pin them, select blocks of cells, search them and load more rows. The editor suggests joins and explains tables on hover, and saved queries and settings can be exported and backed up.
+
+### New
+- **Links to a table.** `nexql://connection/database/object/schema/name` shows a table, view or function in the explorer. It is the address NexQL MCP uses. A link works only for a connection you have saved, asks before it connects, and never runs SQL.
+- **Export and import saved queries** in Settings › General, as one JSON file that the VS Code extension reads and writes too. Importing the same file again updates its queries. A query that only shares its name with one of yours is added next to it.
+- **Back up and restore settings** in Settings › General: settings, shortcuts, snippets and custom themes in one file. Connections and passwords are left out, a restore never changes your privacy choices, and a copy of your current settings is saved first.
+- **Every tab has its own results.** Rows, sort, filters, selection and staged edits stay with their tab, and a query keeps running while you work in another one; the tab shows when it is done. A tab with staged edits does not close until you commit or discard them. Results you are not looking at move to disk, encrypted, when they need too much memory, and those of the tabs you used longest ago are let go when more than 20 are open.
+- **Pin a result** to keep it when you run something else in the tab, up to 5 per tab. Use the pin above the results or the cell menu. Pins go when you close the connection or quit.
+- **Select a block of cells** in the results: drag, `Shift`+click or `Shift`+arrows, and `Ctrl+A` for all. `Ctrl+C` copies it as a table that pastes into a spreadsheet, the cell menu also copies it with column names, and the status bar shows its count, sum and average. Dragging the selected cell still drops its value into the editor.
+- **Find in results.** `Ctrl+F` in the grid searches every row that was read, with the same options as in the editor; `F3` goes to the next match.
+- **Run again every N seconds.** The **Every…** menu next to Run repeats a read-only query every 2 to 60 seconds, always in READ mode. Sort, filters, selection and scroll position stay. It stops when you edit the query, switch tab or connection, or when a run fails.
+- **Search all of your query history**, by words in any order, by connection and by failed queries. Press `/` in the History list.
+- **Join suggestions.** After `JOIN orders o ON` the editor suggests the condition from the foreign keys.
+- **Hover and `Ctrl`+click in the editor.** Hover a table or column to see its columns, type and keys; `Ctrl`+click a table, view or function to open its page.
+- **A running query shows how long it has taken** and how many rows have arrived.
+- **Load more rows.** A result that was cut says "First 10,000 rows" and, in READ mode, offers **Load 10× more** and **Load all**. Exports, copies and charts say it too.
+- **`nexql-desktop --help`** lists the command-line options.
+
+### Changed
+- **Results stop at 10,000 rows by default**, in the editor and in notebooks. Change it, or set 0 for no limit, in Settings › Editor & keys; a connection's own Max rows still wins. A statement that can change data always runs to its end: only the rows shown are limited.
+- The GitHub sign-in code for NexQL AI is copied for you and shown in a clearer panel.
+
+### Fixed
+- On macOS, `.sql` files and notebooks opened from Finder now reach the app.
+- NexQL Bot is more careful with a tool call that a DeepSeek model wrote as text: a call that was cut off does not run, and an example inside a code block stays text.
+- NexQL AI sends the gateway a tool list that fits its limits.
+- **Cancel** right after a query starts now stops it. It could be missed before, and the query ran on.
+
 ## [0.3.6] - 2027-01-01
 
 0.3.5 was tagged on Dec 31 but never published, so its changes ship here. NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alongside a redesigned model picker, clipboard image pasting, and a more autonomous Agent mode.

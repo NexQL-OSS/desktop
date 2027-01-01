@@ -7,7 +7,7 @@ use tokio_postgres::SimpleQueryMessage;
 use uuid::Uuid;
 
 use crate::error::EngineError;
-use crate::session::{PinnedSession, cannot_run_in_transaction};
+use crate::session::{PinnedSession, StopFlag, cannot_run_in_transaction};
 use crate::splitter::split_statements;
 
 /// Changed rows a dry run shows.
@@ -122,10 +122,12 @@ impl PinnedSession {
                 "The open transaction failed. Roll it back before a dry run.".into(),
             ));
         }
-        self.registry
-            .register(query_id, self.client.cancel_token(), self.params.clone());
-        let result = self.dry_run_locked(&sql, &root, nested).await;
+        let stop =
+            self.registry
+                .register(query_id, self.client.cancel_token(), self.params.clone());
+        let result = self.dry_run_locked(&sql, &root, nested, &stop).await;
         self.registry.unregister(query_id);
+        stop.settle().await;
         result
     }
 
@@ -134,6 +136,7 @@ impl PinnedSession {
         sql: &str,
         root: &NodeEnum,
         nested: bool,
+        stop: &StopFlag,
     ) -> Result<DryRun, EngineError> {
         if nested {
             self.client
@@ -150,11 +153,7 @@ impl PinnedSession {
         } else {
             "ROLLBACK".to_string()
         };
-        let mut undone = self.client.batch_execute(&undo).await;
-        // A cancel request that was already on its way can hit the rollback.
-        if undone.is_err() && !self.client.is_closed() {
-            undone = self.client.batch_execute(&undo).await;
-        }
+        let undone = self.clean_up(&undo, stop).await;
         let result = tried?;
         undone?;
         Ok(result)

@@ -40,6 +40,8 @@ Manifests for Homebrew, winget, Flatpak and the AUR are in [`packaging/`](packag
 nexql-desktop --doctor
 ```
 
+`nexql-desktop --help` lists the other options. To link to a table from a wiki or a ticket, write `nexql://connection/database/object/schema/name`: NexQL shows it in the explorer, and asks first when it has to connect.
+
 ### From open to first plan
 
 | | | |

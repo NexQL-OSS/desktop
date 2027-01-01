@@ -9,6 +9,7 @@ use tokio::sync::mpsc;
 
 use super::conn_workspace::{Workspace, WorkspaceId};
 use super::query::Origin;
+use super::result_pane::PaneKey;
 use super::{NexqlDesktopApp, ResultTab, UiEvent};
 
 /// The foreign keys around the visible result, and where its columns come from.
@@ -24,7 +25,9 @@ pub(super) struct ResultLinks {
 pub(super) struct LinkRequest {
     pub workspace: WorkspaceId,
     pub result_index: usize,
-    /// The workspace's `results_gen`.
+    /// The pane the links were asked for.
+    pub pane: PaneKey,
+    /// That pane's `results_gen` when they were asked for.
     pub run: u64,
 }
 
@@ -59,9 +62,9 @@ pub(super) struct CellLink {
 impl Workspace {
     /// The SELECT that link `index` opens from a cell of a row that was read.
     fn link_sql(&self, row: usize, col: usize, index: usize, cx: &App) -> Option<String> {
-        let found = &self.key_links;
+        let found = &self.pane.key_links;
         let link = found.links.get(index)?;
-        let delegate = self.table.read(cx).delegate();
+        let delegate = self.pane.table.read(cx).delegate();
         let source = delegate.source_row(row)?;
         let values: Option<Vec<Option<String>>> = link
             .result_columns(&found.schema, col)?
@@ -73,7 +76,8 @@ impl Workspace {
 
     /// The foreign keys that can be followed from a cell.
     pub(super) fn cell_links(&self, row: usize, col: usize, cx: &App) -> Vec<CellLink> {
-        self.key_links
+        self.pane
+            .key_links
             .links
             .iter()
             .enumerate()
@@ -94,10 +98,12 @@ impl NexqlDesktopApp {
         found: ResultLinks,
         cx: &Context<Self>,
     ) {
-        let showing = self.ws.table.read(cx).delegate().active_index();
-        if request.run == self.ws.results_gen && request.result_index == showing {
-            self.ws.key_links = found;
-        }
+        self.in_pane(request.pane, |this| {
+            let showing = this.ws.pane.table.read(cx).delegate().active_index();
+            if request.run == this.ws.pane.results_gen && request.result_index == showing {
+                this.ws.pane.key_links = found;
+            }
+        });
     }
 
     /// Opens the rows at the other end of a foreign key in a new tab and reads
@@ -114,18 +120,14 @@ impl NexqlDesktopApp {
             return;
         };
         // Checked first, so a refusal does not leave a tab behind.
-        if !self.ws.staging.is_empty() {
-            self.warn(
-                "You have staged edits. Commit or discard them before following a key.",
-                cx,
-            );
-            return;
-        }
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("A query is already running. Cancel it or wait for it.", cx);
             return;
         }
-        let title = format!("{}_by_key.sql", self.ws.key_links.links[index].other_table);
+        let title = format!(
+            "{}_by_key.sql",
+            self.ws.pane.key_links.links[index].other_table
+        );
         self.open_script_tab(title, sql.clone(), window, cx);
         if self.run(sql, AccessMode::Read, Origin::Editor, cx) {
             self.show_result_tab(ResultTab::Results);

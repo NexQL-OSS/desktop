@@ -24,6 +24,9 @@ pub const UI_FONT_SIZES: (f32, f32) = (11., 18.);
 pub const EDITOR_FONT_SIZE: f32 = 13.5;
 pub const EDITOR_FONT_SIZES: (f32, f32) = (9., 28.);
 pub const INDENT_WIDTHS: (u32, u32) = (1, 8);
+/// Rows kept for editor and notebook results when the profile sets no limit;
+/// 0 keeps every row.
+pub const DEFAULT_ROW_LIMIT: u32 = 10_000;
 /// The zoom levels `Ctrl+=` and `Ctrl+-` step through, in percent.
 pub const ZOOM_STEPS: [u32; 10] = [70, 80, 90, 100, 110, 125, 150, 175, 200, 250];
 
@@ -95,6 +98,9 @@ pub struct Settings {
     /// Asks for the values of `:name` and `$1` before running SQL that has
     /// them. Off sends the SQL as it is written.
     pub ask_parameters: bool,
+    /// Rows kept for editor and notebook results when the connection's
+    /// profile sets no Max rows. 0 keeps every row.
+    pub default_row_limit: u32,
     /// A system notification when something long ends while NexQL is not
     /// focused.
     pub notify_long_queries: bool,
@@ -141,6 +147,7 @@ impl Default for Settings {
             word_wrap: true,
             format_on_save: false,
             ask_parameters: true,
+            default_row_limit: DEFAULT_ROW_LIMIT,
             notify_long_queries: true,
             notify_after_secs: 10,
             connect_at_startup: false,
@@ -348,11 +355,11 @@ impl Settings {
     }
 }
 
-type Json = serde_json::Map<String, serde_json::Value>;
+pub(crate) type Json = serde_json::Map<String, serde_json::Value>;
 
 /// The entries of a settings file this version can use, and the path of each
 /// one it cannot. Values that are objects are looked at key by key too.
-fn usable_values(file: &Json) -> (Json, Vec<Vec<String>>) {
+pub(crate) fn usable_values(file: &Json) -> (Json, Vec<Vec<String>>) {
     let fits = |map: &Json| serde_json::from_value::<Settings>(map.clone().into()).is_ok();
     if fits(file) {
         return (file.clone(), Vec::new());

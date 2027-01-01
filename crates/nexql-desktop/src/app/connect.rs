@@ -190,10 +190,22 @@ impl NexqlDesktopApp {
         true
     }
 
+    /// Closes the connection on screen, with everything read through it.
+    pub(super) fn drop_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
+        self.end_connection(same_server, cx);
+        for table in self.ws.tables() {
+            table.update(cx, |table, cx| {
+                table.delegate_mut().drop_earlier();
+                table.refresh(cx);
+            });
+        }
+    }
+
+    /// Ends the connection to make it again, which keeps pinned results.
     /// `same_server` keeps the server-wide lists of the explorer (databases,
     /// roles, tablespaces) on screen, for a switch between the databases of
     /// one server.
-    pub(super) fn drop_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
+    fn end_connection(&mut self, same_server: bool, cx: &mut Context<Self>) {
         if self.notebook_conn.as_ref() == Some(&self.ws.key()) {
             for cell in &mut self.notebook.cells {
                 cell.status = crate::notebook::CellRunStatus::Idle;
@@ -225,10 +237,8 @@ impl NexqlDesktopApp {
         self.ws.pending_run = None;
         self.ws.host_key_prompt = None;
         self.ws.passphrase_prompt = None;
-        self.ws.last_exec_ms = None;
-        self.ws.last_error = None;
         self.ws.notebook_queue.clear();
-        self.reset_results(cx);
+        self.reset_all_results(cx);
         self.ws.explain_text.clear();
         self.ws.explain_plan = None;
         self.ws.baseline_plan = None;
@@ -418,7 +428,7 @@ impl NexqlDesktopApp {
         let Some(name) = self.ws.profile.clone() else {
             return;
         };
-        self.drop_connection(same_server, cx);
+        self.end_connection(same_server, cx);
         if !same_server && !self.background {
             // A new connection opens unfolded.
             self.folded_conns.remove(&name);
@@ -498,11 +508,21 @@ impl NexqlDesktopApp {
         }
         self.ws.conn = ConnState::Disconnected(msg.clone());
         self.ws.reconnect_mode = Some(mode);
+        if self
+            .watch
+            .as_ref()
+            .is_some_and(|w| w.connection == self.ws.key())
+        {
+            self.stop_watch("the connection dropped", cx);
+        }
         self.stop_psql();
         if !already_disconnected || lost_tx {
             self.log(msg.clone());
             if !self.background {
+                // Said in every tab: they all lost it.
+                let hidden = std::mem::take(&mut self.pane_hidden);
                 self.warn(msg, cx);
+                self.pane_hidden = hidden;
             }
         }
         cx.notify();
@@ -790,6 +810,7 @@ impl NexqlDesktopApp {
                     objects,
                     columns,
                     foreign_keys,
+                    ..Default::default()
                 };
             }
             Err(err) => self.log(format!("Could not read the schema: {err}")),

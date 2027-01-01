@@ -457,7 +457,7 @@ mod tests {
         let all = releases();
         assert!(all.len() >= 5, "should include Unreleased + past releases");
         assert!(all[0].is_unreleased(), "first entry is Unreleased");
-        assert!(all.iter().any(|r| r.version == "0.3.6"));
+        assert!(all.iter().any(|r| r.version == "0.4.0"));
         assert!(all.iter().any(|r| r.version == "0.3.2"));
         assert!(all.iter().any(|r| r.version == "0.3.1"));
         assert!(all.iter().any(|r| r.version == "0.3.0"));

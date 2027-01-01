@@ -447,6 +447,72 @@ fn editor_page_controls_change_editing_behaviour(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn settings_backup_restores_after_confirmation_and_cancel_changes_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("settings.json"), r#"{"zoom":125}"#).unwrap();
+    std::fs::write(source.path().join("keymap.json"), r#"{"palette":"f9"}"#).unwrap();
+    let backup = dir.path().join("backup.json");
+    crate::settings_backup::write_backup(source.path(), &backup).unwrap();
+
+    let (app, mut cx) = open_bound_app(cx, dir.path());
+    tall(&mut cx, 2600.);
+    show_page(&mut cx, &app, SettingsPage::General);
+    draw_still(&mut cx);
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.env.settings.zoom, 100);
+        assert_eq!(app.keymap["palette"], "ctrl-k");
+    });
+
+    // Cancel leaves the app and the files exactly as they were.
+    app.update(&mut cx, |app, cx| app.start_restore_backup(&backup, cx));
+    draw_still(&mut cx);
+    assert!(cx.debug_bounds("settings-backup-confirm").is_some());
+    click_on(&mut cx, "settings-backup-cancel");
+    draw_still(&mut cx);
+    assert!(cx.debug_bounds("settings-backup-confirm").is_none());
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.env.settings.zoom, 100);
+        assert_eq!(app.keymap["palette"], "ctrl-k");
+    });
+    assert!(!dir.path().join("config/settings.json").exists());
+
+    // Confirming applies the zoom and the shortcut at once.
+    app.update(&mut cx, |app, cx| app.start_restore_backup(&backup, cx));
+    draw_still(&mut cx);
+    click_on(&mut cx, "settings-backup-confirm");
+    cx.run_until_parked();
+    app.read_with(&cx, |app, _| {
+        assert_eq!(app.env.settings.zoom, 125);
+        assert_eq!(app.keymap["palette"], "f9");
+        assert!(app.settings_note.contains("settings-before-restore-"));
+        assert!(app.settings_note.contains("Restored"));
+    });
+    assert_eq!(
+        crate::settings_backup::read_backup_file(&backup)
+            .unwrap()
+            .settings["zoom"],
+        125
+    );
+    let before = std::fs::read_dir(dir.path().join("data/backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("settings-before-restore-")
+        })
+        .count();
+    assert_eq!(before, 1);
+    draw_still(&mut cx);
+    cx.simulate_keystrokes("f9");
+    app.read_with(&cx, |app, _| {
+        assert!(app.palette_open, "the new key is bound")
+    });
+}
+
+#[gpui_kit::test]
 fn privacy_downgrade_needs_a_confirmation(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut cx) = open_app(cx, dir.path(), "", true, store());

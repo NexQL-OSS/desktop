@@ -90,7 +90,7 @@ impl NexqlDesktopApp {
             privacy: self.env.settings.privacy,
             ai: self.env.settings.ai.clone(),
             editor_sql: self.editor.read(cx).value().to_string(),
-            last_error: self.ws.last_error.clone(),
+            last_error: self.ws.pane.last_error.clone(),
             explain_text: (!self.ws.explain_text.trim().is_empty())
                 .then(|| self.ws.explain_text.clone()),
             ai_spent_usd: self.ai.budget.spent_usd,
