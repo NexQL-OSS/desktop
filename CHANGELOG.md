@@ -4,15 +4,26 @@
 
 ## [0.4.0] - 2027-01-01
 
-Every tab now keeps its own results: pin them, select blocks of cells, search them and load more rows. The editor suggests joins and explains tables on hover, and saved queries and settings can be exported and backed up.
+The first release since 0.3.2; 0.3.5 and 0.3.6 were never published, so their changes are here. The big ones: **NexQL AI** works with no API key, **every tab keeps its own results** with pins and block selection, and **Agent mode** does more on its own.
 
-### New
-- **Links to a table.** `nexql://connection/database/object/schema/name` shows a table, view or function in the explorer. It is the address NexQL MCP uses. A link works only for a connection you have saved, asks before it connects, and never runs SQL.
-- **Export and import saved queries** in Settings › General, as one JSON file that the VS Code extension reads and writes too. Importing the same file again updates its queries. A query that only shares its name with one of yours is added next to it.
-- **Back up and restore settings** in Settings › General: settings, shortcuts, snippets and custom themes in one file. Connections and passwords are left out, a restore never changes your privacy choices, and a copy of your current settings is saved first.
+### Highlights
+- **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant (the code is copied for you); Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
 - **Every tab has its own results.** Rows, sort, filters, selection and staged edits stay with their tab, and a query keeps running while you work in another one; the tab shows when it is done. A tab with staged edits does not close until you commit or discard them. Results you are not looking at move to disk, encrypted, when they need too much memory, and those of the tabs you used longest ago are let go when more than 20 are open.
 - **Pin a result** to keep it when you run something else in the tab, up to 5 per tab. Use the pin above the results or the cell menu. Pins go when you close the connection or quit.
 - **Select a block of cells** in the results: drag, `Shift`+click or `Shift`+arrows, and `Ctrl+A` for all. `Ctrl+C` copies it as a table that pastes into a spreadsheet, the cell menu also copies it with column names, and the status bar shows its count, sum and average. Dragging the selected cell still drops its value into the editor.
+- **Autonomous Agent mode & `hypopg` workflow.** Agent mode can now connect offline databases mid-turn and attach live database tools immediately, test proposed indexes with `test_index_hypopg`, and offer an **Install hypopg with Agent** action when `hypopg` is missing.
+- **Results stop at 10,000 rows by default**, in the editor and in notebooks. Change it, or set 0 for no limit, in Settings › Editor & keys; a connection's own Max rows still wins. A statement that can change data always runs to its end: only the rows shown are limited.
+
+### Security
+- **Security updates.** Updated `zbus` and `zgvariant` for RUSTSEC-2026-0751 and RUSTSEC-2026-0752 (Linux).
+
+### New
+- **Redesigned model picker & AI settings.** Replaced text-based model selection with a compact, searchable floating dropdown combobox with a visible scrollbar and isolated scroll wheel in both the chat composer and Settings › AI assistant.
+- **Clipboard image pasting in NexQL Bot.** Paste screenshots and images directly into the chat composer with attachment preview chips, supported across all AI provider wires.
+- **Automatic cleanup of temporary agent tabs.** NexQL Bot now closes scratch SQL tabs and clears temporary results it opened automatically to check or verify, while keeping tabs you asked it to open.
+- **Links to a table.** `nexql://connection/database/object/schema/name` shows a table, view or function in the explorer. It is the address NexQL MCP uses. A link works only for a connection you have saved, asks before it connects, and never runs SQL.
+- **Export and import saved queries** in Settings › General, as one JSON file that the VS Code extension reads and writes too. Importing the same file again updates its queries. A query that only shares its name with one of yours is added next to it.
+- **Back up and restore settings** in Settings › General: settings, shortcuts, snippets and custom themes in one file. Connections and passwords are left out, a restore never changes your privacy choices, and a copy of your current settings is saved first.
 - **Find in results.** `Ctrl+F` in the grid searches every row that was read, with the same options as in the editor; `F3` goes to the next match.
 - **Run again every N seconds.** The **Every…** menu next to Run repeats a read-only query every 2 to 60 seconds, always in READ mode. Sort, filters, selection and scroll position stay. It stops when you edit the query, switch tab or connection, or when a run fails.
 - **Search all of your query history**, by words in any order, by connection and by failed queries. Press `/` in the History list.
@@ -23,34 +34,15 @@ Every tab now keeps its own results: pin them, select blocks of cells, search th
 - **`nexql-desktop --help`** lists the command-line options.
 
 ### Changed
-- **Results stop at 10,000 rows by default**, in the editor and in notebooks. Change it, or set 0 for no limit, in Settings › Editor & keys; a connection's own Max rows still wins. A statement that can change data always runs to its end: only the rows shown are limited.
-- The GitHub sign-in code for NexQL AI is copied for you and shown in a clearer panel.
-
-### Fixed
-- On macOS, `.sql` files and notebooks opened from Finder now reach the app.
-- NexQL Bot is more careful with a tool call that a DeepSeek model wrote as text: a call that was cut off does not run, and an example inside a code block stays text.
-- NexQL AI sends the gateway a tool list that fits its limits.
-- **Cancel** right after a query starts now stops it. It could be missed before, and the query ran on.
-
-## [0.3.6] - 2027-01-01
-
-0.3.5 was tagged on Dec 31 but never published, so its changes ship here. NexQL AI brings zero-setup assistant access with GitHub and license sign-in, alongside a redesigned model picker, clipboard image pasting, and a more autonomous Agent mode.
-
-### New
-- **NexQL AI.** The assistant can use NexQL's own gateway, the same one as the VS Code extension: no API key, free models first, and a low-cost model (DeepSeek V4.1 Flash) when the free ones are busy. Free users sign in with GitHub in Settings › AI assistant; Sponsor and Singularity users paste their license key. The session lives in your OS keyring, renews itself, and Settings shows how much of the month's allowance is left. A first run starts on NexQL AI; nothing leaves your machine until you sign in, and existing installs keep the provider they chose.
-- **Redesigned model picker & AI settings.** Replaced text-based model selection with a compact, searchable floating dropdown combobox with a visible scrollbar and isolated scroll wheel in both the chat composer and Settings › AI assistant.
-- **Clipboard image pasting in NexQL Bot.** Paste screenshots and images directly into the chat composer with attachment preview chips, supported across all AI provider wires.
-- **Autonomous Agent mode & `hypopg` workflow.** Agent mode can now connect offline databases mid-turn and attach live database tools immediately, test proposed indexes with `test_index_hypopg`, and offer an **Install hypopg with Agent** action when `hypopg` is missing.
-- **Automatic cleanup of temporary agent tabs.** NexQL Bot now closes scratch SQL tabs and clears temporary results it opened automatically to check or verify, while keeping tabs you asked it to open.
-
-### Changed
 - **Higher default Agent step limit.** Raised the default tool-call step limit from `20` to `100` (configurable up to `500` in Settings › AI assistant).
 - **Clearer access-mode guidance.** When a command such as `CREATE EXTENSION` needs `ADMIN` access on a `WRITE` or `READ` connection, NexQL Bot now tells you which mode to switch to in the title bar and provides the exact SQL command to run.
 
 ### Fixed
-- **Security updates.** Updated `zbus` and `zgvariant` for RUSTSEC-2026-0751 and RUSTSEC-2026-0752 (Linux).
-- **Leaked DeepSeek DSML tool calls.** Suppressed raw DSML tool-call markup from streaming replies and recovered tool calls cleanly.
 - **Stalled streams & truncation reporting.** Improved empty-response `finish_reason: "length"` error reporting, eliminated duplicate assistant replies when hitting the step limit, and paired with backend 2× tier token caps and automatic free-model stall failover.
+- On macOS, `.sql` files and notebooks opened from Finder now reach the app.
+- NexQL Bot is more careful with a tool call that a DeepSeek model wrote as text: a call that was cut off does not run, and an example inside a code block stays text.
+- NexQL AI sends the gateway a tool list that fits its limits.
+- **Cancel** right after a query starts now stops it. It could be missed before, and the query ran on.
 
 ## [0.3.2] - 2026-12-28
 
