@@ -2347,7 +2347,11 @@ fn the_assistant_on_a_live_server(cx: &mut TestAppContext) {
     app.update(&mut cx, |app, cx| {
         let err = app.host_test_index("CREATE INDEX ON cov_ai_t (note)".into(), cx);
         assert!(err.is_err());
+        // In Agent mode an empty editor hands the test to the agent, so
+        // check the plain error in Ask mode.
+        app.ai.mode = AgentMode::Ask;
         app.run_hypopg_what_if("CREATE INDEX ON cov_ai_t (note)".into(), cx);
+        app.ai.mode = AgentMode::Agent;
     });
     assert!(last_error(&cx, &app).contains("Put the target SELECT"));
     set_sql(&mut cx, &app, "SELECT * FROM cov_ai_t WHERE note = 'x'");

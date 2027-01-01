@@ -927,7 +927,7 @@ impl NexqlDesktopApp {
         };
         use base64::Engine as _;
         let data_base64 = base64::engine::general_purpose::STANDARD.encode(&image.bytes);
-        let kb = (image.bytes.len() + 1023) / 1024;
+        let kb = image.bytes.len().div_ceil(1024);
         self.ai.images.push(ImageAttachment {
             label: label.clone(),
             mime_type: mime.to_string(),
