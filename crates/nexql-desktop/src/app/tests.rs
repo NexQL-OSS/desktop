@@ -55,6 +55,8 @@ fn open_app(
         Settings {
             onboarding_done,
             connect_at_startup: true,
+            // No test reaches GitHub: its answer would add a message.
+            auto_update_check: false,
             ..Default::default()
         },
     )
@@ -8579,6 +8581,10 @@ fn ctrl_click_on_a_table_name_opens_its_object_page(cx: &mut TestAppContext) {
             .expect("the table name is laid out")
             .center()
     });
+    // On macOS an inactive window's clicks take the keys held on the real
+    // keyboard instead of the ones the click carries.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
     let secondary = cx.update(|_, cx| gpui_kit::Modifiers::secondary_key(cx));
 
     // A plain click only places the caret.
