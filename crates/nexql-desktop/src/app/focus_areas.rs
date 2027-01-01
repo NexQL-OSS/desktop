@@ -296,7 +296,7 @@ impl NexqlDesktopApp {
 
     fn grid_shown(&self, cx: &App) -> bool {
         self.active_result_tab == ResultTab::Results
-            && !self.ws.table.read(cx).delegate().results().is_empty()
+            && self.ws.pane.table.read(cx).delegate().active().is_some()
     }
 
     fn focus_area(&self, area: Area, window: &mut Window, cx: &mut Context<Self>) -> bool {
@@ -316,7 +316,7 @@ impl NexqlDesktopApp {
                 self.editor.focus_handle(cx).focus(window, cx);
             }
             Area::Results if self.grid_shown(cx) => {
-                self.ws.table.focus_handle(cx).focus(window, cx);
+                self.ws.pane.table.focus_handle(cx).focus(window, cx);
             }
             _ => self.focus_areas.areas[area as usize]
                 .clone()

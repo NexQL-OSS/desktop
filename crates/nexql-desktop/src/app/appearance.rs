@@ -157,6 +157,7 @@ impl NexqlDesktopApp {
             s.word_wrap = d.word_wrap;
             s.format_on_save = d.format_on_save;
             s.ask_parameters = d.ask_parameters;
+            s.default_row_limit = d.default_row_limit;
         });
         let sql = self.editor.read(cx).value().to_string();
         self.check_syntax(&sql, cx);
@@ -662,6 +663,32 @@ impl NexqlDesktopApp {
                     this.check_syntax(&sql, cx);
                 },
             ),
+        ))
+        .child(self.setting_row(
+            "Default row limit",
+            "Rows kept for editor and notebook results when the connection has no Max rows. 0 shows every row.",
+            h_flex()
+                .gap_2()
+                .items_center()
+                .child(
+                    div().w(zpx(100.)).child(
+                        Input::new(&self.settings_form.default_row_limit)
+                            .aria_label("Default row limit in rows")
+                            .small(),
+                    ),
+                )
+                .when(
+                    self.form_value(&self.settings_form.default_row_limit, cx)
+                        != settings.default_row_limit.to_string(),
+                    |el| {
+                        el.child(
+                            self.button("default-row-limit-apply", "Apply", Btn::Primary)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.apply_default_row_limit(window, cx)
+                                })),
+                        )
+                    },
+                ),
         ))
         .child(self.reset_button("reset-editor", cx, Self::reset_editor_settings))
         .into_any_element()

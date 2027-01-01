@@ -235,7 +235,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("query results", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
         });
     }
     s.shoot("01-editor");
@@ -255,7 +255,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("its results", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
         });
         s.update(|app, _, _| app.unfold_database(&app.ws.key()));
         s.wait("its schema", |app, _| {
@@ -338,7 +338,7 @@ fn screenshots() {
             app.run_active_sql(cx);
         });
         s.wait("the orders", |app, cx| {
-            app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() == 50
+            app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() == 50
         });
         s.update(|app, _, cx| {
             use super::columns_ui::ColumnCommand;
@@ -364,7 +364,7 @@ fn screenshots() {
         s.shoot("01-read-mode-blocked");
         s.update(|app, _, _| {
             app.clear_mode_offer();
-            app.ws.last_error = None;
+            app.ws.pane.last_error = None;
             app.show_result_tab(ResultTab::Results);
         });
     }
@@ -625,15 +625,15 @@ fn screenshots() {
             app.panel_open = true;
             app.panel_maximized = true;
             app.show_result_tab(ResultTab::Results);
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Chart;
+            app.ws.pane.result_view.mode = ResultMode::Chart;
         });
         s.shoot("02-results-chart");
         s.update(|app, _, _| {
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Stats;
+            app.ws.pane.result_view.mode = ResultMode::Stats;
         });
         s.shoot("02-results-stats");
         s.update(|app, _, _| {
-            app.ws.result_views.entry(None).or_default().mode = ResultMode::Table;
+            app.ws.pane.result_view.mode = ResultMode::Table;
             app.panel_maximized = false;
             app.active_rail = RailSection::Notebooks;
         });
@@ -1448,7 +1448,7 @@ fn explorer_screenshots() {
         app.run_active_sql(cx);
     });
     s.wait("results", |app, cx| {
-        app.ws.running.is_none() && app.ws.table.read(cx).delegate().total_rows() > 0
+        app.ws.running.is_none() && app.ws.pane.table.read(cx).delegate().total_rows() > 0
     });
     s.update(|app, _, _| app.show_result_tab(ResultTab::Results));
     s.shoot("17-results");
@@ -1477,4 +1477,92 @@ fn explorer_screenshots() {
     });
     s.shoot("19-bot-steps");
     s.shoot("19-bot-steps-settled");
+}
+
+/// The highlights of a release, for its notes. Needs the demo shop that the CI
+/// screenshot job seeds, and only runs with `NEXQL_RELEASE_SHOTS=1`.
+#[test]
+#[ignore = "needs a GPU adapter and the demo shop; writes PNGs"]
+fn release_screenshots() {
+    if std::env::var_os("NEXQL_RELEASE_SHOTS").is_none() {
+        eprintln!("skipped: NEXQL_RELEASE_SHOTS is not set");
+        return;
+    }
+    let out = PathBuf::from(std::env::var("NEXQL_SCREENSHOT_DIR").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let url = std::env::var("NEXQL_TEST_PG_URL").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "default_profile = \"demo-shop\"\n\n[profiles.demo-shop]\nurl = \"{url}\"\naccess_mode = \"write\"\n"
+    );
+    let mut env = env_for(dir.path(), &config);
+    env.settings.ai = crate::settings::Settings::fresh_install().ai;
+    let mut cx = HeadlessAppContext::with_platform(
+        Arc::new(gpui_wgpu::CosmicTextSystem::new("IBM Plex Sans")),
+        Arc::new(AllAssets),
+        gpui_kit::platform::current_headless_renderer,
+    );
+    cx.allow_parking();
+    cx.update(gpui_kit::init);
+    let mut app = None;
+    let handle: WindowHandle<Root> = cx
+        .open_window(size(px(1600.), px(1000.)), |window, cx| {
+            let view = cx.new(|cx| NexqlDesktopApp::new(window, cx, env));
+            app = Some(view.clone());
+            cx.new(|cx| Root::new(view, window, cx))
+        })
+        .unwrap();
+    let mut s = Shooter {
+        cx,
+        window: handle.into(),
+        app: app.unwrap(),
+        out,
+    };
+    s.settle();
+    s.update(|app, _, _| app.unfold_database(&app.ws.key()));
+    s.wait("the catalog", |app, _| {
+        app.live().is_some() && !app.ws.schema_index.borrow().objects.is_empty()
+    });
+
+    let run = |s: &mut Shooter, sql: &'static str| {
+        s.update(move |app, window, cx| {
+            app.editor
+                .update(cx, |editor, cx| editor.set_value(sql, window, cx));
+            app.ws.pane.last_sql.clear();
+            app.run_active_sql(cx);
+        });
+        s.wait("query results", |app, cx| {
+            app.ws.running.is_none()
+                && !app.ws.pane.last_sql.is_empty()
+                && app.ws.pane.table.read(cx).delegate().total_rows() > 0
+        });
+    };
+    run(
+        &mut s,
+        "SELECT status, count(*) AS orders, sum(total) AS revenue\nFROM orders\nGROUP BY status\nORDER BY revenue DESC;",
+    );
+    s.update(|app, _, cx| app.toggle_result_pin(0, cx));
+    run(
+        &mut s,
+        "SELECT c.country,\n       count(*)              AS orders,\n       round(avg(o.total), 2) AS avg_total,\n       sum(o.total)           AS revenue\nFROM orders o\nJOIN customers c ON c.id = o.customer_id\nGROUP BY c.country\nORDER BY revenue DESC\nLIMIT 4;",
+    );
+    s.update(|app, _, cx| {
+        app.ws.pane.table.update(cx, |table, cx| {
+            table.delegate_mut().set_block((0, 1), (3, 3));
+            cx.notify();
+        });
+    });
+    s.shoot("results-pins-selection");
+
+    s.update(|app, _, cx| {
+        app.ws
+            .pane
+            .table
+            .update(cx, |table, _| table.delegate_mut().clear_block());
+        app.active_rail = RailSection::Settings;
+        app.settings_page = super::settings_view::SettingsPage::Ai;
+    });
+    s.shoot("nexql-ai-sign-in");
+    s.update(|app, _, cx| app.open_changelog(cx));
+    s.shoot("whats-new");
 }

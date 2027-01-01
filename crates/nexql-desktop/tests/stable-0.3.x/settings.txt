@@ -36,6 +36,7 @@ indent_tabs true or false
 word_wrap true or false
 format_on_save true or false
 ask_parameters true or false
+default_row_limit number
 notify_long_queries true or false
 notify_after_secs number
 connect_at_startup true or false

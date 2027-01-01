@@ -2,7 +2,6 @@
 
 use serde_json::{Map, Value};
 
-use super::dsml::{DsmlStreamFilter, extract_dsml_tool_calls};
 use super::types::{AssistantTurn, ToolCall, Usage};
 use super::wire::{gemini_call, openai_args, provider_error, responses_error};
 use crate::error::AiError;
@@ -95,10 +94,10 @@ pub struct StreamAccumulator {
     reasoning: String,
     /// OpenAI Responses reasoning items, replayed on the next round.
     reasoning_items: Vec<Value>,
-    /// Suppresses leaked DeepSeek DSML markup while streaming OpenAI Chat.
-    dsml_filter: DsmlStreamFilter,
     /// True when the provider stopped because of the output token limit.
     truncated: bool,
+    /// How much of `text` was handed out (chat wire only).
+    shown: usize,
 }
 
 impl StreamAccumulator {
@@ -112,8 +111,8 @@ impl StreamAccumulator {
             error: None,
             reasoning: String::new(),
             reasoning_items: Vec::new(),
-            dsml_filter: DsmlStreamFilter::default(),
             truncated: false,
+            shown: 0,
         }
     }
 
@@ -205,16 +204,10 @@ impl StreamAccumulator {
     }
 
     fn take_text(&mut self, s: &str) -> Option<String> {
-        if s.is_empty() {
-            return None;
-        }
-        self.text.push_str(s);
-        if self.wire == Wire::OpenAiChat {
-            let visible = self.dsml_filter.push(s);
-            (!visible.is_empty()).then_some(visible)
-        } else {
-            Some(s.to_string())
-        }
+        (!s.is_empty()).then(|| {
+            self.text.push_str(s);
+            s.to_string()
+        })
     }
 
     /// The error the provider reported mid-stream, if any.
@@ -385,8 +378,14 @@ impl StreamAccumulator {
                 {
                     self.reasoning.push_str(thought);
                 }
-                let text = delta["content"].as_str().unwrap_or_default().to_string();
-                self.take_text(&text)
+                // Markup of a tool call is held back; `into_turn` reads it.
+                self.text
+                    .push_str(delta["content"].as_str().unwrap_or_default());
+                let end = super::dsml::visible_len(&self.text);
+                let new = self.text.get(self.shown..end).unwrap_or_default();
+                let new = (!new.is_empty()).then(|| new.to_string());
+                self.shown = self.shown.max(end);
+                new
             }
             Wire::Anthropic => match v["type"].as_str().unwrap_or_default() {
                 "message_start" => {
@@ -492,8 +491,7 @@ impl StreamAccumulator {
         if let Some(err) = self.error {
             return Err(AiError::Http(err));
         }
-        let mut text = self.text;
-        let mut tool_calls: Vec<ToolCall> = self
+        let tool_calls: Vec<ToolCall> = self
             .pending_calls
             .into_iter()
             .enumerate()
@@ -513,26 +511,25 @@ impl StreamAccumulator {
                 signature: c.signature,
             })
             .collect();
-        if self.wire == Wire::OpenAiChat
-            && tool_calls.is_empty()
-            && let Some((cleaned, parsed)) = extract_dsml_tool_calls(&text)
-        {
-            text = cleaned;
-            tool_calls = parsed;
-        }
-        if self.truncated && text.trim().is_empty() && tool_calls.is_empty() {
+        let turn = AssistantTurn {
+            text: self.text,
+            tool_calls,
+            usage: self.usage,
+            model: self.model,
+            reasoning_items: self.reasoning_items,
+        };
+        let turn = if self.wire == Wire::OpenAiChat {
+            turn.with_written_calls()?
+        } else {
+            turn
+        };
+        if self.truncated && turn.text.trim().is_empty() && turn.tool_calls.is_empty() {
             return Err(AiError::Http(
                 "The model hit its output token limit while thinking and produced no reply. Say \"continue\" or switch to a model with a higher limit."
                     .into(),
             ));
         }
-        Ok(AssistantTurn {
-            text,
-            tool_calls,
-            usage: self.usage,
-            model: self.model,
-            reasoning_items: self.reasoning_items,
-        })
+        Ok(turn)
     }
 }
 
@@ -608,6 +605,27 @@ mod tests {
         assert_eq!(turn.tool_calls.len(), 1);
         assert_eq!(turn.tool_calls[0].input["sql"], "select 1");
         assert_eq!(turn.usage.input_tokens, 9);
+    }
+
+    #[test]
+    fn a_tool_call_written_as_text_becomes_a_call_and_is_never_shown() {
+        let mut acc = StreamAccumulator::new(
+            &AiProviderConfig::default().switched_to(AiProviderKind::NexqlFree),
+        );
+        let answer = "One moment: a < b.\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"run_select\">\n<｜DSML｜parameter name=\"sql\" string=\"true\">select 1</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>";
+        let mut shown = String::new();
+        for c in answer.chars() {
+            let data = json!({"choices": [{"delta": {"content": c.to_string()}}]}).to_string();
+            if let Some(new) = acc.on_event(&SseEvent { event: None, data }) {
+                shown.push_str(&new);
+            }
+        }
+        assert_eq!(shown, "One moment: a < b.\n");
+        let turn = acc.into_turn().unwrap();
+        assert_eq!(turn.text, "One moment: a < b.");
+        assert_eq!(turn.tool_calls.len(), 1);
+        assert_eq!(turn.tool_calls[0].name, "run_select");
+        assert_eq!(turn.tool_calls[0].input, json!({"sql": "select 1"}));
     }
 
     #[test]

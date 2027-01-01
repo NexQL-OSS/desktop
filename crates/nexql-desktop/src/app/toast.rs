@@ -59,6 +59,8 @@ pub(super) enum ToastAction {
     OpenDownloads,
     /// Goes back to the `Ctrl` shortcuts on macOS.
     UseCtrlKeys,
+    /// Connects to what the link from outside names, then shows it.
+    FollowLink,
 }
 
 impl ToastAction {
@@ -71,6 +73,7 @@ impl ToastAction {
             Self::ConnectAtStartup => "Connect at every start".into(),
             Self::OpenDownloads => "Open downloads".into(),
             Self::UseCtrlKeys => "Use Ctrl".into(),
+            Self::FollowLink => "Connect".into(),
         }
     }
 }
@@ -91,6 +94,7 @@ impl Toast {
                 ToastAction::UseCtrlKeys
                     | ToastAction::ConnectAtStartup
                     | ToastAction::OpenDownloads
+                    | ToastAction::FollowLink
             )
         })
     }
@@ -139,7 +143,7 @@ impl NexqlDesktopApp {
         };
         self.ws.blocked_run = blocked;
         // Offered when its connection comes on screen.
-        if self.background {
+        if self.background || self.pane_hidden {
             return;
         }
         // Only the latest offer means anything.
@@ -198,6 +202,13 @@ impl NexqlDesktopApp {
                 cx,
             );
         }
+    }
+
+    /// Closes the question about an earlier link: its button would answer for
+    /// the newest one.
+    pub(super) fn close_link_toasts(&mut self) {
+        self.toasts
+            .retain(|t| !t.actions.contains(&ToastAction::FollowLink));
     }
 
     fn close_toast(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -291,6 +302,7 @@ impl NexqlDesktopApp {
                 crate::updater::REPO,
                 crate::updater::CURRENT_VERSION
             )),
+            ToastAction::FollowLink => self.follow_asked_link(window, cx),
             _ => return self.run_offer(action, window, cx),
         }
         self.toasts.retain(|t| !t.actions.contains(&action));
@@ -322,7 +334,8 @@ impl NexqlDesktopApp {
             // Notices, answered by the caller.
             ToastAction::UseCtrlKeys
             | ToastAction::ConnectAtStartup
-            | ToastAction::OpenDownloads => {}
+            | ToastAction::OpenDownloads
+            | ToastAction::FollowLink => {}
         }
         cx.notify();
     }

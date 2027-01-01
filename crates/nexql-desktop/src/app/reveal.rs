@@ -10,7 +10,9 @@ use super::chat_links::{ObjectRef, Part};
 use super::conn_workspace::WorkspaceKey;
 use super::connect::ConnState;
 use super::explorer::OBJECT_GROUPS;
+use super::toast::ToastAction;
 use super::{NexqlDesktopApp, RailSection, UiEvent};
+use crate::open_files::ObjectLink;
 use crate::scripts::ChildKind;
 
 /// What a link picked in the explorer.
@@ -67,6 +69,58 @@ impl NexqlDesktopApp {
         // Otherwise it is shown when the schema arrives.
         if loaded && !self.ws.catalog_loading && !matches!(self.ws.conn, ConnState::Connecting) {
             self.reveal_pending(false, window, cx);
+        }
+    }
+
+    /// Follows a link from outside the app. Any web page can hold one, so it
+    /// only reaches connections that are saved here, and one that is not open
+    /// waits for a yes: connecting can run a cloud login or a tunnel.
+    pub(super) fn open_link(&mut self, link: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(link) = ObjectLink::parse(link) else {
+            self.warn(
+                "A link was not opened. NexQL opens links to a table, view or function: \
+                 nexql://connection/database/object/schema/name.",
+                cx,
+            );
+            return;
+        };
+        if !self.config.profiles.contains_key(&link.profile) {
+            self.warn(
+                format!(
+                    "A link was not opened: there is no connection named {}.",
+                    link.profile
+                ),
+                cx,
+            );
+            return;
+        }
+        let own = self.profile_database(&link.profile) == link.database;
+        let key = WorkspaceKey {
+            profile: Some(link.profile),
+            database: (!own).then_some(link.database),
+        };
+        let target = ObjectRef::named(0, link.schema, link.name);
+        self.close_link_toasts();
+        if self
+            .workspaces()
+            .any(|ws| ws.key() == key && ws.connecting_or_live())
+        {
+            self.asked_link = None;
+            self.reveal_from_chat(Some(&key), target, false, window, cx);
+            return;
+        }
+        let detail = format!(
+            "A link from outside NexQL points to {}. Nothing else runs.",
+            target.label()
+        );
+        let title = format!("Connect to {}?", self.target_name(&key));
+        self.asked_link = Some((key, target));
+        self.push_toast(title, detail, vec![ToastAction::FollowLink], cx);
+    }
+
+    pub(super) fn follow_asked_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((key, target)) = self.asked_link.take() {
+            self.reveal_from_chat(Some(&key), target, false, window, cx);
         }
     }
 

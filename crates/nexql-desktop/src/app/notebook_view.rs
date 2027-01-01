@@ -25,6 +25,7 @@ use nexql_policy::AccessMode;
 use uuid::Uuid;
 
 use super::query::Origin;
+use super::result_pane::PaneKey;
 use super::ui::Btn;
 use super::ui::TextScale as _;
 use super::{NexqlDesktopApp, RailSection, ResultTab};
@@ -231,7 +232,9 @@ impl NexqlDesktopApp {
         let cell = &mut self.notebook.cells[index];
         cell.status = CellRunStatus::Running;
         cell.exec = Some(runs);
-        self.ws.results_cell = Some(id);
+        self.in_pane(PaneKey::Shared, |app| {
+            app.ws.pane.results_cell = Some(id);
+        });
         self.show_result_tab(ResultTab::Results);
         true
     }
@@ -522,7 +525,7 @@ impl NexqlDesktopApp {
         self.notebook_conn = self.ws.profile.is_some().then(|| self.ws.key());
         self.notebook = notebook;
         self.notebook_ui.editing = false;
-        self.ws.results_cell = None;
+        self.in_pane(PaneKey::Shared, |app| app.ws.pane.results_cell = None);
         self.workspace_dirty = true;
         self.select_notebook_cell(self.notebook.active_cell, window, cx);
         if self.notebook_ui.text_view {
@@ -1063,11 +1066,17 @@ impl NexqlDesktopApp {
             CellRunStatus::Idle => None,
             CellRunStatus::Running => Some((LucideIcon::LoaderCircle, warn, "Running".to_string())),
             CellRunStatus::Ok { rows, duration_ms } => {
-                let unit = if *rows == 1 { "row" } else { "rows" };
+                let label = match cell.output.as_ref().and_then(|out| out.truncated_at) {
+                    Some(limit) => crate::row_limit::truncated_label(limit),
+                    None => {
+                        let unit = if *rows == 1 { "row" } else { "rows" };
+                        format!("{rows} {unit}")
+                    }
+                };
                 Some((
                     LucideIcon::CircleCheck,
                     ok,
-                    format!("{rows} {unit} · {duration_ms} ms"),
+                    format!("{label} · {duration_ms} ms"),
                 ))
             }
             CellRunStatus::Error(_) => Some((LucideIcon::CircleX, err, "Failed".to_string())),
@@ -1078,7 +1087,13 @@ impl NexqlDesktopApp {
         };
         let output = match (&cell.status, &cell.output) {
             (CellRunStatus::Ok { .. }, Some(out)) if !out.columns.is_empty() => {
-                Some(self.output_view(key, cell.id, out, self.ws.results_cell == Some(cell.id), cx))
+                Some(self.output_view(
+                    key,
+                    cell.id,
+                    out,
+                    self.ws.pane.results_cell == Some(cell.id),
+                    cx,
+                ))
             }
             _ => None,
         };
@@ -1286,7 +1301,7 @@ impl NexqlDesktopApp {
     /// Opens the rows of cell `id` for editing in the results panel, running
     /// the cell first when the panel holds another result.
     pub(super) fn edit_notebook_rows(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self.ws.results_cell == Some(id) && self.ws.running.is_none() {
+        if self.ws.pane.results_cell == Some(id) && self.ws.running.is_none() {
             self.open_rows_for_edit(cx);
             return;
         }
@@ -1301,14 +1316,12 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn open_rows_for_edit(&mut self, cx: &mut Context<Self>) {
-        if !self.background {
+        if !self.background && !self.pane_hidden {
             self.panel_open = true;
         }
-        self.ws.edit_mode = true;
+        self.ws.pane.edit_mode = true;
         self.show_result_tab(ResultTab::Results);
-        if let Some(view) = self.ws.result_views.get_mut(&None) {
-            view.mode = super::result_view::ResultMode::Table;
-        }
+        self.ws.pane.result_view.mode = super::result_view::ResultMode::Table;
         cx.notify();
     }
 }

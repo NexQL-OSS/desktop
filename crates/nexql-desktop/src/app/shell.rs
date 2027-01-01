@@ -339,6 +339,7 @@ impl NexqlDesktopApp {
             PaletteAction::DryRun => self.dry_run_active_sql(cx),
             PaletteAction::LockForecast => self.forecast_active_sql(cx),
             PaletteAction::CancelQuery => self.cancel_running(cx),
+            PaletteAction::WatchQuery => self.watch_command(cx),
             PaletteAction::NewTab => {
                 self.active_rail = RailSection::Sql;
                 self.open_tab(None, String::new(), window, cx);
@@ -368,9 +369,9 @@ impl NexqlDesktopApp {
             PaletteAction::AlignPanel(align) => self.set_panel_align(align, cx),
             PaletteAction::ToggleAiDrawer => self.ai_drawer_open = !self.ai_drawer_open,
             PaletteAction::ToggleEditMode => {
-                self.ws.edit_mode = !self.ws.edit_mode;
-                if self.ws.edit_mode {
-                    self.ws.value_panel.open = true;
+                self.ws.pane.edit_mode = !self.ws.pane.edit_mode;
+                if self.ws.pane.edit_mode {
+                    self.ws.pane.value_panel.open = true;
                 } else {
                     self.stop_value_edit();
                 }
@@ -468,7 +469,7 @@ impl NexqlDesktopApp {
                     PanelPage::Exports => ResultTab::Exports,
                 });
             }
-            PaletteAction::CommitEdits if self.ws.staging.is_empty() => {}
+            PaletteAction::CommitEdits if self.ws.pane.staging.is_empty() => {}
             PaletteAction::CommitEdits => self.commit_staging(cx),
             PaletteAction::DiscardEdits => self.discard_staging(cx),
             PaletteAction::SwitchTheme(id) => self.switch_theme(&id, cx),
@@ -850,7 +851,7 @@ impl NexqlDesktopApp {
 
     pub(super) fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let problems = usize::from(self.syntax.as_ref().is_some_and(|p| !p.uncertain))
-            + usize::from(self.ws.last_error.is_some());
+            + usize::from(self.ws.pane.last_error.is_some());
         let waiting = self.env.allowlist.pending().len();
         let mcp = match (&self.env.hub, waiting) {
             (None, _) => "MCP off".to_string(),
@@ -859,7 +860,7 @@ impl NexqlDesktopApp {
             (Some(_), n) => format!("MCP · {n} waiting"),
         };
         let (rows, truncated_at) = {
-            let delegate = self.ws.table.read(cx).delegate();
+            let delegate = self.ws.pane.table.read(cx).delegate();
             (
                 delegate.total_rows(),
                 delegate.active().and_then(|r| r.truncated_at),
@@ -904,23 +905,21 @@ impl NexqlDesktopApp {
             1 => "1 problem".to_string(),
             n => format!("{n} problems"),
         };
-        let row_text = match (truncated_at, self.ws.last_exec_ms) {
-            (Some(limit), Some(ms)) => format!("{rows} rows (limit {limit}) · {ms} ms"),
-            (Some(limit), None) => format!("{rows} rows (limit {limit})"),
+        let row_text = match (truncated_at, self.ws.pane.last_exec_ms) {
+            (Some(limit), Some(ms)) => {
+                format!("{} · {ms} ms", crate::row_limit::truncated_label(limit))
+            }
+            (Some(limit), None) => crate::row_limit::truncated_label(limit),
             (None, Some(ms)) => format!("{rows} rows · {ms} ms"),
             (None, None) => format!("{rows} rows"),
         };
-        let quick_stats = self.ws.selected_cell.and_then(|(_, col)| {
-            let delegate = self.ws.table.read(cx).delegate();
-            let count = delegate.total_rows().min(10_000);
-            if count == 0 {
-                return None;
-            }
-            let vals: Vec<Option<String>> = (0..count)
-                .filter_map(|r| delegate.source_row(r).map(|src| delegate.value(src, col)?))
-                .collect();
-            crate::grid::column_quick_stats(&vals)
-        });
+        let running_elapsed = self
+            .ws
+            .running
+            .as_ref()
+            .map(|r| super::query::elapsed_text(r.started.elapsed()))
+            .unwrap_or_default();
+        let quick_stats = self.ws.pane.grid_stats.clone();
         let left = h_flex()
             .h_full()
             .gap_1()
@@ -1043,11 +1042,16 @@ impl NexqlDesktopApp {
                 el.child(self.status_text().child(self.vim.get(which).status()))
             })
             .when(self.ws.running.is_some(), |el| {
+                let label = if running_elapsed.is_empty() {
+                    "Running — click to cancel".to_string()
+                } else {
+                    format!("Running {running_elapsed} — click to cancel")
+                };
                 el.child(
                     self.status_item("status-running", "Running, cancel")
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_running(cx)))
                         .child(Icon::new(LucideIcon::LoaderCircle).size(zpx(12.)))
-                        .child("Running — click to cancel"),
+                        .child(label),
                 )
             });
 

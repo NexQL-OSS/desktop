@@ -1,4 +1,5 @@
 use crate::kit::{tpx, zpx};
+use chrono::{DateTime, Local};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -12,13 +13,14 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu};
 use gpui_kit::component::table::{Column, ColumnSort, TableDelegate, TableState};
 use gpui_kit::{
-    App, AppContext as _, Context, Div, Entity, Hsla, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, Stateful, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Window, div,
+    App, AppContext as _, ClickEvent, Context, Div, Entity, Hsla, InteractiveElement as _,
+    IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement as _, SharedString,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
 };
 use nexql_desktop_engine::{ColumnSchema, EngineError, ResultPage, SpillStore};
 use nexql_theme::{ThemePalette, rgba_to_hsla};
 
+use crate::access::Control as _;
 use crate::column_layout::{ColumnLayout, SavedColumns};
 use crate::staging::NewRow;
 
@@ -42,6 +44,9 @@ pub struct ResultSet {
     total_rows: usize,
     /// When set, reading stopped at this profile `max_rows` limit.
     pub truncated_at: Option<usize>,
+    /// Kept when the tab runs something else.
+    pub pinned: bool,
+    pub ran_at: DateTime<Local>,
     store: RefCell<SpillStore>,
 }
 
@@ -59,6 +64,8 @@ impl ResultSet {
             page_starts: Vec::new(),
             total_rows: 0,
             truncated_at: None,
+            pinned: false,
+            ran_at: Local::now(),
             store: RefCell::new(SpillStore::new(&spill.dir, spill.budget_bytes, true)?),
         })
     }
@@ -78,6 +85,16 @@ impl ResultSet {
 
     pub fn spilled_pages(&self) -> usize {
         self.store.borrow().spilled_count()
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.store.borrow().resident_bytes()
+    }
+
+    /// Moves one resident page to disk. Returns whether anything is left in
+    /// memory.
+    pub fn spill_one(&self) -> bool {
+        self.store.borrow_mut().spill_one().unwrap_or(false)
     }
 
     /// Full server text of a cell. The outer `None` means there is no such
@@ -133,10 +150,87 @@ struct FilterInput {
     _sub: Subscription,
 }
 
+/// A rectangle of cells in displayed coordinates: the selected cell is the
+/// anchor and the cell the pointer or Shift keys reached is the lead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CellBlock {
+    pub anchor_row: usize,
+    pub anchor_col: usize,
+    pub lead_row: usize,
+    pub lead_col: usize,
+}
+
+impl CellBlock {
+    /// Inclusive `(row_first, row_last, col_first, col_last)` in display order.
+    pub fn bounds(&self) -> (usize, usize, usize, usize) {
+        (
+            self.anchor_row.min(self.lead_row),
+            self.anchor_row.max(self.lead_row),
+            self.anchor_col.min(self.lead_col),
+            self.anchor_col.max(self.lead_col),
+        )
+    }
+
+    pub fn contains(&self, row: usize, col: usize) -> bool {
+        let (r0, r1, c0, c1) = self.bounds();
+        (r0..=r1).contains(&row) && (c0..=c1).contains(&col)
+    }
+
+    /// `(rows, columns)` of the rectangle.
+    pub fn size(&self) -> (usize, usize) {
+        let (r0, r1, c0, c1) = self.bounds();
+        (r1 - r0 + 1, c1 - c0 + 1)
+    }
+
+    pub fn cell_count(&self) -> usize {
+        let (rows, cols) = self.size();
+        rows.saturating_mul(cols)
+    }
+}
+
+/// Most cells whose content is counted for the status bar.
+const MAX_STATS_CELLS: usize = 10_000;
+/// More cells than this are not copied.
+pub const MAX_COPY_CELLS: usize = 1_000_000;
+
+/// Which result set is on screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    /// One of the last run.
+    Current(usize),
+    /// A pinned one of a run before.
+    Earlier(usize),
+}
+
+/// The most results one tab keeps pinned.
+pub const MAX_PINS: usize = 5;
+
+/// What a person chose about the rows on screen: see
+/// [`ResultGridDelegate::take_view`].
+pub struct GridView {
+    active: Shown,
+    schema: Vec<ColumnSchema>,
+    sort: Option<(usize, bool)>,
+    column_filters: HashMap<usize, String>,
+    filter_inputs: HashMap<usize, FilterInput>,
+    col_widths: HashMap<usize, f32>,
+    block: Option<CellBlock>,
+}
+
+impl GridView {
+    pub fn block(&self) -> Option<CellBlock> {
+        self.block
+    }
+}
+
 pub struct ResultGridDelegate {
     cell_menu: Option<CellMenu>,
+    /// The results of the last run.
     results: Vec<ResultSet>,
-    active: usize,
+    /// Pinned results of runs before it. Apart from `results`, so nothing that
+    /// arrives or is read for the last run can be about one of these.
+    earlier: Vec<ResultSet>,
+    active: Shown,
     /// Columns shown, moved and pinned in the active result.
     layout: ColumnLayout,
     /// The choices of the tab whose results these are.
@@ -156,6 +250,21 @@ pub struct ResultGridDelegate {
     col_widths: HashMap<usize, f32>,
     /// Client-side sort: result column and whether it is descending.
     sort: Option<(usize, bool)>,
+    /// The selected rectangle, when more than one cell is selected.
+    block: Option<CellBlock>,
+    /// A cell is about to be selected by the app, not by a click, so the
+    /// block outlives it.
+    keep_block: bool,
+    /// Where a drag over cells started, while the button is held.
+    drag_anchor: Option<(usize, usize)>,
+    /// The selected cell in displayed coordinates, for deciding whether a
+    /// press drags the cell's content or starts a block.
+    selected_display: Option<(usize, usize)>,
+    /// Cells matching the result find bar, for their highlight.
+    find_matches: HashSet<(usize, usize)>,
+    find_current: Option<(usize, usize)>,
+    /// Bumped when displayed coordinates change meaning.
+    view_version: u64,
     ok_color: Hsla,
     warn_color: Hsla,
     accent_color: Hsla,
@@ -165,8 +274,9 @@ pub struct ResultGridDelegate {
 impl Drop for ResultGridDelegate {
     /// Closing a result tab frees its pages; give that memory back to the OS.
     fn drop(&mut self) {
-        if !self.results.is_empty() {
+        if !self.results.is_empty() || !self.earlier.is_empty() {
             self.results.clear();
+            self.earlier.clear();
             crate::heap::trim();
         }
     }
@@ -179,11 +289,25 @@ impl ResultGridDelegate {
         self.spill.budget_bytes = budget_bytes;
     }
 
+    /// Bytes of result pages this grid still holds in memory.
+    pub fn resident_bytes(&self) -> usize {
+        self.all_results().map(ResultSet::resident_bytes).sum()
+    }
+
+    /// Moves one page to disk. Returns whether any page is left in memory.
+    pub fn spill_one_page(&mut self) -> bool {
+        if let Some(set) = self.all_results().find(|set| set.resident_bytes() > 0) {
+            set.spill_one();
+        }
+        self.resident_bytes() > 0
+    }
+
     pub fn empty(palette: &ThemePalette, spill: SpillConfig) -> Self {
         Self {
             cell_menu: None,
             results: Vec::new(),
-            active: 0,
+            earlier: Vec::new(),
+            active: Shown::Current(0),
             layout: ColumnLayout::default(),
             saved_columns: None,
             spill,
@@ -195,6 +319,13 @@ impl ResultGridDelegate {
             filter_inputs: HashMap::new(),
             col_widths: HashMap::new(),
             sort: None,
+            block: None,
+            keep_block: false,
+            drag_anchor: None,
+            selected_display: None,
+            find_matches: HashSet::new(),
+            find_current: None,
+            view_version: 0,
             ok_color: rgba_to_hsla(palette.ok),
             warn_color: rgba_to_hsla(palette.warn),
             accent_color: rgba_to_hsla(palette.accent),
@@ -214,15 +345,56 @@ impl ResultGridDelegate {
         self.muted_color = rgba_to_hsla(palette.fg_muted);
     }
 
+    /// Makes room for a new run. What was pinned stays.
     pub fn clear(&mut self) {
-        self.results.clear();
+        let pinned = self.results.drain(..).filter(|set| set.pinned);
+        self.earlier.extend(pinned);
         crate::heap::trim();
-        self.active = 0;
+        self.active = Shown::Current(0);
         self.layout = ColumnLayout::default();
         self.col_widths.clear();
         self.sort = None;
         self.reset_column_filters();
         self.clear_staging();
+        self.invalidate_view();
+    }
+
+    /// Takes what a person chose about the rows on screen, for
+    /// [`Self::restore_view`] after a query has run again.
+    pub fn take_view(&mut self) -> GridView {
+        GridView {
+            active: self.active,
+            schema: self.schema().to_vec(),
+            sort: self.sort,
+            column_filters: std::mem::take(&mut self.column_filters),
+            filter_inputs: std::mem::take(&mut self.filter_inputs),
+            col_widths: std::mem::take(&mut self.col_widths),
+            block: self.block,
+        }
+    }
+
+    /// Puts a view back on new rows. Returns false, and changes nothing, when
+    /// they do not have the same columns.
+    pub fn restore_view(&mut self, view: GridView) -> bool {
+        let same = self.set_at(view.active).is_some_and(|r| {
+            r.schema.len() == view.schema.len()
+                && r.schema
+                    .iter()
+                    .zip(&view.schema)
+                    .all(|(a, b)| a.name == b.name && a.pg_type == b.pg_type)
+        });
+        if !same {
+            return false;
+        }
+        if view.active != self.active {
+            self.show(view.active);
+        }
+        self.column_filters = view.column_filters;
+        self.filter_inputs = view.filter_inputs;
+        self.col_widths = view.col_widths;
+        self.sort = view.sort;
+        self.rebuild_visible();
+        true
     }
 
     pub fn begin_result(
@@ -233,8 +405,9 @@ impl ResultGridDelegate {
     ) -> Result<(), EngineError> {
         let set = ResultSet::new(statement_index, sql, schema, &self.spill)?;
         self.results.push(set);
-        if self.results.len() - 1 == self.active {
+        if self.active == Shown::Current(self.results.len() - 1) {
             self.lay_out_columns();
+            self.invalidate_view();
         }
         Ok(())
     }
@@ -251,7 +424,7 @@ impl ResultGridDelegate {
         else {
             return Ok(());
         };
-        let is_active = index == self.active;
+        let is_active = self.active == Shown::Current(index);
         if is_active && self.sort.is_some() {
             // A new page can land anywhere in the sorted order.
             self.results[index].push_page(page)?;
@@ -298,22 +471,104 @@ impl ResultGridDelegate {
         }
     }
 
+    /// The results of the last run, without pinned ones of runs before.
     pub fn results(&self) -> &[ResultSet] {
         &self.results
     }
 
-    pub fn active_index(&self) -> usize {
-        self.active
+    /// The results of the last run, then the pinned ones of runs before.
+    pub fn all_results(&self) -> impl Iterator<Item = &ResultSet> {
+        self.results.iter().chain(&self.earlier)
     }
 
-    pub fn set_active(&mut self, index: usize) {
-        if index < self.results.len() {
-            self.active = index;
-            self.lay_out_columns();
-            self.sort = None;
-            self.reset_column_filters();
-            self.clear_staging();
+    /// The place of the result on screen among `all_results`.
+    pub fn active_index(&self) -> usize {
+        match self.active {
+            Shown::Current(index) => index,
+            Shown::Earlier(index) => self.results.len() + index,
         }
+    }
+
+    /// Shows the result at `index` of `all_results`.
+    pub fn set_active(&mut self, index: usize) {
+        self.show(self.shown_at(index));
+    }
+
+    fn shown_at(&self, index: usize) -> Shown {
+        match index.checked_sub(self.results.len()) {
+            Some(earlier) => Shown::Earlier(earlier),
+            None => Shown::Current(index),
+        }
+    }
+
+    fn set_at(&self, at: Shown) -> Option<&ResultSet> {
+        match at {
+            Shown::Current(index) => self.results.get(index),
+            Shown::Earlier(index) => self.earlier.get(index),
+        }
+    }
+
+    /// The result on screen is a pinned one of a run before the last.
+    pub fn shows_earlier(&self) -> bool {
+        matches!(self.active, Shown::Earlier(_)) && self.active().is_some()
+    }
+
+    /// Pins or unpins the result at `index` of `all_results`. One of a run
+    /// before the last goes when it is unpinned. False when no more can be
+    /// pinned.
+    pub fn toggle_result_pin(&mut self, index: usize) -> bool {
+        let pins = self.all_results().filter(|set| set.pinned).count();
+        match self.shown_at(index) {
+            Shown::Current(index) => {
+                let Some(set) = self.results.get_mut(index) else {
+                    return true;
+                };
+                if !set.pinned && pins >= MAX_PINS {
+                    return false;
+                }
+                set.pinned = !set.pinned;
+            }
+            Shown::Earlier(index) if index < self.earlier.len() => {
+                self.earlier.remove(index);
+                match self.active {
+                    Shown::Earlier(shown) if shown == index => self.show_first(),
+                    Shown::Earlier(shown) if shown > index => {
+                        self.active = Shown::Earlier(shown - 1);
+                    }
+                    _ => {}
+                }
+            }
+            Shown::Earlier(_) => {}
+        }
+        true
+    }
+
+    /// Lets go of every pinned result of a run before the last.
+    pub fn drop_earlier(&mut self) {
+        self.earlier.clear();
+        if matches!(self.active, Shown::Earlier(_)) {
+            self.show_first();
+        }
+    }
+
+    fn show_first(&mut self) {
+        self.active = Shown::Current(0);
+        self.shown_changed();
+    }
+
+    fn show(&mut self, at: Shown) {
+        if self.set_at(at).is_some() {
+            self.active = at;
+            self.shown_changed();
+        }
+    }
+
+    fn shown_changed(&mut self) {
+        self.lay_out_columns();
+        self.sort = None;
+        self.reset_column_filters();
+        self.clear_staging();
+        self.invalidate_view();
     }
 
     fn lay_out_columns(&mut self) {
@@ -362,6 +617,7 @@ impl ResultGridDelegate {
     pub fn set_saved_columns(&mut self, saved: Option<SavedColumns>) {
         self.saved_columns = saved;
         self.lay_out_columns();
+        self.invalidate_view();
     }
 
     /// The column choices of the tab, those made here included.
@@ -374,10 +630,11 @@ impl ResultGridDelegate {
     fn change_layout(&mut self, change: impl FnOnce(&mut ColumnLayout)) {
         change(&mut self.layout);
         self.saved_columns = self.layout.save(self.saved_columns.as_ref());
+        self.invalidate_view();
     }
 
     pub fn active(&self) -> Option<&ResultSet> {
-        self.results.get(self.active)
+        self.set_at(self.active)
     }
 
     pub fn schema(&self) -> &[ColumnSchema] {
@@ -471,6 +728,226 @@ impl ResultGridDelegate {
         self.rebuild_visible();
     }
 
+    /// Drops the block and find marks and says the displayed coordinates changed.
+    fn invalidate_view(&mut self) {
+        self.block = None;
+        self.drag_anchor = None;
+        self.find_matches.clear();
+        self.find_current = None;
+        self.selected_display = None;
+        self.view_version = self.view_version.wrapping_add(1);
+    }
+
+    pub fn view_version(&self) -> u64 {
+        self.view_version
+    }
+
+    /// The selected rectangle, when more than one cell is selected.
+    pub fn block(&self) -> Option<CellBlock> {
+        self.block
+    }
+
+    pub fn block_size(&self) -> (usize, usize) {
+        self.block.map_or((0, 0), |b| b.size())
+    }
+
+    pub fn block_contains(&self, row: usize, col: usize) -> bool {
+        self.block.is_some_and(|b| b.contains(row, col))
+    }
+
+    pub fn clear_block(&mut self) {
+        self.block = None;
+        self.drag_anchor = None;
+    }
+
+    /// Sets the block from the selected cell (`anchor`) to `lead`, both in
+    /// displayed coordinates. A one-cell block is no block.
+    pub fn set_block(&mut self, anchor: (usize, usize), lead: (usize, usize)) {
+        let rows = self.visible_rows_count();
+        let cols = self.layout.shown().len();
+        if rows == 0 || cols == 0 {
+            self.block = None;
+            return;
+        }
+        let clamp = |(r, c): (usize, usize)| (r.min(rows - 1), c.min(cols - 1));
+        let anchor = clamp(anchor);
+        let lead = clamp(lead);
+        self.block = (anchor != lead).then_some(CellBlock {
+            anchor_row: anchor.0,
+            anchor_col: anchor.1,
+            lead_row: lead.0,
+            lead_col: lead.1,
+        });
+    }
+
+    pub fn begin_drag(&mut self, cell: (usize, usize)) {
+        self.drag_anchor = Some(cell);
+        self.block = None;
+    }
+
+    /// Keeps the block through the one selection event that follows.
+    pub fn keep_block_once(&mut self) {
+        self.keep_block = true;
+    }
+
+    pub fn take_keep_block(&mut self) -> bool {
+        std::mem::take(&mut self.keep_block)
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        self.drag_anchor.is_some()
+    }
+
+    pub fn set_selected_display(&mut self, selected: Option<(usize, usize)>) {
+        self.selected_display = selected;
+    }
+
+    pub fn drag_to(&mut self, cell: (usize, usize)) -> bool {
+        let Some(anchor) = self.drag_anchor else {
+            return false;
+        };
+        let before = self.block;
+        self.set_block(anchor, cell);
+        self.block != before
+    }
+
+    /// Ends the drag gesture; the block stays.
+    pub fn end_drag(&mut self) -> bool {
+        self.drag_anchor.take().is_some()
+    }
+
+    pub fn set_find_highlights(
+        &mut self,
+        matches: Vec<(usize, usize)>,
+        current: Option<(usize, usize)>,
+    ) {
+        self.find_matches = matches.into_iter().collect();
+        self.find_current = current;
+    }
+
+    pub fn set_find_current(&mut self, current: Option<(usize, usize)>) {
+        self.find_current = current;
+    }
+
+    pub fn clear_find_highlights(&mut self) {
+        self.find_matches.clear();
+        self.find_current = None;
+    }
+
+    /// Text of a displayed cell for copying: full values, staged edits and
+    /// new rows as shown. NULL is the inner `None`.
+    pub fn cell_copy_value(&self, display_row: usize, place: usize) -> Option<Option<String>> {
+        let source = self.layout.source(place)?;
+        if let Some(row) = self.new_row(display_row) {
+            return Some(match row.get(&source) {
+                Some(Some(value)) => Some(value.clone()),
+                Some(None) => None,
+                None => Some("default".into()),
+            });
+        }
+        let RowRef::Result(source_row) = self.row_ref(display_row)? else {
+            return None;
+        };
+        if let Some(staged) = self.staged_overrides.get(&(source_row, source)) {
+            return Some(staged.clone());
+        }
+        self.value(source_row, source)
+    }
+
+    /// Full text of a displayed cell for find: the shown text of every cell,
+    /// without the drawn length limit.
+    pub fn cell_search_text(&self, display_row: usize, place: usize) -> Option<String> {
+        let source = self.layout.source(place)?;
+        if let Some(row) = self.new_row(display_row) {
+            return Some(Self::new_cell_text(row, source, false));
+        }
+        let RowRef::Result(source_row) = self.row_ref(display_row)? else {
+            return None;
+        };
+        if let Some(staged) = self.staged_overrides.get(&(source_row, source)) {
+            return Some(match staged {
+                Some(value) => value.clone(),
+                None => "NULL".into(),
+            });
+        }
+        let value = self.value(source_row, source)?;
+        let is_bool = self
+            .schema()
+            .get(source)
+            .is_some_and(|c| c.pg_type == "bool");
+        Some(display_text(value.as_deref(), is_bool).into_owned())
+    }
+
+    /// The block as tab-separated text, optionally with a header of column
+    /// names. The shown column and row order is used.
+    pub fn block_text(&self, with_header: bool) -> Option<String> {
+        let block = self.block?;
+        let (r0, r1, c0, c1) = block.bounds();
+        let mut lines = Vec::new();
+        if with_header {
+            let names: Vec<Option<String>> = (c0..=c1)
+                .map(|place| {
+                    self.layout
+                        .source(place)
+                        .and_then(|source| self.schema().get(source))
+                        .map(|col| col.name.clone())
+                })
+                .collect();
+            lines.push(crate::row_text::row_tsv(&names));
+        }
+        for row in r0..=r1 {
+            let values: Vec<Option<String>> = (c0..=c1)
+                .map(|place| self.cell_copy_value(row, place).flatten())
+                .collect();
+            lines.push(crate::row_text::row_tsv(&values));
+        }
+        Some(lines.join("\n"))
+    }
+
+    /// Status bar summary of the selected block: the cell count and, for
+    /// numeric columns, `column_quick_stats`.
+    pub fn block_stats(&self) -> Option<String> {
+        let block = self.block?;
+        let (r0, r1, c0, c1) = block.bounds();
+        let cells = block.cell_count();
+        if cells == 0 {
+            return None;
+        }
+        let mut parts = vec![format!("Count {cells}")];
+        if cells <= MAX_STATS_CELLS {
+            for place in c0..=c1 {
+                let Some(source) = self.layout.source(place) else {
+                    continue;
+                };
+                let Some(col) = self.schema().get(source) else {
+                    continue;
+                };
+                if !is_numeric_type(&col.pg_type) {
+                    continue;
+                }
+                let vals: Vec<Option<String>> = (r0..=r1)
+                    .map(|row| self.cell_copy_value(row, place).unwrap_or(None))
+                    .collect();
+                if let Some(stats) = column_quick_stats(&vals) {
+                    parts.push(format!("{}: {stats}", col.name));
+                }
+            }
+        }
+        Some(parts.join(" · "))
+    }
+
+    /// Status bar summary of one column's visible values.
+    pub fn column_stats(&self, col: usize) -> Option<String> {
+        let count = self.total_rows().min(10_000);
+        if count == 0 {
+            return None;
+        }
+        let vals: Vec<Option<String>> = (0..count)
+            .filter_map(|r| self.source_row(r).map(|src| self.value(src, col)?))
+            .collect();
+        column_quick_stats(&vals)
+    }
+
     /// The active client-side sort: result column and whether it descends.
     pub fn sort(&self) -> Option<(usize, bool)> {
         self.sort
@@ -522,13 +999,14 @@ impl ResultGridDelegate {
     }
 
     fn rebuild_visible(&mut self) {
+        self.invalidate_view();
         let filters = self.active_filters();
         let sort = self.sort;
         if filters.is_empty() && sort.is_none() {
             self.visible_rows = None;
             return;
         }
-        let Some(set) = self.results.get(self.active) else {
+        let Some(set) = self.set_at(self.active) else {
             self.visible_rows = Some(Vec::new());
             return;
         };
@@ -849,7 +1327,7 @@ impl TableDelegate for ResultGridDelegate {
         row_ix: usize,
         col_ix: usize,
         _: &mut Window,
-        _: &mut Context<TableState<Self>>,
+        cx: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
         // The table sets its own text size, which ignores zoom and the font
         // setting, so each cell sets the scaled one.
@@ -902,12 +1380,70 @@ impl TableDelegate for ResultGridDelegate {
                 border: muted,
             })
         };
+        let in_block = self.block_contains(row_ix, col_ix);
+        let drags_content = in_block || self.selected_display == Some((row_ix, col_ix));
+        let is_find = self.find_matches.contains(&(row_ix, col_ix));
+        let is_current = self.find_current == Some((row_ix, col_ix));
         let mut wrap = div()
             .id(SharedString::from(format!("cell-{row_ix}-{col}")))
+            .debug_selector(move || format!("cell-{row_ix}-{col_ix}"))
             .size_full()
             .child(cell);
-        if let Some(drag) = drag_cell {
-            wrap = wrap.on_drag(drag, make_drag_pill);
+        if in_block {
+            wrap = wrap.bg(self.accent_color.opacity(0.16));
+        }
+        if is_find {
+            let alpha = if is_current { 0.4 } else { 0.18 };
+            wrap = wrap.bg(self.warn_color.opacity(alpha));
+        }
+        // The keyboard has Shift and the arrows.
+        wrap = wrap
+            .mouse_only()
+            .on_click(cx.listener(move |table, e: &ClickEvent, _, cx| {
+                let modifiers = e.modifiers();
+                if modifiers.shift && !modifiers.control && !modifiers.alt {
+                    let anchor = table.selected_cell().unwrap_or((row_ix, col_ix));
+                    table.delegate_mut().set_block(anchor, (row_ix, col_ix));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
+            .on_mouse_move(cx.listener(move |table, e: &MouseMoveEvent, _, cx| {
+                if e.dragging() && table.delegate_mut().drag_to((row_ix, col_ix)) {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(move |table, _, _, cx| {
+                    if table.delegate_mut().end_drag() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(move |table, _, _, cx| {
+                    if table.delegate_mut().end_drag() {
+                        cx.notify();
+                    }
+                }),
+            );
+        if drags_content {
+            if let Some(drag) = drag_cell {
+                wrap = wrap.on_drag(drag, make_drag_pill);
+            }
+        } else {
+            wrap = wrap.on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |table, e: &MouseDownEvent, _, cx| {
+                    if !e.modifiers.shift {
+                        table.delegate_mut().begin_drag((row_ix, col_ix));
+                        table.set_selected_cell(row_ix, col_ix, cx);
+                        cx.notify();
+                    }
+                }),
+            );
         }
         if let Some(tip) = preview {
             wrap = wrap.tooltip(move |window, cx| {
@@ -1438,6 +1974,68 @@ mod tests {
                 .map(|r| r.iter().map(|v| v.map(str::to_string)).collect())
                 .collect(),
         )
+    }
+
+    #[test]
+    fn pinned_results_stay_and_take_no_rows_of_a_later_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(1 << 20, dir.path());
+        let ids = [ColumnSchema::new("id", "int8")];
+        let run = |grid: &mut ResultGridDelegate, value: &str| {
+            grid.clear();
+            grid.begin_result(0, format!("SELECT {value}"), ids.to_vec())
+                .unwrap();
+            grid.push_page(0, page(&ids, &[&[Some(value)]])).unwrap();
+        };
+        let values = |grid: &ResultGridDelegate| -> Vec<String> {
+            grid.all_results()
+                .map(|set| set.value(0, 0).flatten().unwrap())
+                .collect()
+        };
+        run(&mut grid, "1");
+        assert!(grid.toggle_result_pin(0));
+        assert!(!grid.shows_earlier(), "still the last run's");
+
+        // The same statement number again: its rows and its limit are its own.
+        run(&mut grid, "2");
+        grid.mark_truncated(0, 1);
+        assert_eq!(values(&grid), ["2", "1"]);
+        assert_eq!(grid.results().len(), 1);
+        assert_eq!(grid.value(0, 0).flatten().as_deref(), Some("2"));
+        assert!(grid.all_results().nth(1).unwrap().truncated_at.is_none());
+
+        // Looked at, it stays on screen while pages arrive for the last run.
+        grid.set_active(1);
+        assert!(grid.shows_earlier());
+        grid.push_page(0, page(&ids, &[&[Some("3")]])).unwrap();
+        assert_eq!(grid.total_rows(), 1);
+        assert_eq!(grid.active().unwrap().sql, "SELECT 1");
+
+        // Unpinning it removes it and shows the last run.
+        assert!(grid.toggle_result_pin(1));
+        assert_eq!(values(&grid), ["2"]);
+        assert_eq!((grid.active_index(), grid.total_rows()), (0, 2));
+
+        // Only so many; the one that is refused is not lost before the run.
+        for value in ["a", "b", "c", "d", "e"] {
+            run(&mut grid, value);
+            assert!(grid.toggle_result_pin(0));
+        }
+        run(&mut grid, "f");
+        assert!(!grid.toggle_result_pin(0));
+        assert_eq!(values(&grid), ["f", "a", "b", "c", "d", "e"]);
+        // Removing one before the one on screen keeps that one there.
+        grid.set_active(3);
+        assert!(grid.toggle_result_pin(1));
+        assert_eq!(grid.value(0, 0).flatten().as_deref(), Some("c"));
+
+        assert!(grid.resident_bytes() > 0);
+        while grid.spill_one_page() {}
+        assert_eq!(grid.resident_bytes(), 0);
+        assert_eq!(grid.value(0, 0).flatten().as_deref(), Some("c"));
+        grid.drop_earlier();
+        assert_eq!(values(&grid), ["f"]);
+        assert_eq!(grid.active_index(), 0);
     }
 
     #[test]
@@ -2036,5 +2634,163 @@ mod tests {
         let written = export_xlsx(&path, &grid.results()[0], &[0, 1]).unwrap();
         assert_eq!(written, 2);
         assert!(std::fs::metadata(&path).unwrap().len() > 0);
+    }
+
+    fn block_grid(dir: &Path) -> (ResultGridDelegate, Vec<ColumnSchema>) {
+        let mut grid = grid(0, dir);
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("note", "text"),
+            ColumnSchema::new("extra", "text"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(
+                &schema,
+                &[
+                    &[Some("1"), Some("alpha\tbeta"), Some("skip")],
+                    &[Some("2"), Some("x\ny"), Some("skip2")],
+                    &[Some("3"), None, Some("skip3")],
+                ],
+            ),
+        )
+        .unwrap();
+        (grid, schema)
+    }
+
+    #[test]
+    fn block_text_uses_shown_columns_full_values_and_tab_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = block_grid(dir.path());
+        grid.change_layout(|layout| {
+            layout.hide(2);
+            layout.move_shown(1, 0);
+        });
+        assert_eq!(grid.layout().shown(), &[1, 0]);
+        grid.set_block((0, 0), (2, 1));
+        assert_eq!(
+            grid.block_text(false).unwrap(),
+            "alpha beta\t1\nx y\t2\n\t3"
+        );
+        assert_eq!(
+            grid.block_text(true).unwrap(),
+            "note\tid\nalpha beta\t1\nx y\t2\n\t3"
+        );
+
+        // Filtering changes displayed rows, and the block starts again on
+        // them.
+        grid.set_column_filter(1, "x".into());
+        assert!(grid.block().is_none());
+        grid.set_block((0, 0), (0, 0));
+        // A single cell is no block.
+        assert!(grid.block().is_none());
+        grid.set_block((0, 0), (0, 1));
+        assert_eq!(grid.block_text(false).unwrap(), "x y\t2");
+
+        // Staged edits are copied as shown.
+        grid.clear_column_filters();
+        grid.set_staged_override(0, 1, Some(Some("changed".into())));
+        grid.set_block((0, 0), (0, 1));
+        assert_eq!(grid.block_text(false).unwrap(), "changed\t1");
+        assert_eq!(grid.block_text(true).unwrap(), "note\tid\nchanged\t1");
+    }
+
+    #[test]
+    fn block_stats_count_and_number_columns_are_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(0, dir.path());
+        let schema = vec![
+            ColumnSchema::new("id", "int8"),
+            ColumnSchema::new("name", "text"),
+            ColumnSchema::new("n", "numeric"),
+        ];
+        grid.begin_result(0, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        grid.push_page(
+            0,
+            page(
+                &schema,
+                &[
+                    &[Some("1"), Some("a"), Some("10")],
+                    &[Some("2"), Some("b"), Some("20")],
+                ],
+            ),
+        )
+        .unwrap();
+        grid.set_block((0, 0), (1, 2));
+        let stats = grid.block_stats().unwrap();
+        assert!(stats.starts_with("Count 6"), "{stats}");
+        assert!(
+            stats.contains("id: 2 vals · Sum 3 · Avg 1.50 · Min 1 · Max 2"),
+            "{stats}"
+        );
+        assert!(
+            stats.contains("n: 2 vals · Sum 30 · Avg 15 · Min 10 · Max 20"),
+            "{stats}"
+        );
+        assert!(!stats.contains("name:"), "{stats}");
+    }
+
+    #[test]
+    fn a_very_large_block_reports_only_its_cell_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut grid = grid(usize::MAX, dir.path());
+        let schema: Vec<ColumnSchema> = (0..100)
+            .map(|i| ColumnSchema::new(format!("c{i}"), "int8"))
+            .collect();
+        grid.begin_result(0, "SELECT ...".into(), schema.clone())
+            .unwrap();
+        let rows: Vec<Vec<Option<String>>> = (0..101)
+            .map(|_| (0..100).map(|_| Some("1".into())).collect())
+            .collect();
+        grid.push_page(
+            0,
+            nexql_desktop_engine::ResultPage::from_text_rows(0, &schema, rows),
+        )
+        .unwrap();
+        grid.set_block((0, 0), (100, 99));
+        assert_eq!(grid.block_stats().unwrap(), "Count 10100");
+    }
+
+    #[test]
+    fn block_survives_appended_rows_but_not_reordering_or_view_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, schema) = block_grid(dir.path());
+        grid.set_block((0, 0), (1, 1));
+        grid.push_page(0, page(&schema, &[&[Some("4"), Some("more"), Some("x")]]))
+            .unwrap();
+        assert!(grid.block().is_some());
+
+        grid.set_sort(Some((0, false)));
+        assert!(grid.block().is_none());
+        grid.set_block((0, 0), (1, 1));
+        grid.set_column_filter(0, "4".into());
+        assert!(grid.block().is_none());
+        grid.clear_column_filters();
+        grid.set_block((0, 0), (1, 1));
+        grid.change_layout(|layout| {
+            layout.hide(2);
+        });
+        assert!(grid.block().is_none());
+        grid.set_block((0, 0), (1, 1));
+        grid.begin_result(1, "SELECT 1".into(), schema.clone())
+            .unwrap();
+        grid.push_page(1, page(&schema, &[&[Some("9"), Some("other"), None]]))
+            .unwrap();
+        grid.set_active(1);
+        assert!(grid.block().is_none());
+    }
+
+    #[test]
+    fn block_vertices_drop_outside_cell_menu_and_keep_inside() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut grid, _) = block_grid(dir.path());
+        grid.set_block((0, 0), (1, 1));
+        assert!(grid.block_contains(0, 0));
+        assert!(grid.block_contains(1, 1));
+        assert!(!grid.block_contains(2, 1));
+        assert_eq!(grid.block_size(), (2, 2));
     }
 }

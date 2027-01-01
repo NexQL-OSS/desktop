@@ -153,7 +153,7 @@ async fn import_statement(
 
 impl NexqlDesktopApp {
     fn session_for_copy(&mut self, cx: &mut Context<Self>) -> Option<Arc<PinnedSession>> {
-        if self.ws.running.is_some() || self.ws.committing {
+        if self.ws.running.is_some() || self.ws.committing() {
             self.warn("Wait for the running query to finish.", cx);
             return None;
         }

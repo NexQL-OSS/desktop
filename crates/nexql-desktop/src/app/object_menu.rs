@@ -128,6 +128,10 @@ pub(super) enum SessionCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CellCommand {
     CopyValue,
+    /// Copies the selected block as tab-separated cells.
+    CopyCells,
+    /// Copies the selected block with a first line of column names.
+    CopyCellsWithNames,
     CopyRow,
     CopyJson,
     CopyInsert,
@@ -150,6 +154,8 @@ pub(super) enum CellCommand {
     Column(ColumnCommand),
     /// Opens the other end of a foreign key, by its place in the result's links.
     FollowKey(usize),
+    /// Keeps the result when the tab runs something else, or lets it go.
+    PinResult,
 }
 
 /// What the right-click menu of an editor tab does.
@@ -1255,7 +1261,7 @@ pub(super) fn cell_menu(
     };
     let (editable, settable, changeable, is_new, links) = {
         let ws = &app.read(cx).ws;
-        let target = ws.edit_target.as_ref();
+        let target = ws.pane.edit_target.as_ref();
         let is_new = ws.new_row_index(row, cx).is_some();
         (
             target.is_some(),
@@ -1265,25 +1271,44 @@ pub(super) fn cell_menu(
             ws.cell_links(row, col, cx),
         )
     };
-    let (shown, pinned, changed, hidden) = {
-        let delegate = app.read(cx).ws.table.read(cx).delegate();
+    let (shown, pinned, changed, hidden, in_block, result_pinned) = {
+        let delegate = app.read(cx).ws.pane.table.read(cx).delegate();
         let layout = delegate.layout();
         let hidden: Vec<(usize, String)> = layout
             .hidden()
             .filter_map(|c| Some((c, delegate.schema().get(c)?.name.clone())))
             .collect();
+        let in_block = layout
+            .place(col)
+            .is_some_and(|place| delegate.block_contains(row, place));
         (
             layout.shown().len(),
             layout.is_pinned(col),
             layout.is_changed(),
             hidden,
+            in_block,
+            delegate.active().is_some_and(|set| set.pinned),
         )
     };
     let cell = |label: &str, icon: Option<LucideIcon>, command: CellCommand| {
         entry(weak, label, icon, MenuCommand::Cell(row, col, command))
     };
+    let mut menu = menu.min_w(zpx(220.));
+    if in_block {
+        menu = menu
+            .item(cell(
+                "Copy cells",
+                Some(LucideIcon::Copy),
+                CellCommand::CopyCells,
+            ))
+            .item(cell(
+                "Copy cells with column names",
+                Some(LucideIcon::Clipboard),
+                CellCommand::CopyCellsWithNames,
+            ))
+            .separator();
+    }
     let mut menu = menu
-        .min_w(zpx(220.))
         .item(cell(
             "Copy value",
             Some(LucideIcon::Copy),
@@ -1468,7 +1493,15 @@ pub(super) fn cell_menu(
             menu = menu.item(cell(label, Some(LucideIcon::Trash), CellCommand::DeleteRow).danger());
         }
     }
-    menu
+    menu.separator().item(if result_pinned {
+        cell(
+            "Unpin result",
+            Some(LucideIcon::PinOff),
+            CellCommand::PinResult,
+        )
+    } else {
+        cell("Pin result", Some(LucideIcon::Pin), CellCommand::PinResult)
+    })
 }
 
 impl NexqlDesktopApp {
@@ -1483,13 +1516,13 @@ impl NexqlDesktopApp {
     ) {
         use crate::row_text;
         let (sql, columns, values) = {
-            let row_ref = self.ws.table.read(cx).delegate().row_ref(row);
+            let row_ref = self.ws.pane.table.read(cx).delegate().row_ref(row);
             let new_row = matches!(row_ref, Some(RowRef::New(_)));
             let source = match row_ref {
                 Some(RowRef::Result(source)) => Some(source),
                 _ => None,
             };
-            let delegate = self.ws.table.read(cx).delegate();
+            let delegate = self.ws.pane.table.read(cx).delegate();
             let Some(set) = delegate.active() else {
                 return;
             };
@@ -1520,6 +1553,8 @@ impl NexqlDesktopApp {
             this.log(format!("Copied {what}"));
         };
         match command {
+            CellCommand::CopyCells => self.copy_grid_block(false, cx),
+            CellCommand::CopyCellsWithNames => self.copy_grid_block(true, cx),
             CellCommand::CopyValue => copy(self, value.unwrap_or_default(), "the value", cx),
             CellCommand::CopyRow | CellCommand::CopyJson => {
                 let wanted = self.columns_to_write(None, columns.len(), cx);
@@ -1534,7 +1569,7 @@ impl NexqlDesktopApp {
             }
             CellCommand::CopyInsert => {
                 let wanted = self.columns_to_write(None, columns.len(), cx);
-                let Some(target) = &self.ws.edit_target else {
+                let Some(target) = &self.ws.pane.edit_target else {
                     return;
                 };
                 let (cols, vals): (Vec<_>, Vec<_>) = target
@@ -1553,7 +1588,7 @@ impl NexqlDesktopApp {
             CellCommand::CopyColumnInList => {
                 let mut seen = std::collections::BTreeSet::new();
                 let mut vals = Vec::new();
-                let delegate = self.ws.table.read(cx).delegate();
+                let delegate = self.ws.pane.table.read(cx).delegate();
                 let total = delegate.total_rows();
                 for r in 0..total {
                     if let Some(src) = delegate.source_row(r)
@@ -1569,7 +1604,13 @@ impl NexqlDesktopApp {
                 if let Some(formatted) = crate::editor_ops::format_as_sql_in_list(&vals.join("\n"))
                 {
                     let n = vals.len();
-                    copy(self, formatted, &format!("{n} values as IN (...)"), cx);
+                    let note = self.cut_note(cx);
+                    copy(
+                        self,
+                        formatted,
+                        &format!("{n} values as IN (...){note}"),
+                        cx,
+                    );
                 } else {
                     self.warn("No non-null values in this column to copy.", cx);
                 }
@@ -1607,8 +1648,13 @@ impl NexqlDesktopApp {
                 }
                 cx.notify();
             }
+            CellCommand::PinResult => {
+                let index = self.ws.pane.table.read(cx).delegate().active_index();
+                self.toggle_result_pin(index, cx);
+            }
             CellCommand::ShowValue => {
                 self.ws
+                    .pane
                     .table
                     .update(cx, |table, cx| select_source_cell(table, row, col, cx));
                 self.select_cell(row, col, false, window, cx);
@@ -1623,19 +1669,20 @@ impl NexqlDesktopApp {
             CellCommand::AddRow => self.add_new_row(cx),
             CellCommand::FollowKey(index) => self.follow_key_link(row, col, index, window, cx),
             CellCommand::DeleteRow if self.ws.new_row_index(row, cx).is_some() => {
-                self.ws.selected_cell = Some((row, col));
+                self.ws.pane.selected_cell = Some((row, col));
                 self.toggle_delete_selected_row(cx);
             }
             CellCommand::DuplicateRow => {
-                self.ws.selected_cell = Some((row, col));
+                self.ws.pane.selected_cell = Some((row, col));
                 self.duplicate_selected_row(cx);
             }
             CellCommand::UseDefault => {
-                self.ws.selected_cell = Some((row, col));
+                self.ws.pane.selected_cell = Some((row, col));
                 self.use_default_for_selected_cell(cx);
             }
             CellCommand::Edit | CellCommand::SetNull | CellCommand::DeleteRow => {
                 self.ws
+                    .pane
                     .table
                     .update(cx, |table, cx| select_source_cell(table, row, col, cx));
                 self.select_cell(row, col, command == CellCommand::Edit, window, cx);

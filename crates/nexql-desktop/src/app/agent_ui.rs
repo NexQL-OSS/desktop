@@ -834,7 +834,7 @@ impl NexqlDesktopApp {
     pub(super) fn finish_agent_wait(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if self.agent_waits.iter().any(|(waiting, _)| *waiting == id) {
             let summary = self.result_summary(cx);
-            let result = if self.ws.last_error.is_some() {
+            let result = if self.ws.pane.last_error.is_some() {
                 ToolResult::err(summary.to_string())
             } else {
                 ToolResult::ok(summary.to_string())
@@ -990,18 +990,18 @@ impl NexqlDesktopApp {
             "privacy_mode": if self.strict_privacy() { "hipaa_strict" } else { "standard" },
             "query_running": self.ws.running.is_some(),
             "saved_connections": self.profile_names.len(),
-            "has_result": self.ws.table.read(cx).delegate().active().is_some(),
+            "has_result": self.ws.pane.table.read(cx).delegate().active().is_some(),
         })
     }
 
     fn result_summary(&self, cx: &Context<Self>) -> Value {
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let columns: Vec<Value> = delegate
             .schema()
             .iter()
             .map(|c| json!({"name": c.name, "type": c.pg_type}))
             .collect();
-        let error = self.ws.last_error.as_ref().map(|e| {
+        let error = self.ws.pane.last_error.as_ref().map(|e| {
             if self.strict_privacy() {
                 // Messages can quote row values.
                 "the statement failed (message withheld under HIPAA strict mode)".to_string()
@@ -1009,15 +1009,19 @@ impl NexqlDesktopApp {
                 clip(e, 300)
             }
         });
-        json!({
+        let mut summary = json!({
             "running": self.ws.running.is_some(),
             "columns": columns,
             "row_count": delegate.total_rows(),
             "statements": self.statement_count,
-            "elapsed_ms": self.ws.last_exec_ms,
+            "elapsed_ms": self.ws.pane.last_exec_ms,
             "error": error,
             "note": "Rows are shown to the person in the results panel and are not available to you.",
-        })
+        });
+        if let Some(limit) = delegate.active().and_then(|set| set.truncated_at) {
+            summary["row_limit"] = json!(crate::row_limit::truncated_label(limit));
+        }
+        summary
     }
 
     /// `database` on the server of `profile`. Refuses one the server is known
@@ -1680,14 +1684,12 @@ impl NexqlDesktopApp {
                     .get("clear_results")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let cleared_results = clear_results && self.bot_marks.clear_created_results();
+                // A closed tab takes its results with it; results of other
+                // tabs stay. Only an empty panel is hidden.
+                let cleared_results = clear_results
+                    && self.bot_marks.clear_created_results()
+                    && self.ws.pane.outcomes.is_empty();
                 if cleared_results {
-                    self.ws.selected_cell = None;
-                    self.ws.table.update(cx, |t, cx| {
-                        t.delegate_mut().clear();
-                        t.clear_selection(cx);
-                        cx.notify();
-                    });
                     self.panel_open = false;
                 }
                 if closed == 0 && !cleared_results {
@@ -1821,5 +1823,43 @@ mod tests {
     fn access_mode_ranks_only_go_down() {
         assert!(rank(AccessMode::Admin) > rank(AccessMode::Write));
         assert!(rank(AccessMode::Write) > rank(AccessMode::Read));
+    }
+
+    /// NexQL AI takes only a small part of the tools; the ones needed to answer
+    /// about a database and to work with the editor have to be in it.
+    #[test]
+    fn nexql_ai_gets_the_tools_for_everyday_questions() {
+        use nexql_ai::agent::{AgentMessage, build_agent_request, spec_to_tool_def};
+        let mut tools: Vec<ToolDef> =
+            nexql_tools::tools_for_profile(nexql_tools::ToolProfile::Full)
+                .iter()
+                .map(spec_to_tool_def)
+                .collect();
+        tools.extend(app_command_tools());
+        let cfg =
+            nexql_ai::AiProviderConfig::default().switched_to(nexql_ai::AiProviderKind::NexqlFree);
+        let question = [AgentMessage::User("hi".into())];
+        let request = build_agent_request(&cfg, "S", &question, &tools, Some("k")).unwrap();
+        let names: Vec<&str> = request.body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        for name in [
+            "run_select",
+            "inspect_or_search",
+            "describe_object",
+            "orient",
+            "refresh_index",
+            "explain_query",
+            "app_state",
+            "editor_get_sql",
+            "editor_set_sql",
+            "run_sql",
+            "result_summary",
+        ] {
+            assert!(names.contains(&name), "{name} is missing from {names:?}");
+        }
     }
 }

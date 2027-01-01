@@ -60,7 +60,7 @@ pub(crate) struct ValuePanel {
 
 impl NexqlDesktopApp {
     pub(super) fn toggle_value_panel(&mut self, cx: &mut Context<Self>) {
-        let panel = &mut self.ws.value_panel;
+        let panel = &mut self.ws.pane.value_panel;
         panel.open = !panel.open;
         panel.editing = false;
         panel.error = None;
@@ -71,18 +71,18 @@ impl NexqlDesktopApp {
 
     /// Opens the panel on a cell, from its right-click menu.
     pub(super) fn show_value_panel(&mut self, cx: &mut Context<Self>) {
-        self.ws.value_panel.open = true;
-        self.ws.value_panel.editing = false;
-        self.ws.value_panel.error = None;
-        self.ws.value_panel.edit_requested = false;
-        self.ws.value_panel.loaded = None;
+        self.ws.pane.value_panel.open = true;
+        self.ws.pane.value_panel.editing = false;
+        self.ws.pane.value_panel.error = None;
+        self.ws.pane.value_panel.edit_requested = false;
+        self.ws.pane.value_panel.loaded = None;
         cx.notify();
     }
 
     /// Forgets the loaded cell and any edit in progress, so the next draw
     /// loads the selected cell fresh.
     pub(super) fn reset_value_panel(&mut self) {
-        let panel = &mut self.ws.value_panel;
+        let panel = &mut self.ws.pane.value_panel;
         panel.editing = false;
         panel.error = None;
         panel.edit_requested = false;
@@ -93,7 +93,7 @@ impl NexqlDesktopApp {
     /// loaded, unless editing is blocked.
     pub(super) fn open_value_panel_for_edit(&mut self, allowed: bool) {
         self.reset_value_panel();
-        let panel = &mut self.ws.value_panel;
+        let panel = &mut self.ws.pane.value_panel;
         panel.open = true;
         if allowed {
             panel.editing = true;
@@ -103,17 +103,18 @@ impl NexqlDesktopApp {
 
     /// Leaves edit mode, without closing the panel.
     pub(super) fn stop_value_edit(&mut self) {
-        self.ws.value_panel.editing = false;
-        self.ws.value_panel.edit_requested = false;
+        self.ws.pane.value_panel.editing = false;
+        self.ws.pane.value_panel.edit_requested = false;
     }
 
     fn value_key(&self, cx: &Context<Self>) -> Option<Key> {
-        let (row, col) = self.ws.selected_cell?;
-        let row = self.ws.table.read(cx).delegate().row_ref(row)?;
+        let (row, col) = self.ws.pane.selected_cell?;
+        let row = self.ws.pane.table.read(cx).delegate().row_ref(row)?;
         let staged = match row {
-            RowRef::Result(source) => self.ws.staging.staged_value(source, col).cloned(),
+            RowRef::Result(source) => self.ws.pane.staging.staged_value(source, col).cloned(),
             RowRef::New(index) => self
                 .ws
+                .pane
                 .staging
                 .new_rows()
                 .get(index)
@@ -122,7 +123,7 @@ impl NexqlDesktopApp {
         let mut hasher = DefaultHasher::new();
         staged.hash(&mut hasher);
         Some(Key {
-            results_gen: self.ws.results_gen,
+            results_gen: self.ws.pane.results_gen,
             row,
             col,
             staged: hasher.finish(),
@@ -132,16 +133,16 @@ impl NexqlDesktopApp {
     /// Loads the selected cell into the panel when it changed. Called while
     /// the window draws, as the editor needs the window to take new text.
     pub(super) fn prepare_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.ws.value_panel.open {
+        if !self.ws.pane.value_panel.open {
             return;
         }
         let key = self.value_key(cx);
-        let current = self.ws.value_panel.loaded.as_ref().map(|l| &l.key);
+        let current = self.ws.pane.value_panel.loaded.as_ref().map(|l| &l.key);
         if key.as_ref() == current {
             return;
         }
-        let edit_requested = self.ws.value_panel.edit_requested;
-        let panel = &mut self.ws.value_panel;
+        let edit_requested = self.ws.pane.value_panel.edit_requested;
+        let panel = &mut self.ws.pane.value_panel;
         if !edit_requested {
             panel.editing = false;
             panel.error = None;
@@ -151,11 +152,12 @@ impl NexqlDesktopApp {
             panel.edit_requested = false;
             return;
         };
-        let Some((row, col)) = self.ws.selected_cell else {
+        let Some((row, col)) = self.ws.pane.selected_cell else {
             return;
         };
         let (column, pg_type) = self
             .ws
+            .pane
             .table
             .read(cx)
             .delegate()
@@ -191,6 +193,7 @@ impl NexqlDesktopApp {
         if let Some(text) = editor_text {
             let editor = self
                 .ws
+                .pane
                 .value_panel
                 .editor
                 .get_or_insert_with(|| {
@@ -207,7 +210,7 @@ impl NexqlDesktopApp {
             RowRef::Result(source) => format!("row {}", source + 1),
             RowRef::New(index) => format!("new row {}", index + 1),
         };
-        self.ws.value_panel.loaded = Some(Loaded {
+        self.ws.pane.value_panel.loaded = Some(Loaded {
             key,
             view,
             column,
@@ -216,15 +219,15 @@ impl NexqlDesktopApp {
             server_default,
             image,
         });
-        if self.ws.value_panel.edit_requested {
-            self.ws.value_panel.edit_requested = false;
+        if self.ws.pane.value_panel.edit_requested {
+            self.ws.pane.value_panel.edit_requested = false;
             if self.value_edit_blocked().is_none() {
-                self.ws.value_panel.editing = true;
-                if let Some(editor) = self.ws.value_panel.editor.clone() {
+                self.ws.pane.value_panel.editing = true;
+                if let Some(editor) = self.ws.pane.value_panel.editor.clone() {
                     editor.update(cx, |e, cx| e.focus(window, cx));
                 }
             } else {
-                self.ws.value_panel.editing = false;
+                self.ws.pane.value_panel.editing = false;
             }
         }
         cx.notify();
@@ -236,8 +239,8 @@ impl NexqlDesktopApp {
         if self.ws.access_mode == AccessMode::Read {
             return Some("READ mode: switch the connection to WRITE to edit.".into());
         }
-        let Some(target) = &self.ws.edit_target else {
-            return Some(self.ws.edit_blocked.clone());
+        let Some(target) = &self.ws.pane.edit_target else {
+            return Some(self.ws.pane.edit_blocked.clone());
         };
         if !target.columns.contains_key(&col) || target.locked.contains(&col) {
             return Some("This column cannot be edited.".into());
@@ -251,7 +254,7 @@ impl NexqlDesktopApp {
     }
 
     fn value_stage_blocked(&self) -> Option<String> {
-        let loaded = self.ws.value_panel.loaded.as_ref()?;
+        let loaded = self.ws.pane.value_panel.loaded.as_ref()?;
         self.value_stage_blocked_for(loaded.key.row, loaded.key.col)
     }
 
@@ -273,7 +276,7 @@ impl NexqlDesktopApp {
     }
 
     fn value_edit_blocked(&self) -> Option<String> {
-        let loaded = self.ws.value_panel.loaded.as_ref()?;
+        let loaded = self.ws.pane.value_panel.loaded.as_ref()?;
         self.value_edit_blocked_for(loaded.key.row, loaded.key.col, &loaded.view)
     }
 
@@ -284,7 +287,7 @@ impl NexqlDesktopApp {
         raw: Option<&str>,
         cx: &App,
     ) -> Option<String> {
-        let delegate = self.ws.table.read(cx).delegate();
+        let delegate = self.ws.pane.table.read(cx).delegate();
         let Some(row_ref) = delegate.row_ref(row) else {
             return Some("This cell cannot be edited.".into());
         };
@@ -300,12 +303,12 @@ impl NexqlDesktopApp {
     /// `F2`: edits the selected cell, or the first one, as a double click
     /// does.
     pub(super) fn edit_cell_with_keys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let table = self.ws.table.read(cx).delegate();
-        if table.results().is_empty() {
+        let table = self.ws.pane.table.read(cx).delegate();
+        if table.active().is_none() {
             self.warn("There is no result to edit.", cx);
             return;
         }
-        let (row, col) = match self.ws.selected_cell {
+        let (row, col) = match self.ws.pane.selected_cell {
             Some(cell) => cell,
             None => (0, table.layout().source(0).unwrap_or(0)),
         };
@@ -318,9 +321,10 @@ impl NexqlDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let typing = self.ws.value_panel.editing
+        let typing = self.ws.pane.value_panel.editing
             && self
                 .ws
+                .pane
                 .value_panel
                 .editor
                 .as_ref()
@@ -328,7 +332,7 @@ impl NexqlDesktopApp {
         if typing {
             self.save_value_panel(window, cx);
             // The panel's editor goes, so back to the cell.
-            self.ws.table.focus_handle(cx).focus(window, cx);
+            self.ws.pane.table.focus_handle(cx).focus(window, cx);
         }
         typing
     }
@@ -336,22 +340,23 @@ impl NexqlDesktopApp {
     /// Checks the edited value and stages it for the selected cell.
     fn save_value_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(why) = self.value_edit_blocked() {
-            self.ws.value_panel.error = Some(why);
+            self.ws.pane.value_panel.error = Some(why);
             cx.notify();
             return;
         }
-        let Some(editor) = self.ws.value_panel.editor.clone() else {
+        let Some(editor) = self.ws.pane.value_panel.editor.clone() else {
             return;
         };
         let text = editor.read(cx).value().to_string();
         let is_json = self
             .ws
+            .pane
             .value_panel
             .loaded
             .as_ref()
             .is_some_and(|l| l.view.kind == ValueKind::Json);
         if is_json && let Err(why) = cell_value::validate_json(&text) {
-            self.ws.value_panel.error = Some(why);
+            self.ws.pane.value_panel.error = Some(why);
             cx.notify();
             return;
         }
@@ -366,7 +371,7 @@ impl NexqlDesktopApp {
 
     fn stage_value_panel_null(&mut self, cx: &mut Context<Self>) {
         if let Some(why) = self.value_stage_blocked() {
-            self.ws.value_panel.error = Some(why);
+            self.ws.pane.value_panel.error = Some(why);
             cx.notify();
             return;
         }
@@ -377,7 +382,7 @@ impl NexqlDesktopApp {
 
     fn stage_value_panel_default(&mut self, cx: &mut Context<Self>) {
         if let Some(why) = self.value_stage_blocked() {
-            self.ws.value_panel.error = Some(why);
+            self.ws.pane.value_panel.error = Some(why);
             cx.notify();
             return;
         }
@@ -387,7 +392,7 @@ impl NexqlDesktopApp {
     }
 
     fn copy_panel_value(&mut self, cx: &mut Context<Self>) {
-        let Some((row, col)) = self.ws.selected_cell else {
+        let Some((row, col)) = self.ws.pane.selected_cell else {
             return;
         };
         let value = self.ws.cell_value(row, col, cx).flatten();
@@ -401,7 +406,7 @@ impl NexqlDesktopApp {
         let p = &self.palette;
         let muted = self.c(p.fg_muted);
         let mono = cx.theme().mono_font_family.clone();
-        let panel = &self.ws.value_panel;
+        let panel = &self.ws.pane.value_panel;
         let shell = v_flex()
             .w(zpx(380.))
             .h_full()
@@ -522,7 +527,7 @@ impl NexqlDesktopApp {
         };
         let stage_blocked = self.value_stage_blocked();
         let can_stage_here =
-            self.ws.edit_target.is_some() && self.ws.access_mode != AccessMode::Read;
+            self.ws.pane.edit_target.is_some() && self.ws.access_mode != AccessMode::Read;
         let on_new_row = matches!(loaded.key.row, RowRef::New(_));
         let tooltip_for = |tip: Option<String>, el: gpui_kit::Stateful<gpui_kit::Div>| {
             el.when_some(tip, |el, tip| {
@@ -562,11 +567,11 @@ impl NexqlDesktopApp {
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         match this.value_edit_blocked() {
-                            Some(why) => this.ws.value_panel.error = Some(why),
+                            Some(why) => this.ws.pane.value_panel.error = Some(why),
                             None => {
-                                this.ws.value_panel.editing = true;
-                                this.ws.value_panel.error = None;
-                                if let Some(editor) = this.ws.value_panel.editor.clone() {
+                                this.ws.pane.value_panel.editing = true;
+                                this.ws.pane.value_panel.error = None;
+                                if let Some(editor) = this.ws.pane.value_panel.editor.clone() {
                                     editor.update(cx, |e, cx| e.focus(window, cx));
                                 }
                             }

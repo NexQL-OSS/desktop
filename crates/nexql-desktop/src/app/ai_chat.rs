@@ -625,7 +625,7 @@ impl NexqlDesktopApp {
                 }),
             );
         }
-        if let Some(error) = &self.ws.last_error {
+        if let Some(error) = &self.ws.pane.last_error {
             push(
                 "error".into(),
                 "The last statement error".into(),
@@ -1465,7 +1465,7 @@ impl NexqlDesktopApp {
     }
 
     /// Automatically closes untouched scratch tabs (`run_sql`, `run_readonly_sql`)
-    /// and clears scratch results when a turn finishes, unless the user explicitly
+    /// and their results when a turn finishes, unless the user explicitly
     /// asked to open/create/keep a tab or interacted with it.
     pub(super) fn auto_cleanup_bot_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prev_tab = self.ai.turn_prev_tab.take();
@@ -1491,19 +1491,15 @@ impl NexqlDesktopApp {
         for idx in to_close {
             self.close_tab(idx, window, cx);
         }
-        if self.bot_marks.clear_created_results() {
-            self.ws.selected_cell = None;
-            self.ws.table.update(cx, |t, cx| {
-                t.delegate_mut().clear();
-                t.clear_selection(cx);
-                cx.notify();
-            });
-            self.panel_open = false;
-        }
         if let Some(prev_id) = prev_tab
             && let Some(prev_idx) = self.tabs.iter().position(|t| t.id == prev_id)
         {
             self.select_tab(prev_idx, window, cx);
+        }
+        // A closed tab takes its results with it. What is on screen now
+        // belongs to another tab, so only an empty panel is hidden.
+        if self.bot_marks.clear_created_results() && self.ws.pane.outcomes.is_empty() {
+            self.panel_open = false;
         }
         cx.notify();
     }

@@ -353,7 +353,10 @@ impl NexqlDesktopApp {
                 self.open_tab(Some(query.title), query.sql_text, window, cx);
                 // Saving again updates this entry instead of adding another.
                 if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                    tab.id = id;
+                    let new = std::mem::replace(&mut tab.id, id);
+                    // Its results go by the id.
+                    self.show_current_pane(window, cx);
+                    self.drop_tab_pane(new, None, window, cx);
                 }
             }
         }

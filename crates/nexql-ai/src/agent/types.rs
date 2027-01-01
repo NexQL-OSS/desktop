@@ -1,7 +1,11 @@
 //! Provider-neutral agent types. The transcript is append-only.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::error::AiError;
 
 /// A tool the model may call.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,6 +90,34 @@ pub struct AssistantTurn {
     pub model: String,
     /// OpenAI Responses output items (reasoning) to replay verbatim.
     pub reasoning_items: Vec<Value>,
+}
+
+impl AssistantTurn {
+    /// Reads the calls a model wrote into its text (see [`super::dsml`]).
+    pub(super) fn with_written_calls(mut self) -> Result<Self, AiError> {
+        // Ids differ from those of other rounds in the conversation.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if !self.tool_calls.is_empty() {
+            return Ok(self);
+        }
+        if let Some((text, calls)) = super::dsml::split_calls(&self.text) {
+            self.text = text;
+            self.tool_calls = calls
+                .into_iter()
+                .map(|(name, input)| ToolCall {
+                    id: format!("call_text_{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+                    name,
+                    input,
+                    signature: None,
+                })
+                .collect();
+        } else if super::dsml::is_markup(&self.text) {
+            return Err(AiError::Http(
+                "the model's tool call was cut off. Ask again, or for a smaller step".into(),
+            ));
+        }
+        Ok(self)
+    }
 }
 
 /// Outcome of a tool execution.

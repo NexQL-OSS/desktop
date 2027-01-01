@@ -28,8 +28,12 @@ use crate::sql_params::{self, Placeholder, Values};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ParamRunKind {
     Run,
-    Explain { analyze: bool },
+    Explain {
+        analyze: bool,
+    },
     DryRun,
+    /// The first run of a watched query.
+    Watch,
 }
 
 struct ParamField {
@@ -177,7 +181,10 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn cancel_params_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.params_prompt.take().is_some() {
+        if let Some(prompt) = self.params_prompt.take() {
+            if prompt.kind == ParamRunKind::Watch {
+                self.stop_watch("the parameters were cancelled", cx);
+            }
             self.editor.update(cx, |editor, cx| {
                 editor.focus_handle(cx).focus(window, cx);
             });
@@ -239,6 +246,7 @@ impl NexqlDesktopApp {
         match prompt.kind {
             ParamRunKind::Run => self.execute_tab_sql(filled, Some(sent), cx),
             ParamRunKind::DryRun => self.open_dry_run(filled, Some(sent), cx),
+            ParamRunKind::Watch => self.execute_watch_sql(filled, Some(sent), cx),
             ParamRunKind::Explain { analyze } => {
                 self.execute_explain_sql(filled, Some(sent), analyze, cx)
             }
@@ -248,7 +256,7 @@ impl NexqlDesktopApp {
 
     pub(super) fn params_prompt_title(&self) -> &'static str {
         match self.params_prompt.as_ref().map(|p| &p.kind) {
-            None | Some(ParamRunKind::Run) => "Query parameters",
+            None | Some(ParamRunKind::Run) | Some(ParamRunKind::Watch) => "Query parameters",
             Some(ParamRunKind::DryRun) => "Dry run parameters",
             Some(ParamRunKind::Explain { analyze: false }) => "Explain parameters",
             Some(ParamRunKind::Explain { analyze: true }) => "Explain Analyze parameters",
@@ -261,7 +269,7 @@ impl NexqlDesktopApp {
         };
         let title = self.params_prompt_title();
         let action_label = match prompt.kind {
-            ParamRunKind::Run => "Run",
+            ParamRunKind::Run | ParamRunKind::Watch => "Run",
             ParamRunKind::DryRun => "Continue",
             ParamRunKind::Explain { analyze: false } => "Explain",
             ParamRunKind::Explain { analyze: true } => "Explain Analyze",
@@ -428,6 +436,7 @@ impl NexqlDesktopApp {
             message: summary,
         };
         let same_active_tab = !self.background
+            && !self.pane_hidden
             && self
                 .tabs
                 .get(self.active_tab)

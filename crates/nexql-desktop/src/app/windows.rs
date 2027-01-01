@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::{
@@ -23,7 +24,7 @@ use super::settings_view::SettingsPage;
 use super::update_ui::{UpdateEvent, UpdateState};
 use super::{NexqlDesktopApp, RailSection};
 use crate::commands::Keymap;
-use crate::open_files::Inbox;
+use crate::open_files::{self, Inbox};
 use crate::settings::Settings;
 use crate::updater;
 
@@ -188,13 +189,21 @@ pub(crate) fn window_options(bounds: WindowBounds) -> WindowOptions {
     }
 }
 
-/// Opens `files`, then those later starts of the app hand over, in the window
-/// last focused.
-pub(crate) fn serve_files(mut inbox: Inbox, files: Vec<PathBuf>, cx: &mut App) {
+/// Opens `files`, then those later starts of the app and macOS hand over, in
+/// the window last focused.
+pub(crate) fn serve_files(
+    mut inbox: Inbox,
+    files: Vec<PathBuf>,
+    from_system: Arc<Mutex<Vec<String>>>,
+    cx: &mut App,
+) {
     cx.spawn(async move |cx| {
         let mut waiting = files;
         loop {
             waiting.extend(inbox.take());
+            if let Ok(mut opened) = from_system.lock() {
+                waiting.extend(open_files::files_in(&std::mem::take(&mut *opened)));
+            }
             if !waiting.is_empty() {
                 cx.update(|cx| {
                     let focused = cx.try_global::<Windows>().map(|w| w.focused);
@@ -339,9 +348,18 @@ impl NexqlDesktopApp {
             Change::Keymap(keymap) => self.keymap = keymap,
             Change::CustomThemes => {
                 self.custom_themes = load_custom_themes(&self.env.config_dir.join("themes"));
+                let wanted = self.env.settings.theme_for(self.system_dark).to_string();
+                if let Some(palette) = super::shell::find_palette(&wanted, &self.custom_themes)
+                    && palette != self.palette
+                {
+                    nexql_theme::apply_palette_to_gpui(&palette, cx);
+                    self.apply_fonts(cx);
+                    self.use_palette(palette, cx);
+                }
             }
             Change::History => {
                 self.history_rows = self.env.state_store.list_history(50).unwrap_or_default();
+                self.refresh_history_search(cx);
             }
             Change::SavedQueries => self.reload_saved_queries(),
             Change::AiKeys(keys) => self.ai_setup.saved_keys = keys,
@@ -369,8 +387,16 @@ impl NexqlDesktopApp {
         if (old.zoom, old.ui_font_size) != (new.zoom, new.ui_font_size) {
             self.refresh_tables(cx);
         }
+        if old.results_memory_mb != new.results_memory_mb {
+            let bytes = new.results_budget_bytes();
+            let tables: Vec<_> = self.workspaces().flat_map(|ws| ws.tables()).collect();
+            for table in tables {
+                table.update(cx, |table, _| table.delegate_mut().set_spill_budget(bytes));
+            }
+        }
         self.apply_editor_options(window, cx);
         self.install_completion(cx);
+        self.reload_snippets();
         if old.keymap_preset != new.keymap_preset {
             self.vim.reset();
         }
@@ -554,7 +580,7 @@ impl NexqlDesktopApp {
     }
 
     pub(super) fn use_palette(&mut self, palette: ThemePalette, cx: &mut Context<Self>) {
-        let tables: Vec<_> = self.workspaces().map(|ws| ws.table.clone()).collect();
+        let tables: Vec<_> = self.workspaces().flat_map(|ws| ws.tables()).collect();
         for table in tables {
             table.update(cx, |table, cx| {
                 table.delegate_mut().update_theme(&palette);
@@ -566,7 +592,7 @@ impl NexqlDesktopApp {
 
     /// Result columns keep the widths they were laid out with.
     pub(super) fn refresh_tables(&self, cx: &mut Context<Self>) {
-        let tables: Vec<_> = self.workspaces().map(|ws| ws.table.clone()).collect();
+        let tables: Vec<_> = self.workspaces().flat_map(|ws| ws.tables()).collect();
         for table in tables {
             table.update(cx, |table, cx| table.refresh(cx));
         }
