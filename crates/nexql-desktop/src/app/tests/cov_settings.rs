@@ -473,7 +473,7 @@ fn settings_backup_restores_after_confirmation_and_cancel_changes_nothing(cx: &m
     assert!(cx.debug_bounds("settings-backup-confirm").is_none());
     app.read_with(&cx, |app, _| {
         assert_eq!(app.env.settings.zoom, 100);
-        assert_eq!(app.keymap["palette"], "ctrl-k");
+        assert_eq!(app.keymap["palette"], on_platform("ctrl-k"));
     });
     assert!(!dir.path().join("config/settings.json").exists());
 
